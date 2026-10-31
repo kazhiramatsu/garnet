@@ -3619,6 +3619,14 @@ static void fn_realize_virtual(tsv fnv, ts_key key){
   ts_write_barrier(fnv, v);
   ts_gc_unroot(2);
 }
+/* A class instance on a prototype chain (`Object.create(instance)`: a child logger, a scope object)
+   holds its fields in its struct, which the chain's slot lookup does not see. */
+static inline int chain_link_field(ts_object* o, ts_key key, tsv* out){
+  size_t off; int numeric;
+  if (TS_RT_LIKELY(o->h.kind != TS_KIND_OBJECT || !ts_obj_is_sized(o)) || !class_field_lookup(o, key, &off, &numeric)) return 0;
+  *out = struct_field_get(o, off, numeric);
+  return 1;
+}
 static int lookup_prop_chain(tsv receiver, ts_object* o, ts_key key, tsv* out){
   while (o){
     if (chain_link_exotic(o)){
@@ -3628,6 +3636,7 @@ static int lookup_prop_chain(tsv receiver, ts_object* o, ts_key key, tsv* out){
       continue;
     }
     if (TS_RT_UNLIKELY(o->h.kind == TS_KIND_FUNC) && fn_link_get(o, key, out)) return 1;
+    if (chain_link_field(o, key, out)) return 1;
     tsv* s = find_slot(o, key, 0);
     if (s){
       if (is_accessor(*s)){
@@ -3656,6 +3665,7 @@ static int lookup_prop_chain_until(tsv receiver, ts_object* o, ts_object* stop, 
       continue;
     }
     if (TS_RT_UNLIKELY(o->h.kind == TS_KIND_FUNC) && fn_link_get(o, key, out)) return 1;
+    if (chain_link_field(o, key, out)) return 1;
     tsv* s = find_slot(o, key, 0);
     if (s){
       if (is_accessor(*s)){
@@ -14823,6 +14833,7 @@ int ts_has_prop(tsv obj, ts_key key){
       continue;
     }
     if (TS_RT_UNLIKELY(o->h.kind == TS_KIND_FUNC) && fn_link_has(o, key)) return 1;
+    if (TS_RT_UNLIKELY(o->h.kind == TS_KIND_OBJECT && ts_obj_is_sized(o)) && class_has_field(o, key)) return 1;
     if (find_slot(o,key,0)) return 1;
     /* reaching Object.prototype: the well-known methods (stored under method
        keys) count as inherited properties for the `in` operator. */
