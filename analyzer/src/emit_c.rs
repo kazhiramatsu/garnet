@@ -24280,6 +24280,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "string.concat" => (format!("ts_str_concat({}, {})", r, v(0)), false),
                 "string.codePointAt" => (format!("ts_str_codepointat({}, {})", r, n(0)), false),
                 "string.repeat" => (format!("ts_str_repeat({}, {})", r, n(0)), false),
+                "string.localeCompare" => (format!("ts_str_locale_compare({}, {})", r, v(0)), true),
                 "string.trim" => (format!("ts_str_trim({})", r), false),
                 "string.split" => (format!("ts_str_split({}, {}, {})", r, v(0), v(1)), false),
                 "array.map" => (format!("ts_array_map({}, {})", r, cbv()), false),

@@ -1611,6 +1611,8 @@ tsv ts_strproto_endsWith(tsv* a, int n);
 tsv ts_strproto_charAt(tsv* a, int n);
 tsv ts_strproto_charCodeAt(tsv* a, int n);
 tsv ts_strproto_codePointAt(tsv* a, int n);
+tsv ts_strproto_localeCompare(tsv* a, int n);
+double ts_str_locale_compare(tsv a, tsv b);
 tsv ts_strproto_substring(tsv* a, int n);
 tsv ts_strproto_substr(tsv* a, int n);
 tsv ts_strproto_toString(tsv* a, int n);

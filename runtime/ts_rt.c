@@ -6463,9 +6463,11 @@ void ts_print(tsv v){ g_inspect_color = ts_stream_wants_color(stdout); ts_print_
 /* console.log / .info / .debug -> stdout; .warn / .error -> stderr. Multiple
    arguments are printed space-separated with a single trailing newline, matching
    the JS console family. */
+static void console_format_to(FILE* out, tsv* args, int n);
 static void ts_console_to(FILE* out, tsv* args, int n){
   g_inspect_color = ts_stream_wants_color(out);
-  for (int i=0;i<n;i++){ if (i) fputc(' ', out); ts_print_to(out, args[i]); }
+  if (n > 1 && ts_is_str(args[0])) console_format_to(out, args, n);
+  else for (int i=0;i<n;i++){ if (i) fputc(' ', out); ts_print_to(out, args[i]); }
   fputc('\n', out);
 }
 void ts_console_log(tsv* args, int n){ ts_console_to(stdout, args, n); }
@@ -7910,10 +7912,58 @@ tsv ts_str_to_well_formed(tsv s){
 }
 
 tsv ts_str_concat(tsv a, tsv b){ return ts_add(a,b); }
+/* String.prototype.localeCompare, the default collation (ICU root) over ASCII and the Latin letters,
+   whose accents compare after the base letter: the first primary difference decides (punctuation, then
+   digits, then letters without case), then the first accent, then the first case (lower before upper).
+   A prefix sorts first. Other characters compare by code unit after the letters. Locales and options
+   are a compile-time reject. */
+static const char k_collate_ascii[] = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ";
+static const char k_latin_base[] = "AAAAAA.CEEEEIIII.NOOOOO..UUUUY..aaaaaa.ceeeeiiii.nooooo..uuuuy.yAaAaAaCcCcCcCcDd..EeEeEeEeEeGgGgGgGgHh..IiIiIiIiI...JjKk.LlLlLl....NnNnNn...OoOoOo..RrRrRrSsSsSsSsTtTt..UuUuUuUuUuUuWwYyYZzZzZz.";
+static uint8_t g_collate_primary[128], g_collate_upper[128];
+static void collate_init(void){
+  if (g_collate_primary[(unsigned char)'a']) return;
+  uint8_t p = 1;
+  for (const char* c = k_collate_ascii; *c; c++){
+    unsigned char u = (unsigned char)*c;
+    if (u >= 'A' && u <= 'Z'){ g_collate_primary[u] = g_collate_primary[u + 32]; g_collate_upper[u] = 1; }
+    else g_collate_primary[u] = ++p;
+  }
+}
+static void collate_key(uint32_t cu, uint32_t* primary, uint32_t* accent, uint32_t* upper){
+  *accent = 0; *upper = 0;
+  if (cu >= 0xC0 && cu < 0x180 && k_latin_base[cu - 0xC0] != '.'){ *accent = cu; cu = (unsigned char)k_latin_base[cu - 0xC0]; }
+  if (cu < 128){ *primary = g_collate_primary[cu]; *upper = g_collate_upper[cu]; }
+  else *primary = 1000u + cu;
+}
+double ts_str_locale_compare(tsv a, tsv b){
+  collate_init();
+  tsv sa = ts_to_string_v(a); ts_gc_root(&sa);
+  tsv sb = ts_to_string_v(b);
+  ts_gc_unroot(1);
+  ts_strview x = ts_str_view_typed(sa), y = ts_str_view_typed(sb);
+  int accent = 0, upper = 0;
+  uint32_t n = x.len < y.len ? x.len : y.len;
+  for (uint32_t i = 0; i < n; i++){
+    uint32_t pa, aa, ua, pb, ab, ub;
+    collate_key(ts_str_cu_at_view(x, i), &pa, &aa, &ua);
+    collate_key(ts_str_cu_at_view(y, i), &pb, &ab, &ub);
+    if (pa != pb) return pa < pb ? -1 : 1;
+    if (!accent && aa != ab) accent = aa < ab ? -1 : 1;
+    if (!upper && ua != ub) upper = ua < ub ? -1 : 1;
+  }
+  if (x.len != y.len) return x.len < y.len ? -1 : 1;
+  return accent ? accent : upper;
+}
 tsv ts_str_repeat(tsv s, double count){
   if(!ts_is_str(s)) return s;
+  if (count < 0 || isinf(count)){
+    char msg[64], num[40];
+    ts_fmt_num(trunc(count), num, sizeof num);
+    snprintf(msg, sizeof msg, "Invalid count value: %s", num);
+    ts_throw_range_error_msg(msg);
+  }
   ts_strview xs=ts_str_view_typed(s);
-  long c=(long)count; if(c<0)c=0;
+  long c=(long)count;
   uint64_t total64=(uint64_t)xs.len*(uint64_t)c;
   if(total64 > UINT32_MAX) ts_abort_msg("string too large");
   uint32_t total=(uint32_t)total64;
@@ -8292,7 +8342,7 @@ tsv ts_array_map(tsv arr, tsv cb){
   for(uint32_t i=0;i<len;i++){
     a=as_arr(arr);
     if (!a || i>=a->len) continue;
-    if (array_is_hole(a->data[i])){ ((ts_array*)ts_ptr(out))->data[i] = TS_ARRAY_HOLE; continue; }   /* the result keeps it */
+    if (array_is_hole(a->data[i])){ ts_array_push_hole(out); continue; }   /* the result keeps it */
     tsv elem = a->data[i];
     tsv args[3]={ elem, ts_num((double)i), arr };
     ts_array_set(out, i, cb_call(&cbf, cb, args, 3));
@@ -8498,8 +8548,8 @@ tsv ts_array_slice(tsv arr, double start, double end, int has_end){
 }
 /* new Array(n): a sparse array of length n (no indexed own properties). */
 tsv ts_array_new_length(double n){
-  long len=(long)n; if(len<0) len=0;
-  return ts_new_array((uint32_t)len);
+  if (!(n >= 0.0) || n > 4294967295.0 || floor(n) != n) ts_throw_range_error_msg("Invalid array length");
+  return ts_new_array((uint32_t)n);
 }
 tsv ts_array_concat(tsv x, tsv y){
   if (TS_ARRAY_PROXY(x)) return ts_method_dynamic(x, "concat", &y, 1);
@@ -13730,6 +13780,14 @@ static void inspect_val(jbuf* b, tsv v, int depth, int top){
   if (ts_is_undef(v)){ jbc(b,TSC_UNDEF); jb_putz(b,"undefined"); jbc(b,TSC_FGOFF); return; }
   if (ts_is_null(v)){ jbc(b,TSC_BOLD); jb_putz(b,"null"); jbc(b,TSC_BOLDOFF); return; }
   if (ts_is_bool(v)){ jbc(b,TSC_NUM); jb_putz(b,(v&1)?"true":"false"); jbc(b,TSC_FGOFF); return; }
+  if (ts_is_symbol(v)){
+    jbc(b,TSC_STR);
+    ts_strview sv = ts_str_view_typed(ts_symbol_tostring(v));
+    uint32_t sn = 0; char* su = ts_str_utf8_copy_view(sv, &sn);
+    jb_puts(b, su, sn); free(su);
+    jbc(b,TSC_FGOFF);
+    return;
+  }
   if (ts_is_num(v)){ jbc(b,TSC_NUM); double d=ts_to_num(v); if (d==0.0 && signbit(d)) jb_putz(b,"-0"); else { char nb[40]; ts_fmt_num(d,nb,sizeof nb); jb_putz(b,nb); } jbc(b,TSC_FGOFF); return; }
   if (ts_is_str(v)){
     ts_strview s=ts_str_view_typed(v);
@@ -13862,6 +13920,55 @@ static void ts_inspect_to(FILE* out, tsv v){
   inspect_val(&b, v, 0, 1);
   fwrite(b.p, 1, b.len, out);
   jb_free(&b);
+}
+/* console.log with a string first and more arguments: Node's formatWithOptions. %s %d %i %f %j %o %O %c
+   take the next argument while there is one, %% is a percent sign, and what is left follows with spaces.
+   The string is walked as UTF-8: only its ASCII percent signs matter. */
+static void console_format_arg(FILE* out, char c, tsv t){
+  switch (c){
+    case 's':
+      if (ts_is_num(t) || ts_is_str(t) || !ts_object_like(t) || ts_is_symbol(t)) ts_print_to(out, ts_is_symbol(t) ? ts_symbol_tostring(t) : ts_is_num(t) ? t : ts_to_string_v(t));
+      else ts_print_to(out, t);
+      return;
+    case 'd': ts_print_to(out, ts_num(ts_is_symbol(t) ? NAN : ts_number_coerce(t))); return;
+    case 'i': ts_print_to(out, ts_num(ts_is_symbol(t) ? NAN : ts_parse_int_v(t, TS_UNDEFINED))); return;
+    case 'f': ts_print_to(out, ts_num(ts_is_symbol(t) ? NAN : ts_parse_float(t))); return;
+    case 'j': { tsv j = ts_json_stringify(t); ts_print_to(out, j); return; }
+    default: { jbuf b; jb_init(&b); inspect_val(&b, t, 0, 0); fwrite(b.p, 1, b.len, out); jb_free(&b); return; }
+  }
+}
+static void console_format_to(FILE* out, tsv* args, int n){
+  uint32_t flen = 0;
+  char* first = ts_str_utf8_copy_view(ts_str_view_typed(args[0]), &flen);
+  int a = 0;
+  size_t last = 0;
+  for (size_t i = 0; i + 1 < flen; i++){
+    if (first[i] != '%') continue;
+    char c = first[++i];
+    if (a + 1 != n){
+      if (c == '%'){ fwrite(first + last, 1, i - last, out); last = i + 1; continue; }
+      if (!strchr("sjdOoifc", c)) continue;
+      if (last != i - 1) fwrite(first + last, 1, i - 1 - last, out);
+      a++;
+      if (c != 'c') console_format_arg(out, c, args[a]);
+      last = i + 1;
+    } else if (c == '%'){
+      fwrite(first + last, 1, i - last, out);
+      last = i + 1;
+    }
+  }
+  int join = 0;
+  if (last != 0){
+    a++;
+    join = 1;
+    if (last < flen) fwrite(first + last, 1, flen - last, out);
+  }
+  free(first);
+  for (; a < n; a++){
+    if (join) fputc(' ', out);
+    ts_print_to(out, args[a]);
+    join = 1;
+  }
 }
 /* console.dir(v): always inspect (nested-string quoting), trailing newline. */
 void ts_console_dir(tsv v){
@@ -17679,6 +17786,7 @@ tsv ts_strproto_isWellFormed(tsv* a, int n){ (void)n; return ts_bool(ts_str_is_w
 tsv ts_strproto_toWellFormed(tsv* a, int n){ (void)n; return ts_str_to_well_formed(a[0]); }
 tsv ts_strproto_concat(tsv* a, int n){ tsv r=a[0]; for (int i=1;i<n;i++) r=ts_str_concat(r, a[i]); return r; }
 tsv ts_strproto_repeat(tsv* a, int n){ return ts_str_repeat(a[0], n>1?ts_to_num(a[1]):0); }
+tsv ts_strproto_localeCompare(tsv* a, int n){ return ts_num(ts_str_locale_compare(a[0], n>1?a[1]:TS_UNDEFINED)); }
 tsv ts_strproto_trim(tsv* a, int n){ (void)n; return ts_str_trim(a[0]); }
 tsv ts_strproto_trimStart(tsv* a, int n){ (void)n; return ts_str_trimstart(a[0]); }
 tsv ts_strproto_trimEnd(tsv* a, int n){ (void)n; return ts_str_trimend(a[0]); }

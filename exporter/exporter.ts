@@ -6894,7 +6894,8 @@ class Exporter {
                 }
                 return dst;
               }
-              const numericResult = bname === "string.indexOf" || bname === "string.charCodeAt"
+              if (bname === "string.localeCompare" && argLs.length > 1) this.unsupported(node, "localeCompare with locales or options");
+              const numericResult = bname === "string.indexOf" || bname === "string.charCodeAt" || bname === "string.localeCompare"
                 || bname === "array.indexOf" || bname === "array.push"
                 || bname === "array.findIndex" || bname === "array.lastIndexOf"
                 || bname === "array.unshift";
@@ -11677,7 +11678,7 @@ class Exporter {
   builtinMethodName2(kind: "string" | "array" | "map" | "set" | "weakmap" | "weakset" | "headers" | "number" | "boolean" | "promise", method: string): string | undefined {
     const stringMethods = new Set([
       "toUpperCase","toLowerCase","toLocaleUpperCase","toLocaleLowerCase","slice","substring","indexOf","includes",
-      "charAt","charCodeAt","codePointAt","concat","repeat","trim","split",
+      "charAt","charCodeAt","codePointAt","concat","repeat","localeCompare","trim","split",
       "startsWith","endsWith","padStart","padEnd","trimStart","trimEnd",
       "trimLeft","trimRight","at","isWellFormed","toWellFormed",
       "replace","replaceAll","lastIndexOf","normalize","substr","toString","valueOf",
@@ -16863,7 +16864,7 @@ class Exporter {
       ["charCodeAt","ts_strproto_charCodeAt"],["codePointAt","ts_strproto_codePointAt"],["at","ts_strproto_at"],
       ["isWellFormed","ts_strproto_isWellFormed"],["toWellFormed","ts_strproto_toWellFormed"],
       ["normalize","ts_strproto_normalize"],
-      ["concat","ts_strproto_concat"],["repeat","ts_strproto_repeat"],
+      ["concat","ts_strproto_concat"],["repeat","ts_strproto_repeat"],["localeCompare","ts_strproto_localeCompare"],
       ["trim","ts_strproto_trim"],["trimStart","ts_strproto_trimStart"],
       ["trimEnd","ts_strproto_trimEnd"],["trimLeft","ts_strproto_trimLeft"],
       ["trimRight","ts_strproto_trimRight"],["split","ts_strproto_split"],
