@@ -7150,7 +7150,10 @@ static void g0_dump(FILE* out){
 }
 #endif
 static uint64_t g_minor_collections = 0;   /* this process's young collections (the fork trace) */
+/* The stack overflow's error is built on another stack (ts_fault), which the conservative scan cannot walk. */
+static int g_gc_hold;
 void ts_gc_collect_young(void){
+  if (TS_RT_UNLIKELY(g_gc_hold)) return;
   gc_young_count_all();
   g_payload_fresh_bytes = 0;
   if (!g_young_new_since_minor && !g_young_log_len){ g_young_fresh_bytes = 0; gc_young_restart(); return; }
@@ -7239,6 +7242,7 @@ void ts_gc_collect_young(void){
   RT_STAT_GC_T1;
 }
 void ts_gc_collect(void){
+  if (TS_RT_UNLIKELY(g_gc_hold)) return;
   RT_STAT_INC(full_gc); RT_STAT_GC_T0;
   G0_T0;
   gc_young_count_all();
@@ -24013,7 +24017,8 @@ static char** ts_user_argv;
    declares it without a prototype so a `main(void)` definition compiles too;
    a `(void)` entry ignores the two registers, as isolate mode's entry does) */
 typedef int (*ts_user_main_fn)(int, char**);
-static int ts_user_main_call(int argc, char** argv){ return ((ts_user_main_fn)ts_user_main)(argc, argv); }
+static void ts_fault_install(void);
+static int ts_user_main_call(int argc, char** argv){ ts_fault_install(); return ((ts_user_main_fn)ts_user_main)(argc, argv); }
 static void* ts_user_main_thread(void* arg){ (void)arg; ts_user_main_rc = ts_user_main_call(ts_user_argc, ts_user_argv); return NULL; }
 /* TSAOT_CRASH_TRACE=1: a fault prints its address, whether it lies in a shared
    worker's region (docs/published_graphs_design.md, the protect diagnostic),
@@ -24041,6 +24046,74 @@ static void ts_crash_trace_install(void){
   sa.sa_sigaction = ts_crash_trace; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
 }
+/* A stack overflow is the RangeError V8 throws, at no cost to a call: the thread's guard page faults, the
+   handler (on its own stack) sees the fault beside the stack pointer and resumes in
+   ts_stack_overflow_throw on a second stack, which builds the error and unwinds to the nearest `try`.
+   Any other fault flushes what the program printed and takes the default action again. */
+#if defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define TS_NO_FAULT_HANDLER 1
+# endif
+#endif
+#if !defined(TS_NO_FAULT_HANDLER) && !defined(__SANITIZE_ADDRESS__) && \
+    ((defined(__APPLE__) && (defined(__arm64__) || defined(__x86_64__))) || (defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))))
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
+#endif
+#define TS_FAULT_SIGSTACK (64u << 10)
+#define TS_OVERFLOW_STACK (256u << 10)
+static char* g_overflow_stack;
+static void ts_stack_overflow_throw(void){
+  g_gc_hold = 1;
+  tsv e = ts_new_error(TS_ERR_RANGE, ts_new_string("Maximum call stack size exceeded", 32));
+  g_gc_hold = 0;
+  ts_throw(e);
+  abort();
+}
+static void ts_fault(int sig, siginfo_t* si, void* ucv){
+  ucontext_t* uc = (ucontext_t*)ucv;
+#if defined(__APPLE__) && defined(__arm64__)
+  uintptr_t sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+#elif defined(__APPLE__)
+  uintptr_t sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
+#elif defined(__aarch64__)
+  uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+#else
+  uintptr_t sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#endif
+  uintptr_t a = (uintptr_t)si->si_addr;
+  if (!g_gc_collecting && a + (1u << 20) >= sp && a < sp + (1u << 16)){
+    uintptr_t top = ((uintptr_t)g_overflow_stack + TS_OVERFLOW_STACK) & ~(uintptr_t)15;
+#if defined(__APPLE__) && defined(__arm64__)
+    uc->uc_mcontext->__ss.__sp = top; uc->uc_mcontext->__ss.__pc = (uintptr_t)ts_stack_overflow_throw;
+#elif defined(__APPLE__)
+    uc->uc_mcontext->__ss.__rsp = top - 8; uc->uc_mcontext->__ss.__rip = (uintptr_t)ts_stack_overflow_throw;
+#elif defined(__aarch64__)
+    uc->uc_mcontext.sp = top; uc->uc_mcontext.pc = (uintptr_t)ts_stack_overflow_throw;
+#else
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(top - 8); uc->uc_mcontext.gregs[REG_RIP] = (greg_t)ts_stack_overflow_throw;
+#endif
+    return;
+  }
+  signal(sig, SIG_DFL);
+  fflush(stdout);
+}
+static void ts_fault_install(void){
+  const char* e = getenv("TSAOT_CRASH_TRACE");
+  if (e && e[0] == '1') return;
+  g_overflow_stack = (char*)malloc(TS_OVERFLOW_STACK);
+  stack_t ss; memset(&ss, 0, sizeof ss);
+  ss.ss_sp = malloc(TS_FAULT_SIGSTACK); ss.ss_size = TS_FAULT_SIGSTACK;
+  if (!g_overflow_stack || !ss.ss_sp || sigaltstack(&ss, NULL) != 0) return;
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = ts_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+}
+#else
+static void ts_fault_install(void){}
+#endif
 int main(int argc, char** argv){
   ts_user_argc = argc; ts_user_argv = argv;
   ts_crash_trace_install();
