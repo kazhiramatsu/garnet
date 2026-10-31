@@ -24620,7 +24620,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 ),
                 // for..of over a value of no known iterable type (exporter
                 // lowerDynamicForOf): open, next element or TS_ITER_DONE
-                "forof.open" => (format!("ts_forof_open({})", r), false),
+                "forof.open" => (format!("ts_forof_open_inline({})", r), false),
                 "forof.isDone" => (format!("(({}) == TS_ITER_DONE)", r), true),
                 // the iterator's `next`, read once when the driver is set up (undefined for the
                 // array `forof.open` walks by index); forof.next: the element at the index, or

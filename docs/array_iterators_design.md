@@ -130,3 +130,52 @@ delete, inherited reads before and after the prototype's value, method,
 accessor and relink change, an iterator in dictionary mode, own `next`s
 across shapes beside an inherited one, an array-like whose `length`
 restructures its iterator).
+
+## GetIterator's record, and array patterns the types do not settle (Session 361)
+
+Differential tests written while reviewing the iterator state above found three places where the
+drivers were not the protocol. All three are silent or nearly so, and the first two give wrong values.
+
+**An array pattern over an `any` was an index walk.** `iterablePatternSource` and
+`dynamicPatternDriver` sent `any`, `unknown` and strings to the index path ("read by index"), so
+`const [a, b] = v` with `v: any` holding a Set, a generator or a custom iterable read `v[0]` and `v[1]`
+and bound undefined, a Map's `[[k, v]]` threw reading `undefined[0]`, and a non-iterable (an object with
+a `length`, a number) was accepted where V8 throws. The same held for a parameter `([a, b]: any)`, a
+nested pattern and `for (const [a, b] of anys)`. A string pattern split surrogate pairs: `const [a] =
+"😀"` bound a lone surrogate.
+
+Such a pattern now goes through `valueIterDriver`, which is the dynamic `for..of`'s pair: `forof.open`
+gives an array as it is, or an iterator through GetIterator (a string's code points as an array, a
+TypeError for what is not iterable), and `forof.next` gives the element at the index in line, or a
+step, with the done marker instead of a result object. So a real array in an `any` keeps its index read
+with no iterator object, and `lowerArrayPatternByProtocol` takes the driver's `elemStep`. IteratorClose
+at the end of a pattern is `forof.close` (nothing for an array). A pattern whose type is an array, a
+tuple or a union of them stays the index path; every other type, a union with a string among them,
+takes the driver. `TSAOT_FOROF_DYNAMIC=0` keeps the index reads.
+
+**`next` was read on every step.** GetIterator's record holds the `next` method read once: a `next`
+the iterator replaces while it runs is not seen by the loop, and a getter runs once. `ts_iter_step`
+read it per step (behind the four-entry cache above), so an iterator that reassigned `this.next`
+stopped early: `for (const x of it)` gave `1` where V8 gives `1,2,3`, for an `any`, a class and an
+interface alike, and in a pattern. The drivers now read it once when they are set up, into a local:
+`iter.method:<id>` (`ts_iter_next_method`: the field key, then the method key) or `forof.method:<id>`
+(undefined for an array), and each step takes the local (`iter.stepWith`, `forof.next`,
+`ts_iter_step_with`). `ts_iter_step` and its cache are gone, and with them a lookup per step on every
+iterator loop, and the class of bug the cache's own-`next` entry had. A driver over one of our generator
+objects keeps `generator.step`.
+
+**`ts_forof_open` took any object as an iterator.** An object without `[Symbol.iterator]` was returned
+as its own iterator ("an object with next"): `for (const x of { next() {...} })` ran, where V8 throws.
+Generator objects have `[Symbol.iterator]` (their prototype's), so nothing needs the fallback: such a
+value is a TypeError when the loop or the pattern opens.
+
+Spread, `Array.from`, `new Set`, `new Map`, `Promise.all`, `Object.fromEntries` and a call's spread were
+already right (each reads `next` once in the runtime). Not changed: `yield*` over an `any` is a
+compile-time reject, and a dynamic `for..of` that exits early does not close its iterator
+(`tests/conformance/KNOWN_GAPS.md`: a `try` per loop entry for the sake of the iterators that have a
+`return`).
+
+Fixture `iteration/iterator_protocol_fidelity` (`next` once through every driver, a `next` getter,
+patterns over a Set, Map, generator, custom iterable and typed array in an `any`, closing, parameters,
+nested patterns, defaults, assignment targets, `for..of` variables, holes, a Proxy of an array, code
+points, every non-iterable's TypeError).
