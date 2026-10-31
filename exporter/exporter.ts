@@ -14795,6 +14795,8 @@ class Exporter {
       for (const fd of fnDecls) {
         const sym = this.symbolOf(fd.name!);
         if (!sym || this.isScriptGlobalVarSymbol(sym, fd.name!.text) || this.functionValueGlobal.has(sym)) continue;
+        // a function in a block at the top level has no direct calls (funcSymbols): its calls read the value
+        if (!this.funcSymbols.has(sym)) continue;
         const directOnly = this.lazyFnDecls && !this.fnValueUsed.has(sym) && !this.hasCaptured(ctx, sym);
         if (directOnly) continue;
         this.lazyFnValueSyms.add(sym);
@@ -14812,7 +14814,7 @@ class Exporter {
       // A nested declaration that is only ever called directly needs no closure
       // value at all: direct calls pass the scope record. Skip the allocation
       // but still lower the body here, in lexical order (see ensureNestedLowered).
-      if (this.lazyFnDecls && !this.fnValueUsed.has(sym) &&
+      if (this.lazyFnDecls && this.funcSymbols.has(sym) && !this.fnValueUsed.has(sym) &&
           !this.isScriptGlobalVarSymbol(sym, fd.name!.text) &&
           !this.hasCaptured(ctx, sym) && !this.functionValueGlobal.has(sym)) {
         this.lowerFunctionLike(fd, this.fnId.get(fd)!, false);
@@ -16302,6 +16304,11 @@ class Exporter {
     // Bindings in module-level blocks and loop heads also belong to module
     // initialization. They can be captured even though they are not exports.
     const registerOwned = (node: ts.Node) => {
+      // a function declared in such a block (another one's call reads it through a capture)
+      if (ts.isFunctionDeclaration(node) && node.name && node.body && !ts.isSourceFile(node.parent)) {
+        const sym = this.symbolOf(node.name);
+        if (sym) this.moduleScopeSyms.add(sym);
+      }
       if (isFunctionLike(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node)) return;
       if (ts.isVariableDeclaration(node)) {
         const list = node.parent;
