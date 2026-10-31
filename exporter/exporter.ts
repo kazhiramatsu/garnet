@@ -16589,6 +16589,17 @@ class Exporter {
         this.unsupported(md.node, "class method/accessor that captures an enclosing function's local (vtable/static dispatch can't thread the cell; only constructors, field initializers, and dynamic-keyed members capture function-locals — move the class to module scope or pass the value in)");
       }
     }
+    // A class in a function is one class however often it is evaluated: a static initializer has no
+    // cell to read either, and answered 0 with no error.
+    for (const [, cn] of this.classNodeOfId) {
+      for (const m of cn.members) {
+        const init = ts.isPropertyDeclaration(m) && m.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) ? m.initializer
+          : ts.isClassStaticBlockDeclaration(m) ? (m.body as unknown as ts.Expression) : undefined;
+        if (init && this.anyFunctionLocalCapture(this.exprOuterRefs(init))) {
+          this.unsupported(m, "static initializer that captures an enclosing function's local (a class in a function is one class for all its evaluations)");
+        }
+      }
+    }
 
     // Step E: any module-scope binding captured by a METHOD body must be
     // published into a GLOBALS[] slot (methods can't receive cell params via the
