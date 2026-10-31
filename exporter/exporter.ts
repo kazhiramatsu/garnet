@@ -14475,16 +14475,25 @@ class Exporter {
         }
         // depth === 0: labels the innermost loop -> same as an unlabeled
         // break/continue; fall through to the handling below.
+        if (ctxKind === "block") { ctx.body.push({ kind: "Break" }); return; }
       }
       if (ctxKind === undefined) {
         this.unsupported(stmt, `${ts.SyntaxKind[stmt.kind]} outside any loop/switch`);
-      } else if (ctxKind === "switch") {
+      } else if (ctxKind === "block" && isBreak) {
+        // a plain break is the enclosing loop's or switch's, past the labeled blocks
+        let depth = 1;
+        while (stack[stack.length - 1 - depth] === "block") depth++;
+        if (stack[stack.length - 1 - depth] === undefined) this.unsupported(stmt, "break outside any loop/switch");
+        else if (this.insideTryWithFinally(stmt)) this.unsupported(stmt, "break out of a labeled block inside a try/finally");
+        else ctx.body.push({ kind: "Break", up: depth });
+      } else if (ctxKind === "switch" || ctxKind === "block") {
         if (isBreak) ctx.body.push({ kind: "Break" });
         else {
           let depth = 1;
-          while (stack[stack.length - 1 - depth] === "switch") depth++;
+          while (stack[stack.length - 1 - depth] === "switch" || stack[stack.length - 1 - depth] === "block") depth++;
           const targetKind = stack[stack.length - 1 - depth];
-          if (continueSafe(targetKind)) ctx.body.push({ kind: "Continue", up: depth });
+          if (ctxKind === "block" && this.insideTryWithFinally(stmt)) this.unsupported(stmt, "continue out of a labeled block inside a try/finally");
+          else if (continueSafe(targetKind)) ctx.body.push({ kind: "Continue", up: depth });
           else this.unsupported(stmt, "continue without an enclosing iteration statement");
         }
       } else if (ctxKind === "do") {
@@ -14581,8 +14590,21 @@ class Exporter {
         ctx.pendingLabel = label;
         this.lowerStmt(ctx, inner);
         ctx.pendingLabel = prev;
+      } else if (this.hasBreakTo(inner, label)) {
+        // `break L` out of a block: a one-shot loop, as a switch is. A plain break or continue
+        // in it still means the enclosing loop.
+        const prev = ctx.pendingLabel;
+        ctx.pendingLabel = label;
+        const loopBody = this.captureLoopBody(ctx, "block", () => {
+          this.lowerStmt(ctx, inner);
+          ctx.body.push({ kind: "Break" });
+        });
+        ctx.pendingLabel = prev;
+        const condTrue = this.newLocal(ctx, "primitive");
+        ctx.body.push({ kind: "Const", dst: condTrue, value: { kind: "Num", value: 1 } });
+        ctx.body.push({ kind: "Loop", cond: condTrue, condBody: [], body: loopBody });
       } else {
-        // label on a non-loop (e.g. block): only safe if the label is unused.
+        // a label nothing jumps to
         this.lowerStmt(ctx, inner);
       }
     } else if (ts.isTryStatement(stmt)) {
@@ -15348,6 +15370,18 @@ class Exporter {
     const last = stmts[stmts.length - 1];
     if (ts.isBreakStatement(last) || ts.isContinueStatement(last) || ts.isReturnStatement(last) || ts.isThrowStatement(last)) return false;
     return this.statementsCompleteNormally(stmts);
+  }
+  /** Is there a `break label` under this statement (nested functions aside)? */
+  hasBreakTo(stmt: ts.Node, label: string): boolean {
+    let found = false;
+    const visit = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isBreakStatement(n) && n.label?.text === label) { found = true; return; }
+      if (ts.isFunctionLike(n) || ts.isClassLike(n)) return;
+      ts.forEachChild(n, visit);
+    };
+    visit(stmt);
+    return found;
   }
   // Is there a `break` in these statements that leaves the enclosing switch or
   // loop they belong to? A break nested in an inner loop or switch targets that
