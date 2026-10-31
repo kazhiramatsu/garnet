@@ -8341,8 +8341,7 @@ tsv ts_array_map(tsv arr, tsv cb){
   ts_gc_root(&out);
   for(uint32_t i=0;i<len;i++){
     a=as_arr(arr);
-    if (!a || i>=a->len) continue;
-    if (array_is_hole(a->data[i])){ ts_array_push_hole(out); continue; }   /* the result keeps it */
+    if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
     tsv args[3]={ elem, ts_num((double)i), arr };
     ts_array_set(out, i, cb_call(&cbf, cb, args, 3));
@@ -13837,7 +13836,20 @@ static void inspect_val(jbuf* b, tsv v, int depth, int top){
     if (a->len==0){ jb_putz(b,"[]"); ts_gc_unroot(1); return; }
     uint32_t len=a->len;
     jb_putz(b,"[ ");
-    for (uint32_t i=0;i<len;i++){ a=ts_ptr(v); if(i) jb_putz(b,", "); inspect_val(b, ts_array_get(v,i), depth+1, 0); }
+    for (uint32_t i=0;i<len;i++){
+      a=ts_ptr(v);
+      if (i) jb_putz(b,", ");
+      if (!a->sparse && i < a->len && array_is_hole(a->data[i])){
+        uint32_t run = 1;
+        while (i + run < a->len && array_is_hole(a->data[i + run])) run++;
+        char holes[48];
+        snprintf(holes, sizeof holes, "<%u empty item%s>", run, run == 1 ? "" : "s");
+        jbc(b,TSC_UNDEF); jb_putz(b, holes); jbc(b,TSC_FGOFF);
+        i += run - 1;
+        continue;
+      }
+      inspect_val(b, ts_array_get(v,i), depth+1, 0);
+    }
     jb_putz(b," ]");
     ts_gc_unroot(1);
     return;
