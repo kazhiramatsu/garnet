@@ -24760,6 +24760,10 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 }
                 "iter.stepWith" => (format!("ts_iter_step_with({}, {}, {})", r, v(0), v(1)), false),
                 "iter.stepFresh" => (format!("ts_iter_step_fresh({}, {}, {})", r, v(0), v(1)), false),
+                _ if builtin.starts_with("iter.throw:") => {
+                    let tid: u32 = builtin["iter.throw:".len()..].parse().unwrap_or(0);
+                    (format!("ts_iter_throw({}, {}, {})", r, method_key_str(tid, ctx.wksym), v(0)), false)
+                }
                 _ if builtin.starts_with("iter.close:") => {
                     // iter.close:<return-method-id> -> IteratorClose: the iterator's
                     // `return` when it has one (field key, then method key), a generator

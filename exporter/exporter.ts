@@ -7560,7 +7560,10 @@ class Exporter {
         // yield* drives the inner iterator, forwarding each value to our caller and
         // sent values back in. The driver is shared via resolveIterator so the
         // iterator-kind handling is identical to for-of / for-await.
-        const drv = this.resolveIterator(ctx, innerExpr, { forceAsync: !!ctx.isAsync });
+        const innerType = this.checker.getTypeAtLocation(innerExpr);
+        const drv = innerType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+          ? this.runtimeIterDriver(ctx, this.lowerExpr(ctx, innerExpr), !!ctx.isAsync)
+          : this.resolveIterator(ctx, innerExpr, { forceAsync: !!ctx.isAsync });
         if (!drv) {
           this.unsupported(node, "yield* over a non-iterable (only Generator/AsyncGenerator/iterator-protocol objects supported)");
           return this.newLocal(ctx, "reference");
@@ -11905,6 +11908,41 @@ class Exporter {
   private isArrayLikeUnion(t: ts.Type): boolean {
     const arrayLike = (ty: ts.Type): boolean => this.checker.isArrayLikeType(ty) && !(ty.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
     return arrayLike(t) || (t.isUnion() && t.types.every(arrayLike));
+  }
+  /** The protocol over an iterator the runtime acquires (ts_iter_acquire), for a `yield*` over a value
+   *  of no known type: next by the generic step, IteratorClose by the generic close. */
+  private runtimeIterDriver(ctx: FnCtx, src: number, async: boolean): IterDriver {
+    const itLocal = this.newLocal(ctx, "reference");
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: itLocal, builtin: `iter.acquire:${async ? 1 : 0}`, args: [src] });
+    const nextMethod = this.emitIterMethod(ctx, itLocal);
+    const settle = (rr: number): number => {
+      if (!async) return rr;
+      const r = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "Await", dst: r, operand: rr });
+      return r;
+    };
+    const step = (sent: number): number => settle(this.emitIterNext(ctx, itLocal, nextMethod, sent, async));
+    const throwStep = (exc: number): number => {
+      const rr = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltin", dst: rr, builtin: `iter.throw:${this.internName("throw")}`, recv: itLocal, args: [exc] });
+      return settle(rr);
+    };
+    const returnCall = (): void => {
+      const rr = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltin", dst: rr, builtin: `iter.close:${this.internName("return")}`, recv: itLocal, args: [] });
+      if (async) {
+        const undefV = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "Const", dst: undefV, value: { kind: "Undef" } });
+        const called = this.newLocal(ctx, "primitive");
+        ctx.body.push({ kind: "BinOp", dst: called, op: "!==", lhs: rr, rhs: undefV });
+        const thenBody = this.captureBody(ctx, () => {
+          const awaited = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "Await", dst: awaited, operand: rr });
+        });
+        ctx.body.push({ kind: "If", cond: called, thenBody, elseBody: [] });
+      }
+    };
+    return { itLocal, srcLocal: src, isAsync: async, step, throwStep, returnCall };
   }
   /** The protocol over a value the types do not settle (`any`, a string, a union with one), for an
    *  array pattern: `forof.open` gives an array, read by index with no iterator object, or an

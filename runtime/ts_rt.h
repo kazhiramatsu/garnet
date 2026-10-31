@@ -3818,6 +3818,7 @@ tsv ts_forof_open(tsv v);
 tsv ts_forof_open_limit(tsv v, double limit);
 tsv ts_iter_next_method(tsv iter, ts_key nmk);
 tsv ts_iter_close(tsv iter, ts_key rmk);
+tsv ts_iter_throw(tsv iter, ts_key tmk, tsv exc);
 tsv ts_forof_next_slow(tsv it, tsv next_method);
 tsv ts_forof_skip_slow(tsv it, tsv next_method);
 /* An array needs no opening; the three tests of a pattern over one fold into one. */

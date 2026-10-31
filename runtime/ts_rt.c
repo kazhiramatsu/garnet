@@ -8291,7 +8291,8 @@ tsv ts_array_map(tsv arr, tsv cb){
   ts_gc_root(&out);
   for(uint32_t i=0;i<len;i++){
     a=as_arr(arr);
-    if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
+    if (!a || i>=a->len) continue;
+    if (array_is_hole(a->data[i])){ ((ts_array*)ts_ptr(out))->data[i] = TS_ARRAY_HOLE; continue; }   /* the result keeps it */
     tsv elem = a->data[i];
     tsv args[3]={ elem, ts_num((double)i), arr };
     ts_array_set(out, i, cb_call(&cbf, cb, args, 3));
@@ -23667,6 +23668,27 @@ tsv ts_iter_close(tsv iter, ts_key rmk){
     if (ts_is_coro_value(cv)) r = ts_gen_return(iter, TS_UNDEFINED);
   }
   ts_gc_unroot(1);
+  return r;
+}
+
+/* A throw forwarded into a delegate of `yield*` over a value of no known type: its `throw`, found as
+   ts_iter_next_method finds `next`; without one the delegate is closed and the throw is a TypeError. */
+tsv ts_iter_throw(tsv iter, ts_key tmk, tsv exc){
+  static ts_key k_throw;
+  if (!k_throw) k_throw = ts_intern_field("throw", 5);
+  ts_gc_root(&iter); ts_gc_root(&exc);
+  tsv tf = ts_get(iter, k_throw);
+  if (!ts_is_callable(tf) && !ts_is_proxy(iter)) tf = ts_get(iter, tmk);
+  if (!ts_is_callable(tf)){
+    ts_iter_close(iter, ts_intern_field("return", 6));
+    ts_gc_unroot(2);
+    ts_throw_type_error_msg("The iterator does not provide a 'throw' method");
+  }
+  ts_gc_root(&tf);
+  tsv a[2] = { iter, exc };
+  tsv r = ts_call_method(tf, a, 2);
+  ts_gc_unroot(3);
+  if (!ts_iter_object(r)) ts_throw_type_error_msg("Iterator result is not an object");
   return r;
 }
 
