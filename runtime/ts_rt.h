@@ -962,8 +962,17 @@ static inline ts_string* ts_str_ptr(tsv s){
    Parent-view traversal is uncommon and substantially larger, so it lives in
    the precompiled runtime rather than being replicated at every call site. */
 ts_strview ts_str_view_typed_slow(tsv s);
+/* A value typed string that is none at run time (`xs[i].length` past the end, a `get()!` that missed):
+   the type's claim is checked where the test is free, the typed reads' short-or-heap dispatch, so
+   the read is the TypeError V8 throws and not a fault. */
+_Noreturn void ts_throw_receiver(tsv s);
+static inline tsv ts_recv_coercible(tsv s){
+  if (TS_RT_UNLIKELY(s == TS_UNDEFINED || s == TS_NULL)) ts_throw_receiver(s);
+  return s;
+}
 static inline ts_strview ts_str_view_typed(tsv s){
-  if (TS_RT_UNLIKELY(ts_is_short_str(s))){
+  if (TS_RT_UNLIKELY(!ts_is_heap_str(s))){
+    if (!ts_is_short_str(s)) ts_throw_receiver(s);
     uint32_t len = ts_short_str_len(s);
     ts_strview v = { NULL, len, len > 4u ? ts_short_str_byte(s, 4) : 0,
                      TS_STR_FLAG_ASCII, 0 };
@@ -1000,9 +1009,9 @@ static inline uint32_t ts_str_len_fast(tsv s){
     : ts_str_ptr_typed(s)->len;
 }
 static inline uint32_t ts_str_len_typed(tsv s){
-  return TS_RT_UNLIKELY(ts_is_short_str(s))
-    ? ts_short_str_len(s)
-    : ts_str_ptr_typed(s)->len;
+  if (TS_RT_LIKELY(ts_is_heap_str(s))) return ts_str_ptr_typed(s)->len;
+  if (ts_is_short_str(s)) return ts_short_str_len(s);
+  ts_throw_receiver(s);
 }
 static inline long long ts_i64_decimal_len_nonneg(long long x){
   if (x < 10LL) return 1;
@@ -1319,7 +1328,7 @@ static inline double ts_length(tsv v){
   if (ts_is_indexed_array_fast(v)) return (double)((ts_array*)ts_ptr(v))->len;
   return ts_length_slow(v);
 }
-uint32_t ts_array_len_foreign(tsv v);   /* a Proxy's length through its trap; 0 for anything else */
+uint32_t ts_array_len_foreign(tsv v);   /* a Proxy's length through its trap; null and undefined throw; 0 for anything else */
 static inline uint32_t ts_array_len_fast(tsv arr){
   return ts_is_indexed_array_fast(arr) ? ((ts_array*)ts_ptr(arr))->len : ts_array_len_foreign(arr);
 }
@@ -4121,6 +4130,8 @@ tsv ts_gen_new_v(tsv cv);
 tsv ts_gen_next(tsv genobj, tsv sent);
 tsv ts_gen_step(tsv genobj, tsv sent);   /* a driver's step: the coroutine's own result object (emit_c generator.step) */
 tsv ts_asyncgen_next(tsv genobj, tsv sent);
+tsv ts_iter_step_fresh(tsv iter, tsv next_method, tsv sent);
+extern int g_iter_acquired_sync;
 tsv ts_iter_step_with(tsv iter, tsv next_method, tsv sent); /* generic iterator step: its `next` (ts_iter_next_method) or the generator fallback */
 tsv ts_iter_close(tsv iter, ts_key rmk);         /* IteratorClose: `return` when present, generator return fallback */
 tsv ts_iter_acquire(tsv v, int async);           /* GetIterator over the runtime's representations */

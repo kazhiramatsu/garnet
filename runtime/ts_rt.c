@@ -1997,7 +1997,9 @@ int g_has_callable_proxies = 0;
    entries' existing non-array branches, so an array pays nothing. The function-value forms
    (ts_arrproto_*) never come back here for a Proxy: they read the elements through the traps
    (arrproto_elements) or run the generic algorithm (arrlike_*), as Array.prototype.x.call(proxy) does. */
-#define TS_ARRAY_PROXY(arr) (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(arr))
+/* The array builtins' test of a receiver that is no array: null and undefined throw here, the one
+   path all of them take (a typed array read past an end: `rows[9].push(1)` answered 0). */
+#define TS_ARRAY_PROXY(arr) ((void)ts_recv_coercible(arr), TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(arr))
 tsv ts_new_map(void);
 tsv ts_new_set(void);
 int g_typed_slow = 0;    /* declared in ts_rt.h; see ts_typed_slow there */
@@ -8183,6 +8185,7 @@ tsv ts_array_iter_typed(tsv arr, int kind){
 /* `arr.length` at a typed site on a receiver that is not an array: a Proxy's length through its get
    trap; anything else reads 0, as before (ts_array_len_fast's non-array answer). */
 uint32_t ts_array_len_foreign(tsv v){
+  if (ts_is_undef(v) || ts_is_null(v)) ts_throw_cannot_read(v, "length");
   if (!(g_has_proxies && ts_is_proxy(v))) return 0;
   double d = arrlike_len(v);
   return d > 4294967295.0 ? 4294967295u : (uint32_t)d;
@@ -17804,6 +17807,11 @@ tsv ts_object_rest(tsv src, const uint32_t* excl, int nexcl){
    the dynamic/`any` property-read path routes here; typed struct field reads use
    the direct-offset fast path and optional chaining (`x?.y`) guards the read out
    entirely, so neither reaches these. */
+void ts_throw_receiver(tsv s){
+  if (ts_is_null(s) || ts_is_undef(s)) ts_throw_cannot_read(s, NULL);
+  ts_throw_type_error_msg("a value typed as a string is not one");
+  abort();
+}
 static tsv ts_throw_cannot_read(tsv obj, const char* prop){
   const char* what = ts_is_null(obj) ? "null" : "undefined";
   char buf[256];
@@ -23356,7 +23364,7 @@ tsv ts_iter_next_method(tsv iter, ts_key nmk){
 }
 /* One step: the method with this = iter and arg0 = sent; without a callable method the iterator is
    one of our generator coroutine objects, driven by the generator.next builtin. */
-tsv ts_iter_step_with(tsv iter, tsv nf, tsv sent){
+static tsv iter_step(tsv iter, tsv nf, tsv sent, int scratch){
   ts_gc_root(&iter); ts_gc_root(&sent); ts_gc_root(&nf);
   tsv r;
   /* a native generator object stepped by a for...of / yield* / spread driver (its `next` is the
@@ -23364,7 +23372,7 @@ tsv ts_iter_step_with(tsv iter, tsv nf, tsv sent){
      drivers read done and value at once and never keep the object; gen.next() called by the program
      (the prototype method) still gets a fresh one. yaml's lexer and parser step a generator per
      token: the result objects were the minor collections' trigger. */
-  if (ts_is_heap_func(nf) && ((ts_func*)ts_ptr(nf))->code == (ts_code)ts_genproto_next && ts_is_obj(iter)){
+  if (scratch && ts_is_heap_func(nf) && ((ts_func*)ts_ptr(nf))->code == (ts_code)ts_genproto_next && ts_is_obj(iter)){
     RT_STAT_INC(iter_step_scratch);
     r = ts_gen_step(iter, sent);
     ts_gc_unroot(3);
@@ -23381,6 +23389,9 @@ tsv ts_iter_step_with(tsv iter, tsv nf, tsv sent){
   ts_gc_unroot(3);
   return r;
 }
+tsv ts_iter_step_with(tsv iter, tsv nf, tsv sent){ return iter_step(iter, nf, sent, 1); }
+/* A step whose result an `await` separates from the reads of done and value: never the scratch. */
+tsv ts_iter_step_fresh(tsv iter, tsv nf, tsv sent){ return iter_step(iter, nf, sent, 0); }
 
 /* gen.next(sent) -> { value, done } */
 /* The step shared by gen.next() (a fresh result) and the iteration drivers (the coroutine's scratch
@@ -23575,9 +23586,9 @@ tsv ts_gen_return(tsv genobj, tsv val){
    a collection iterator), else the runtime's own iterators of an array or typed
    array (values), a Map (entries), a Set (values) or a string (code points); an
    object with a `next` is taken as the iterator itself. TypeError otherwise. */
+int g_iter_acquired_sync;   /* the last async ts_iter_acquire fell back to a sync iterator: read at once */
 tsv ts_iter_acquire(tsv v, int async){
-  static ts_key knext;
-  if (!knext) knext = ts_intern_field("next", 4);
+  g_iter_acquired_sync = 1;
   if (ts_is_str(v)){
     ts_gc_root(&v);
     tsv arr = ts_new_array(0); ts_gc_root(&arr);
@@ -23590,20 +23601,21 @@ tsv ts_iter_acquire(tsv v, int async){
   ts_gc_root(&v);
   tsv itf = TS_UNDEFINED;
   if (async) itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ASYNC_ITERATOR));
-  if (!ts_is_callable(itf)) itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+  int by_async = ts_is_callable(itf);
+  if (!by_async) itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
   if (ts_is_callable(itf)){
     ts_gc_root(&itf);
     tsv a0 = v;
     tsv it = ts_call_method(itf, &a0, 1);
     ts_gc_unroot(2);
     if (!ts_iter_object(it)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
+    g_iter_acquired_sync = !by_async;
     return it;
   }
   tsv it;
   if (as_arr(v) || ts_is_typed_array(v)) it = ts_array_iter_new(v, 0);
   else if (ts_is_map(v)) it = ts_map_entries(v);
   else if (ts_is_set(v)) it = ts_set_values(v);
-  else if (ts_is_callable(ts_get(v, knext))) it = v;
   else { ts_gc_unroot(1); ts_throw_type_error_msg("object is not iterable (cannot read property Symbol(Symbol.iterator))"); }
   ts_gc_unroot(1);
   return it;

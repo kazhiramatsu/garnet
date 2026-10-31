@@ -616,6 +616,8 @@ type IterDriver = {
   /** Instead of `step`: the next element, or the done marker (`forof.next`, a value's driver);
    *  `skip`, for an elision, leaves the element unread. */
   elemStep?: (skip: boolean) => number;
+  /** A for-await over a sync iterator awaits each value: always, or when this local says so. */
+  awaitValue?: number | "always";
 };
 /** One element of an array pattern bound from an iterator. `risky`: binding it can throw (a default
  *  that runs code, a nested pattern, a property target), so the pattern closes the iterator then.
@@ -11904,36 +11906,6 @@ class Exporter {
     const arrayLike = (ty: ts.Type): boolean => this.checker.isArrayLikeType(ty) && !(ty.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
     return arrayLike(t) || (t.isUnion() && t.types.every(arrayLike));
   }
-  /** The protocol over an iterator the runtime acquires (ts_iter_acquire): next by
-   *  the generic step, IteratorClose by the generic close. */
-  private runtimeIterDriver(ctx: FnCtx, src: number, async: boolean): IterDriver {
-    const itLocal = this.newLocal(ctx, "reference");
-    ctx.body.push({ kind: "CallBuiltinStatic", dst: itLocal, builtin: `iter.acquire:${async ? 1 : 0}`, args: [src] });
-    const nextMethod = this.emitIterMethod(ctx, itLocal);
-    const step = (sent: number): number => {
-      const rr = this.emitIterNext(ctx, itLocal, nextMethod, sent);
-      if (!async) return rr;
-      const r = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "Await", dst: r, operand: rr });
-      return r;
-    };
-    const returnCall = (): void => {
-      const rr = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "CallBuiltin", dst: rr, builtin: `iter.close:${this.internName("return")}`, recv: itLocal, args: [] });
-      if (async) {
-        const undefV = this.newLocal(ctx, "reference");
-        ctx.body.push({ kind: "Const", dst: undefV, value: { kind: "Undef" } });
-        const called = this.newLocal(ctx, "primitive");
-        ctx.body.push({ kind: "BinOp", dst: called, op: "!==", lhs: rr, rhs: undefV });
-        const thenBody = this.captureBody(ctx, () => {
-          const awaited = this.newLocal(ctx, "reference");
-          ctx.body.push({ kind: "Await", dst: awaited, operand: rr });
-        });
-        ctx.body.push({ kind: "If", cond: called, thenBody, elseBody: [] });
-      }
-    };
-    return { itLocal, srcLocal: src, isAsync: async, step, returnCall };
-  }
   /** The protocol over a value the types do not settle (`any`, a string, a union with one), for an
    *  array pattern: `forof.open` gives an array, read by index with no iterator object, or an
    *  iterator through GetIterator (a TypeError when it is not iterable; a string's code points, the
@@ -12252,17 +12224,21 @@ class Exporter {
   isGeneratorType(expr: ts.Expression): boolean {
     try {
       const t = this.checker.getTypeAtLocation(expr);
-      const tn = this.checker.typeToString(t);
-      // Only a Generator is one of our coroutines: an Iterator / IterableIterator may be an array,
-      // Map or Set iterator or a user's object (vue casts an array iterator to IterableIterator and
-      // wraps its next); those step through the dynamic protocol, which also drives a coroutine.
-      if (/^Generator\b/.test(tn)) return true;
-      // A type whose string merely CONTAINS "Generator<" — e.g. an object/class
-      // with a `[Symbol.iterator](): Generator<...>` member — is an ITERABLE, not a
-      // generator itself; it must own a `next` to be driven via the generator
-      // builtin (a real generator has next/return/throw). Otherwise it would be
-      // wrongly stepped with ts_gen_next on the object instead of its iterator.
-      return /\bGenerator</.test(tn) && !!(t.getProperty && t.getProperty("next"));
+      const isGen = (ty: ts.Type): boolean => {
+        const tn = this.checker.typeToString(ty);
+        // Only a Generator is one of our coroutines: an Iterator / IterableIterator may be an array,
+        // Map or Set iterator or a user's object (vue casts an array iterator to IterableIterator and
+        // wraps its next); those step through the dynamic protocol, which also drives a coroutine.
+        if (/^Generator\b/.test(tn)) return true;
+        // A type whose string merely CONTAINS "Generator<" — e.g. an object/class
+        // with a `[Symbol.iterator](): Generator<...>` member — is an ITERABLE, not a
+        // generator itself; it must own a `next` to be driven via the generator
+        // builtin (a real generator has next/return/throw). Otherwise it would be
+        // wrongly stepped with ts_gen_next on the object instead of its iterator.
+        return /\bGenerator</.test(tn) && !!(ty.getProperty && ty.getProperty("next"));
+      };
+      // a union with anything else (`Generator<T> | T[]`) takes the runtime's GetIterator
+      return t.isUnion() ? t.types.every(isGen) : isGen(t);
     } catch { return false; }
   }
 
@@ -12317,9 +12293,9 @@ class Exporter {
   /** Emit one step of a generic iterator, `next.call(recv, arg)` of the method `emitIterMethod`
    *  read, returning the result local holding the {value,done} object. The runtime falls back to
    *  generator.next when there is no such method (a generator coroutine object). */
-  emitIterNext(ctx: FnCtx, recv: number, nextMethod: number, arg: number): number {
+  emitIterNext(ctx: FnCtx, recv: number, nextMethod: number, arg: number, fresh = false): number {
     const dst = this.newLocal(ctx, "reference");
-    ctx.body.push({ kind: "CallBuiltin", dst, builtin: "iter.stepWith", recv, args: [nextMethod, arg] });
+    ctx.body.push({ kind: "CallBuiltin", dst, builtin: fresh ? "iter.stepFresh" : "iter.stepWith", recv, args: [nextMethod, arg] });
     return dst;
   }
 
@@ -12348,8 +12324,11 @@ class Exporter {
     // A non-class object exposing [Symbol.iterator] (e.g. an object literal with a
     // computed `[Symbol.iterator]()` member). Acquired at runtime via the symbol
     // key, then stepped with the dynamic .next() protocol.
-    const plainObject = !isOurGen && !isOurAsyncGen && !isIterable && !isIterator;
-    const objSymSync = plainObject && this.typeHasSymbolIterator(expr, "iterator");
+    // An iterator type that also declares [Symbol.iterator] (IterableIterator) goes through it as well:
+    // the method answers `this` nearly always, but it is what GetIterator calls.
+    const plainObject = !isOurGen && !isOurAsyncGen && !isIterable;
+    const rk = this.builtinReceiverKind(expr);
+    const objSymSync = plainObject && (this.typeHasSymbolIterator(expr, "iterator") || (!!opts.forceAsync && (rk === "array" || rk === "string")));
     const objSymAsync = plainObject && this.typeHasSymbolIterator(expr, "asyncIterator");
     // for-await takes [Symbol.asyncIterator] when there is one; a sync loop needs [Symbol.iterator]
     const useAsyncSym = objSymAsync && (!!opts.forceAsync || !objSymSync);
@@ -12357,6 +12336,8 @@ class Exporter {
     if (!isOurGen && !isOurAsyncGen && !isIterable && !isIterator && !objSymIterable) return undefined;
 
     const isAsync = !!opts.forceAsync || isOurAsyncGen || hasAsyncIter || useAsyncSym || this.isAsyncIteratorType(expr);
+    // for-await over a sync iterator (AsyncFromSyncIterator): each value is awaited
+    let awaitValue: number | "always" | undefined = isAsync && !isOurAsyncGen && !hasAsyncIter && !useAsyncSym && !this.isAsyncIteratorType(expr) ? "always" : undefined;
     const src = this.lowerExpr(ctx, expr);
 
     // If the iterable's [Symbol.iterator]/[Symbol.asyncIterator] method is itself a
@@ -12381,13 +12362,19 @@ class Exporter {
       // a string or a collection (a parameter typed Iterable<T> takes any of them).
       itLocal = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "CallBuiltinStatic", dst: itLocal, builtin: `iter.acquire:${useAsyncSym ? 1 : 0}`, args: [src] });
+      if (useAsyncSym) {
+        // the value may turn out to have a sync iterator only
+        awaitValue = this.newLocal(ctx, "primitive");
+        ctx.body.push({ kind: "CallBuiltinStatic", dst: awaitValue, builtin: "iter.acquiredSync", args: [] });
+      }
     }
 
     const useBuiltin = isOurGen || isOurAsyncGen || iterIsGenerator;
     const nextMethod = useBuiltin ? -1 : this.emitIterMethod(ctx, itLocal);
     // a sync generator stepped by a driver: generator.step reuses the coroutine's result object (the
-    // drivers read done and value at once and never keep it; gen.next() in the program stays fresh)
-    const nextBuiltin = (isOurAsyncGen || (iterIsGenerator && isAsync)) ? "asyncgen.next" : "generator.step";
+    // drivers read done and value at once and never keep it; gen.next() in the program stays fresh,
+    // and so does a step an await separates from those reads)
+    const nextBuiltin = (isOurAsyncGen || (iterIsGenerator && isAsync)) ? "asyncgen.next" : isAsync ? "generator.next" : "generator.step";
     const step = (sentLocal: number): number => {
       const r = this.newLocal(ctx, "reference");
       if (useBuiltin) {
@@ -12399,7 +12386,7 @@ class Exporter {
           ctx.body.push({ kind: "CallBuiltin", dst: r, builtin: nextBuiltin, recv: itLocal, args: [sentLocal] });
         }
       } else {
-        const rr = this.emitIterNext(ctx, itLocal, nextMethod, sentLocal);
+        const rr = this.emitIterNext(ctx, itLocal, nextMethod, sentLocal, isAsync);
         if (isAsync) ctx.body.push({ kind: "Await", dst: r, operand: rr });
         else ctx.body.push({ kind: "Copy", dst: r, src: rr });
       }
@@ -12476,7 +12463,7 @@ class Exporter {
         }
       };
     }
-    return { itLocal, srcLocal: src, isAsync, step, throwStep, returnCall };
+    return { itLocal, srcLocal: src, isAsync, step, throwStep, returnCall, awaitValue };
   }
 
   /** True if the expression's static type has a callable member `name`. */
@@ -12524,7 +12511,14 @@ class Exporter {
         if (ty.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return true;
         if (ty.isUnion() || ty.isIntersection()) return ty.types.some(may);
         if (this.isBuiltinIteratorType(ty)) return false;
-        return ty.getProperty("return") !== undefined;
+        if (ty.getProperty("return") !== undefined) return true;
+        // a value of a class type may be a subclass's, which adds the method
+        const cid = ty.symbol ? this.classSymToId.get(ty.symbol) : undefined;
+        return cid !== undefined && [...this.classSymToId.values()].some((c) => {
+          if (c === cid || !this.classHasMethod(c, "return")) return false;
+          for (let p = this.parentIdOf(c); p !== undefined; p = this.parentIdOf(p)) if (p === cid) return true;
+          return false;
+        });
       };
       return may(t);
     } catch { return true; }
@@ -12951,7 +12945,7 @@ class Exporter {
   }
   private lowerDrivenForLoop(
     ctx: FnCtx, init: ts.ForInitializer, body: ts.Statement,
-    drv: { step: (sent: number) => number; returnCall?: () => void }
+    drv: Pick<IterDriver, "step" | "returnCall" | "awaitValue">
   ): void {
     const loopVar = this.newLocal(ctx, "reference", "elem");
     const decl0 = ts.isVariableDeclarationList(init) ? init.declarations[0] : undefined;
@@ -12984,6 +12978,15 @@ class Exporter {
       });
       const loopBody = this.captureLoopBody(ctx, "forof_gen", () => {
         ctx.body.push({ kind: "LoadField", dst: loopVar, obj: res, field: valueField });
+        if (drv.awaitValue !== undefined) {
+          const awaitIt = (): void => {
+            const v = this.newLocal(ctx, "reference");
+            ctx.body.push({ kind: "Await", dst: v, operand: loopVar });
+            ctx.body.push({ kind: "Copy", dst: loopVar, src: v });
+          };
+          if (drv.awaitValue === "always") awaitIt();
+          else ctx.body.push({ kind: "If", cond: drv.awaitValue, thenBody: this.captureBody(ctx, awaitIt), elseBody: [] });
+        }
         if (done) ctx.body.push({ kind: "Copy", dst: done.local, src: done.no });
         for (const c of captureCells) {
           ctx.body.push({ kind: "AllocObject", dst: c.cell, typeId: 0, site: c.perSite, classId: this.cellClassId });

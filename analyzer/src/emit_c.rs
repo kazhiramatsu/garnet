@@ -24032,6 +24032,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     let async_first: u32 = builtin["iter.acquire:".len()..].parse().unwrap_or(0);
                     (format!("ts_iter_acquire({}, {})", v(0), async_first), false)
                 }
+                "iter.acquiredSync" => ("ts_bool(g_iter_acquired_sync)".to_string(), false),
                 "symbol.description" => (format!("ts_symbol_description({})", v(0)), false),
                 "symbol.for" => (format!("ts_symbol_for({})", v(0)), false),
                 "symbol.keyFor" => (format!("ts_symbol_key_for({})", v(0)), false),
@@ -24186,8 +24187,16 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 }
             }
             // Map a stdlib method to its runtime helper. `r` is the receiver value
-            // (boxed tsv); numeric/string args are passed in the helper's ABI.
-            let r = ctx.val(recv.0);
+            // (boxed tsv); numeric/string args are passed in the helper's ABI. A string
+            // method's receiver is tested for null and undefined (RequireObjectCoercible:
+            // a read past an array's end, a `get()!` that missed, both typed string; the
+            // helpers would convert it), but for the code unit read, whose typed string
+            // view tests it for free.
+            let r = if builtin.starts_with("string.") && builtin != "string.charCodeAt" {
+                format!("ts_recv_coercible({})", ctx.val(recv.0))
+            } else {
+                ctx.val(recv.0)
+            };
             let v = |i: usize| -> String {
                 args.get(i)
                     .map(|a| ctx.val(a.0))
@@ -24750,6 +24759,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     (format!("ts_iter_next_method({}, {})", r, method_key_str(nid, ctx.wksym)), false)
                 }
                 "iter.stepWith" => (format!("ts_iter_step_with({}, {}, {})", r, v(0), v(1)), false),
+                "iter.stepFresh" => (format!("ts_iter_step_fresh({}, {}, {})", r, v(0), v(1)), false),
                 _ if builtin.starts_with("iter.close:") => {
                     // iter.close:<return-method-id> -> IteratorClose: the iterator's
                     // `return` when it has one (field key, then method key), a generator
