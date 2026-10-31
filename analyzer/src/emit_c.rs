@@ -24622,33 +24622,27 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 // lowerDynamicForOf): open, next element or TS_ITER_DONE
                 "forof.open" => (format!("ts_forof_open({})", r), false),
                 "forof.isDone" => (format!("(({}) == TS_ITER_DONE)", r), true),
-                _ if builtin.starts_with("forof.next:") => {
-                    let nid: u32 = builtin["forof.next:".len()..].parse().unwrap_or(0);
-                    (
-                        format!("ts_forof_next({}, {}, {})", r, args.get(0).map(|a| ctx.num(a.0)).unwrap_or_else(|| "0".into()), method_key_str(nid, ctx.wksym)),
-                        false,
-                    )
+                // the iterator's `next`, read once when the driver is set up (undefined for the
+                // array `forof.open` walks by index); forof.next: the element at the index, or
+                // an iterator's step through that method
+                _ if builtin.starts_with("forof.method:") => {
+                    let nid: u32 = builtin["forof.method:".len()..].parse().unwrap_or(0);
+                    (format!("ts_forof_method({}, {})", r, method_key_str(nid, ctx.wksym)), false)
                 }
-                _ if builtin.starts_with("iter.step:") => {
-                    // iter.step:<next-method-id> -> step a generic iterator, looking up
-                    // `next` by field key then method key (TS_KEY_METHOD of the id),
-                    // falling back to generator.next. See ts_iter_step.
-                    let nid: u32 = builtin["iter.step:".len()..].parse().unwrap_or(0);
-                    let sent = if args.is_empty() {
-                        "TS_UNDEFINED".to_string()
-                    } else {
-                        v(0)
-                    };
-                    (
-                        format!(
-                            "ts_iter_step({}, {}, {})",
-                            r,
-                            sent,
-                            method_key_str(nid, ctx.wksym)
-                        ),
-                        false,
-                    )
+                "forof.next" => (format!("ts_forof_next({}, {}, {})", r, ctx.num(args[0].0), v(1)), false),
+                // IteratorClose of a value's driver: nothing for an array
+                _ if builtin.starts_with("forof.close:") => {
+                    let rid: u32 = builtin["forof.close:".len()..].parse().unwrap_or(0);
+                    (format!("ts_forof_close({}, {})", r, method_key_str(rid, ctx.wksym)), false)
                 }
+                // iter.method:<next-method-id> -> `next` by field key, then method key
+                // (TS_KEY_METHOD of the id); iter.stepWith calls it (generator.next
+                // when there is none). See ts_iter_step_with.
+                _ if builtin.starts_with("iter.method:") => {
+                    let nid: u32 = builtin["iter.method:".len()..].parse().unwrap_or(0);
+                    (format!("ts_iter_next_method({}, {})", r, method_key_str(nid, ctx.wksym)), false)
+                }
+                "iter.stepWith" => (format!("ts_iter_step_with({}, {}, {})", r, v(0), v(1)), false),
                 _ if builtin.starts_with("iter.close:") => {
                     // iter.close:<return-method-id> -> IteratorClose: the iterator's
                     // `return` when it has one (field key, then method key), a generator

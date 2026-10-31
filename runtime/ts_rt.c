@@ -14556,7 +14556,7 @@ tsv ts_sb_finish(tsv sb){
    An array is walked by index (returned as is); a string by code points (a
    snapshot: strings are immutable); anything else through GetIterator: its
    [Symbol.iterator]() (Map / Set iterators are live, a generator is its own),
-   or the value itself when it is already an iterator. */
+   a TypeError without one. */
 tsv ts_forof_open(tsv v){
   if (ts_is_indexed_array_fast(v)) return v;
   ts_gc_root(&v);
@@ -14572,10 +14572,8 @@ tsv ts_forof_open(tsv v){
       r = ts_call_method(itf, &a0, 1);
       ts_gc_unroot(1);
       if (!ts_object_like(r)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
-    } else if (itf != TS_UNDEFINED && itf != TS_NULL){
-      ts_throw_type_error_msg("Symbol.iterator is not callable");
     } else {
-      r = v;      /* an iterator (a generator object, an object with next) */
+      ts_throw_type_error_msg(itf == TS_UNDEFINED || itf == TS_NULL ? "object is not iterable (cannot read property Symbol(Symbol.iterator))" : "Symbol.iterator is not callable");
     }
   } else {
     char buf[96];
@@ -14586,10 +14584,10 @@ tsv ts_forof_open(tsv v){
   ts_gc_unroot(2);
   return r;
 }
-tsv ts_forof_next_slow(tsv it, ts_key next_key){
+tsv ts_forof_next_slow(tsv it, tsv next_method){
   static ts_key kdone, kvalue;
   if (!kdone){ kdone = ts_intern_field("done", 4); kvalue = ts_intern_field("value", 5); }
-  tsv res = ts_iter_step(it, TS_UNDEFINED, next_key);
+  tsv res = ts_iter_step_with(it, next_method, TS_UNDEFINED);
   if (!ts_object_like(res)) ts_throw_type_error_msg("Iterator result is not an object");
   ts_gc_root(&res);
   /* the results are a few shapes (the runtime's {value, done} layout, a library's literal): the
@@ -23308,75 +23306,25 @@ tsv ts_gen_new_v(tsv cv){
   return g;
 }
 
-/* Step a generic iterator, mirroring the dynamic `.next()` dispatch: look up `next`
-   as an OWN/field-key property (object-literal `{next}`) THEN as a prototype
-   method-key (a class iterator's `next()` method) — `nmk` is the interned method key
-   for "next", supplied by the caller. Call it with this=iter, arg0=sent. If neither
-   exists, the iterator is one of our generator coroutine objects (returned by a
-   generator `[Symbol.iterator]()`), so drive it with the generator.next builtin.
-   This makes `for...of`/`yield*` over a generator iterator work like spread, without
-   regressing class iterators whose `next` lives under a method key. */
 static tsv gen_next_into(tsv genobj, tsv sent, tsv result);   /* the generator step below */
 tsv ts_gen_step(tsv genobj, tsv sent);
-tsv ts_iter_step(tsv iter, tsv sent, ts_key nmk){
-  /* The `next` lookups through a four-entry cache (own slot, prototype slot
-     or absent, by receiver shape): the Map/Set and array iterators and the
-     generator objects are a handful of shapes. */
-  /* `next` lives on the iterator's prototype (the Map/Set and array iterator
-     protos, a class prototype); the cached read locates it through the own
-     shape (no own `next`), the prototype handle and the prototype's shape, and
-     reads the slot each time (a reassigned method keeps its slot; an added or
-     deleted property changes a shape). Four entries: the iterator kinds of a
-     compile are a handful. */
+/* IteratorRecord.[[NextMethod]]: an iterator's `next`, read once when a driver is set up, as the
+   dynamic `.next()` dispatch finds it: by its field key (an own `next`), then by its method key `nmk`
+   (a class's method). A `next` the iterator reassigns while it runs does not change the loop, and a
+   step needs no lookup. */
+tsv ts_iter_next_method(tsv iter, ts_key nmk){
   static ts_key k_next;
-  static struct { uint32_t shape, proto_shape, slot; tsv proto; } nc[4];
-  static uint32_t nc_next;
   if (!k_next) k_next = ts_intern_field("next", 4);
-  ts_gc_root(&iter); ts_gc_root(&sent);
-  tsv nf = TS_UNDEFINED;
-  int cached = 0;
-  if (TS_TOP16(iter) == TS_SEL_OBJECT){
-    ts_object* o = (ts_object*)ts_ptr(iter);
-    /* a shaped iterator alone: a dictionary's shape word is 0, which is what an empty entry holds */
-    if (o->h.kind == TS_KIND_OBJECT && !ts_obj_is_sized(o) && obj_shaped(o)){
-      for (uint32_t i = 0; i < 4u; i++){
-        if (nc[i].shape != o->shape) continue;
-        /* an own `next` (vue's wrapped array iterator): the receiver's shape fixes its slot */
-        if (nc[i].proto == 0){ nf = *ts_obj_slot_ptr(o, nc[i].slot); cached = 1; break; }
-        if (nc[i].proto == o->proto){
-          ts_object* p = (ts_object*)ts_ptr(o->proto);
-          if (p->shape == nc[i].proto_shape){ nf = *ts_obj_slot_ptr(p, nc[i].slot); cached = 1; }
-          break;
-        }
-      }
-    }
-  }
-  if (!cached){
-    nf = ts_get(iter, k_next);
-    if (!ts_is_callable(nf)) nf = ts_get(iter, nmk);
-    else if (TS_TOP16(iter) == TS_SEL_OBJECT){
-      ts_object* o = (ts_object*)ts_ptr(iter);
-      ts_pref own = (o->h.kind == TS_KIND_OBJECT && !ts_obj_is_sized(o) && obj_shaped(o)) ? prop_find(o, k_next) : PREF_NONE;
-      /* fill: an own `next` as a plain data slot of a shaped iterator */
-      if (pref_ok(own) && !(pref_flags(own) & (TS_PROP_ACCESSOR | TS_PROP_INT32)) && !is_accessor(pref_val(own))){
-        uint32_t i = nc_next++ & 3u;
-        nc[i].shape = o->shape; nc[i].proto = 0; nc[i].proto_shape = 0; nc[i].slot = own.i;
-      }
-      /* fill: an own-shaped iterator without an own `next`, the direct prototype
-         holding `next` as a plain data slot */
-      else if (o->h.kind == TS_KIND_OBJECT && !ts_obj_is_sized(o) && obj_shaped(o) && !pref_ok(own) && ts_is_obj(o->proto)){
-        ts_object* p = (ts_object*)ts_ptr(o->proto);
-        if (p->h.kind == TS_KIND_OBJECT && obj_shaped(p)){
-          ts_pref pr = prop_find(p, k_next);
-          if (pref_ok(pr) && !pref_is_accessor(pr)){
-            uint32_t i = nc_next++ & 3u;
-            nc[i].shape = o->shape; nc[i].proto = o->proto; nc[i].proto_shape = p->shape; nc[i].slot = pr.i;
-          }
-        }
-      }
-    }
-  }
-  ts_gc_root(&nf);
+  ts_gc_root(&iter);
+  tsv nf = ts_get(iter, k_next);
+  if (!ts_is_callable(nf)) nf = ts_get(iter, nmk);
+  ts_gc_unroot(1);
+  return nf;
+}
+/* One step: the method with this = iter and arg0 = sent; without a callable method the iterator is
+   one of our generator coroutine objects, driven by the generator.next builtin. */
+tsv ts_iter_step_with(tsv iter, tsv nf, tsv sent){
+  ts_gc_root(&iter); ts_gc_root(&sent); ts_gc_root(&nf);
   tsv r;
   /* a native generator object stepped by a for...of / yield* / spread driver (its `next` is the
      prototype's own): the coroutine's scratch result instead of a fresh {value, done} per step. The
@@ -23402,7 +23350,7 @@ tsv ts_iter_step(tsv iter, tsv sent, ts_key nmk){
 
 /* gen.next(sent) -> { value, done } */
 /* The step shared by gen.next() (a fresh result) and the iteration drivers (the coroutine's scratch
-   result, ts_iter_step): both slots of `result` are written on every path. */
+   result, ts_iter_step_with): both slots of `result` are written on every path. */
 static tsv gen_next_into(tsv genobj, tsv sent, tsv result){
   ts_gc_root(&genobj); ts_gc_root(&sent);
   ts_gc_root(&result);

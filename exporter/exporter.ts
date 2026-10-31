@@ -610,7 +610,12 @@ type NewTarget =
 
 type ClassValueEmit = { local: number; classValue: boolean };
 /** What resolveIterator returns: the iterator local and the emitters of its protocol. */
-type IterDriver = { itLocal: number; srcLocal: number; isAsync: boolean; step: (sentLocal: number) => number; throwStep?: (excLocal: number) => number; returnCall?: () => void };
+type IterDriver = {
+  itLocal: number; srcLocal: number; isAsync: boolean;
+  step: (sentLocal: number) => number; throwStep?: (excLocal: number) => number; returnCall?: () => void;
+  /** Instead of `step`: the next element, or the done marker (`forof.next`, a value's driver). */
+  elemStep?: () => number;
+};
 /** One element of an array pattern bound from an iterator. */
 type IterPatternElement = { node: ts.Node; omitted: boolean; rest: boolean; bind: (value: number) => void };
 
@@ -11817,15 +11822,20 @@ class Exporter {
    *  not array-like: a Map or Set is materialized to an array (their iterators have
    *  no `return`, so nothing observable differs); a class iterable, a generator, an
    *  iterator object or an object with [Symbol.iterator] is stepped by the
-   *  protocol. undefined for an array, a tuple, a string or `any`: read by index. */
+   *  protocol; a value the types do not settle (`any`, a string, a union with one)
+   *  by the protocol over the value (`valueIterDriver`). undefined for an array or
+   *  a tuple: read by index. */
   private iterablePatternSource(ctx: FnCtx, init: ts.Expression): { array: number; source: number } | { drv: IterDriver } | undefined {
     const rk = this.builtinReceiverKind(init);
-    if (rk === "array" || rk === "string") return undefined;
+    if (rk === "array") return undefined;
     let t: ts.Type;
     try { t = this.checker.getTypeAtLocation(init); } catch { return undefined; }
-    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.StringLike)) return undefined;
-    const arrayLike = (ty: ts.Type): boolean => this.checker.isArrayLikeType(ty) || !!(ty.flags & ts.TypeFlags.StringLike);
-    if (arrayLike(t) || (t.isUnion() && t.types.every(arrayLike))) return undefined;
+    if (this.isArrayLikeUnion(t)) return undefined;
+    const stringLike = (ty: ts.Type): boolean => !!(ty.flags & ts.TypeFlags.StringLike);
+    if (rk === "string" || (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || stringLike(t) || (t.isUnion() && t.types.some(stringLike))) {
+      if (!this.forOfDynamicEnabled) return undefined;
+      return { drv: this.valueIterDriver(ctx, this.lowerExpr(ctx, init)) };
+    }
     if (rk === "map" || rk === "set") {
       const recv = this.lowerExpr(ctx, init);
       const it = this.newLocal(ctx, "reference");
@@ -11850,23 +11860,30 @@ class Exporter {
     }));
   }
   /** A pattern bound from a local rather than an expression (nested in another
-   *  pattern, a parameter, a for-of variable): when its declared type is not
-   *  array-like, the value is iterated through the runtime's GetIterator. */
+   *  pattern, a parameter, a for-of variable): unless its declared type is an array
+   *  or a tuple, the value is iterated through GetIterator (an `any` may hold a Set
+   *  or a generator, a string iterates by code points); a real array is read by
+   *  index there too. `TSAOT_FOROF_DYNAMIC=0` reads such a value by index. */
   private dynamicPatternDriver(ctx: FnCtx, pat: ts.ArrayBindingPattern, src: number): IterDriver | undefined {
+    if (!this.forOfDynamicEnabled) return undefined;
     let t: ts.Type;
     try { t = this.checker.getTypeAtLocation(pat.parent); } catch { return undefined; }
-    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.StringLike)) return undefined;
-    const arrayLike = (ty: ts.Type): boolean => this.checker.isArrayLikeType(ty) || !!(ty.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
-    if (arrayLike(t) || (t.isUnion() && t.types.every(arrayLike))) return undefined;
-    return this.runtimeIterDriver(ctx, src, false);
+    if (this.isArrayLikeUnion(t)) return undefined;
+    return this.valueIterDriver(ctx, src);
+  }
+  /** An array or a tuple, or a union of them: an array pattern reads such a value by index. */
+  private isArrayLikeUnion(t: ts.Type): boolean {
+    const arrayLike = (ty: ts.Type): boolean => this.checker.isArrayLikeType(ty) && !(ty.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+    return arrayLike(t) || (t.isUnion() && t.types.every(arrayLike));
   }
   /** The protocol over an iterator the runtime acquires (ts_iter_acquire): next by
    *  the generic step, IteratorClose by the generic close. */
   private runtimeIterDriver(ctx: FnCtx, src: number, async: boolean): IterDriver {
     const itLocal = this.newLocal(ctx, "reference");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: itLocal, builtin: `iter.acquire:${async ? 1 : 0}`, args: [src] });
+    const nextMethod = this.emitIterMethod(ctx, itLocal);
     const step = (sent: number): number => {
-      const rr = this.emitIterNext(ctx, itLocal, sent);
+      const rr = this.emitIterNext(ctx, itLocal, nextMethod, sent);
       if (!async) return rr;
       const r = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "Await", dst: r, operand: rr });
@@ -11889,6 +11906,31 @@ class Exporter {
     };
     return { itLocal, srcLocal: src, isAsync: async, step, returnCall };
   }
+  /** The protocol over a value the types do not settle (`any`, a string, a union with one), for an
+   *  array pattern: `forof.open` gives an array, read by index with no iterator object, or an
+   *  iterator through GetIterator (a TypeError when it is not iterable; a string's code points). */
+  private valueIterDriver(ctx: FnCtx, src: number): IterDriver {
+    const itLocal = this.newLocal(ctx, "reference", "forofIter");
+    ctx.body.push({ kind: "CallBuiltin", dst: itLocal, builtin: "forof.open", recv: src, args: [] });
+    const nextMethod = this.newLocal(ctx, "reference", "forofNext");
+    ctx.body.push({ kind: "CallBuiltin", dst: nextMethod, builtin: `forof.method:${this.internName("next")}`, recv: itLocal, args: [] });
+    const idx = this.newLocal(ctx, "primitive");
+    const zero = this.newLocal(ctx, "primitive");
+    ctx.body.push({ kind: "Const", dst: zero, value: { kind: "Num", value: 0 } });
+    ctx.body.push({ kind: "Copy", dst: idx, src: zero });
+    const elemStep = (): number => {
+      const elem = this.newLocal(ctx, "reference", "elem");
+      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: "forof.next", recv: itLocal, args: [idx, nextMethod] });
+      this.emitIndexStep(ctx, idx, 1);
+      return elem;
+    };
+    const returnCall = (): void => {
+      const rr = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltin", dst: rr, builtin: `forof.close:${this.internName("return")}`, recv: itLocal, args: [] });
+    };
+    const step = (_sent: number): number => { throw new Error("a value's driver has no result objects: elemStep"); };
+    return { itLocal, srcLocal: src, isAsync: false, step, elemStep, returnCall };
+  }
   /** Bind an array pattern from an iterator: one step per element (a hole takes one
    *  too, a step past the end leaves undefined), the rest element collecting what
    *  remains, and IteratorClose when the pattern ends before the iterator does. */
@@ -11910,6 +11952,15 @@ class Exporter {
     };
     // r = it.next(); if (r.done) done = true; else <onValue>(r.value)
     const stepOnce = (onValue: ((value: number) => void) | undefined): void => {
+      if (drv.elemStep !== undefined) {
+        const elem = drv.elemStep();
+        const ended = this.newLocal(ctx, "primitive");
+        ctx.body.push({ kind: "CallBuiltin", dst: ended, builtin: "forof.isDone", recv: elem, args: [] });
+        const thenBody = this.captureBody(ctx, () => { ctx.body.push({ kind: "Copy", dst: done, src: trueC }); });
+        const elseBody = this.captureBody(ctx, () => { if (onValue !== undefined) onValue(elem); });
+        ctx.body.push({ kind: "If", cond: ended, thenBody, elseBody });
+        return;
+      }
       const r = drv.step(undef0);
       const d = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "LoadField", dst: d, obj: r, field: doneField });
@@ -12197,18 +12248,20 @@ class Exporter {
     } catch { return false; }
   }
 
-  /** Emit a dynamic `recv.next(arg)` method call (prototype-chain dispatch),
-   *  returning the result local holding the {value,done} object. */
-  emitIterNext(ctx: FnCtx, recv: number, arg: number): number {
-    // Step a generic iterator via the runtime helper, which mirrors the dynamic
-    // `.next()` dispatch (field-key then method-key lookup, passing the interned
-    // "next" method id) AND falls back to generator.next when the iterator is one of
-    // our generator coroutine objects (returned by a generator `[Symbol.iterator]()`,
-    // which has no `next` property). This makes `for...of`/`yield*` over a generator
-    // iterator work like spread, without regressing class iterators whose `next` is a
-    // prototype method.
+  /** The iterator's `next`, read once when a driver is set up (GetIterator's record: a `next` the
+   *  iterator replaces while it runs is not seen by the loop): the field key, then the method key
+   *  of the interned "next". */
+  emitIterMethod(ctx: FnCtx, recv: number): number {
+    const dst = this.newLocal(ctx, "reference", "iterNext");
+    ctx.body.push({ kind: "CallBuiltin", dst, builtin: `iter.method:${this.internName("next")}`, recv, args: [] });
+    return dst;
+  }
+  /** Emit one step of a generic iterator, `next.call(recv, arg)` of the method `emitIterMethod`
+   *  read, returning the result local holding the {value,done} object. The runtime falls back to
+   *  generator.next when there is no such method (a generator coroutine object). */
+  emitIterNext(ctx: FnCtx, recv: number, nextMethod: number, arg: number): number {
     const dst = this.newLocal(ctx, "reference");
-    ctx.body.push({ kind: "CallBuiltin", dst, builtin: `iter.step:${this.internName("next")}`, recv, args: [arg] });
+    ctx.body.push({ kind: "CallBuiltin", dst, builtin: "iter.stepWith", recv, args: [nextMethod, arg] });
     return dst;
   }
 
@@ -12273,6 +12326,7 @@ class Exporter {
     }
 
     const useBuiltin = isOurGen || isOurAsyncGen || iterIsGenerator;
+    const nextMethod = useBuiltin ? -1 : this.emitIterMethod(ctx, itLocal);
     // a sync generator stepped by a driver: generator.step reuses the coroutine's result object (the
     // drivers read done and value at once and never keep it; gen.next() in the program stays fresh)
     const nextBuiltin = (isOurAsyncGen || (iterIsGenerator && isAsync)) ? "asyncgen.next" : "generator.step";
@@ -12287,7 +12341,7 @@ class Exporter {
           ctx.body.push({ kind: "CallBuiltin", dst: r, builtin: nextBuiltin, recv: itLocal, args: [sentLocal] });
         }
       } else {
-        const rr = this.emitIterNext(ctx, itLocal, sentLocal);
+        const rr = this.emitIterNext(ctx, itLocal, nextMethod, sentLocal);
         if (isAsync) ctx.body.push({ kind: "Await", dst: r, operand: rr });
         else ctx.body.push({ kind: "Copy", dst: r, src: rr });
       }
@@ -12716,6 +12770,8 @@ class Exporter {
     const src = this.lowerExpr(ctx, expr);
     const it = this.newLocal(ctx, "reference", "forofIter");
     ctx.body.push({ kind: "CallBuiltin", dst: it, builtin: "forof.open", recv: src, args: [] });
+    const nextMethod = this.newLocal(ctx, "reference", "forofNext");
+    ctx.body.push({ kind: "CallBuiltin", dst: nextMethod, builtin: `forof.method:${this.internName("next")}`, recv: it, args: [] });
     const idx = this.newLocal(ctx, "primitive");
     const zero = this.newLocal(ctx, "primitive");
     ctx.body.push({ kind: "Const", dst: zero, value: { kind: "Num", value: 0 } });
@@ -12724,10 +12780,9 @@ class Exporter {
     const decl = ts.isVariableDeclarationList(init) ? init.declarations[0] : undefined;
     const captureCells = decl && (init.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
       ? this.setupForOfCaptureCells(ctx, decl.name, decl) : [];
-    const nextBuiltin = `forof.next:${this.internName("next")}`;
     let condLocal = -1;
     const condBody = this.captureBody(ctx, () => {
-      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: nextBuiltin, recv: it, args: [idx] });
+      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: "forof.next", recv: it, args: [idx, nextMethod] });
       const done = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "CallBuiltin", dst: done, builtin: "forof.isDone", recv: elem, args: [] });
       condLocal = this.newLocal(ctx, "primitive");
