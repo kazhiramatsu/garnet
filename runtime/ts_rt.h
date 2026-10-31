@@ -3806,11 +3806,14 @@ tsv ts_sb_append_range(tsv sb, tsv s, uint32_t start, uint32_t end);
 double ts_sb_len(tsv sb);
 tsv ts_sb_finish(tsv sb);
 tsv ts_forof_open(tsv v);
+tsv ts_forof_open_limit(tsv v, double limit);
 tsv ts_iter_next_method(tsv iter, ts_key nmk);
 tsv ts_iter_close(tsv iter, ts_key rmk);
 tsv ts_forof_next_slow(tsv it, tsv next_method);
+tsv ts_forof_skip_slow(tsv it, tsv next_method);
 /* An array needs no opening; the three tests of a pattern over one fold into one. */
 static inline tsv ts_forof_open_inline(tsv v){ return ts_is_indexed_array_fast(v) ? v : ts_forof_open(v); }
+static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_is_indexed_array_fast(v) ? v : ts_forof_open_limit(v, limit); }
 /* The next method of what ts_forof_open returned, read once per loop (GetIterator's record). */
 static inline tsv ts_forof_method(tsv it, ts_key nmk){
   return ts_is_indexed_array_fast(it) ? TS_UNDEFINED : ts_iter_next_method(it, nmk);
@@ -3822,6 +3825,11 @@ static inline tsv ts_forof_next(tsv it, double idx, tsv next_method){
     return ts_array_get_inline(it, i);
   }
   return ts_forof_next_slow(it, next_method);
+}
+/* A pattern's elision: ts_forof_next without the element (undefined for "not done"). */
+static inline tsv ts_forof_skip(tsv it, double idx, tsv next_method){
+  if (ts_is_indexed_array_fast(it)) return (uint32_t)idx >= ((ts_array*)ts_ptr(it))->len ? TS_ITER_DONE : TS_UNDEFINED;
+  return ts_forof_skip_slow(it, next_method);
 }
 /* IteratorClose of a value an array pattern left open; an array has none to close. */
 static inline tsv ts_forof_close(tsv it, ts_key rmk){

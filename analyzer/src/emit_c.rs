@@ -24621,6 +24621,11 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 // for..of over a value of no known iterable type (exporter
                 // lowerDynamicForOf): open, next element or TS_ITER_DONE
                 "forof.open" => (format!("ts_forof_open_inline({})", r), false),
+                // an array pattern's: a string's first <n> code points are enough
+                _ if builtin.starts_with("forof.open:") => {
+                    let limit: u32 = builtin["forof.open:".len()..].parse().unwrap_or(0);
+                    (format!("ts_forof_open_limit_inline({}, {})", r, limit), false)
+                }
                 "forof.isDone" => (format!("(({}) == TS_ITER_DONE)", r), true),
                 // the iterator's `next`, read once when the driver is set up (undefined for the
                 // array `forof.open` walks by index); forof.next: the element at the index, or
@@ -24630,6 +24635,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     (format!("ts_forof_method({}, {})", r, method_key_str(nid, ctx.wksym)), false)
                 }
                 "forof.next" => (format!("ts_forof_next({}, {}, {})", r, ctx.num(args[0].0), v(1)), false),
+                "forof.skip" => (format!("ts_forof_skip({}, {}, {})", r, ctx.num(args[0].0), v(1)), false),
                 // IteratorClose of a value's driver: nothing for an array
                 _ if builtin.starts_with("forof.close:") => {
                     let rid: u32 = builtin["forof.close:".len()..].parse().unwrap_or(0);

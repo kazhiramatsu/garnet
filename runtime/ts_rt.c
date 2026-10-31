@@ -3720,6 +3720,8 @@ static inline ts_object* ts_class_static_container(tsv v){
    decision in one place so a future coercion path can't silently forget it.
    Outside these gates, ts_is_class_value is used only by instanceof. */
 static inline int ts_object_like(tsv v){ return ts_is_obj(v) || ts_is_class_value(v); }
+/* An Object for the iteration protocol's checks: a function too, a Symbol's cell not. */
+static inline int ts_iter_object(tsv v){ return ts_is_callable(v) || (ts_object_like(v) && !ts_is_symbol(v)); }
 
 /* Object.freeze / Object.isFrozen / Object.create. Integrity remains logically
    separate from hidden-class identity; write caches consult it on every hit.
@@ -8204,13 +8206,13 @@ tsv ts_forof_array_source(tsv v){
   ts_gc_root(&v);
   tsv out = ts_new_array(0); ts_gc_root(&out);
   tsv it = ts_forof_open(v); ts_gc_root(&it);
-  ts_key knext = ts_intern_field("next", 4);
+  tsv nm = ts_forof_method(it, ts_intern_field("next", 4)); ts_gc_root(&nm);
   for (double i = 0;; i += 1){
-    tsv e = ts_forof_next(it, i, knext);
+    tsv e = ts_forof_next(it, i, nm);
     if (e == TS_ITER_DONE) break;
     ts_array_push(out, e);
   }
-  ts_gc_unroot(3);
+  ts_gc_unroot(4);
   return out;
 }
 /* The collection a cursor-driven `for..of` walks (docs/map_cursor_forof_design.md): the Map or Set
@@ -8221,9 +8223,9 @@ tsv ts_mapset_cursor_source(tsv coll, int is_map){
   ts_gc_root(&coll);
   tsv copy = is_map ? ts_new_map() : ts_new_set(); ts_gc_root(&copy);
   tsv it = ts_forof_open(coll); ts_gc_root(&it);
-  ts_key knext = ts_intern_field("next", 4);
+  tsv nm = ts_forof_method(it, ts_intern_field("next", 4)); ts_gc_root(&nm);
   for (double i = 0;; i += 1){
-    tsv e = ts_forof_next(it, i, knext);
+    tsv e = ts_forof_next(it, i, nm);
     if (e == TS_ITER_DONE) break;
     ts_gc_root(&e);
     if (is_map){
@@ -8237,7 +8239,7 @@ tsv ts_mapset_cursor_source(tsv coll, int is_map){
     }
     ts_gc_unroot(1);
   }
-  ts_gc_unroot(3);
+  ts_gc_unroot(4);
   return copy;
 }
 
@@ -14326,6 +14328,27 @@ tsv ts_json_parse_reviver(tsv text, tsv reviver){
 }
 
 /* push all elements of src array onto dst array (for array-literal spread) */
+/* A string's code points, at most `max` of them, as strings of one or two units. `dst` and `src` are
+   the caller's rooted values. */
+static void array_push_code_points(tsv dst, tsv src, uint32_t max){
+  uint32_t i = 0;
+  for (uint32_t n = 0; n < max; n++){
+    uint32_t len = ts_str_len_typed(src);
+    if (i >= len) break;
+    ts_strview xs = ts_str_view_typed(src);
+    uint32_t clen = 1;
+    uint16_t hi = ts_str_cu_at_view(xs, i);
+    if (hi >= 0xD800u && hi <= 0xDBFFu && i + 1 < len){
+      uint16_t lo = ts_str_cu_at_view(xs, i + 1);
+      if (lo >= 0xDC00u && lo <= 0xDFFFu) clen = 2;
+    }
+    tsv ch = ts_string_slice_view(src, i, clen);
+    ts_gc_root(&ch);
+    ts_array_push(dst, ch);
+    ts_gc_unroot(1);
+    i += clen;
+  }
+}
 void ts_array_push_all(tsv dst, tsv src){
   ts_gc_root(&dst); ts_gc_root(&src);
   ts_array* s=as_arr(src);
@@ -14369,23 +14392,7 @@ void ts_array_push_all(tsv dst, tsv src){
     return;
   }
   if (ts_is_str(src)){
-    uint32_t i = 0;
-    for(;;){
-      uint32_t len = ts_str_len_typed(src);
-      if (i >= len) break;
-      ts_strview xs = ts_str_view_typed(src);
-      uint32_t clen = 1;
-      uint16_t hi = ts_str_cu_at_view(xs, i);
-      if (hi >= 0xD800u && hi <= 0xDBFFu && i + 1 < len){
-        uint16_t lo = ts_str_cu_at_view(xs, i + 1);
-        if (lo >= 0xDC00u && lo <= 0xDFFFu) clen = 2;
-      }
-      tsv ch = ts_string_slice_view(src, i, clen);
-      ts_gc_root(&ch);
-      ts_array_push(dst, ch);
-      ts_gc_unroot(1);
-      i += clen;
-    }
+    array_push_code_points(dst, src, UINT32_MAX);
     ts_gc_unroot(2);
     return;
   }
@@ -14557,21 +14564,28 @@ tsv ts_sb_finish(tsv sb){
    snapshot: strings are immutable); anything else through GetIterator: its
    [Symbol.iterator]() (Map / Set iterators are live, a generator is its own),
    a TypeError without one. */
-tsv ts_forof_open(tsv v){
+static tsv forof_open_limit(tsv v, double limit){
   if (ts_is_indexed_array_fast(v)) return v;
   ts_gc_root(&v);
   tsv r = TS_UNDEFINED; ts_gc_root(&r);
   if (ts_is_str(v)){
     r = ts_new_array(0);
-    ts_array_push_all(r, v);
-  } else if (ts_object_like(v)){
+    array_push_code_points(r, v, limit < 0 ? UINT32_MAX : (uint32_t)limit);
+  } else if (ts_iter_object(v)){
     tsv itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = v;
       r = ts_call_method(itf, &a0, 1);
       ts_gc_unroot(1);
-      if (!ts_object_like(r)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
+      if (!ts_iter_object(r)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
+      /* an array handed back as the iterator is stepped by its `next`, not walked by index (the
+         drivers take an array for the source): an iterator object around it */
+      if (TS_RT_UNLIKELY(ts_is_indexed_array_fast(r))){
+        tsv handler = ts_new_object(); ts_gc_root(&handler);
+        r = ts_proxy_new(r, handler);
+        ts_gc_unroot(1);
+      }
     } else {
       ts_throw_type_error_msg(itf == TS_UNDEFINED || itf == TS_NULL ? "object is not iterable (cannot read property Symbol(Symbol.iterator))" : "Symbol.iterator is not callable");
     }
@@ -14584,16 +14598,29 @@ tsv ts_forof_open(tsv v){
   ts_gc_unroot(2);
   return r;
 }
-tsv ts_forof_next_slow(tsv it, tsv next_method){
-  static ts_key kdone, kvalue;
-  if (!kdone){ kdone = ts_intern_field("done", 4); kvalue = ts_intern_field("value", 5); }
-  tsv res = ts_iter_step_with(it, next_method, TS_UNDEFINED);
-  if (!ts_object_like(res)) ts_throw_type_error_msg("Iterator result is not an object");
-  ts_gc_root(&res);
+tsv ts_forof_open(tsv v){ return forof_open_limit(v, -1); }
+/* An array pattern takes as many elements as it has: a string's first code points, not all of them
+   (a pattern with a rest element opens with ts_forof_open). */
+tsv ts_forof_open_limit(tsv v, double limit){ return forof_open_limit(v, limit); }
+static ts_key forof_kdone, forof_kvalue;
+static ts_rt_ic forof_ic_done, forof_ic_value;
+static inline int forof_step_done(tsv* res, tsv it, tsv next_method){
+  if (!forof_kdone){ forof_kdone = ts_intern_field("done", 4); forof_kvalue = ts_intern_field("value", 5); }
+  *res = ts_iter_step_with(it, next_method, TS_UNDEFINED);
   /* the results are a few shapes (the runtime's {value, done} layout, a library's literal): the
      runtime's shape caches, not two generic lookups per step */
-  static ts_rt_ic ic_done, ic_value;
-  tsv out = ts_truthy(ts_get_ic(res, kdone, &ic_done)) ? TS_ITER_DONE : ts_get_ic(res, kvalue, &ic_value);
+  return ts_truthy(ts_get_ic(*res, forof_kdone, &forof_ic_done));
+}
+tsv ts_forof_next_slow(tsv it, tsv next_method){
+  tsv res = TS_UNDEFINED; ts_gc_root(&res);
+  tsv out = forof_step_done(&res, it, next_method) ? TS_ITER_DONE : ts_get_ic(res, forof_kvalue, &forof_ic_value);
+  ts_gc_unroot(1);
+  return out;
+}
+/* A pattern's elision steps the iterator and leaves `value` unread. */
+tsv ts_forof_skip_slow(tsv it, tsv next_method){
+  tsv res = TS_UNDEFINED; ts_gc_root(&res);
+  tsv out = forof_step_done(&res, it, next_method) ? TS_ITER_DONE : TS_UNDEFINED;
   ts_gc_unroot(1);
   return out;
 }
@@ -23317,7 +23344,7 @@ tsv ts_iter_next_method(tsv iter, ts_key nmk){
   if (!k_next) k_next = ts_intern_field("next", 4);
   ts_gc_root(&iter);
   tsv nf = ts_get(iter, k_next);
-  if (!ts_is_callable(nf)) nf = ts_get(iter, nmk);
+  if (!ts_is_callable(nf) && !ts_is_proxy(iter)) nf = ts_get(iter, nmk);
   ts_gc_unroot(1);
   return nf;
 }
@@ -23341,6 +23368,7 @@ tsv ts_iter_step_with(tsv iter, tsv nf, tsv sent){
   if (ts_is_callable(nf)){
     tsv a[2] = { iter, sent };
     r = ts_call_method(nf, a, 2);
+    if (TS_RT_UNLIKELY(!ts_iter_object(r))) ts_throw_type_error_msg("Iterator result is not an object");
   } else {
     r = ts_gen_next(iter, sent);
   }
@@ -23552,7 +23580,7 @@ tsv ts_iter_acquire(tsv v, int async){
     ts_gc_unroot(2);
     return it;
   }
-  if (!ts_object_like(v)) ts_throw_type_error_msg("value is not iterable");
+  if (!ts_iter_object(v)) ts_throw_type_error_msg("value is not iterable");
   ts_gc_root(&v);
   tsv itf = TS_UNDEFINED;
   if (async) itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ASYNC_ITERATOR));
@@ -23562,7 +23590,7 @@ tsv ts_iter_acquire(tsv v, int async){
     tsv a0 = v;
     tsv it = ts_call_method(itf, &a0, 1);
     ts_gc_unroot(2);
-    if (!ts_object_like(it)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
+    if (!ts_iter_object(it)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
     return it;
   }
   tsv it;
@@ -23574,29 +23602,41 @@ tsv ts_iter_acquire(tsv v, int async){
   ts_gc_unroot(1);
   return it;
 }
-/* IteratorClose: the iterator's `return` (an own or prototype field, then the
-   method key), called without an argument when it exists; a generator object
-   without one is returned from (its finally blocks run). The call's result, or
-   undefined when there was nothing to call (an async close awaits only a
-   result). */
+/* IteratorClose: the iterator's `return` (an own or prototype field, then the method key), called
+   without an argument when it exists; a generator object without one is returned from (its finally
+   blocks run). A `return` that is neither nullish nor callable, and a result that is not an object,
+   are TypeErrors: a close on a throw completion runs in a `try` that drops them, the drivers' rule
+   (`lowerArrayPatternByProtocol`). The call's result, or undefined when there was nothing to call
+   (an async close awaits only a result). A Proxy answers the one read of `return`. */
 tsv ts_iter_close(tsv iter, ts_key rmk){
   static ts_key k_return;
   if (!k_return) k_return = ts_intern_field("return", 6);
-  if (!ts_is_obj(iter)) return TS_UNDEFINED;
+  if (!ts_iter_object(iter)) return TS_UNDEFINED;
   ts_gc_root(&iter);
+  int proxy = ts_is_proxy(iter);
   tsv rf = ts_get(iter, k_return);
-  if (!ts_is_callable(rf)) rf = ts_get(iter, rmk);
+  if (!proxy && !ts_is_callable(rf)){
+    tsv m = ts_get(iter, rmk);
+    if (ts_is_callable(m)) rf = m;
+  }
   tsv r = TS_UNDEFINED;
   if (ts_is_callable(rf)){
     ts_gc_root(&rf);
     tsv a[1] = { iter };
     r = ts_call_method(rf, a, 1);
     ts_gc_unroot(2);
+    if (!ts_iter_object(r)) ts_throw_type_error_msg("Iterator result is not an object");
     return r;
   }
-  ensure_gen_fields();
-  tsv cv = ts_get_ic(iter, F_coro, &g_ic_coro);
-  if (ts_is_coro_value(cv)) r = ts_gen_return(iter, TS_UNDEFINED);
+  if (rf != TS_UNDEFINED && rf != TS_NULL){
+    ts_gc_unroot(1);
+    ts_throw_type_error_msg("iterator.return is not a function");
+  }
+  if (!proxy && ts_is_obj(iter)){
+    ensure_gen_fields();
+    tsv cv = ts_get_ic(iter, F_coro, &g_ic_coro);
+    if (ts_is_coro_value(cv)) r = ts_gen_return(iter, TS_UNDEFINED);
+  }
   ts_gc_unroot(1);
   return r;
 }

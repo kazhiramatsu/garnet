@@ -613,11 +613,14 @@ type ClassValueEmit = { local: number; classValue: boolean };
 type IterDriver = {
   itLocal: number; srcLocal: number; isAsync: boolean;
   step: (sentLocal: number) => number; throwStep?: (excLocal: number) => number; returnCall?: () => void;
-  /** Instead of `step`: the next element, or the done marker (`forof.next`, a value's driver). */
-  elemStep?: () => number;
+  /** Instead of `step`: the next element, or the done marker (`forof.next`, a value's driver);
+   *  `skip`, for an elision, leaves the element unread. */
+  elemStep?: (skip: boolean) => number;
 };
-/** One element of an array pattern bound from an iterator. */
-type IterPatternElement = { node: ts.Node; omitted: boolean; rest: boolean; bind: (value: number) => void };
+/** One element of an array pattern bound from an iterator. `risky`: binding it can throw (a default
+ *  that runs code, a nested pattern, a property target), so the pattern closes the iterator then.
+ *  `pre`: evaluates a target's reference, which comes before the element's step. */
+type IterPatternElement = { node: ts.Node; omitted: boolean; rest: boolean; bind: (value: number) => void; risky?: boolean; pre?: () => void };
 
 interface Local {
   id: number;
@@ -7303,31 +7306,39 @@ class Exporter {
       }
       if (ts.isArrayLiteralExpression(lhs)) {
         // `[a, b = 1, ...rest] = <iterable>`: an iterator source is stepped by the protocol
-        const source = this.iterablePatternSource(ctx, node.right);
+        const source = this.iterablePatternSource(ctx, node.right, lhs.elements.some(ts.isSpreadElement) ? undefined : lhs.elements.length);
         if (source !== undefined && !("drv" in source)) { this.lowerAssignTarget(ctx, lhs, source.array); return source.source; }
         if (source !== undefined && "drv" in source) {
           const drv = source.drv;
-          this.lowerArrayPatternByProtocol(ctx, drv, lhs.elements.map((el): IterPatternElement => ({
-            node: el,
-            omitted: ts.isOmittedExpression(el),
-            rest: ts.isSpreadElement(el),
-            bind: (v: number) => {
-              if (ts.isOmittedExpression(el)) return;
-              if (ts.isSpreadElement(el)) { this.lowerAssignTarget(ctx, el.expression, v); return; }
-              let target: ts.Expression = el;
-              if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-                const isUndef = this.newLocal(ctx, "primitive");
-                ctx.body.push({ kind: "UnOp", dst: isUndef, op: "isundef", operand: v });
-                const thenB = this.captureBody(ctx, () => {
-                  const dv = this.lowerExpr(ctx, el.right);
-                  ctx.body.push({ kind: "Copy", dst: v, src: dv });
-                });
-                ctx.body.push({ kind: "If", cond: isUndef, thenBody: thenB, elseBody: [] });
-                target = el.left;
-              }
-              this.lowerAssignTarget(ctx, target, v);
-            },
-          })));
+          this.lowerArrayPatternByProtocol(ctx, drv, lhs.elements.map((el): IterPatternElement => {
+            const defaulted = ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken ? el : undefined;
+            const target: ts.Expression = defaulted ? defaulted.left : ts.isSpreadElement(el) ? el.expression : el;
+            const unwrapped = this.unwrapAssignTarget(target);
+            // a property target's reference is evaluated before the element's step
+            const byRef = !ts.isOmittedExpression(el) && (ts.isElementAccessExpression(unwrapped) ||
+              (ts.isPropertyAccessExpression(unwrapped) && this.isPlainFieldStoreTarget(unwrapped)));
+            let ref: { obj?: number; key?: number } | undefined;
+            return {
+              node: el,
+              omitted: ts.isOmittedExpression(el),
+              rest: ts.isSpreadElement(el),
+              risky: !ts.isOmittedExpression(el) && (!ts.isIdentifier(unwrapped) || (defaulted !== undefined && !this.isInertDefault(defaulted.right))),
+              pre: byRef ? () => { ref = this.lowerAssignRefPre(ctx, unwrapped, true); } : undefined,
+              bind: (v: number) => {
+                if (ts.isOmittedExpression(el)) return;
+                if (defaulted) {
+                  const isUndef = this.newLocal(ctx, "primitive");
+                  ctx.body.push({ kind: "UnOp", dst: isUndef, op: "isundef", operand: v });
+                  const thenB = this.captureBody(ctx, () => {
+                    const dv = this.lowerExpr(ctx, defaulted.right);
+                    ctx.body.push({ kind: "Copy", dst: v, src: dv });
+                  });
+                  ctx.body.push({ kind: "If", cond: isUndef, thenBody: thenB, elseBody: [] });
+                }
+                this.lowerAssignTarget(ctx, unwrapped, v, ref);
+              },
+            };
+          }));
           return drv.srcLocal;
         }
       }
@@ -11825,7 +11836,7 @@ class Exporter {
    *  protocol; a value the types do not settle (`any`, a string, a union with one)
    *  by the protocol over the value (`valueIterDriver`). undefined for an array or
    *  a tuple: read by index. */
-  private iterablePatternSource(ctx: FnCtx, init: ts.Expression): { array: number; source: number } | { drv: IterDriver } | undefined {
+  private iterablePatternSource(ctx: FnCtx, init: ts.Expression, count: number | undefined): { array: number; source: number } | { drv: IterDriver } | undefined {
     const rk = this.builtinReceiverKind(init);
     if (rk === "array") return undefined;
     let t: ts.Type;
@@ -11834,7 +11845,7 @@ class Exporter {
     const stringLike = (ty: ts.Type): boolean => !!(ty.flags & ts.TypeFlags.StringLike);
     if (rk === "string" || (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || stringLike(t) || (t.isUnion() && t.types.some(stringLike))) {
       if (!this.forOfDynamicEnabled) return undefined;
-      return { drv: this.valueIterDriver(ctx, this.lowerExpr(ctx, init)) };
+      return { drv: this.valueIterDriver(ctx, this.lowerExpr(ctx, init), count) };
     }
     if (rk === "map" || rk === "set") {
       const recv = this.lowerExpr(ctx, init);
@@ -11847,12 +11858,18 @@ class Exporter {
     const drv = this.resolveIterator(ctx, init);
     return drv === undefined ? undefined : { drv };
   }
+  /** A default that cannot throw: a literal or a plain name. */
+  private isInertDefault(e: ts.Expression): boolean {
+    return ts.isLiteralExpression(e) || ts.isIdentifier(e) || e.kind === ts.SyntaxKind.TrueKeyword ||
+      e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword;
+  }
   /** The elements of a binding pattern as the protocol binder takes them. */
   private bindingPatternElements(ctx: FnCtx, pat: ts.ArrayBindingPattern): IterPatternElement[] {
     return pat.elements.map((el): IterPatternElement => ({
       node: el,
       omitted: ts.isOmittedExpression(el),
       rest: !ts.isOmittedExpression(el) && el.dotDotDotToken !== undefined,
+      risky: !ts.isOmittedExpression(el) && (!ts.isIdentifier(el.name) || (el.initializer !== undefined && !this.isInertDefault(el.initializer))),
       bind: (v: number) => {
         if (ts.isOmittedExpression(el)) return;
         this.lowerBindingPattern(ctx, el.name, el.initializer ? this.applyDefault(ctx, v, el.initializer) : v);
@@ -11867,9 +11884,13 @@ class Exporter {
   private dynamicPatternDriver(ctx: FnCtx, pat: ts.ArrayBindingPattern, src: number): IterDriver | undefined {
     if (!this.forOfDynamicEnabled) return undefined;
     let t: ts.Type;
-    try { t = this.checker.getTypeAtLocation(pat.parent); } catch { return undefined; }
+    try { t = this.checker.getTypeAtLocation(pat); } catch { return undefined; }
     if (this.isArrayLikeUnion(t)) return undefined;
-    return this.valueIterDriver(ctx, src);
+    return this.valueIterDriver(ctx, src, this.bindingPatternCount(pat));
+  }
+  /** How many elements a pattern takes; undefined with a rest element, which takes them all. */
+  private bindingPatternCount(pat: ts.ArrayBindingPattern): number | undefined {
+    return pat.elements.some((el) => !ts.isOmittedExpression(el) && el.dotDotDotToken !== undefined) ? undefined : pat.elements.length;
   }
   /** An array or a tuple, or a union of them: an array pattern reads such a value by index. */
   private isArrayLikeUnion(t: ts.Type): boolean {
@@ -11908,19 +11929,20 @@ class Exporter {
   }
   /** The protocol over a value the types do not settle (`any`, a string, a union with one), for an
    *  array pattern: `forof.open` gives an array, read by index with no iterator object, or an
-   *  iterator through GetIterator (a TypeError when it is not iterable; a string's code points). */
-  private valueIterDriver(ctx: FnCtx, src: number): IterDriver {
+   *  iterator through GetIterator (a TypeError when it is not iterable; a string's code points, the
+   *  first `count` of them for a pattern of that many elements). */
+  private valueIterDriver(ctx: FnCtx, src: number, count?: number): IterDriver {
     const itLocal = this.newLocal(ctx, "reference", "forofIter");
-    ctx.body.push({ kind: "CallBuiltin", dst: itLocal, builtin: "forof.open", recv: src, args: [] });
+    ctx.body.push({ kind: "CallBuiltin", dst: itLocal, builtin: count === undefined ? "forof.open" : `forof.open:${count}`, recv: src, args: [] });
     const nextMethod = this.newLocal(ctx, "reference", "forofNext");
     ctx.body.push({ kind: "CallBuiltin", dst: nextMethod, builtin: `forof.method:${this.internName("next")}`, recv: itLocal, args: [] });
     const idx = this.newLocal(ctx, "primitive");
     const zero = this.newLocal(ctx, "primitive");
     ctx.body.push({ kind: "Const", dst: zero, value: { kind: "Num", value: 0 } });
     ctx.body.push({ kind: "Copy", dst: idx, src: zero });
-    const elemStep = (): number => {
+    const elemStep = (skip: boolean): number => {
       const elem = this.newLocal(ctx, "reference", "elem");
-      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: "forof.next", recv: itLocal, args: [idx, nextMethod] });
+      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: skip ? "forof.skip" : "forof.next", recv: itLocal, args: [idx, nextMethod] });
       this.emitIndexStep(ctx, idx, 1);
       return elem;
     };
@@ -11933,7 +11955,10 @@ class Exporter {
   }
   /** Bind an array pattern from an iterator: one step per element (a hole takes one
    *  too, a step past the end leaves undefined), the rest element collecting what
-   *  remains, and IteratorClose when the pattern ends before the iterator does. */
+   *  remains, and IteratorClose when the pattern ends before the iterator does. A
+   *  pattern whose binding can throw closes the iterator on that throw as well: `done`
+   *  stands for the record's [[Done]], true across a step (a step that throws ends the
+   *  record: no close), and what that close throws is dropped for the throw in flight. */
   private lowerArrayPatternByProtocol(ctx: FnCtx, drv: IterDriver, elements: IterPatternElement[]): void {
     const doneField = this.internField("done");
     const valueField = this.internField("value");
@@ -11945,6 +11970,8 @@ class Exporter {
     ctx.body.push({ kind: "Const", dst: trueC, value: { kind: "Bool", value: true } });
     const done = this.newLocal(ctx, "primitive");
     ctx.body.push({ kind: "Copy", dst: done, src: falseC });
+    const guarded = drv.returnCall !== undefined && elements.some((el) => el.risky === true);
+    const stepped = (): void => { if (guarded) ctx.body.push({ kind: "Copy", dst: done, src: falseC }); };
     const notDone = (): number => {
       const nd = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "UnOp", dst: nd, op: "!", operand: done });
@@ -11952,12 +11979,13 @@ class Exporter {
     };
     // r = it.next(); if (r.done) done = true; else <onValue>(r.value)
     const stepOnce = (onValue: ((value: number) => void) | undefined): void => {
+      if (guarded) ctx.body.push({ kind: "Copy", dst: done, src: trueC });
       if (drv.elemStep !== undefined) {
-        const elem = drv.elemStep();
+        const elem = drv.elemStep(onValue === undefined);
         const ended = this.newLocal(ctx, "primitive");
         ctx.body.push({ kind: "CallBuiltin", dst: ended, builtin: "forof.isDone", recv: elem, args: [] });
         const thenBody = this.captureBody(ctx, () => { ctx.body.push({ kind: "Copy", dst: done, src: trueC }); });
-        const elseBody = this.captureBody(ctx, () => { if (onValue !== undefined) onValue(elem); });
+        const elseBody = this.captureBody(ctx, () => { stepped(); if (onValue !== undefined) onValue(elem); });
         ctx.body.push({ kind: "If", cond: ended, thenBody, elseBody });
         return;
       }
@@ -11970,35 +11998,58 @@ class Exporter {
         if (onValue !== undefined) {
           const value = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadField", dst: value, obj: r, field: valueField });
+          stepped();
           onValue(value);
+        } else {
+          stepped();
         }
       });
       const elseBody = this.captureBody(ctx, () => { ctx.body.push({ kind: "Copy", dst: done, src: trueC }); });
       ctx.body.push({ kind: "If", cond: more, thenBody, elseBody });
     };
-    for (const el of elements) {
-      if (el.rest) {
-        const site = this.site++;
-        this.recordSite(site, "array", this.inLoop(el.node) ? "many" : "once", false, el.node);
-        const arr = this.newLocal(ctx, "reference");
-        ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
-        let cond = -1;
-        const condBody = this.captureBody(ctx, () => { cond = notDone(); });
-        const body = this.captureLoopBody(ctx, "while", () => {
-          stepOnce((value) => { ctx.body.push({ kind: "ArrayPush", arr, src: value }); });
+    const bindAll = (): void => {
+      for (const el of elements) {
+        if (el.pre) el.pre();
+        if (el.rest) {
+          const site = this.site++;
+          this.recordSite(site, "array", this.inLoop(el.node) ? "many" : "once", false, el.node);
+          const arr = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
+          let cond = -1;
+          const condBody = this.captureBody(ctx, () => { cond = notDone(); });
+          const body = this.captureLoopBody(ctx, "while", () => {
+            stepOnce((value) => { ctx.body.push({ kind: "ArrayPush", arr, src: value }); });
+          });
+          ctx.body.push({ kind: "Loop", cond, condBody, body });
+          el.bind(arr);
+          continue;
+        }
+        const v = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } });
+        const pending = notDone();
+        const thenBody = this.captureBody(ctx, () => {
+          stepOnce(el.omitted ? undefined : (value) => { ctx.body.push({ kind: "Copy", dst: v, src: value }); });
         });
-        ctx.body.push({ kind: "Loop", cond, condBody, body });
-        el.bind(arr);
-        continue;
+        ctx.body.push({ kind: "If", cond: pending, thenBody, elseBody: [] });
+        if (!el.omitted) el.bind(v);
       }
-      const v = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } });
-      const pending = notDone();
-      const thenBody = this.captureBody(ctx, () => {
-        stepOnce(el.omitted ? undefined : (value) => { ctx.body.push({ kind: "Copy", dst: v, src: value }); });
+    };
+    if (guarded) {
+      const thrown = this.newLocal(ctx, "reference");
+      const tryBody = this.captureBody(ctx, bindAll);
+      const catchBody = this.captureBody(ctx, () => {
+        const open = notDone();
+        const thenBody = this.captureBody(ctx, () => {
+          const dropped = this.newLocal(ctx, "reference");
+          const closeBody = this.captureBody(ctx, () => { drv.returnCall!(); });
+          ctx.body.push({ kind: "TryCatch", tryBody: closeBody, catchVar: dropped, catchBody: [], finallyBody: [] });
+        });
+        ctx.body.push({ kind: "If", cond: open, thenBody, elseBody: [] });
+        ctx.body.push({ kind: "Throw", src: thrown });
       });
-      ctx.body.push({ kind: "If", cond: pending, thenBody, elseBody: [] });
-      if (!el.omitted) el.bind(v);
+      ctx.body.push({ kind: "TryCatch", tryBody, catchVar: thrown, catchBody, finallyBody: [] });
+    } else {
+      bindAll();
     }
     if (drv.returnCall) {
       const open = notDone();
@@ -14009,7 +14060,7 @@ class Exporter {
           if (!d.initializer) { this.unsupported(d, "destructuring declaration without initializer"); continue; }
           if (ts.isArrayBindingPattern(d.name)) {
             const pat = d.name;
-            const source = this.iterablePatternSource(ctx, d.initializer);
+            const source = this.iterablePatternSource(ctx, d.initializer, this.bindingPatternCount(pat));
             if (source !== undefined && !("drv" in source)) { this.lowerBindingPattern(ctx, pat, source.array); continue; }
             if (source !== undefined && "drv" in source) {
               this.lowerArrayPatternByProtocol(ctx, source.drv, this.bindingPatternElements(ctx, pat));
