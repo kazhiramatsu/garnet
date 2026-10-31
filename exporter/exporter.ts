@@ -7307,40 +7307,15 @@ class Exporter {
       if (ts.isArrayLiteralExpression(lhs)) {
         // `[a, b = 1, ...rest] = <iterable>`: an iterator source is stepped by the protocol
         const source = this.iterablePatternSource(ctx, node.right, lhs.elements.some(ts.isSpreadElement) ? undefined : lhs.elements.length);
-        if (source !== undefined && !("drv" in source)) { this.lowerAssignTarget(ctx, lhs, source.array); return source.source; }
+        if (source !== undefined && !("drv" in source)) { this.lowerAssignArrayByIndex(ctx, lhs, source.array); return source.source; }
         if (source !== undefined && "drv" in source) {
           const drv = source.drv;
-          this.lowerArrayPatternByProtocol(ctx, drv, lhs.elements.map((el): IterPatternElement => {
-            const defaulted = ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken ? el : undefined;
-            const target: ts.Expression = defaulted ? defaulted.left : ts.isSpreadElement(el) ? el.expression : el;
-            const unwrapped = this.unwrapAssignTarget(target);
-            // a property target's reference is evaluated before the element's step
-            const byRef = !ts.isOmittedExpression(el) && (ts.isElementAccessExpression(unwrapped) ||
-              (ts.isPropertyAccessExpression(unwrapped) && this.isPlainFieldStoreTarget(unwrapped)));
-            let ref: { obj?: number; key?: number } | undefined;
-            return {
-              node: el,
-              omitted: ts.isOmittedExpression(el),
-              rest: ts.isSpreadElement(el),
-              risky: !ts.isOmittedExpression(el) && (!ts.isIdentifier(unwrapped) || (defaulted !== undefined && !this.isInertDefault(defaulted.right))),
-              pre: byRef ? () => { ref = this.lowerAssignRefPre(ctx, unwrapped, true); } : undefined,
-              bind: (v: number) => {
-                if (ts.isOmittedExpression(el)) return;
-                if (defaulted) {
-                  const isUndef = this.newLocal(ctx, "primitive");
-                  ctx.body.push({ kind: "UnOp", dst: isUndef, op: "isundef", operand: v });
-                  const thenB = this.captureBody(ctx, () => {
-                    const dv = this.lowerExpr(ctx, defaulted.right);
-                    ctx.body.push({ kind: "Copy", dst: v, src: dv });
-                  });
-                  ctx.body.push({ kind: "If", cond: isUndef, thenBody: thenB, elseBody: [] });
-                }
-                this.lowerAssignTarget(ctx, unwrapped, v, ref);
-              },
-            };
-          }));
+          this.lowerArrayPatternByProtocol(ctx, drv, this.assignPatternElements(ctx, lhs));
           return drv.srcLocal;
         }
+        const array = this.lowerExpr(ctx, node.right);
+        this.lowerAssignArrayByIndex(ctx, lhs, array);
+        return array;
       }
       const rhs = this.lowerExpr(ctx, node.right);
       this.lowerAssignTarget(ctx, lhs, rhs);
@@ -11858,6 +11833,38 @@ class Exporter {
     const drv = this.resolveIterator(ctx, init);
     return drv === undefined ? undefined : { drv };
   }
+  /** The elements of an assignment pattern as the protocol binder takes them. */
+  private assignPatternElements(ctx: FnCtx, lhs: ts.ArrayLiteralExpression): IterPatternElement[] {
+    return lhs.elements.map((el): IterPatternElement => {
+      const defaulted = ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken ? el : undefined;
+      const target: ts.Expression = defaulted ? defaulted.left : ts.isSpreadElement(el) ? el.expression : el;
+      const unwrapped = this.unwrapAssignTarget(target);
+      // a property target's reference is evaluated before the element's step
+      const byRef = !ts.isOmittedExpression(el) && (ts.isElementAccessExpression(unwrapped) ||
+        (ts.isPropertyAccessExpression(unwrapped) && this.isPlainFieldStoreTarget(unwrapped)));
+      let ref: { obj?: number; key?: number } | undefined;
+      return {
+        node: el,
+        omitted: ts.isOmittedExpression(el),
+        rest: ts.isSpreadElement(el),
+        risky: !ts.isOmittedExpression(el) && (!ts.isIdentifier(unwrapped) || (defaulted !== undefined && !this.isInertDefault(defaulted.right))),
+        pre: byRef ? () => { ref = this.lowerAssignRefPre(ctx, unwrapped, true); } : undefined,
+        bind: (v: number) => {
+          if (ts.isOmittedExpression(el)) return;
+          if (defaulted) {
+            const isUndef = this.newLocal(ctx, "primitive");
+            ctx.body.push({ kind: "UnOp", dst: isUndef, op: "isundef", operand: v });
+            const thenB = this.captureBody(ctx, () => {
+              const dv = this.lowerExpr(ctx, defaulted.right);
+              ctx.body.push({ kind: "Copy", dst: v, src: dv });
+            });
+            ctx.body.push({ kind: "If", cond: isUndef, thenBody: thenB, elseBody: [] });
+          }
+          this.lowerAssignTarget(ctx, unwrapped, v, ref);
+        },
+      };
+    });
+  }
   /** A default that cannot throw: a literal or a plain name. */
   private isInertDefault(e: ts.Expression): boolean {
     return ts.isLiteralExpression(e) || ts.isIdentifier(e) || e.kind === ts.SyntaxKind.TrueKeyword ||
@@ -12962,10 +12969,12 @@ class Exporter {
     const undef0 = this.newLocal(ctx, "reference");
     ctx.body.push({ kind: "Const", dst: undef0, value: { kind: "Undef" } });
 
-    // emit the driving while-loop into the current ctx.body.
-    const emitLoop = () => {
+    // emit the driving while-loop into the current ctx.body; `done` (with a close) stands for the
+    // record's [[Done]]: true across a step, which a throw there ends without a close
+    const emitLoop = (done?: { local: number; yes: number; no: number }) => {
       let cond = -1;
       const condBody = this.captureBody(ctx, () => {
+        if (done) ctx.body.push({ kind: "Copy", dst: done.local, src: done.yes });
         const r = drv.step(undef0);
         ctx.body.push({ kind: "Copy", dst: res, src: r });
         const doneVal = this.newLocal(ctx, "reference");
@@ -12975,6 +12984,7 @@ class Exporter {
       });
       const loopBody = this.captureLoopBody(ctx, "forof_gen", () => {
         ctx.body.push({ kind: "LoadField", dst: loopVar, obj: res, field: valueField });
+        if (done) ctx.body.push({ kind: "Copy", dst: done.local, src: done.no });
         for (const c of captureCells) {
           ctx.body.push({ kind: "AllocObject", dst: c.cell, typeId: 0, site: c.perSite, classId: this.cellClassId });
         }
@@ -12993,33 +13003,40 @@ class Exporter {
       return;
     }
 
-    // The iterator exposes .return(): close it on ABNORMAL loop exit (break /
-    // return / throw escaping the loop), but NOT on natural exhaustion. We use a
-    // `normalDone` flag set only after the loop completes normally, wrapped in a
-    // try/finally so any abrupt exit still runs the close. This reuses the tested
-    // finally-through-unwind machinery rather than intercepting break directly.
-    const normalDone = this.newLocal(ctx, "primitive");
+    // The iterator exposes .return(): close it on ABNORMAL loop exit (break / return / throw
+    // escaping the loop), but NOT on natural exhaustion nor on a step that throws. A try/finally
+    // runs the close on any abrupt exit, reusing the tested finally-through-unwind machinery rather
+    // than intercepting break directly. On a throw completion what the close throws is dropped
+    // for the throw in flight; on the others it goes on (a `return` that answers no object).
+    const done = this.newLocal(ctx, "primitive");
+    const threw = this.newLocal(ctx, "primitive");
+    const thrown = this.newLocal(ctx, "reference");
     const falseC = this.newLocal(ctx, "primitive");
     ctx.body.push({ kind: "Const", dst: falseC, value: { kind: "Bool", value: false } });
-    ctx.body.push({ kind: "Copy", dst: normalDone, src: falseC });
-    const tryBody = this.captureBody(ctx, () => {
-      emitLoop();
-      // The loop exits either by natural exhaustion (res.done === true) or by an
-      // abrupt break/return/throw. Only natural exhaustion is a "normal" completion
-      // that must NOT close the iterator; break falls through here with res.done
-      // still false, while return/throw skip this entirely (handled by finally).
-      const d = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "LoadField", dst: d, obj: res, field: doneField });
-      ctx.body.push({ kind: "Copy", dst: normalDone, src: d });
+    const trueC = this.newLocal(ctx, "primitive");
+    ctx.body.push({ kind: "Const", dst: trueC, value: { kind: "Bool", value: true } });
+    ctx.body.push({ kind: "Copy", dst: done, src: falseC });
+    ctx.body.push({ kind: "Copy", dst: threw, src: falseC });
+    const tryBody = this.captureBody(ctx, () => { emitLoop({ local: done, yes: trueC, no: falseC }); });
+    const catchBody = this.captureBody(ctx, () => {
+      ctx.body.push({ kind: "Copy", dst: threw, src: trueC });
+      ctx.body.push({ kind: "Throw", src: thrown });
     });
     const finallyBody = this.captureBody(ctx, () => {
-      // if (!normalDone) it.return();
-      const notDone = this.newLocal(ctx, "primitive");
-      ctx.body.push({ kind: "UnOp", dst: notDone, op: "!", operand: normalDone });
-      const thenBody = this.captureBody(ctx, () => { drv.returnCall!(); });
-      ctx.body.push({ kind: "If", cond: notDone, thenBody, elseBody: [] });
+      const open = this.newLocal(ctx, "primitive");
+      ctx.body.push({ kind: "UnOp", dst: open, op: "!", operand: done });
+      const thenBody = this.captureBody(ctx, () => {
+        const dropping = this.captureBody(ctx, () => {
+          const dropped = this.newLocal(ctx, "reference");
+          const closeBody = this.captureBody(ctx, () => { drv.returnCall!(); });
+          ctx.body.push({ kind: "TryCatch", tryBody: closeBody, catchVar: dropped, catchBody: [], finallyBody: [] });
+        });
+        const closing = this.captureBody(ctx, () => { drv.returnCall!(); });
+        ctx.body.push({ kind: "If", cond: threw, thenBody: dropping, elseBody: closing });
+      });
+      ctx.body.push({ kind: "If", cond: open, thenBody, elseBody: [] });
     });
-    ctx.body.push({ kind: "TryCatch", tryBody, catchVar: null, catchBody: [], finallyBody });
+    ctx.body.push({ kind: "TryCatch", tryBody, catchVar: thrown, catchBody, finallyBody });
     restoreCell();
   }
 
@@ -13626,42 +13643,12 @@ class Exporter {
         ctx.body.push(this.withViewElem({ kind: "StoreIndex", arr: base, index: idx, src: rhs }, lhs.expression));
       }
     } else if (ts.isArrayLiteralExpression(lhs)) {
-      // destructuring ASSIGNMENT target: [a, b, ...rest] = rhsArray. Read each
-      // element from rhs by index and assign recursively to each target. (This is
-      // assignment to existing lvalues; declaration destructuring uses
-      // lowerBindingPattern.) Supports holes (elisions) and a trailing rest.
-      const elems = lhs.elements;
-      for (let i = 0; i < elems.length; i++) {
-        const el = elems[i];
-        if (ts.isOmittedExpression(el)) continue; // hole: [, x] = arr
-        if (ts.isSpreadElement(el)) {
-          // ...rest = rhs.slice(i)
-          const startL = this.newLocal(ctx, "primitive");
-          ctx.body.push({ kind: "Const", dst: startL, value: { kind: "Num", value: i } });
-          const restL = this.newLocal(ctx, "reference");
-          ctx.body.push({ kind: "CallBuiltin", dst: restL, builtin: "array.slice", recv: rhs, args: [startL] });
-          this.lowerAssignTarget(ctx, el.expression, restL);
-          break;
-        }
-        // element value: rhs[i]
-        const idxL = this.newLocal(ctx, "primitive");
-        ctx.body.push({ kind: "Const", dst: idxL, value: { kind: "Num", value: i } });
-        const elemL = this.newLocal(ctx, "reference");
-        ctx.body.push({ kind: "LoadIndex", dst: elemL, arr: rhs, index: idxL });
-        // a defaulted target `[a = 1] = arr`: use default when element is undefined.
-        let target: ts.Expression = el;
-        if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-          const isUndef = this.newLocal(ctx, "primitive");
-          ctx.body.push({ kind: "UnOp", dst: isUndef, op: "isundef", operand: elemL });
-          const thenB = this.captureBody(ctx, () => {
-            const dv = this.lowerExpr(ctx, el.right);
-            ctx.body.push({ kind: "Copy", dst: elemL, src: dv });
-          });
-          ctx.body.push({ kind: "If", cond: isUndef, thenBody: thenB, elseBody: [] });
-          target = el.left;
-        }
-        this.lowerAssignTarget(ctx, target, elemL);
-      }
+      // a pattern nested in another or a loop's target (`[[a, b]] = v`, `for ([a, b] of v)`): the value
+      // comes without a type here, so the protocol over it (an array stays an index read); a
+      // top-level pattern over an array or a tuple takes lowerAssignArrayByIndex directly
+      if (!this.forOfDynamicEnabled) { this.lowerAssignArrayByIndex(ctx, lhs, rhs); return; }
+      const count = lhs.elements.some(ts.isSpreadElement) ? undefined : lhs.elements.length;
+      this.lowerArrayPatternByProtocol(ctx, this.valueIterDriver(ctx, rhs, count), this.assignPatternElements(ctx, lhs));
     } else if (ts.isObjectLiteralExpression(lhs)) {
       // destructuring ASSIGNMENT target: ({a, b: alias} = rhsObj).
       for (const p of lhs.properties) {
@@ -13701,6 +13688,43 @@ class Exporter {
       }
     } else {
       this.unsupported(lhs, `assignment target of kind ${ts.SyntaxKind[lhs.kind]}`);
+    }
+  }
+  /** `[a, b, ...rest] = rhs` with `rhs` an array or a tuple: each element by index, assigned recursively
+   *  to its target. Holes (elisions) and a trailing rest. (Assignment to existing lvalues; declarations
+   *  take lowerBindingPattern.) */
+  private lowerAssignArrayByIndex(ctx: FnCtx, lhs: ts.ArrayLiteralExpression, rhs: number): void {
+    const elems = lhs.elements;
+    for (let i = 0; i < elems.length; i++) {
+      const el = elems[i];
+      if (ts.isOmittedExpression(el)) continue; // hole: [, x] = arr
+      if (ts.isSpreadElement(el)) {
+        // ...rest = rhs.slice(i)
+        const startL = this.newLocal(ctx, "primitive");
+        ctx.body.push({ kind: "Const", dst: startL, value: { kind: "Num", value: i } });
+        const restL = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "CallBuiltin", dst: restL, builtin: "array.slice", recv: rhs, args: [startL] });
+        this.lowerAssignTarget(ctx, el.expression, restL);
+        break;
+      }
+      // element value: rhs[i]
+      const idxL = this.newLocal(ctx, "primitive");
+      ctx.body.push({ kind: "Const", dst: idxL, value: { kind: "Num", value: i } });
+      const elemL = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "LoadIndex", dst: elemL, arr: rhs, index: idxL });
+      // a defaulted target `[a = 1] = arr`: use default when element is undefined.
+      let target: ts.Expression = el;
+      if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const isUndef = this.newLocal(ctx, "primitive");
+        ctx.body.push({ kind: "UnOp", dst: isUndef, op: "isundef", operand: elemL });
+        const thenB = this.captureBody(ctx, () => {
+          const dv = this.lowerExpr(ctx, el.right);
+          ctx.body.push({ kind: "Copy", dst: elemL, src: dv });
+        });
+        ctx.body.push({ kind: "If", cond: isUndef, thenBody: thenB, elseBody: [] });
+        target = el.left;
+      }
+      this.lowerAssignTarget(ctx, target, elemL);
     }
   }
   /** Strip parentheses and type assertions (`!`, `as`, `<T>`, `satisfies`) from

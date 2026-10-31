@@ -3060,6 +3060,101 @@ fn frame_coalesce_enabled() -> bool {
     })
 }
 
+/// The numeric locals that must live in memory across a `try`. A function with a `try` keeps its
+/// reference locals in memory homes (docs/frame_elision_design.md), but a `dN` is a C local, and one
+/// written after the `setjmp` is indeterminate after the `longjmp`: `let n = 0; try { n = 1; f(); }
+/// catch { return n; }` answered 0 at -O2. So a local written in a protected body (a catch body too
+/// when a finally follows it) and read outside that body is `volatile`. A local read only inside
+/// the body it is written in needs nothing, which keeps a hot loop in a `try` in registers, unless
+/// a loop around the `try` enters the body again after a throw with a value the throw lost: more
+/// than one definition then, as a temporary has one.
+fn try_volatile_locals(body: &[Inst]) -> BTreeSet<u32> {
+    fn count_reads(body: &[Inst], out: &mut BTreeMap<u32, u32>) {
+        for inst in body {
+            match inst {
+                Inst::If { cond, then_body, else_body } => {
+                    *out.entry(cond.0).or_insert(0) += 1;
+                    count_reads(then_body, out);
+                    count_reads(else_body, out);
+                }
+                Inst::Loop { cond, cond_body, body, .. } => {
+                    *out.entry(cond.0).or_insert(0) += 1;
+                    count_reads(cond_body, out);
+                    count_reads(body, out);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    count_reads(try_body, out);
+                    count_reads(catch_body, out);
+                    count_reads(finally_body, out);
+                }
+                _ => {
+                    let d = inst_def(inst);
+                    let mut def_seen = false;
+                    for r in inst_refs(inst) {
+                        if Some(r) == d && !def_seen {
+                            def_seen = true;
+                            continue;
+                        }
+                        *out.entry(r).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    fn count_defs(body: &[Inst], out: &mut BTreeMap<u32, u32>) {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(body, &mut flat);
+        for inst in flat {
+            if let Some(d) = inst_def(inst) {
+                *out.entry(d).or_insert(0) += 1;
+            }
+        }
+    }
+    struct Whole {
+        reads: BTreeMap<u32, u32>,
+        defs: BTreeMap<u32, u32>,
+    }
+    fn visit(body: &[Inst], in_loop: bool, whole: &Whole, out: &mut BTreeSet<u32>) {
+        for inst in body {
+            match inst {
+                Inst::If { then_body, else_body, .. } => {
+                    visit(then_body, in_loop, whole, out);
+                    visit(else_body, in_loop, whole, out);
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    visit(cond_body, true, whole, out);
+                    visit(body, true, whole, out);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    for protected in [Some(try_body), (!finally_body.is_empty()).then_some(catch_body)].into_iter().flatten() {
+                        let mut reads_in = BTreeMap::new();
+                        count_reads(protected, &mut reads_in);
+                        let mut written = BTreeMap::new();
+                        count_defs(protected, &mut written);
+                        for d in written.keys() {
+                            let total = whole.reads.get(d).copied().unwrap_or(0);
+                            let inside = reads_in.get(d).copied().unwrap_or(0);
+                            if total > inside || (in_loop && whole.defs.get(d).copied().unwrap_or(0) > 1) {
+                                out.insert(*d);
+                            }
+                        }
+                    }
+                    visit(try_body, in_loop, whole, out);
+                    visit(catch_body, in_loop, whole, out);
+                    visit(finally_body, in_loop, whole, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut whole = Whole { reads: BTreeMap::new(), defs: BTreeMap::new() };
+    count_reads(body, &mut whole.reads);
+    count_defs(body, &mut whole.defs);
+    visit(body, false, &whole, &mut out);
+    out
+}
+
 /// The local an instruction writes, when its `dst` really is a definition
 /// (ObjectCopyProps and SetProto read theirs; control flow has none).
 fn inst_def(inst: &Inst) -> Option<u32> {
@@ -9398,13 +9493,15 @@ fn emit_i64_function(
     } else {
         BTreeSet::new()
     };
+    let try_volatile = try_volatile_locals(&f.body);
+    let vol = |id: u32| if try_volatile.contains(&id) { "volatile " } else { "" };
     for l in &f.locals {
         if narrow.contains(&l.id.0) {
-            let _ = writeln!(s, "  int32_t d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}int32_t d{} = 0;", vol(l.id.0), l.id.0);
         } else if int_local.contains(&l.id.0) || int32_use_decl.contains(&l.id.0) {
-            let _ = writeln!(s, "  long long d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}long long d{} = 0;", vol(l.id.0), l.id.0);
         } else if unboxed.contains(&l.id.0) {
-            let _ = writeln!(s, "  double d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}double d{} = 0;", vol(l.id.0), l.id.0);
         } else if !frame_locals.contains(&l.id.0) {
             let _ = writeln!(s, "  tsv v{} = TS_UNDEFINED;", l.id.0);
         }
@@ -9646,13 +9743,15 @@ fn emit_f64_function(
     } else {
         BTreeSet::new()
     };
+    let try_volatile = try_volatile_locals(&f.body);
+    let vol = |id: u32| if try_volatile.contains(&id) { "volatile " } else { "" };
     for l in &f.locals {
         if narrow.contains(&l.id.0) {
-            let _ = writeln!(s, "  int32_t d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}int32_t d{} = 0;", vol(l.id.0), l.id.0);
         } else if int_local.contains(&l.id.0) || int32_use_decl.contains(&l.id.0) {
-            let _ = writeln!(s, "  long long d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}long long d{} = 0;", vol(l.id.0), l.id.0);
         } else if unboxed.contains(&l.id.0) {
-            let _ = writeln!(s, "  double d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}double d{} = 0;", vol(l.id.0), l.id.0);
         } else if !frame_locals.contains(&l.id.0) {
             let _ = writeln!(s, "  tsv v{} = TS_UNDEFINED;", l.id.0);
         }
@@ -10164,15 +10263,17 @@ fn emit_function(
     } else {
         BTreeSet::new()
     };
+    let try_volatile = try_volatile_locals(&f.body);
+    let vol = |id: u32| if try_volatile.contains(&id) { "volatile " } else { "" };
     for l in &f.locals {
         if narrow.contains(&l.id.0) {
-            let _ = writeln!(s, "  int32_t d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}int32_t d{} = 0;", vol(l.id.0), l.id.0);
         } else if int_local.contains(&l.id.0) || int32_use_decl.contains(&l.id.0) {
-            let _ = writeln!(s, "  long long d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}long long d{} = 0;", vol(l.id.0), l.id.0);
         } else if json_locals.contains(&l.id.0) {
-            let _ = writeln!(s, "  tjson_value* j{} = NULL;", l.id.0);
+            let _ = writeln!(s, "  tjson_value* {}j{} = NULL;", vol(l.id.0), l.id.0);
         } else if unboxed.contains(&l.id.0) {
-            let _ = writeln!(s, "  double d{} = 0;", l.id.0);
+            let _ = writeln!(s, "  {}double d{} = 0;", vol(l.id.0), l.id.0);
         } else if !frame_locals.contains(&l.id.0) {
             let _ = writeln!(s, "  tsv v{} = TS_UNDEFINED;", l.id.0);
         }

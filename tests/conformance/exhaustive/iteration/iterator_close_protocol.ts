@@ -161,7 +161,7 @@ function closing(log: string[]): any {
 
 // `return` that is not callable, a result that is no object
 {
-  function run(ret: any): string {
+  const run = (ret: any): string => {
     const it: any = {
       next() {
         return { done: false, value: 1 };
@@ -177,29 +177,78 @@ function closing(log: string[]): any {
     } catch (e) {
       return (e as Error).constructor.name;
     }
-  }
+  };
   console.log(run(5), run(() => 5), run(() => ({})), run(undefined), run(null), run("x"), run(() => undefined));
-  function loop(ret: any): string {
-    const it: any = {
-      next() {
-        return { done: false, value: 1 };
-      },
-      return: ret,
-      [Symbol.iterator]() {
-        return this;
-      },
-    };
-    try {
-      for (const x of it) {
-        break;
-      }
-      return "ok";
-    } catch (e) {
-      return (e as Error).constructor.name;
-    }
-  }
-  console.log(loop(5), loop(() => 5), loop(() => ({})), loop(undefined), loop(null));
 }
+
+// the same at a loop over a class iterator: a `break` is a normal completion for the close, a throw
+// in the body is not (what `return` does then is dropped), and a `next` that throws closes nothing
+class Closer {
+  log: string[] = [];
+  ret: any;
+  failAt = -1;
+  n = 0;
+  constructor(ret: any) {
+    this.ret = ret;
+  }
+  next(): IteratorResult<number> {
+    if (this.n++ === this.failAt) throw new SyntaxError("from next");
+    return { done: false, value: this.n };
+  }
+  get return(): any {
+    this.log.push("return read");
+    return this.ret;
+  }
+  [Symbol.iterator](): Closer {
+    return this;
+  }
+}
+function breakOut(ret: any): string {
+  try {
+    for (const x of new Closer(ret)) {
+      break;
+    }
+    return "ok";
+  } catch (e) {
+    return (e as Error).constructor.name;
+  }
+}
+console.log(breakOut(5), breakOut(() => 5), breakOut(() => ({})), breakOut(undefined), breakOut(null));
+function throwOut(ret: any): string {
+  try {
+    for (const x of new Closer(ret)) {
+      throw new RangeError("body");
+    }
+    return "ok";
+  } catch (e) {
+    return (e as Error).constructor.name + " " + (e as Error).message;
+  }
+}
+console.log(throwOut(5), throwOut(() => 5), throwOut(() => { throw new TypeError("close"); }));
+function nextThrows(): string {
+  const c = new Closer(() => ({}));
+  c.failAt = 2;
+  try {
+    for (const x of c) {
+      c.log.push("v" + x);
+    }
+    return "ok";
+  } catch (e) {
+    return (e as Error).message + " " + c.log.join("|");
+  }
+}
+console.log(nextThrows());
+function returnOut(): string {
+  const c = new Closer(() => ({}));
+  const run = (): number => {
+    for (const x of c) {
+      return x;
+    }
+    return -1;
+  };
+  return run() + " " + c.log.join("|");
+}
+console.log(returnOut());
 
 // a Proxy iterator sees one read of `next` and of `return`
 {
@@ -323,4 +372,42 @@ try {
   const [c] = anyLong;
   const [d, ...e] = "😀xy";
   console.log(a, b, c, d, e.join(""));
+}
+
+// assignment patterns nested in another pattern, or a loop's target: the protocol over the value
+{
+  let a: any, b: any;
+  [[a, b]] = [new Set([1, 2])];
+  console.log(a, b);
+  for ([a, b] of [new Set([3, 4])]) console.log(a, b);
+  ({ p: [a, b] } = { p: "😀x" });
+  console.log(a, b);
+  [[a], [b]] = [[5], [6]];
+  console.log(a, b);
+  let c = 1;
+  let d = 2;
+  [c, d] = [d, c];
+  console.log(c, d);
+  const o: { x?: number; y?: number } = {};
+  [[o.x], { y: o.y }] = [new Set([7]), { y: 8 }];
+  console.log(o.x, o.y);
+  [a, ...b] = "xyz";
+  console.log(a, b.join("+"));
+}
+
+// an array with an own [Symbol.iterator]
+{
+  const x: any = [1, 2];
+  x[Symbol.iterator] = function* () {
+    yield 9;
+  };
+  const [y] = x;
+  console.log(y, [...x].join(","));
+  const out: number[] = [];
+  for (const v of x) out.push(v);
+  console.log(out.join(","));
+  const named: any = [1, 2];
+  named.tag = "t";
+  const [p, q] = named;
+  console.log(p, q, [...named].join(","));
 }

@@ -14328,6 +14328,12 @@ tsv ts_json_parse_reviver(tsv text, tsv reviver){
 }
 
 /* push all elements of src array onto dst array (for array-literal spread) */
+/* An array with an own [Symbol.iterator]: iterating it runs that, not the index walk. (A replaced
+   Array.prototype[Symbol.iterator] is outside the model.) */
+static int array_own_iterator(tsv v){
+  ts_object* o = (ts_object*)ts_ptr(v);
+  return TS_RT_UNLIKELY(o->len != 0) && pref_ok(prop_find(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)));
+}
 /* A string's code points, at most `max` of them, as strings of one or two units. `dst` and `src` are
    the caller's rooted values. */
 static void array_push_code_points(tsv dst, tsv src, uint32_t max){
@@ -14352,7 +14358,7 @@ static void array_push_code_points(tsv dst, tsv src, uint32_t max){
 void ts_array_push_all(tsv dst, tsv src){
   ts_gc_root(&dst); ts_gc_root(&src);
   ts_array* s=as_arr(src);
-  if (s){
+  if (s && !array_own_iterator(src)){
     uint32_t len = s->len;
     for(uint32_t i=0;i<len;i++){
       ts_array_push(dst, ts_array_get(src, i));
@@ -14565,7 +14571,7 @@ tsv ts_sb_finish(tsv sb){
    [Symbol.iterator]() (Map / Set iterators are live, a generator is its own),
    a TypeError without one. */
 static tsv forof_open_limit(tsv v, double limit){
-  if (ts_is_indexed_array_fast(v)) return v;
+  if (ts_is_indexed_array_fast(v) && !array_own_iterator(v)) return v;
   ts_gc_root(&v);
   tsv r = TS_UNDEFINED; ts_gc_root(&r);
   if (ts_is_str(v)){

@@ -3812,8 +3812,9 @@ tsv ts_iter_close(tsv iter, ts_key rmk);
 tsv ts_forof_next_slow(tsv it, tsv next_method);
 tsv ts_forof_skip_slow(tsv it, tsv next_method);
 /* An array needs no opening; the three tests of a pattern over one fold into one. */
-static inline tsv ts_forof_open_inline(tsv v){ return ts_is_indexed_array_fast(v) ? v : ts_forof_open(v); }
-static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_is_indexed_array_fast(v) ? v : ts_forof_open_limit(v, limit); }
+static inline int ts_forof_plain_array(tsv v){ return ts_is_indexed_array_fast(v) && ((ts_object*)ts_ptr(v))->len == 0; }
+static inline tsv ts_forof_open_inline(tsv v){ return ts_forof_plain_array(v) ? v : ts_forof_open(v); }
+static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_forof_plain_array(v) ? v : ts_forof_open_limit(v, limit); }
 /* The next method of what ts_forof_open returned, read once per loop (GetIterator's record). */
 static inline tsv ts_forof_method(tsv it, ts_key nmk){
   return ts_is_indexed_array_fast(it) ? TS_UNDEFINED : ts_iter_next_method(it, nmk);
