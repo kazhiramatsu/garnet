@@ -373,7 +373,8 @@ representations.
 
 ## Open for Kaz
 
-- Whether representation 0 is kept after the default moves, and for how long.
+- Whether representation 0 is kept after the default moves, and for how long (the default moved in Session 370;
+  representation 0 is kept as `-DTS_VALUE_REP=0` until Kaz says otherwise).
 - Small integers as values outside their slots (a second form of number): not in this change; whether
   to count the int32 share of boxed numbers on vue and hono, to decide it later.
 
@@ -436,3 +437,15 @@ a 4-byte store at a dynamic slot index needs its shift, `str w` cannot scale by 
     right and cost tsc-ts 17.6% of its instructions (every access by name); a clone keeps the generic
     layout now (no uniform field types), and the guard stays for a clone that would differ
     (`ClassDfs::stand_ins`, empty today). Fixture `types/specialized_through_generic`.
+
+**Slice 4, the default** (Session 370, Kaz's decision on slice 3's measurements): `TS_VALUE_REP` is 1 unless a unit is
+built with `-DTS_VALUE_REP=0`. Nothing passes the flag, so the runtime, every unit, tsc-ts's host build and the harnesses
+follow the header, and a default build is slice 3's explicit one (hono, hono_app and vue: instructions 1.0000 against the
+drivers built with the flag; tsc-ts 0.9996).
+- Representation 0 stays buildable, for a bisect across the switch. The frozen twin does not need it: its selfconf gives
+  the same result for all 833 fixtures in both representations (280 pass; 26 fail to compile because its coroutines'
+  C names `ts_coro` members removed long ago, in either representation).
+- Measured at the same code, tsc-ts (the TypeScript 6.0.3 compiler project on one thread, five rounds, outputs identical)
+  against representation 0's build of it: instructions -8.1%, cycles -5.4%, `__TEXT` 29.2 -> 28.4 MB (-2.9%).
+- Not measured: a default run's processes, the pattern kernels against Node, the instruction classes. They belong to the
+  profile of the runtime's hot functions (`ts_obj_ptr` where `ts_ptr` still masks).

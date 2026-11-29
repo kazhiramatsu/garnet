@@ -13805,3 +13805,48 @@ Next session, in order:
    representation 0 stays buildable after it (the frozen twin, bisects).
 4. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is the
    mask representation 0 pays).
+
+## Session 370 (2026-11-30): ir-parity's snapshot taken again, the default value representation is 1
+
+Kaz's answers to Session 369's questions: take ir-parity's snapshot again on main, and make representation 1 the default.
+The other half of the second question, whether representation 0 stays buildable, is open: it stays. Branch
+`s370-rep1-default` from main (324f763), in `build/wt_dc`.
+
+- **ir-parity's snapshot** taken at 324f763 (`build/gates_s370a`): 5,157 files. The previous one (2026-11-23) is kept
+  beside it as `build/ir_parity/snap_2026-11-23` and `snap_2026-11-23.sha256`; a worktree on an older branch now sees the
+  private names' shift the other way and can compare against the old one by hand. ir-parity passes (identical 5,157,
+  nothing extra).
+- **The frozen twin, before the switch.** `analyzer_ts/dist` had never been built in this worktree, and `gate.sh selfconf`
+  and `gate.sh parity` then report every fixture as failed (`cd analyzer_ts && ./node_modules/.bin/tsc -p tsconfig.json`
+  builds it in a second). Built, `scripts/analyzer_conformance.sh` gives the same result for every fixture in both
+  representations (833: PASS 280, UNPORTED 433, CCFAIL 26, DIFF 3, KNOWN 81; the two outputs differ in timings and
+  temporary paths only). The 26 compile failures are its coroutines' C naming `reject_buf` / `eh_buf`, members `ts_coro`
+  no longer has. Parity compares the emitted C's text, which has no representation in it: identical 0, UNPORTED 443,
+  DIFF 266. Neither gate passes in either representation, so nothing there pins representation 0.
+- **The switch** (8f40345): `TS_VALUE_REP` is 1 unless a unit is built with `-DTS_VALUE_REP=0`. Nothing passes the flag, so
+  the runtime, every unit, tsc-ts's host build and the harnesses follow the header. Representation 0 is kept for a bisect
+  across the switch. `TSAOT_UNDEF_FIELDS=0`'s help says what the zero word is now. `build/rt.o`, which the untracked
+  `build/diff.sh` links without rebuilding it, was rebuilt in representation 1.
+- **Gates** (`build/gates_s370b`, default builds with no representation flag, 50 minutes at nice 12, three jobs): unit;
+  ci (representation 1's first); bundler 56 / 56; conformance 836 / 836 plain, under the checking build (`TS_VALUE_CHECK`)
+  and under the stack check (representation 1's first); bench within its budgets; ir-parity identical; hono, hono_app and
+  vue with outputs identical and instructions 1.0000 against Session 369's drivers built with the flag (`driver.v1`); tsc-ts
+  built (`tsc_ts_native_d1`), outputs identical; the statements fuzzer, seeds 1 to 200, no difference (51384d5 had run in
+  representation 0 only); the hono survey 43 / 43 (representation 1's first); the test262 sample (six directories of
+  `language/expressions`, 1,474 cases) the same for every case as Session 366's run, kept as `build/test262_out_s366`
+  (in a worktree, `scripts/test262/run.sh` wants `TSAOT_T262_SRC=/Users/hiramatsu/dev/garnet/build/test262_src`). Every
+  binary was checked for the guard symbol `ts_value_rep_1`.
+- **Measured at the same code**: tsc-ts's default build against representation 0's build of 51384d5 (`v3c`, the same
+  compiler; five rounds, one checker, outputs identical): instructions 0.9194, cycles 0.9463, wall 1.08 -> 1.02 s,
+  626 -> 621 MB, `__TEXT` 29.2 -> 28.4 MB (-2.9%). Against Session 369's representation-1 build (`v1b`): 0.9996 / 1.0000.
+- Not run on this tip in representation 1, each passed with the flag in Session 369 with nothing it covers changed since:
+  conformance strict and protect, the GC stress, tsc-ts's corpus.
+
+State at the end of the session: main is `s370-rep1-default`'s tip, pushed.
+
+Next session, in order:
+1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
+   mask).
+2. Slice 4's measurements not taken: a default run of tsc-ts (all processes), the pattern kernels against Node, the
+   instruction classes.
+3. Kaz: how long representation 0 stays buildable.
