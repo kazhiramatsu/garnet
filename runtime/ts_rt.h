@@ -184,16 +184,16 @@ static inline __attribute__((always_inline)) ts_iso* ts_iso_get(void){
  *
  * The value representation (docs/unmasked_pointers_design.md). A value is a 64-bit word: a double, or a
  * selector in its top 16 bits over a 48-bit payload (an immediate, a cell's address, a short string's bytes).
- * - TS_VALUE_REP 0 (the default): a double is its own bits; the selectors are 0xFFF8 to 0xFFFE, quiet NaNs
- *   with the sign bit set. Arithmetic NaNs are canonicalized to 0x7FF8..., which never reads as a selector.
- * - TS_VALUE_REP 1: every word is representation 0's word exclusive-or TS_NUM_XOR. An object's word is its
- *   address, the selectors are 0 to 6, a number's word is its bits xor the constant.
+ * - TS_VALUE_REP 0: a double is its own bits; the selectors are 0xFFF8 to 0xFFFE, quiet NaNs with the sign
+ *   bit set. Arithmetic NaNs are canonicalized to 0x7FF8..., which never reads as a selector.
+ * - TS_VALUE_REP 1 (the default): every word is representation 0's word exclusive-or TS_NUM_XOR. An object's
+ *   word is its address, the selectors are 0 to 6, a number's word is its bits xor the constant.
  * The two are one bijection that keeps the selectors' order and spacing, so code that goes through the
  * definitions between these markers computes the same in both; nothing outside them reads a word's bits
- * (the source gate). Representation 0 is the default; 1 is built with -DTS_VALUE_REP=1 (the runtime and every
- * unit alike: the link guard below refuses a mix). */
+ * (the source gate). Representation 1 is the default (Session 370); 0 is built with -DTS_VALUE_REP=0 (the
+ * runtime and every unit alike: the link guard below refuses a mix), for a bisect across the switch. */
 #ifndef TS_VALUE_REP
-#define TS_VALUE_REP 0
+#define TS_VALUE_REP 1
 #endif
 #if TS_VALUE_REP != 0 && TS_VALUE_REP != 1
 #error "TS_VALUE_REP is 0 or 1"
