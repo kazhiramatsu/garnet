@@ -13942,6 +13942,11 @@ The other half of the second question, whether representation 0 stays buildable,
     `language/expressions` hold about 5.4 GB together, stable (82% of the memory free), and export about 220 cases a
     minute. The chunk watchdog was a flat six hours, which `language/expressions` would have passed there (a stopped
     chunk is marked and counted as done, its remaining cases lost): now 6 s a case, an hour at least.
+    `language/expressions` took 19,027 s for 11,152 cases at five jobs (1.71 s a case, 1.46 times three jobs' rate), so
+    the remaining 31,800 cases or so end about 21:40 on 2026-12-01 if the run goes on. The 12,193 cases done by then
+    (`language` up to `expressions`): in scope 10,586, pass 10,468 (98.89%), not passing 118 (46 wrong, 72 refused; the
+    largest: 35 `import.source`, 18 an assignment to a function declaration's binding, 7 a dynamic `import()` of a
+    module the program also imports statically).
   - **Where the cases are** (test262 91c70759): language 23,828, built-ins 23,852, annexB 1,086, intl402 3,382, staging
     1,487. By feature, Temporal alone is 4,613 of language, built-ins and annexB (9.5%), not implemented, nor Intl. The
     newer built-ins exist (a probe against V8: the Set methods, the copying array methods, isWellFormed, ArrayBuffer's
