@@ -51,9 +51,8 @@
 #   TSAOT_CLASS_NAMES=0    Omit the class-name table (messages and console.log
 #                          say `Object` for an unobserved class; parity oracle only).
 #   TSAOT_UNDEF_FIELDS=0   Skip the `undefined` initialization of boxed class
-#                          fields (unassigned fields are the zero word: 0 under
-#                          -DTS_VALUE_REP=0, no value in the default
-#                          representation; parity oracle only, its C is compared).
+#                          fields (unassigned fields are the zero word, which is
+#                          no value; parity oracle only, its C is compared).
 #   TSAOT_INLINE_SLOTS=0   Allocate object literals without in-object value
 #                          slots (`ts_new_object()`; parity oracle only).
 #   TSAOT_FRAME_COALESCE=0 One rooted frame slot per reference local instead

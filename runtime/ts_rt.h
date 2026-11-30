@@ -1,13 +1,16 @@
 /* ts_rt — lightweight JS runtime for the TS->C AOT compiler.
  *
- * Value representation: NaN-boxing (v7-style). A 64-bit IEEE-754 double has
- * 2^51 spare bit patterns inside its NaN space; we encode non-number values
- * there. A value is a number IFF it is NOT a quiet-NaN with our tag bits set.
+ * Value representation (docs/unmasked_pointers_design.md; the definitions
+ * between the "value representation definitions" markers below): a 64-bit
+ * word. A number's word is its double's bits exclusive-or a constant that
+ * moves the quiet NaNs with the sign bit set (top 16 bits 0xFFF8 to 0xFFFF)
+ * to the top-16 values 0 to 7, which the other values take as selectors:
  *
- *   bits 63..50 : 0xFFF8 | tag(3)   when boxed (the quiet-NaN prefix 0x7FF8/0xFFF8)
- *   bits 49..0  : 48-bit payload (immediate, heap cell address, or tagged stack pointer)
+ *   bits 63..48 : selector 0..6 (object, string, function, bool, undefined, null, short string)
+ *   bits 47..0  : 48-bit payload (immediate, cell address, a short string's bytes)
  *
- * Doubles pass through untouched; only actual NaNs are canonicalized.
+ * An object's word is its address. Only the NaNs that would land on a
+ * selector are canonicalized.
  *
  * The AOT compiler emits direct struct/field/vtable code for the typed, stable,
  * non-escaping parts of the program and only falls back to these tagged Values
@@ -180,31 +183,22 @@ static inline __attribute__((always_inline)) ts_iso* ts_iso_get(void){
 #define g_class_relink_epoch (TS_ISO()->class_relink_epoch)
 #endif
 
-/* TS_VALUE_REP definitions: begin (tests/value_rep_gate.sh: what reads a word's bits is between these markers)
+/* value representation definitions: begin (tests/value_rep_gate.sh: what reads a word's bits is between these markers)
  *
- * The value representation (docs/unmasked_pointers_design.md). A value is a 64-bit word: a double, or a
- * selector in its top 16 bits over a 48-bit payload (an immediate, a cell's address, a short string's bytes).
- * - TS_VALUE_REP 0: a double is its own bits; the selectors are 0xFFF8 to 0xFFFE, quiet NaNs with the sign
- *   bit set. Arithmetic NaNs are canonicalized to 0x7FF8..., which never reads as a selector.
- * - TS_VALUE_REP 1 (the default): every word is representation 0's word exclusive-or TS_NUM_XOR. An object's
- *   word is its address, the selectors are 0 to 6, a number's word is its bits xor the constant.
- * The two are one bijection that keeps the selectors' order and spacing, so code that goes through the
- * definitions between these markers computes the same in both; nothing outside them reads a word's bits
- * (the source gate). Representation 1 is the default (Session 370); 0 is built with -DTS_VALUE_REP=0 (the
- * runtime and every unit alike: the link guard below refuses a mix), for a bisect across the switch. */
-#ifndef TS_VALUE_REP
-#define TS_VALUE_REP 1
-#endif
-#if TS_VALUE_REP != 0 && TS_VALUE_REP != 1
-#error "TS_VALUE_REP is 0 or 1"
-#endif
+ * The value representation (docs/unmasked_pointers_design.md). A value is a 64-bit word: a number, or a
+ * selector 0 to 6 in its top 16 bits over a 48-bit payload (an immediate, a cell's address, a short string's
+ * bytes); an object's word is its address. A number's word is its double's bits exclusive-or TS_NUM_XOR,
+ * which puts the doubles whose top 16 bits are 0xFFF8 to 0xFFFF (quiet NaNs with the sign bit set) on the
+ * selectors; ts_num canonicalizes those NaNs to 0x7FF8..., so no number's word reads as a selector. Nothing
+ * outside these definitions reads a word's bits (the source gate). Until Session 370 a double was its own
+ * bits and the selectors were those NaNs (representation 0, removed in that session: a bisect across the
+ * switch builds a commit from before it, and the link guard below refuses objects of the two). */
 #define TS_SEL_SHIFT 48
 #define TS_PAYLOAD_MASK 0x0000FFFFFFFFFFFFULL
-#define TS_NUM_XOR (TS_VALUE_REP ? 0xFFF8000000000000ULL : 0ULL)
-#define TS_SEL_BASE (TS_VALUE_REP ? 0x0000U : 0xFFF8U)
+#define TS_NUM_XOR 0xFFF8000000000000ULL
 #define TS_TOP16(v) ((uint16_t)((v) >> TS_SEL_SHIFT))
 enum {
-  TS_SEL_OBJECT = TS_SEL_BASE,
+  TS_SEL_OBJECT = 0,
   TS_SEL_STRING,
   TS_SEL_FUNC,
   TS_SEL_BOOL,
@@ -216,7 +210,7 @@ enum {
   TS_SEL_SHORTSTR,
   /* The small integer of an integer slot (docs/unmasked_pointers_design.md, section 5): the int32 under
      the one selector ts_num never makes. Only integer slots hold such a word; it reads as a number (a
-     NaN in representation 0) and is no value anywhere else: a read of the slot boxes it. */
+     NaN) and is no value anywhere else: a read of the slot boxes it. */
   TS_SEL_INT32
 };
 _Static_assert(TS_SEL_SHORTSTR == TS_SEL_OBJECT + 6 && TS_SEL_INT32 == TS_SEL_OBJECT + 7, "the selectors are eight consecutive values");
@@ -229,36 +223,28 @@ TS_RT_NORETURN void ts_value_check_failed(const char* what, tsv v);
 #define TS_VALUE_CHECK_NOT_INT32(v, what) ((void)0)
 #endif
 #define TS_BOX(sel, payload) ((((uint64_t)(sel)) << TS_SEL_SHIFT) | ((uint64_t)(payload) & TS_PAYLOAD_MASK))
-/* the low 48 bits of a word: an immediate's payload, a heap reference's address (with the stack tag in
-   representation 0). Hashes by identity take it. */
+/* the low 48 bits of a word: an immediate's payload, a reference's address. Hashes by identity take it. */
 #define ts_payload(v) ((uint64_t)(v) & TS_PAYLOAD_MASK)
 
 /* ---- numbers ---- */
 static inline tsv ts_num(double d) {
   uint64_t b; memcpy(&b, &d, 8);
-  /* a NaN whose bits would read as a selector (stated on the double's own bits, the same in both
-     representations): the canonical NaN */
+  /* a NaN whose word would read as a selector (its top 16 bits are 0xFFF8 to 0xFFFF): the canonical NaN */
   if ((b & 0x7FF8000000000000ULL) == 0x7FF8000000000000ULL && (uint16_t)(b >> 48) >= 0xFFF8U)
     b = 0x7FF8000000000000ULL;
   return (tsv)(b ^ TS_NUM_XOR);
 }
-/* (representation 0's form: clang makes it `(v + 2^51) >> 48 >= 7`, one instruction fewer at some sites
-   than the form with a 16-bit subtraction) */
-#if TS_VALUE_REP == 0
-static inline int ts_is_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_is_num of an integer slot's word"); uint16_t t = TS_TOP16(v); return t < TS_SEL_OBJECT || t > TS_SEL_SHORTSTR; }
-#else
 static inline int ts_is_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_is_num of an integer slot's word"); return TS_TOP16(v) > TS_SEL_SHORTSTR; }
-#endif
 static inline double ts_to_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_to_num of an integer slot's word"); uint64_t b = v ^ TS_NUM_XOR; double d; memcpy(&d, &b, 8); return d; }
 /* the sign bit of a number's word: -0 told from +0 without a conversion */
 #define ts_num_sign(v) ((uint64_t)((v) ^ TS_NUM_XOR) >> 63)
 /* the word of -0 (no other number has it) */
 #define TS_NUM_NEG_ZERO_WORD ((tsv)(0x8000000000000000ULL ^ TS_NUM_XOR))
-/* A word that is no value, kept in a value slot (a sparse array's table pointer): stored as the number it
-   reads as in representation 0, in both, so nothing that walks value slots takes it for a reference. */
+/* A word that is no value, kept in a value slot (a sparse array's table pointer): stored as the word of the
+   number whose bits it is, so nothing that walks value slots takes it for a reference. */
 #define ts_raw_word(w) ((tsv)((uint64_t)(w) ^ TS_NUM_XOR))
 #define ts_raw_word_value(v) ((uint64_t)(v) ^ TS_NUM_XOR)
-/* TS_VALUE_REP definitions: end */
+/* value representation definitions: end */
 /* JS ToInt32 / ToUint32 (ECMA-262): NaN/Inf -> 0; truncate toward zero; reduce
    modulo 2^32; interpret as signed/unsigned 32-bit. Used by bitwise operators. */
 /* ToInt32 / ToUint32 of a value outside the exact range: NaN and infinities
@@ -366,79 +352,44 @@ TS_RT_SLOW_CALL void ts_gc_remember(ts_gc_header* h);
 
 /* ---- heap refs (docs/gc_v2_design.md §6.8, slice D2) ----
  * Heap cells never move (they live in the cell blocks of the heap cage), so
- * a reference is the cell's address: boxing tags it, unboxing masks it, and
- * two references to one cell always have the same bits. The generation is
- * the header's gen byte. Stack/SROA cells and static literals
- * (TS_GEN_NONHEAP) carry bit 47 as a tag: they are only 8-byte aligned and
- * the collector and the write barriers tell them from heap cells without a
- * load; the tag lives above the user address space. */
-tsv ts_heap_ref_value(uint16_t sel, void* p);
-/* TS_VALUE_REP definitions: begin (heap references) */
-/* every cell lies below: a reference's payload is 48 bits, and representation 0 tags bit 47 */
-#define TS_CELL_ADDR_LIMIT ((uintptr_t)1 << 47)
-#if TS_VALUE_REP == 0
-#define TS_PTR_STACK_TAG ((uint64_t)1u << 47)
-static inline tsv ts_heap_ref_fast(uint16_t sel, void* p) {
-  if (TS_RT_LIKELY(p != NULL)){
-    const ts_gc_header* h = (const ts_gc_header*)p;
-    if (TS_RT_LIKELY(h->gen != TS_GEN_NONHEAP)) return TS_BOX(sel, (uintptr_t)p);
-    return TS_BOX(sel, (uintptr_t)p | TS_PTR_STACK_TAG);
-  }
-  return ts_heap_ref_value(sel, p);
-}
-/* any heap reference's cell: an object, a heap string, a function */
-static inline void* ts_ptr(tsv v) {
-  return (void*)(uintptr_t)(v & TS_PAYLOAD_MASK & ~TS_PTR_STACK_TAG);
-}
-/* A reference's payload that carries the stack tag: a cell outside the heap (TS_GEN_NONHEAP: a stack or
-   SROA cell, a static literal), told without a load. */
-#define ts_payload_stack_tagged(payload) ((payload) & TS_PTR_STACK_TAG)
-/* the address a reference's payload names (less the stack tag) */
-#define ts_payload_addr(payload) ((uintptr_t)((payload) & ~TS_PTR_STACK_TAG))
-/* the payload of a reference to a NONHEAP cell at p */
-#define ts_payload_nonheap(p) ((uintptr_t)(p) | TS_PTR_STACK_TAG)
-#else
-/* Representation 1: a reference is the cell's address under its selector, a cell outside the heap's too
-   (its header's gen byte says NONHEAP, and the collector tells it by the cage), so boxing is no load and
-   an object's word is its address. Every cell lies below 2^48 (the cage is checked where it is mapped). */
+ * a reference is the cell's address under its selector, and two references
+ * to one cell always have the same bits. The generation is the header's gen
+ * byte. Stack/SROA cells and static literals (TS_GEN_NONHEAP) are only 8-byte
+ * aligned and lie outside the cage: the collector tells them from heap cells
+ * by the cage, the write barriers by the gen byte. */
+/* value representation definitions: begin (heap references) */
+/* every cell lies below: a reference's payload is 48 bits (the cage is checked where it is mapped; the stacks
+   and the image lie in the user address space, below it on the supported targets) */
+#define TS_CELL_ADDR_LIMIT ((uintptr_t)1 << 48)
+/* A reference is the cell's address under its selector, a cell outside the heap's too (its header's gen
+   byte says NONHEAP), so boxing is no load and an object's word is its address. */
 static inline tsv ts_heap_ref_fast(uint16_t sel, void* p) {
   return ((uint64_t)sel << TS_SEL_SHIFT) | (uint64_t)(uintptr_t)p;
 }
+/* any reference's cell: an object, a heap string, a function */
 static inline void* ts_ptr(tsv v) {
   return (void*)(uintptr_t)(v & TS_PAYLOAD_MASK);
 }
-#define ts_payload_stack_tagged(payload) ((void)(payload), 0)
-#define ts_payload_addr(payload) ((uintptr_t)(payload))
-#define ts_payload_nonheap(p) ((uintptr_t)(p))
-#endif
 /* The cell of a word known to carry the object selector: a test that dominates the use, or the allocation
-   that made the word, proves it. Representation 1 makes it the word itself, where ts_ptr keeps its mask
-   (it serves strings and functions too). The checking build aborts on any other word. */
+   that made the word, proves it. It is the word itself, where ts_ptr keeps its mask (it serves strings and
+   functions too). The checking build aborts on any other word. */
 static inline void* ts_obj_ptr(tsv v) {
 #ifdef TS_VALUE_CHECK
   if (TS_RT_UNLIKELY(TS_TOP16(v) != TS_SEL_OBJECT)) ts_value_check_failed("ts_obj_ptr of a word that is no object", v);
 #endif
-#if TS_VALUE_REP == 0
-  return (void*)(uintptr_t)(v & TS_PAYLOAD_MASK & ~TS_PTR_STACK_TAG);
-#else
   return (void*)(uintptr_t)v;
-#endif
 }
-/* The runtime and every unit compiled against this header agree on TS_VALUE_REP: each unit refers to a
-   symbol the runtime defines under its representation's name, so a mismatch does not link. */
-#if TS_VALUE_REP == 0
-extern const char ts_value_rep_0;
-static const char* const ts_value_rep_guard __attribute__((used)) = &ts_value_rep_0;
-#else
+/* The runtime and every unit compiled against this header agree on the representation: each unit refers to
+   a symbol the runtime defines under the representation's name, so a runtime or a unit compiled for
+   representation 0 (ts_value_rep_0, before Session 370's removal) does not link with these. */
 extern const char ts_value_rep_1;
 static const char* const ts_value_rep_guard __attribute__((used)) = &ts_value_rep_1;
-#endif
-/* TS_VALUE_REP definitions: end */
+/* value representation definitions: end */
 static inline tsv ts_obj(void* p) { return ts_heap_ref_fast(TS_SEL_OBJECT, p); }
 static inline tsv ts_str_v(void* p){ return ts_heap_ref_fast(TS_SEL_STRING, p); }
 static inline tsv ts_func_v(void* p){return ts_heap_ref_fast(TS_SEL_FUNC,   p); }
 static inline int ts_is_obj(tsv v) {
-#if defined(TS_VALUE_CHECK) && TS_VALUE_REP == 1
+#ifdef TS_VALUE_CHECK
   /* the zero word is no value: zeroed memory read as one (docs/unmasked_pointers_design.md, section 7) */
   if (TS_RT_UNLIKELY(v == 0)) ts_value_check_failed("ts_is_obj of the zero word", v);
 #endif
@@ -452,9 +403,9 @@ static inline int ts_is_str(tsv v) {
 }
 static inline int ts_is_func(tsv v){ return TS_TOP16(v) == TS_SEL_FUNC; }
 /* a reference to a cell: an object, a heap string or a function */
-#if defined(TS_VALUE_CHECK) && TS_VALUE_REP == 1
+#ifdef TS_VALUE_CHECK
 /* (by the selector alone: the barriers meet the zero word of unused slots, which the checking build's
-   ts_is_obj refuses in representation 1) */
+   ts_is_obj refuses) */
 static inline int ts_is_heap_ref(tsv v){ uint16_t t = TS_TOP16(v); return t == TS_SEL_OBJECT || t == TS_SEL_FUNC || t == TS_SEL_STRING; }
 #else
 static inline int ts_is_heap_ref(tsv v){ return ts_is_obj(v) || ts_is_func(v) || ts_is_heap_str(v); }
@@ -2815,14 +2766,14 @@ static inline tsv* ts_frame_slots(ts_frame_hdr* frame){
 }
 void ts_frame_restore(ts_frame_hdr* frame);
 /* The generational barrier reads header bytes: only an old owner taking a
-   young value is remembered. A stack owner is scanned as a root and a stack
-   value is never young, so the tag answers both without a load; most stores
-   go to young owners, so the owner is tested first. */
+   young value is remembered. A stack cell's header says NONHEAP, so a stack
+   owner (scanned as a root) and a stack value (never young) fail the tests;
+   most stores go to young owners, so the owner is tested first. */
 static inline void ts_write_barrier(tsv owner, tsv value){
   if (!ts_is_heap_ref(value)) return;
   if (!ts_is_heap_ref(owner)) return;
   uint64_t op = ts_payload(owner), vp = ts_payload(value);
-  if (ts_payload_stack_tagged(op | vp) || !op || !vp) return;
+  if (!op || !vp) return;
   ts_gc_header* oh = (ts_gc_header*)(uintptr_t)op;
   if (oh->gen != TS_GEN_OLD || ((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
   ts_gc_remember(oh);
@@ -2837,7 +2788,7 @@ static inline void ts_write_barrier_hdr(ts_gc_header* oh, tsv value){
   if ((oh->flags & (TS_HDR_REMEMBERED | TS_HDR_SIZED)) == (TS_HDR_REMEMBERED | TS_HDR_SIZED)) return;
   if (!ts_is_heap_ref(value)) return;
   uint64_t vp = ts_payload(value);
-  if (ts_payload_stack_tagged(vp) || !vp) return;
+  if (!vp) return;
   if (((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
   ts_gc_remember(oh);
 }
@@ -2873,7 +2824,7 @@ static inline void ts_write_barrier_ptr(tsv owner, tsv* p, tsv value){
   if (TS_RT_LIKELY(oh->gen != TS_GEN_OLD)) return;
   if (!ts_is_heap_ref(value)) return;
   uint64_t vp = ts_payload(value);
-  if (ts_payload_stack_tagged(vp) || !vp) return;
+  if (!vp) return;
   if (((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
   ts_write_barrier_at(owner, oh, p, value);
 }

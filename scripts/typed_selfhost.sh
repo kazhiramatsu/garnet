@@ -82,8 +82,8 @@ CC="${TSAOT_CC:-cc -O2}"
 export ROOT CC
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || fail "mimalloc flags"
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || fail "regexp link flags"
-# one object per compiler command: TSAOT_CC can select the value representation (-DTS_VALUE_REP=0), and an
-# object compiled under another does not link (the representation's link guard)
+# one object per compiler command: TSAOT_CC can carry build flags (the checking build's -DTS_VALUE_CHECK, the
+# stack check's -DTSAOT_STACK_CHECK), and the object of one must not stand in for another's
 RT_OBJ="$ROOT/build/rt-$(printf '%s\n' "$CC" | cksum | awk '{print $1}').o"
 mkdir -p "$ROOT/build"
 if [ ! -f "$RT_OBJ" ] ||

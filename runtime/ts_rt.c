@@ -393,8 +393,8 @@ static void gc_cage_init(void){
     break;
   }
   if (!g_cage_base) ts_abort_msg("cannot reserve the heap cage (TSAOT_GC_CAGE_GB)");
-  /* a reference is a cell's address in the 48 bits of a word's payload (and representation 0 tags bit 47) */
-  if ((uintptr_t)g_cage_base + g_cage_bytes > TS_CELL_ADDR_LIMIT) ts_abort_msg("the heap cage lies above 2^47: no reference could name its cells");
+  /* a reference is a cell's address in the 48 bits of a word's payload */
+  if ((uintptr_t)g_cage_base + g_cage_bytes > TS_CELL_ADDR_LIMIT) ts_abort_msg("the heap cage lies above 2^48: no reference could name its cells");
   g_cage_blocks = (uint32_t)(g_cage_bytes >> GC_BLOCK_SHIFT);
   void* bt = mmap(NULL, sizeof(gc_block) * (size_t)g_cage_blocks, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   void* bm = mmap(NULL, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS * (size_t)g_cage_blocks, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1233,9 +1233,9 @@ __attribute__((destructor)) static void ts_rt_stats_dump(void){
    each full collection retarget the next trigger from the live byte size. */
 #define TS_GC_MIN_FULL_BYTES ((size_t)4u * 1024u * 1024u)
 
-#if defined(TS_VALUE_CHECK) && TS_VALUE_REP == 1
+#ifdef TS_VALUE_CHECK
 /* by the selector alone: the marker and the barriers meet the zero word of unused slots, which the checking
-   build's ts_is_obj refuses in representation 1 */
+   build's ts_is_obj refuses */
 static inline int ts_heap_ref(tsv v){ uint16_t t = TS_TOP16(v); return t == TS_SEL_OBJECT || t == TS_SEL_FUNC || t == TS_SEL_STRING; }
 #else
 static inline int ts_heap_ref(tsv v){ return ts_is_obj(v)||ts_is_func(v)||ts_is_heap_str(v); }
@@ -1365,7 +1365,7 @@ static void sc_report(ts_sc_rec* r){
   fflush(stderr);
   if (!g_sc_continue) abort();
 }
-/* A stack-tagged pointer into the quarantine: NULL for a dead cell (reported
+/* A reference outside the cage into the quarantine: NULL for a dead cell (reported
    unless a minor collection is scanning possibly unreachable old cells). */
 static ts_gc_header* sc_quarantine_ptr(ts_gc_header* h){
   ts_sc_rec* r = (ts_sc_rec*)h - 1;
@@ -1394,18 +1394,14 @@ static inline int gc_direct_header_readable(ts_gc_header* h){
 #endif
   return 1;
 }
-/* A cell outside the heap: representation 0 tags its references, 1 leaves them to the cage. */
+/* A reference to a cell outside the heap (a stack or SROA cell, a static literal): an address outside the cage. */
 static inline int gc_payload_outside_heap(uint64_t payload){
-#if TS_VALUE_REP == 0
-  return ts_payload_stack_tagged(payload) != 0;
-#else
   return payload != 0 && !gc_payload_in_cage((const void*)(uintptr_t)payload);
-#endif
 }
 static inline ts_gc_header* ts_heap_ptr(tsv v){
   uint64_t payload = ts_payload(v);
   if (gc_payload_outside_heap(payload)){
-    ts_gc_header* h = (ts_gc_header*)ts_payload_addr(payload);
+    ts_gc_header* h = (ts_gc_header*)(uintptr_t)payload;
 #ifdef TSAOT_STACK_CHECK
     if (sc_in_quarantine(h)) return sc_quarantine_ptr(h);
 #endif
@@ -1513,11 +1509,7 @@ static void gc_config_init(void){
   if (g_gc_zap || g_gc_protect){ g_young_log_kinds = ~0u; g_alloc_every_slow = 1; }   /* dead cells are zapped or quarantined */
 }
 /* the representation this runtime was compiled for (ts_rt.h: every unit refers to it) */
-#if TS_VALUE_REP == 0
-const char ts_value_rep_0 = 0;
-#else
 const char ts_value_rep_1 = 1;
-#endif
 #ifdef TS_VALUE_CHECK
 /* The checking build (docs/unmasked_pointers_design.md): a word that broke an assumption of the
    representation's helpers. Not a JavaScript error: a bug of the runtime or of the generated code. */
@@ -1527,12 +1519,6 @@ void ts_value_check_failed(const char* what, tsv v){
   abort();
 }
 #endif
-tsv ts_heap_ref_value(uint16_t sel, void* p){
-  if (!p) return TS_BOX(sel, 0);
-  ts_gc_header* h = (ts_gc_header*)p;
-  if (h->gen == TS_GEN_NONHEAP) return TS_BOX(sel, ts_payload_nonheap(p));
-  return TS_BOX(sel, (uintptr_t)p);
-}
 /* A plain object's remembered card range lives in hdr_spare; a sized class
    instance keeps the high byte of its extent there and is remembered whole
    (its struct fields are scanned whole, its few dictionary entries without
@@ -2067,7 +2053,7 @@ static tsv ts_new_proto_impl(int pretenured){
   /* a plain function's prototype object inherits from Object.prototype; whoever makes one for another
      chain relinks it */
   if (ts_proto_ref(g_object_proto_v)){ o->proto = g_object_proto_v; ts_write_barrier(v, g_object_proto_v); }
-  else o->proto = TS_NULL;   /* Object.prototype itself: null, not the zero word (representation 1 reads that as an object) */
+  else o->proto = TS_NULL;   /* Object.prototype itself: null, not the zero word (it reads as an object) */
   return v;
 }
 tsv ts_new_proto(void){ return ts_new_proto_impl(0); }
@@ -2217,7 +2203,7 @@ tsv ts_get_proto(tsv obj){
   if (!ts_is_obj(obj)) return TS_NULL;
   ts_object* o = ts_ptr(obj);
   /* a cell without the common header's prototype field (a coroutine, an accessor, a Symbol): its word at that
-     offset is no value (representation 1 reads its integers as a reference) */
+     offset is no value (its integers read as a reference) */
   if (TS_RT_UNLIKELY(o->h.kind > TS_KIND_PROMISE)) return chain_exotic_proto(obj);
   return ts_proto_ref(o->proto) ? o->proto : TS_NULL;
 }
@@ -2707,7 +2693,7 @@ static void array_compact_front(ts_array* a){
 static inline int array_value_is_young(tsv value){
   if (!ts_heap_ref(value)) return 0;
   uint64_t vp = ts_payload(value);
-  if (!vp || ts_payload_stack_tagged(vp)) return 0; /* stack cells are never young */
+  if (!vp) return 0;   /* (a stack cell's header says NONHEAP: never young) */
   return ((const ts_gc_header*)(uintptr_t)vp)->gen == TS_GEN_YOUNG;
 }
 /* Indexed stores remember a bounded span of 64-element cards. Unknown stores
@@ -7172,22 +7158,13 @@ static inline void gc_mark_visit(tsv v, int young, int depth){
   if (!ts_heap_ref(v)) return;
   uint64_t payload = ts_payload(v);
   ts_gc_header* h;
-#if TS_VALUE_REP == 0
-  if (TS_RT_UNLIKELY(ts_payload_stack_tagged(payload))){
-    h = ts_heap_ptr(v);
-    if (!h) return;
-  } else {
-    if ((uintptr_t)payload - (uintptr_t)g_cage_base >= g_cage_bytes) return;
-#else
-  /* Representation 1 tags nothing: a reference outside the cage takes the validation a tagged one takes in
-     representation 0 (a stack or SROA cell is marked and scanned; null, the zero word of memory never
-     written, and a static literal are not followed). */
+  /* A reference outside the cage is validated (a stack or SROA cell is marked and scanned; null, the zero
+     word of memory never written, and a static literal are not followed). */
   if (TS_RT_UNLIKELY((uintptr_t)payload - (uintptr_t)g_cage_base >= g_cage_bytes)){
     if (!payload) return;
     h = ts_heap_ptr(v);
     if (!h) return;
   } else {
-#endif
     h = (ts_gc_header*)(uintptr_t)payload;
     if (TS_RT_UNLIKELY(h->gen > TS_GEN_OLD || !gc_kind_valid(h->kind))){
       if (h->gen == GC_GEN_FREED) gc_freed_reached(h);
@@ -7217,24 +7194,23 @@ TS_RT_ALWAYS_INLINE void gc_visit_slot(tsv* slot, int young, int depth, int stab
   gc_mark_visit(*slot, young, depth);
 }
 /* ---- conservative roots: the native stack (docs/conservative_roots_design.md) ----
-   A word is a root candidate when its low 48 bits fall in the cage: a tagged
-   heap reference, a raw pointer the generated code untagged, or a pointer
-   into a cell; it must name an allocated cell (the allocation bitmap) and
-   then marks as a precise root would. A stack-tagged reference (a cell on
-   the C stack) takes gc_mark_visit's own validation. Nothing moves, so a
-   false candidate only retains. */
+   A word is a root candidate when its low 48 bits fall in the cage: a heap
+   reference, a raw pointer the generated code untagged, or a pointer into a
+   cell; it must name an allocated cell (the allocation bitmap) and then
+   marks as a precise root would. A reference to a cell on the C stack lies
+   outside the cage and is not followed. Nothing moves, so a false candidate
+   only retains. */
 static uint64_t g_stack_hi = 0;   /* the main thread's stack base */
 uintptr_t g_gc_debug_watch = 0;   /* tests: report the stack word that names this cell */
 static const uint64_t* g_scan_cur = NULL;
 static void gc_mark_conservative_word(uint64_t w, int young){
-  /* (representation 1: no word carries the stack tag; one outside the cage is not followed either way) */
   uint64_t a = ts_payload(w);
-  /* A stack-tagged word is not followed: a stale one in a live frame may
-     name a dead frame's cell, now other frames' words, whose garbage header
-     can pass the plausibility tests (the protect gate found the scan of such
-     a "cell" reading through its garbage). The cells themselves lie in the
-     scanned region, so their heap references are found as words. */
-  if (TS_RT_UNLIKELY(ts_payload_stack_tagged(a))) return;
+  /* A word outside the cage is not followed: a stale reference to a stack
+     cell in a live frame may name a dead frame's cell, now other frames'
+     words, whose garbage header can pass the plausibility tests (the protect
+     gate found the scan of such a "cell" reading through its garbage). The
+     cells themselves lie in the scanned region, so their heap references are
+     found as words. */
   uintptr_t off = (uintptr_t)a - (uintptr_t)g_cage_base;
   if (off >= g_cage_bytes) return;
   uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
@@ -15801,7 +15777,7 @@ int ts_instanceof(tsv obj, tsv target_proto){
      promise has no common header, its prototype is Promise.prototype; a function's is
      Function.prototype unless relinked */
   /* a cell without the common header's prototype field (a coroutine, an accessor, a Symbol, a BigInt) starts
-     nowhere: its word at that offset is no value (two integers, which representation 1 reads as a reference;
+     nowhere: its word at that offset is no value (two integers, which read as a reference;
      `-8n instanceof A` faulted there), and a primitive is no instance (OrdinaryHasInstance) */
   uint8_t kind = o->h.kind;
   tsv first = ts_is_func(obj) ? ts_get_proto(obj)
@@ -24201,7 +24177,7 @@ void ts_site_stats_init(const char** fn_names, uint32_t nfn){
 
 /* ---------------- exceptions (try/catch via setjmp/longjmp) ---------------- */
 static ts_handler* g_handlers = NULL;
-static tsv g_exception = TS_UNDEFINED;   /* (not the zero word: representation 1 reads that as an object) */
+static tsv g_exception = TS_UNDEFINED;   /* (not the zero word: it reads as an object) */
 /* Handlers are pushed and popped in LIFO order: a popped one goes on a free
    list and the next push reuses it, so a `try` costs no allocation. */
 static ts_handler* g_handler_free = NULL;
@@ -24528,8 +24504,8 @@ void ts_promise_settle_v(tsv pv, tsv v, int rejected){
 static tsv ts_coro_alloc_adapter_vn(size_t size, tsv (*resume)(tsv), int nvals);
 /* An adapter's frame (a struct of its own after the coroutine header): its tsv fields lead, so they are its
    frame map, counted up to the last one; the int and double fields after them are not looked at. Without
-   the map every word of the frame was read as a value, which representation 1 cannot do (an integer below
-   2^48 reads as a reference there; docs/unmasked_pointers_design.md, section 6). */
+   the map every word of the frame was read as a value, which the representation cannot afford (an integer
+   below 2^48 reads as a reference; docs/unmasked_pointers_design.md, section 6). */
 _Static_assert(sizeof(ts_coro) % sizeof(tsv) == 0, "an adapter's first field follows the coroutine header");
 #define TS_CORO_ADAPTER(T, last_val, resume) \
   ts_coro_alloc_adapter_vn(sizeof(T), (resume), (int)((offsetof(T, last_val) - sizeof(ts_coro)) / sizeof(tsv) + 1))
@@ -27242,19 +27218,16 @@ static void gc_scan_async_cell(ts_gc_header* h, int young, int depth){
          TSAOT_CORO_PRECISE=0; the runtime's adapters have maps): scan it
          conservatively; any 8-byte word that looks like a heap reference is
          treated as a root. An integer local with such bits is read as a
-         reference too, the reason for the map. In representation 1 every
-         integer below 2^48 has the object selector: under conservative roots
-         (the default) a word is admitted only if the allocation bitmap names a
-         cell, as a word of the native stack is; without them, as in
-         representation 0, by the validation of a reference
+         reference too, the reason for the map: every integer below 2^48 has
+         the object selector. Under conservative roots (the default) a word is
+         admitted only if the allocation bitmap names a cell, as a word of the
+         native stack is; without them, by the validation of a reference
          (docs/unmasked_pointers_design.md, section 6). */
       size_t off = sizeof(ts_coro);
       char* base = (char*)c;
       for (; off + sizeof(tsv) <= c->frame_size; off += sizeof(tsv)){
         tsv v; memcpy(&v, base+off, sizeof(tsv));
-#if TS_VALUE_REP != 0
         if (g_conservative_roots){ gc_mark_conservative_word(v, young); continue; }
-#endif
         gc_mark_visit(v, young, depth);
       }
     }

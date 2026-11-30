@@ -19,8 +19,8 @@ TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || return 1
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || return 1
 mkdir -p "$ROOT/build"
-# one object per compiler command: TSAOT_CC can select the value representation (-DTS_VALUE_REP=0), and an
-# object compiled under another does not link (the representation's link guard)
+# one object per compiler command: TSAOT_CC can carry build flags (the checking build's -DTS_VALUE_CHECK, the
+# stack check's -DTSAOT_STACK_CHECK), and the object of one must not stand in for another's
 RT_OBJ="$ROOT/build/rt-$(printf '%s\n' "$CC" | cksum | awk '{print $1}').o"
 if [ ! -f "$RT_OBJ" ] ||
      [ -n "$(find "$ROOT/runtime" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$RT_OBJ" -print -quit)" ]; then   # ts_rt.c includes the other runtime files
