@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # test262 through the conformance runner, directory by directory: compose the cases, compile each in untyped
 # mode (a test is plain JavaScript: no annotation to trust) at -O1, compare with V8. Every chunk's log stays
-# under build/test262_out; a chunk with a log is skipped, so a stopped run resumes (delete the logs to redo).
+# under build/test262_out; a chunk with a log is skipped, so a stopped run resumes (delete the logs to redo). A
+# chunk writes <name>.log.part and renames it when it ends: a run stopped inside a chunk redoes that chunk.
 #   scripts/test262/run.sh [subpath...]     default: what is in scope (language, built-ins but Temporal, annexB),
 #                                            split at the second level
 # TSAOT_CONF_JOBS (default 3), TSAOT_CONF_TIMEOUT (default 20 s), TSAOT_T262_SRC (default build/test262_src).
@@ -10,7 +11,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC="${TSAOT_T262_SRC:-$ROOT/build/test262_src}"
-OUT="${TSAOT_T262_OUT:-$ROOT/build/test262_out}"; GEN="$ROOT/build/test262_gen"
+OUT="${TSAOT_T262_OUT:-$ROOT/build/test262_out}"; GEN="${OUT%_out}_gen"
 mkdir -p "$OUT"
 export TSAOT_CC="${TSAOT_CC:-cc -O1}"
 RT_OBJ="$OUT/rt.o"
@@ -36,9 +37,10 @@ for c in "${chunks[@]}"; do
   TSAOT_CONF_DIR="$GEN/$name" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 \
     TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-20}" TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" \
     nice -n 12 perl -e 'alarm shift; exec @ARGV' "${TSAOT_T262_CHUNK_LIMIT:-21600}" \
-    bash "$ROOT/scripts/run_conformance.sh" dir > "$OUT/$name.log" 2>&1
+    bash "$ROOT/scripts/run_conformance.sh" dir > "$OUT/$name.log.part" 2>&1
   rc=$?
-  [[ $rc -eq 142 ]] && echo "[test262] chunk stopped after ${TSAOT_T262_CHUNK_LIMIT:-21600} s (rc 142)" >> "$OUT/$name.log"
+  [[ $rc -eq 142 ]] && echo "[test262] chunk stopped after ${TSAOT_T262_CHUNK_LIMIT:-21600} s (rc 142)" >> "$OUT/$name.log.part"
+  mv "$OUT/$name.log.part" "$OUT/$name.log"
   echo "[test262] $c: $(wc -l < "$GEN/$name/META.tsv") cases in $(( $(date +%s) - t0 )) s: $(tail -1 "$OUT/$name.log" | cut -c1-60)"
   rm -rf "${GEN:?}/${name:?}"
 done

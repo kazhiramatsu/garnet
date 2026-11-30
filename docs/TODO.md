@@ -13925,6 +13925,15 @@ The other half of the second question, whether representation 0 stays buildable,
     resumable; `--new` keeps the previous `build/test262_out` aside, whose six sample chunks would otherwise be skipped).
     run.sh takes `TSAOT_T262_OUT` and stops a chunk past six hours (a hung export). `scripts/test262/cases.sh <paths>`
     runs given cases in `build/test262_cases` for the check of a fix.
+  - **The night run made safe to leave** (before the first one, 2026-12-01): night.sh detaches (a session of its own, its
+    pid in `build/test262_night.pid`, a second start refused) and `--stop` ends the whole process group. A chunk's log is
+    `<name>.log.part` until the chunk ends: a run stopped inside a chunk kept a partial log, and the resumed run skipped
+    the rest of that chunk as done. The generated cases follow `TSAOT_T262_OUT` (`<out>_gen`), so a trial run does not
+    share them. At background priority every process of the run is on the efficiency cores (PRI 4, the fan off): a case
+    takes about 1.0 s of a three-job run against 0.6 s on the performance cores (111 cases of
+    `language/statements/switch`; a small chunk pays about 20 s more for its export), so the scope's 44,161 cases are
+    about 12 to 13 hours, and a test's watchdog is 40 s there (run.sh's 20 s at the same margin). Checked on two small
+    chunks: started, a second start refused, stopped inside a chunk, resumed, ended with SUMMARY.txt.
   - **Where the cases are** (test262 91c70759): language 23,828, built-ins 23,852, annexB 1,086, intl402 3,382, staging
     1,487. By feature, Temporal alone is 4,613 of language, built-ins and annexB (9.5%), not implemented, nor Intl. The
     newer built-ins exist (a probe against V8: the Set methods, the copying array methods, isWellFormed, ArrayBuffer's
@@ -13989,8 +13998,10 @@ worktrees' work (26 s), any other checkout builds tsaot first (`cargo build --re
 rebuilds it but `gate.sh ci`). tsc-ts built at this code: `build/tsc_ts_native_loc1` (the next A/B's base).
 
 Next session, in order:
-0. test262 (Kaz's goal): the night's measurement (`bash scripts/test262/night.sh --new`, then without `--new` until it
-   ends), then the failures by cause, the largest first, each with a fixture. In scope (Kaz, 2026-11-30): language,
+0. test262 (Kaz's goal): the night's measurement (started 2026-12-01 shortly after midnight from `build/wt_dc`, its
+   commit in `build/test262_night.log`; `night.sh --stop` to stop it, `night.sh` without `--new` to go on; while it
+   runs, `wt_dc`'s exporter, tsaot, runtime and scripts must not change: fixes go in another worktree), then the
+   failures by cause, the largest first, each with a fixture. In scope (Kaz, 2026-11-30): language,
    built-ins and annexB, less v8-also, no-eval, Temporal and Intl; summary.py's "in scope" line is the number to
    bring to 100%.
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a

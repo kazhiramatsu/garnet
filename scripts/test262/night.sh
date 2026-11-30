@@ -1,21 +1,42 @@
 #!/usr/bin/env bash
 # night.sh: the full test262 measurement, run quietly (at night): every directory in scope (run.sh's default:
 # language, built-ins but Temporal, annexB; staging, intl402 and Temporal are out of scope), chunk by chunk, at
-# background priority (macOS: the efficiency cores and throttled I/O, so the fan stays down) and kept awake by
-# caffeinate. A stopped run resumes where it stopped: run.sh skips each chunk it has a log for, so the next night
-# goes on.
-#   bash scripts/test262/night.sh --new   start a measurement: the previous build/test262_out is kept as
-#                                          build/test262_out_<date>, so no chunk is skipped on an old log
-#   bash scripts/test262/night.sh         go on with the current one
-# Progress: build/test262_night.log (a line per chunk); the result: build/test262_out/SUMMARY.txt.
-# TSAOT_CONF_JOBS (default 3); at three jobs on the performance cores language and built-ins are about four hours
-# each, the efficiency cores take longer.
+# background priority (macOS: the efficiency cores only and throttled I/O, so the fan stays off) and kept awake by
+# caffeinate. It detaches (a session of its own: closing the terminal does not stop it) and returns at once.
+#   bash scripts/test262/night.sh --new [subpath...]   start a measurement: the previous build/test262_out is kept
+#                                                       as build/test262_out_<date>, so no chunk is skipped on an old log
+#   bash scripts/test262/night.sh [subpath...]         go on with the current one: run.sh skips each chunk it has a
+#                                                       log for, so the next night goes on where this one stopped
+#   bash scripts/test262/night.sh --stop               stop it (the chunk it was in is redone the next time)
+# A subpath list (run.sh's arguments) measures those directories only. Progress: build/test262_night.log (a line
+# per chunk); the result: build/test262_out/SUMMARY.txt.
+# TSAOT_CONF_JOBS (default 3, Kaz's limit). On the efficiency cores a case takes about 1.0 s of a three-job run
+# against 0.6 s on the performance cores (2026-12-01, 111 cases), so the whole scope (44,161 cases) is about 12 to 13
+# hours, and the watchdog of a test's run is 40 s here (TSAOT_CONF_TIMEOUT; run.sh's 20 s at the same margin).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT="$ROOT/build/test262_out"
-LOG="$ROOT/build/test262_night.log"
-if [[ "${1:-}" == "--new" && -d "$OUT" ]]; then
-  mv "$OUT" "${OUT}_$(date +%Y%m%d-%H%M)" || exit 1
+OUT="${TSAOT_T262_OUT:-$ROOT/build/test262_out}"
+LOG="${OUT%_out}_night.log"; PIDF="${OUT%_out}_night.pid"
+# the pid file names the detached run's session (its pid is its process group's); a pid left by a reboot and taken
+# since by another program does not count
+running() { [[ -s "$PIDF" ]] && ps -o command= -p "$(cat "$PIDF")" 2>/dev/null | grep -q 'test262/night.sh --body'; }
+case "${1:-}" in
+  --body)   # the detached part
+    shift; echo $$ > "$PIDF"
+    caffeinate -ims taskpolicy -c background nice -n 19 bash "$ROOT/scripts/test262/run.sh" "$@" >> "$LOG" 2>&1
+    echo "[night] end $(date '+%Y-%m-%d %H:%M'): $(head -2 "$OUT/SUMMARY.txt" 2>/dev/null | tr '\n' ' ')" >> "$LOG"
+    rm -f "$PIDF"; exit 0;;
+  --stop)
+    running || { echo "no measurement is running"; rm -f "$PIDF"; exit 0; }
+    pg="$(cat "$PIDF")"; kill -TERM -- "-$pg"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$pg" 2>/dev/null || break; sleep 1; done
+    kill -KILL -- "-$pg" 2>/dev/null
+    rm -f "$PIDF"; echo "[night] stopped $(date '+%Y-%m-%d %H:%M')" | tee -a "$LOG"; exit 0;;
+esac
+running && { echo "a measurement is running (process group $(cat "$PIDF")): night.sh --stop first" >&2; exit 1; }
+if [[ "${1:-}" == "--new" ]]; then
+  shift
+  if [[ -d "$OUT" ]]; then mv "$OUT" "${OUT}_$(date +%Y%m%d-%H%M)" || exit 1; fi
 fi
 # the test262 checkout: this checkout's build/, or the main checkout's (a worktree has none of its own)
 if [[ -z "${TSAOT_T262_SRC:-}" ]]; then
@@ -26,7 +47,9 @@ if [[ -z "${TSAOT_T262_SRC:-}" ]]; then
 fi
 [[ -d "$TSAOT_T262_SRC/test" ]] || { echo "no test262 checkout at $TSAOT_T262_SRC" >&2; exit 1; }
 [[ -x "$ROOT/analyzer/target/release/tsaot" ]] || { echo "build tsaot first: cargo build --release in analyzer/" >&2; exit 1; }
-export TSAOT_T262_SRC TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}"
+export TSAOT_T262_SRC TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-40}"
 echo "[night] start $(date '+%Y-%m-%d %H:%M') at $(git -C "$ROOT" rev-parse --short HEAD), $TSAOT_CONF_JOBS jobs" >> "$LOG"
-caffeinate -ims taskpolicy -c background nice -n 19 bash "$ROOT/scripts/test262/run.sh" >> "$LOG" 2>&1
-echo "[night] end $(date '+%Y-%m-%d %H:%M'): $(head -1 "$OUT/SUMMARY.txt" 2>/dev/null)" >> "$LOG"
+nohup perl -MPOSIX -e 'defined(POSIX::setsid()) or die "setsid: $!\n"; exec @ARGV' \
+  bash "$ROOT/scripts/test262/night.sh" --body "$@" < /dev/null >> "$LOG" 2>&1 &
+echo $! > "$PIDF"   # perl's pid, which setsid makes the session's and exec hands to the body
+echo "started (process group $!): progress in $LOG; stop with bash $ROOT/scripts/test262/night.sh --stop"
