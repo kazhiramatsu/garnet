@@ -64,5 +64,12 @@ chk "unsupported number method as a value"    'function main(): void { const f:a
 # (`super.x = v` is now fully supported — declared data field / parent accessor setter
 # / static members; getter-only writes throw a catchable TypeError and undeclared
 # properties create own data, both matching JS — see conformance_fixes §124–§127.)
+# Untyped programs (no annotation trusted, JavaScript's early errors refused): TypeScript's "'super' can only be
+# referenced in a derived class" (2335) is an early error for `super()` alone; a `super` property in a base
+# class's method is valid JavaScript (its base is the home object's prototype).
+chk_untyped(){ echo "$2" > "$tmp/t.ts"; if TSAOT_UNTYPED=1 node exporter/exporter.js "$tmp/t.ts" "$tmp/t.json" "$tmp/tl.json" >/dev/null 2>&1; then echo "[reject-syntax] FAIL: $1 accepted"; fail=1; fi; }
+acc_untyped(){ echo "$2" > "$tmp/t.ts"; if ! TSAOT_UNTYPED=1 node exporter/exporter.js "$tmp/t.ts" "$tmp/t.json" "$tmp/tl.json" >/dev/null 2>&1; then echo "[reject-syntax] FAIL: $1 refused"; fail=1; fi; }
+chk_untyped "super() in a base class" 'class C { constructor() { super(); } } console.log(new C());'
+acc_untyped "a super property in a base class" 'class C { static s() { return super.toString === Function.prototype.toString; } m() { return super.toString(); } } console.log(C.s(), new C().m());'
 [ $fail -eq 0 ] && echo "[reject-syntax] PASS: finally-crossing-label / import-linkage / TDZ / number-method-value rejected"
 exit $fail

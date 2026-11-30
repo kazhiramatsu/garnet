@@ -112,6 +112,9 @@ function isEarlyError(d: ts.Diagnostic): boolean {
   // a redeclaration against another file (a script's `name` and lib.dom's) is the checker's view of scripts
   if ((d.code === 2300 || d.code === 2451) && !(d.relatedInformation ?? []).every((r) => r.file === d.file)) return false;
   if (d.code === 2339) return ts.flattenDiagnosticMessageText(d.messageText, " ").startsWith("Property '#"); // an undeclared private name
+  // "'super' can only be referenced in a derived class": an early error for `super()` alone; `super.x` and
+  // `super[k]` are valid in any method (their base is the home object's prototype)
+  if (d.code === 2335) return d.file !== undefined && d.start !== undefined && /^super\s*\(/.test(d.file.text.slice(d.start, d.start + 64));
   return d.code < 2000 ? !NOT_EARLY_GRAMMAR.has(d.code) : CHECKER_EARLY_ERRORS.has(d.code);
 }
 
@@ -8044,6 +8047,10 @@ class Exporter {
             ctx.body.push({ kind: "Call", dst, callee: { kind: "Direct", func: sm.fnId }, args: [ctx.thisLocal, ...argLs] });
             return dst;
           }
+          // no parent declares it (a base class's `super.toString()`, Function.prototype's members): read off the
+          // class's [[Prototype]] at run time and called with `this`
+          const dyn = this.lowerObjectSuper(ctx, node);
+          if (dyn !== undefined) return dyn;
         }
         // super.m(...) : statically the parent's resolution -> Direct (no devirt).
         // A dynamic class on the path from the parent to the declaring class
@@ -8059,6 +8066,11 @@ class Exporter {
               ? this.lowerDynamicSuperMethod(ctx, fn.name.text) : undefined;
             callee = mv !== undefined ? { kind: "Value", local: mv } : { kind: "Direct", func };
             recv = ctx.thisLocal; // super call runs the parent method on the same `this`
+          } else {
+            // no class on the chain declares it (a base class's `super.toString()`, Object.prototype's members): read
+            // off the home object's prototype at run time and called with `this`
+            const dyn = this.lowerObjectSuper(ctx, node);
+            if (dyn !== undefined) return dyn;
           }
         } else if (ts.isPrivateIdentifier(fn.name) && fn.expression.kind !== ts.SyntaxKind.SuperKeyword) {
           recv = this.lowerExpr(ctx, fn.expression);
