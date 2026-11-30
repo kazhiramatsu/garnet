@@ -643,19 +643,33 @@ static tsv nh_random_bytes(tsv* a, int n){
 #endif
   return out;
 }
-/* inspect(value) -> the string console.log prints for the value (util.inspect) */
+/* inspect(value, options?) -> util.inspect's text (a string quoted) */
 static tsv nh_inspect(tsv* a, int n){
-  tsv v = nh_arg(a, n, 0);
+  tsv v = nh_arg(a, n, 0), opts = nh_arg(a, n, 1);
   ts_gc_root(&v);
-  char* buf = NULL; size_t len = 0;
-  FILE* f = open_memstream(&buf, &len);
-  if (!f){ ts_gc_unroot(1); ts_throw_type_error_msg("inspect: out of memory"); }
-  int color = g_inspect_color; g_inspect_color = 0;
-  ts_print_to(f, v);
-  g_inspect_color = color;
-  fclose(f);
-  tsv out = ts_new_string(buf ? buf : "", (uint32_t)len);
-  free(buf);
+  insp_opts op; insp_default_opts(&op, 0);
+  insp_read_options(opts, &op);
+  istr s = {0};
+  insp_inspect(&s, v, &op);
+  tsv out = ts_new_string(s.p ? s.p : "", s.n);
+  is_free(&s);
+  ts_gc_unroot(1);
+  return out;
+}
+/* format(args, options?) -> util.format's text: console.log's line without its newline */
+static tsv nh_format(tsv* a, int n){
+  tsv args = nh_arg(a, n, 0), opts = nh_arg(a, n, 1);
+  ts_gc_root(&args);
+  insp_opts op; insp_default_opts(&op, 0);
+  insp_read_options(opts, &op);
+  uint32_t len = ts_array_len(args);
+  tsv* vals = (tsv*)calloc(len ? len : 1, sizeof(tsv));
+  for (uint32_t i = 0; i < len; i++) vals[i] = ts_array_get(args, i);
+  istr s = {0};
+  insp_format_args_with(&s, vals, (int)len, &op);
+  free(vals);
+  tsv out = ts_new_string(s.p ? s.p : "", s.n);
+  is_free(&s);
   ts_gc_unroot(1);
   return out;
 }
@@ -1553,7 +1567,8 @@ static void ts_garnet_node_global_init(tsv global){
   nh_method(host, "createObject", nh_object_create, 1);
   nh_method(host, "writeString", nh_write_string, 5);
   nh_method(host, "relink", nh_relink, 2);
-  nh_method(host, "inspect", nh_inspect, 1);
+  nh_method(host, "inspect", nh_inspect, 2);
+  nh_method(host, "format", nh_format, 2);
   nh_method(host, "atExit", nh_at_exit, 1);
   nh_method(host, "timerAdd", nh_timer_add, 4);
   nh_method(host, "timerClear", nh_timer_clear, 1);

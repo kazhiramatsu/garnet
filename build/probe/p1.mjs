@@ -1,0 +1,36 @@
+console.log(["it's", 'say "hi"', "both ' \" ", "all ' \" `", "tpl ' \" ${", "a\nb\tc\x0b\x7f\x85\x00\x1b", "\ud800x", "\udc00", "😀", "\\"]);
+console.log({ $a: 1, _b: 2, c3: 3, "d-e": 4, "": 5, 7: 6, "8x": 7, "é": 8, "it's": 9 });
+console.log({ a: { b: { c: { d: 1 } } } }, [[[[1]]]], { m: new Map([[1, { x: { y: { z: 1 } } }]]) });
+console.log({ a: { b: { c: {} } } }, { a: { b: { c: [] } } }, { a: { b: { c: new Map() } } }, { a: { b: { c: new Map([[1,2]]) } } });
+class Foo { x = 1 }
+console.log({ a: { b: { c: new Foo() } } }, { a: { b: { c: Object.create(null) } } }, { a: { b: { c: Object.assign(Object.create(null), {q: 1}) } } });
+const e = new Error("deep"); Object.defineProperty(e, "stack", { value: undefined });
+console.log({ a: { b: { c: e } } });
+const e2 = Object.assign(new Error("deep2"), { k: 1 }); Object.defineProperty(e2, "stack", { value: undefined });
+console.log({ a: { b: { c: e2 } } });
+console.log({ a: { b: { c: new Uint8Array(2) } } }, { a: { b: { c: new Uint8Array(0) } } }, { a: { b: { c: function f(){} } } }, { a: { b: { c: new Set([1]) } } });
+console.log("%s|%s|%s|%s|%s|%s|%s", 1, -0, "str", undefined, null, true, Symbol("q"));
+console.log("%s|%s|%s", { a: { b: 1 } }, [1, [2, [3]]], new Foo());
+class B { toString() { return "bee"; } }
+console.log("%s|%s", new B(), { toString() { return "own"; } });
+console.log("%s", e);
+console.log("%d|%d|%d|%d|%d|%d", 42, "42", "x", {}, -0, 1.5);
+console.log("%i|%i|%i|%i", 42.9, "42.9", "x", -0.5);
+console.log("%f|%f|%f", "1.5e3", "x", 2);
+console.log("%j|%j|%j", { a: [1] }, "s", undefined);
+const circ = { a: 1 }; circ.self = circ;
+console.log("%j", circ);
+console.log("%o|%O", "s", "s");
+console.log("%o", [1, 2]);
+console.log("%O", { a: { b: { c: { d: 1 } } } });
+console.log("%o", { a: { b: { c: { d: { e: 1 } } } } });
+console.log("%c styled", "color: red");
+console.log("100%%", 1);
+console.log("100%%");
+console.log("%s %s", "a");
+console.log("%x %s", "a", "b");
+console.log("a%", 1);
+console.log("%s", "a", "b", 3, { c: 1 });
+console.log(1, "%s", 2);
+console.log("%%s", 1);
+console.log("%", 1);

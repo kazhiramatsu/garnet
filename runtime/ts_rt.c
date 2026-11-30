@@ -3407,9 +3407,19 @@ static int fn_virtual(ts_func* f, ts_key key){
   }
   return which;
 }
-/* The value of a virtual property (allocates the name string). */
+/* The value of a virtual property (allocates the name string). A bound function's name is
+   "bound " and its target's (SetFunctionName with the prefix "bound"), read when it is asked for. */
 static tsv fn_virtual_value(const ts_func* f, int which){
   if (which == FN_VIRTUAL_NAME){
+    if (f->code == (void*)ts_bound_thunk && f->envlen >= 1){
+      tsv target = f->env[0];
+      ts_gc_root(&target);
+      tsv tn = ts_is_func(target) || ts_is_obj(target) ? ts_get(target, g_fn_key_name) : TS_UNDEFINED;
+      ts_gc_root(&tn);
+      tsv r = ts_str_concat(ts_new_string("bound ", 6), ts_is_str(tn) ? tn : ts_new_string("", 0));
+      ts_gc_unroot(2);
+      return r;
+    }
     const char* nm = f->name ? f->name : "";
     return ts_new_string(nm, (uint32_t)strlen(nm));
   }
@@ -3784,7 +3794,7 @@ static const char* ts_obj_ctor_name_for_message(tsv obj){
     const char* cn = ts_class_name_of_word(o->cls);
     if (cn) return cn;
   }
-  tsv ctor = ts_get(obj, ts_intern_field("constructor", 11));   /* as inspect_ctor_prefix reads it */
+  tsv ctor = ts_get(obj, ts_intern_field("constructor", 11));
   if (!ts_is_func(ctor)) return "Object";
   const char* nm = ((ts_func*)ts_ptr(ctor))->name;
   return nm && *nm ? nm : "Object";
@@ -6074,68 +6084,18 @@ int ts_truthy(tsv v){
   if (ts_is_str(v)) return ts_str_len_typed(v)!=0;
   return 1;
 }
-/* forward decl: structural inspection (defined after the jbuf/json helpers). */
-static void ts_inspect_to(FILE* out, tsv v);
-
-/* ---- console.log colorization (Node util.inspect palette) ----
-   Node styles console.log values with ANSI codes ONLY when the destination stream
-   is a TTY (and NO_COLOR is unset). Only leaf values are styled — structural
-   punctuation, property keys, and the constructor-name tag are left uncolored.
-   `g_inspect_color` is set per-call by the console entry points below. */
+/* console.log colorization (Node's util.inspect styles): ANSI codes only when the destination
+   stream is a TTY and NO_COLOR is unset; set per call by the console entry points
+   (runtime/inspect.c, which holds the formatter and console.log / .error / .dir). */
 static int g_inspect_color = 0;
-#define TSC_NUM     "\x1b[33m"   /* number / boolean: yellow */
-#define TSC_STR     "\x1b[32m"   /* string / symbol: green */
-#define TSC_UNDEF   "\x1b[90m"   /* undefined: grey */
-#define TSC_FN      "\x1b[36m"   /* function / class: cyan (special) */
-#define TSC_BOLD    "\x1b[1m"    /* null: bold */
-#define TSC_FGOFF   "\x1b[39m"   /* reset foreground color */
-#define TSC_BOLDOFF "\x1b[22m"   /* reset bold */
 static int ts_stream_wants_color(FILE* out){
   int fd = fileno(out);
   if (fd < 0 || !isatty(fd)) return 0;
   if (getenv("NO_COLOR")) return 0;   /* https://no-color.org */
   return 1;
 }
-
-/* print one value (no trailing newline) to the given stream, in console.log
-   formatting (numbers via ts_fmt_num, strings raw, booleans true/false, etc).
-   Objects/arrays/maps/sets are shown structurally (Node-ish), like console.log. */
-static void ts_print_to(FILE* out, tsv v){
-  /* console.log shows negative zero as "-0" (Node util.inspect); String(-0) stays
-     "0" via ts_fmt_num, so the -0 case is handled here, not in ts_fmt_num. */
-  /* Top-level scalars are colorized like Node's console.log EXCEPT strings: a
-     string argument is printed raw and uncolored (Node's format() string path). */
-  if (ts_is_num(v)){
-    if (g_inspect_color) fputs(TSC_NUM, out);
-    double d=ts_to_num(v);
-    if (d==0.0 && signbit(d)) fputs("-0", out);
-    else { char b[40]; ts_fmt_num(d,b,sizeof b); fputs(b, out); }
-    if (g_inspect_color) fputs(TSC_FGOFF, out);
-  }
-  else if (ts_is_str(v)){
-    ts_strview sv=ts_str_view_typed(v);
-    uint32_t n=0; char* u=ts_str_utf8_copy_view(sv, &n);
-    fwrite(u, 1, n, out);
-    free(u);
-  }
-  else if (ts_is_bool(v)){ if(g_inspect_color)fputs(TSC_NUM,out); fputs((v&1)?"true":"false",out); if(g_inspect_color)fputs(TSC_FGOFF,out); }
-  else if (ts_is_undef(v)){ if(g_inspect_color)fputs(TSC_UNDEF,out); fputs("undefined",out); if(g_inspect_color)fputs(TSC_FGOFF,out); }
-  else if (ts_is_null(v)){ if(g_inspect_color)fputs(TSC_BOLD,out); fputs("null",out); if(g_inspect_color)fputs(TSC_BOLDOFF,out); }
-  else ts_inspect_to(out, v);   /* arrays/objects/maps/sets/functions */
-}
-
-void ts_print(tsv v){ g_inspect_color = ts_stream_wants_color(stdout); ts_print_to(stdout, v); fputc('\n', stdout); }
-
-/* console.log / .info / .debug -> stdout; .warn / .error -> stderr. Multiple
-   arguments are printed space-separated with a single trailing newline, matching
-   the JS console family. */
-static void ts_console_to(FILE* out, tsv* args, int n){
-  g_inspect_color = ts_stream_wants_color(out);
-  for (int i=0;i<n;i++){ if (i) fputc(' ', out); ts_print_to(out, args[i]); }
-  fputc('\n', out);
-}
-void ts_console_log(tsv* args, int n){ ts_console_to(stdout, args, n); }
-void ts_console_err(tsv* args, int n){ ts_console_to(stderr, args, n); }
+/* one value as console.log prints it alone (runtime/inspect.c) */
+static void ts_print_to(FILE* out, tsv v);
 
 /* Host I/O primitive (self-hosting): read ALL of stdin (until EOF) as one
    UTF-8 string. The native analyzer reads its program JSON this way. */
@@ -13205,283 +13165,6 @@ tsv ts_instanceof_dyn(tsv obj, tsv ctorv){
   ts_throw_type_error_msg("Right-hand side of 'instanceof' is not callable");
   return ts_bool(0);   /* unreachable */
 }
-static int ident_like_bytes(const char* n, uint32_t len){
-  if (!n || len == 0) return 0;
-  if (!((n[0]>='a'&&n[0]<='z')||(n[0]>='A'&&n[0]<='Z')||n[0]=='_'||n[0]=='$')) return 0;
-  for (uint32_t i=1;i<len;i++){
-    char c=n[i];
-    if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='$')) return 0;
-  }
-  return 1;
-}
-static void inspect_put_qchar(jbuf* b, uint32_t c){
-  if (c=='\'' || c=='\\') jb_putc(b,'\\');
-  if (ts_is_surrogate_code_unit(c)) jb_put_u_escape(b, c);
-  else jb_put_utf8_cp(b,c);
-}
-static void inspect_qstr(jbuf* b, ts_strview s){
-  jb_putc(b,'\'');
-  for (uint32_t i=0;i<s.len;i++){
-    uint32_t c=ts_str_cp_at_view(s, &i);
-    inspect_put_qchar(b, c);
-  }
-  jb_putc(b,'\'');
-}
-static void inspect_qkey_bytes(jbuf* b, const char* name, uint32_t len){
-  jb_putc(b,'\'');
-  const unsigned char fallback = '?';
-  if (!name) len = 1u;
-  const unsigned char* p = name ? (const unsigned char*)name : &fallback;
-  for(uint32_t i=0;i<len;){
-    uint32_t c = utf8_next_cp_allow_surrogate(p, len, &i);
-    inspect_put_qchar(b, c);
-  }
-  jb_putc(b,'\'');
-}
-/* top != 0 means a bare string prints raw (console.log("x") -> x); nested
-   strings are single-quoted (console.log(["x"]) -> [ 'x' ]). Depth-guarded. */
-static void inspect_val(jbuf* b, tsv v, int depth, int top);
-/* Render a symbol property key as Node's util.inspect does: `Symbol(desc)`
-   (no surrounding brackets, never quoted). USERSYM keys resolve their description
-   through the weak sym_id→Symbol table; WKSYM keys via the well-known singleton. */
-static void inspect_symbol_key(jbuf* b, ts_key k){
-  jb_putz(b, "Symbol(");
-  tsv desc = (k >= TS_USERSYM_KEY_BASE)
-    ? ts_symbol_description(sym_value_by_id(k - TS_USERSYM_KEY_BASE))
-    : ts_symbol_description(ts_wksym(k - TS_WKSYM_KEY_BASE));
-  /* escape ' and \ like inspect_qstr (Node renders the description quoted-but-
-     unbracketed: Symbol(a\'b)), without the surrounding quotes. */
-  if (ts_is_str(desc)){ ts_strview d=ts_str_view_typed(desc);
-    for (uint32_t i=0;i<d.len;i++){ uint32_t c=ts_str_cp_at_view(d,&i); if(c=='\''||c=='\\') jb_putc(b,'\\'); jb_put_utf8_cp(b,c); } }
-  jb_putz(b, ")");
-}
-/* Count own ENUMERABLE symbol-keyed props (>= WKSYM base). The inspector lists
-   these after string keys; Object.keys/JSON never see them (ts_prop_own_enum,
-   which those use, is left untouched). */
-static int count_own_enum_sym_props(tsv v){
-  ts_object* o = ts_ptr(v); int c=0;
-  for (uint32_t i=0;i<obj_map(o)->len;i++)
-    if (obj_key_at(o, i) >= TS_WKSYM_KEY_BASE && (obj_flags_at(o, i) & TS_PROP_ENUMERABLE)) c++;
-  return c;
-}
-/* Emit own enumerable symbol-keyed props (`Symbol(desc): value`), in insertion
-   order, after the string/index props. `first` is shared with the string pass so
-   the separating comma is correct. */
-static void inspect_own_sym_props(jbuf* b, tsv v, int depth, int* first){
-  ts_object* o = ts_ptr(v);
-  for (uint32_t i=0;i<obj_map(o)->len;i++){
-    ts_key k = obj_key_at(o, i);
-    if (k < TS_WKSYM_KEY_BASE || !(obj_flags_at(o, i) & TS_PROP_ENUMERABLE)) continue;
-    tsv val = (obj_val_read(o, i));
-    if (!*first) jb_putz(b, ", "); *first = 0;
-    inspect_symbol_key(b, k); jb_putz(b, ": ");
-    if (is_accessor(val)){
-      ts_accessor* ac=(ts_accessor*)ts_ptr(val);
-      int hg=ts_is_func(ac->getter), hs=ts_is_func(ac->setter);
-      jb_putz(b, hg&&hs ? "[Getter/Setter]" : hg ? "[Getter]" : hs ? "[Setter]" : "undefined");
-    } else {
-      inspect_val(b, val, depth+1, 0);
-    }
-    o = ts_ptr(v); /* re-fetch (matches the existing prop-loop style) */
-  }
-}
-/* object-property callbacks for console inspect (routes struct fields + prop map). */
-typedef struct { jbuf* b; int depth; int first; int count; } inspect_obj_ctx;
-static void cb_inspect_count(uint32_t key, tsv val, void* ud){
-  (void)key; (void)val; ((inspect_obj_ctx*)ud)->count++;
-}
-static void cb_inspect_obj_prop(uint32_t key, tsv val, void* ud){
-  inspect_obj_ctx* c=(inspect_obj_ctx*)ud;
-  const char* n=ts_field_name(key);
-  uint32_t n_len = ts_field_name_len(key);
-  if (!c->first) jb_putz(c->b,", "); c->first=0;
-  if (n && ident_like_bytes(n, n_len)) jb_puts(c->b,n,n_len);
-  else inspect_qkey_bytes(c->b, n, n_len);
-  jb_putz(c->b,": ");
-  /* accessor: Node prints [Getter]/[Setter]/[Getter/Setter] WITHOUT invoking
-     (avoids side effects in console.log). */
-  if (is_accessor(val)){
-    ts_accessor* ac=(ts_accessor*)ts_ptr(val);
-    int hg=ts_is_func(ac->getter), hs=ts_is_func(ac->setter);
-    jb_putz(c->b, hg&&hs ? "[Getter/Setter]" : hg ? "[Getter]" : hs ? "[Setter]" : "undefined");
-    return;
-  }
-  inspect_val(c->b, val, c->depth+1, 0);
-}
-
-/* Emit an ANSI color code into the buffer only when colorization is active. */
-static void jbc(jbuf* b, const char* code){ if (g_inspect_color) jb_putz(b, code); }
-
-/* Node prefixes an object's inspection with its constructor name (`Name { ... }`),
-   omitting it for plain objects (constructor "Object") and emitting
-   `[Object: null prototype] ` when the prototype is null. The tag is uncolored.
-   Resolves the name via `v.constructor.name` (walks the prototype chain), matching
-   how user-class instances expose their constructor. */
-static void inspect_ctor_prefix(jbuf* b, tsv v){
-  tsv proto = ts_get_proto(v);
-  if (ts_is_null(proto) || ts_is_undef(proto)){ jb_putz(b, "[Object: null prototype] "); return; }
-  static uint32_t k_ctor = 0xFFFFFFFFu;
-  if (k_ctor == 0xFFFFFFFFu) k_ctor = ts_intern_field("constructor", 11);
-  const char* nm = NULL;
-  const ts_object* o = (const ts_object*)ts_ptr(v);
-  if (ts_obj_is_sized(o) && !(o->cls & TS_CLS_RELINKED)) nm = ts_class_name_of_word(o->cls);
-  if (!nm){
-    tsv ctor = ts_get(v, k_ctor);
-    if (!ts_is_func(ctor)) return;
-    nm = ((ts_func*)ts_ptr(ctor))->name;
-  }
-  if (!nm || !*nm || strcmp(nm, "Object") == 0) return;  /* plain object: no prefix */
-  jb_puts(b, nm, strlen(nm));
-  jb_putc(b, ' ');
-}
-
-static void inspect_val(jbuf* b, tsv v, int depth, int top){
-  if (depth > 256){ jb_putz(b,"[deep]"); return; }
-  if (ts_is_undef(v)){ jbc(b,TSC_UNDEF); jb_putz(b,"undefined"); jbc(b,TSC_FGOFF); return; }
-  if (ts_is_null(v)){ jbc(b,TSC_BOLD); jb_putz(b,"null"); jbc(b,TSC_BOLDOFF); return; }
-  if (ts_is_bool(v)){ jbc(b,TSC_NUM); jb_putz(b,(v&1)?"true":"false"); jbc(b,TSC_FGOFF); return; }
-  if (ts_is_num(v)){ jbc(b,TSC_NUM); double d=ts_to_num(v); if (d==0.0 && signbit(d)) jb_putz(b,"-0"); else { char nb[40]; ts_fmt_num(d,nb,sizeof nb); jb_putz(b,nb); } jbc(b,TSC_FGOFF); return; }
-  if (ts_is_str(v)){
-    ts_strview s=ts_str_view_typed(v);
-    if (top){ uint32_t n=0; char* u=ts_str_utf8_copy_view(s, &n); jb_puts(b, u, n); free(u); }
-    else { jbc(b,TSC_STR); inspect_qstr(b, s); jbc(b,TSC_FGOFF); }
-    return;
-  }
-  if (ts_is_func(v)){
-    const char* nm = ((ts_func*)ts_ptr(v))->name;
-    jbc(b, TSC_FN);
-    if (ts_is_class_value(v)){
-      if (nm && *nm){ jb_putz(b,"[class "); jb_puts(b,nm,strlen(nm)); jb_putc(b,']'); }
-      else jb_putz(b,"[class (anonymous)]");
-    } else {
-      if (nm && *nm){ jb_putz(b,"[Function: "); jb_puts(b,nm,strlen(nm)); jb_putc(b,']'); }
-      else jb_putz(b,"[Function (anonymous)]");
-    }
-    jbc(b, TSC_FGOFF);
-    return;
-  }
-  if (ts_is_typed_array(v)){
-    /* V8's form: Int32Array(3) [ 1, 2, 3 ] */
-    ts_typedarray* ta = (ts_typedarray*)ts_ptr(v);
-    char hdr[48]; snprintf(hdr, sizeof hdr, "%s(%u) ", g_ta_name[ta->elem], ta->length); jb_putz(b, hdr);
-    if (ta->length == 0){ jb_putz(b, "[]"); return; }
-    jb_putz(b, "[ ");
-    for (uint32_t i = 0; i < ta->length; i++){
-      if (i) jb_putz(b, ", ");
-      if (i >= 100){ char more[48]; snprintf(more, sizeof more, "... %u more item%s", ta->length - i, ta->length - i == 1 ? "" : "s"); jb_putz(b, more); break; }
-      inspect_val(b, ts_ta_get(v, i), depth + 1, 0);
-      ta = (ts_typedarray*)ts_ptr(v);
-    }
-    jb_putz(b, " ]");
-    return;
-  }
-  if (ts_is_array_buffer(v)){
-    ts_arraybuffer* ab = (ts_arraybuffer*)ts_ptr(v);
-    jb_putz(b, ab->shared ? "SharedArrayBuffer { [Uint8Contents]: <" : "ArrayBuffer { [Uint8Contents]: <");
-    for (uint32_t i = 0; i < ab->byte_length && i < 50; i++){ char hx[4]; snprintf(hx, sizeof hx, i ? " %02x" : "%02x", ab->bytes[i]); jb_putz(b, hx); }
-    if (ab->byte_length > 50){ char more[48]; snprintf(more, sizeof more, " ... %u more byte%s", ab->byte_length - 50, ab->byte_length - 50 == 1 ? "" : "s"); jb_putz(b, more); }
-    char tail[48]; snprintf(tail, sizeof tail, ">, [byteLength]: %u }", ab->byte_length); jb_putz(b, tail);
-    return;
-  }
-  if (ts_is_indexed_array_fast(v)){
-    ts_gc_root(&v);
-    ts_array* a=ts_ptr(v);
-    if (a->len==0){ jb_putz(b,"[]"); ts_gc_unroot(1); return; }
-    uint32_t len=a->len;
-    jb_putz(b,"[ ");
-    for (uint32_t i=0;i<len;i++){ a=ts_ptr(v); if(i) jb_putz(b,", "); inspect_val(b, ts_array_get(v,i), depth+1, 0); }
-    jb_putz(b," ]");
-    ts_gc_unroot(1);
-    return;
-  }
-  if (ts_is_map(v)){
-    ts_gc_root(&v);
-    ts_map* m=ts_ptr(v);
-    uint32_t live = m->len - m->tombs;
-    char hdr[32]; snprintf(hdr,sizeof hdr,"Map(%u)", live); jb_putz(b,hdr);
-    if (live==0){ jb_putz(b," {}"); ts_gc_unroot(1); return; }
-    uint32_t len=m->len;
-    uint32_t printed=0;
-    jb_putz(b," { ");
-    for (uint32_t i=0;i<len;i++){ m=ts_ptr(v);
-      tsv key=(i<m->len)?m->keys[i]:TS_UNDEFINED;
-      tsv val=(i<m->len)?m->vals[i]:TS_UNDEFINED;
-      if (key == TS_MAPSET_HOLE) continue;
-      if (printed++) jb_putz(b,", ");
-      ts_gc_root(&key); ts_gc_root(&val);
-      inspect_val(b, key, depth+1, 0); jb_putz(b," => "); inspect_val(b, val, depth+1, 0);
-      ts_gc_unroot(2); }
-    jb_putz(b," }");
-    ts_gc_unroot(1);
-    return;
-  }
-  if (ts_is_set(v)){
-    ts_gc_root(&v);
-    ts_set_t* st=ts_ptr(v);
-    uint32_t live = st->len - st->tombs;
-    char hdr[32]; snprintf(hdr,sizeof hdr,"Set(%u)", live); jb_putz(b,hdr);
-    if (live==0){ jb_putz(b," {}"); ts_gc_unroot(1); return; }
-    uint32_t len=st->len;
-    uint32_t printed=0;
-    jb_putz(b," { ");
-    for (uint32_t i=0;i<len;i++){ st=ts_ptr(v);
-      tsv elem=(i<st->len)?st->elems[i]:TS_UNDEFINED;
-      if (elem == TS_MAPSET_HOLE) continue;
-      if (printed++) jb_putz(b,", ");
-      ts_gc_root(&elem);
-      inspect_val(b, elem, depth+1, 0);
-      ts_gc_unroot(1); }
-    jb_putz(b," }");
-    ts_gc_unroot(1);
-    return;
-  }
-  if (ts_is_obj(v)){
-    if (ts_is_regexp(v)){
-      tsv s = ts_regexp_to_string(v);
-      if (ts_is_str(s)){
-        ts_gc_root(&s);
-        ts_strview sv = ts_str_view_typed(s);
-        uint32_t n = 0;
-        char* u = ts_str_utf8_copy_view(sv, &n);
-        jb_puts(b, u, n);
-        free(u);
-        ts_gc_unroot(1);
-        return;
-      }
-    }
-    /* count own enumerable data props first (to print {} vs { ... }). */
-    inspect_obj_ctx ic; ic.b=b; ic.depth=depth; ic.first=1; ic.count=0;
-    ts_gc_root(&v);
-    ts_prop_own_enum(v, cb_inspect_count, &ic);
-    int symc = count_own_enum_sym_props(v);
-    inspect_ctor_prefix(b, v);   /* Node: `ClassName { ... }` / `Empty {}` (omitted for plain objects) */
-    if (ic.count==0 && symc==0){ ts_gc_unroot(1); jb_putz(b,"{}"); return; }
-    jb_putz(b,"{ ");
-    ic.first=1;
-    ts_prop_own_enum(v, cb_inspect_obj_prop, &ic);   /* string/index props */
-    inspect_own_sym_props(b, v, depth, &ic.first);    /* then symbol props */
-    jb_putz(b," }");
-    ts_gc_unroot(1);
-    return;
-  }
-  jb_putz(b,"[object]");
-}
-/* used by ts_print_to for arrays/objects/maps/sets/functions (top-level). */
-static void ts_inspect_to(FILE* out, tsv v){
-  jbuf b; jb_init(&b);
-  inspect_val(&b, v, 0, 1);
-  fwrite(b.p, 1, b.len, out);
-  jb_free(&b);
-}
-/* console.dir(v): always inspect (nested-string quoting), trailing newline. */
-void ts_console_dir(tsv v){
-  g_inspect_color = ts_stream_wants_color(stdout);
-  jbuf b; jb_init(&b);
-  inspect_val(&b, v, 0, 0);
-  fwrite(b.p, 1, b.len, stdout); fputc('\n', stdout);
-  jb_free(&b);
-}
-
 /* ---- JSON.parse: recursive descent ---- */
 typedef struct { const char* s; size_t i, n; int ok; } jparse;
 static void jp_ws(jparse* p){ while(p->i<p->n){ char c=p->s[p->i]; if(c==' '||c=='\t'||c=='\n'||c=='\r') p->i++; else break; } }
@@ -17198,8 +16881,22 @@ tsv ts_funcproto_bind(tsv* args, int n){
   tsv* env = envlen <= TS_CALL_MERGE_STACK ? stackbuf : (tsv*)malloc(sizeof(tsv)*envlen);
   env[0]=fn; env[1]=thisArg;
   for (int i=0;i<npart;i++) env[2+i]=args[2+i];
+  /* its length: the target's own length less the arguments bound, not below 0 */
+  double tlen = 0;
+  if (ts_is_func(fn)){
+    fn_keys_init();
+    ts_func* tf = (ts_func*)ts_ptr(fn);
+    if (fn_virtual(tf, g_fn_key_length) == FN_VIRTUAL_LENGTH) tlen = (double)tf->arity - npart;
+    else {   /* a length the program defined (a getter may run): the env's values stay rooted */
+      for (uint32_t i = 0; i < envlen; i++) ts_gc_root(&env[i]);
+      tsv lv = ts_get(env[0], g_fn_key_length);
+      ts_gc_unroot((int)envlen);
+      if (ts_is_num(lv)){ tlen = ts_to_num(lv); tlen = tlen != tlen ? 0 : trunc(tlen) - npart; }
+    }
+  }
   tsv bound = ts_make_fn(ts_bound_thunk, env, envlen);
   if (env != stackbuf) free(env);           /* ts_make_fn copies env */
+  ((ts_func*)ts_ptr(bound))->arity = (uint16_t)(tlen <= 0 ? 0 : tlen >= 65535 ? 65535 : tlen);
   /* the bound function itself does NOT take a separate `this` (its this is fixed),
      so a further .call on it won't re-inject — takes_this stays 0. */
   return bound;
@@ -23438,6 +23135,8 @@ int main(int argc, char** argv){
   return ts_iso_rc;
 }
 #endif
+/* console.log's formatter: Node's util.inspect and util.format (docs/console_inspect_design.md). */
+#include "inspect.c"
 /* The Node modules' host (lib/node, docs/node_compat_design.md): one translation unit with the runtime. */
 #include "node_host.c"
 /* CompressionStream's zlib streams (lib/node/web/compression.ts, docs/web_compression_design.md): libz loaded on first use. */

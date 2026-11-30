@@ -4,60 +4,18 @@ import { host } from "./host";
 // legacy is* functions.
 import { invalidArgType } from "./errors";
 import { isDeepEqual, isRegExpValue } from "./internal/comparisons";
-import { inspectValue } from "./internal/inspect";
 import process from "./process";
 
-export interface InspectOptions { depth?: number | null; colors?: boolean; compact?: boolean | number; breakLength?: number; showHidden?: boolean; sorted?: boolean; getters?: boolean }
-/** The text console.log would print for the value (a string quoted, as util.inspect does). */
-export function inspect(value: unknown, _options?: InspectOptions): string { return inspectValue(value); }
-function formatValue(v: unknown): string { return typeof v === "string" ? v : inspect(v); }
-function formatNumber(v: unknown): string {
-  if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
-  if (typeof v === "object" && v !== null) return "NaN";
-  if (typeof v === "symbol") return "NaN";
-  return String(Number(v));
-}
-export function format(f?: unknown, ...args: unknown[]): string {
-  if (typeof f !== "string") {
-    const parts: string[] = [];
-    if (f !== undefined || args.length > 0) parts.push(inspect(f));
-    for (const a of args) parts.push(inspect(a));
-    return parts.join(" ");
-  }
-  let out = "";
-  let argi = 0;
-  let last = 0;
-  for (let i = 0; i < f.length - 1; i++) {
-    if (f.charCodeAt(i) !== 37) continue; // %
-    const next = f.charCodeAt(i + 1);
-    if (next === 37) { out += f.slice(last, i) + "%"; last = i + 2; i++; continue; }
-    if (argi >= args.length) continue;
-    let piece: string | undefined = undefined;
-    const arg = args[argi];
-    switch (next) {
-      case 115: piece = typeof arg === "string" ? arg : (typeof arg === "object" && arg !== null && !(arg instanceof Error)) ? inspect(arg) : String(arg); break; // s
-      case 100: piece = formatNumber(arg); break; // d
-      case 105: piece = typeof arg === "object" && arg !== null ? "NaN" : String(parseInt(String(arg), 10)); break; // i
-      case 102: piece = typeof arg === "symbol" ? "NaN" : String(parseFloat(String(arg))); break; // f
-      case 106: { // j
-        try { piece = JSON.stringify(arg); if (piece === undefined) piece = "undefined"; }
-        catch (e) { if (e instanceof TypeError && e.message.includes("circular")) piece = "[Circular]"; else throw e; }
-        break;
-      }
-      case 111: case 79: piece = inspect(arg); break; // o O (%o shows no hidden properties here)
-      case 99: piece = ""; break; // c
-      default: continue;
-    }
-    out += f.slice(last, i) + piece;
-    last = i + 2;
-    i++;
-    argi++;
-  }
-  out += f.slice(last);
-  for (; argi < args.length; argi++) out += " " + formatValue(args[argi]);
-  return out;
-}
-export function formatWithOptions(_options: InspectOptions, f?: unknown, ...args: unknown[]): string { return format(f, ...args); }
+export interface InspectOptions { depth?: number | null; colors?: boolean; compact?: boolean | number; breakLength?: number; showHidden?: boolean; sorted?: boolean; getters?: boolean; maxArrayLength?: number | null; maxStringLength?: number | null; customInspect?: boolean; showProxy?: boolean; numericSeparator?: boolean }
+const kInspectCustom: unique symbol = Symbol.for("nodejs.util.inspect.custom") as unknown as typeof kInspectCustom;
+function inspectImpl(value: unknown, options?: InspectOptions): string { return host.inspect(value, options); }
+/** util.inspect: the runtime's formatter (runtime/inspect.c), Node's layout and options; and
+ *  inspect.custom: the symbol under which an object offers its own text (the formatter calls it). */
+export const inspect: typeof inspectImpl & { custom: typeof kInspectCustom } = inspectImpl as typeof inspectImpl & { custom: typeof kInspectCustom };
+inspect.custom = kInspectCustom;
+/** util.format: console.log's text for the arguments (the placeholders of a first string). */
+export function format(...args: unknown[]): string { return host.format(args); }
+export function formatWithOptions(options: InspectOptions, ...args: unknown[]): string { return host.format(args, options); }
 
 const kCustomPromisified: unique symbol = Symbol.for("nodejs.util.promisify.custom") as unknown as typeof kCustomPromisified;
 function promisifyImpl<T>(fn: (...args: any[]) => void): (...args: any[]) => Promise<T> {

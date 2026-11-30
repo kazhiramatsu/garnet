@@ -95,8 +95,10 @@ export interface GarnetNodeHost {
   /** The loop reads `fd` as data arrives: onData(bytes) per chunk, onEnd() at end of file (the fd is closed). */
   watchFd(fd: number, onData: (bytes: Uint8Array) => void, onEnd: () => void): number;
   unwatchFd(id: number): void;
-  /** The text console.log prints for a value. */
-  inspect(value: unknown): string;
+  /** util.inspect's text for a value (a string quoted), with util.inspect's options. */
+  inspect(value: unknown, options?: object): string;
+  /** util.format's text: console.log's line for the arguments, without its newline. */
+  format(args: unknown[], options?: object): string;
   /** The hook the loop calls when nothing keeps it alive: phase 0 is 'beforeExit' (the hook
    *  may schedule more work), phase 1 is 'exit' (its number is the exit status). */
   atExit(hook: (phase: number) => number | undefined): void;

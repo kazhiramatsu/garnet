@@ -12,6 +12,7 @@ type Encoding = "utf8" | "utf16le" | "latin1" | "ascii" | "base64" | "base64url"
 
 export interface Buffer extends Uint8Array<ArrayBuffer> {
   toString(encoding?: string, start?: number, end?: number): string;
+  inspect(): string;
   toJSON(): { type: "Buffer"; data: number[] };
   write(string: string, offset?: number | string, length?: number | string, encoding?: string): number;
   equals(other: Uint8Array): boolean;
@@ -243,6 +244,17 @@ defineMethod("toString", function (this: Uint8Array, encoding?: string, start?: 
   return decodeBytes(this, encodingOf(encoding), s, e);
 });
 proto.toLocaleString = proto.toString;
+// console.log's text (Node's buf.inspect, Buffer.prototype[util.inspect.custom]): `<Buffer 68 65>`,
+// the first INSPECT_MAX_BYTES (50) bytes in hex and how many more there are
+defineMethod("inspect", function (this: Uint8Array): string {
+  const shown = Math.min(50, this.length);
+  let str = "";
+  for (let i = 0; i < shown; i++) str += (i ? " " : "") + (this[i] < 16 ? "0" : "") + this[i].toString(16);
+  const remaining = this.length - 50;
+  if (remaining > 0) str += " ... " + remaining + " more byte" + (remaining > 1 ? "s" : "");
+  return "<Buffer " + str + ">";
+});
+(proto as { [key: symbol]: unknown })[Symbol.for("nodejs.util.inspect.custom")] = proto.inspect;
 defineMethod("toJSON", function (this: Uint8Array): { type: "Buffer"; data: number[] } {
   const data: number[] = [];
   for (let i = 0; i < this.length; i++) data.push(this[i]);
