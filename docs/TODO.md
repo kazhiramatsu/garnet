@@ -13936,7 +13936,12 @@ The other half of the second question, whether representation 0 stays buildable,
     to 13 hours) was made from it; the real chunks take 2 to 3 s a case (`arguments-object` 263 in 797 s, `asi` 102 in
     200 s; Session 366 had 0.6 s on the performance cores), so the scope is about 30 hours. The three jobs keep about
     2.8 of the six efficiency cores busy (CPU-bound, not I/O): more jobs there would scale with the fan still off, but
-    three is Kaz's limit, asked about.
+    three is Kaz's limit, asked about. Kaz allowed five (「効率コア上で並列を 5 に上げる」): the run was stopped at 01:16
+    after `language` up to `export` (11 chunks, 1,234 cases in 70 minutes) and resumed at 01:17 (c446dcf, night.sh's
+    default now five). Five jobs keep about 4.9 of the six efficiency cores busy; the five exporters of
+    `language/expressions` hold about 5.4 GB together, stable (82% of the memory free), and export about 220 cases a
+    minute. The chunk watchdog was a flat six hours, which `language/expressions` would have passed there (a stopped
+    chunk is marked and counted as done, its remaining cases lost): now 6 s a case, an hour at least.
   - **Where the cases are** (test262 91c70759): language 23,828, built-ins 23,852, annexB 1,086, intl402 3,382, staging
     1,487. By feature, Temporal alone is 4,613 of language, built-ins and annexB (9.5%), not implemented, nor Intl. The
     newer built-ins exist (a probe against V8: the Set methods, the copying array methods, isWellFormed, ArrayBuffer's
