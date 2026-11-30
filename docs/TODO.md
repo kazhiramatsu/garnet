@@ -13881,6 +13881,16 @@ The other half of the second question, whether representation 0 stays buildable,
   - Gates (`build/gates_s370d`): unit; conformance 836 / 836; bench within its budgets; bundler 56 / 56; tsc-ts against
     d2: outputs identical, instructions 1.0001 (its units partitioned the new way, once).
 
+- **`scripts/clean_worktrees.sh`** (Kaz asked for it and runs it): lists the worktrees and, with `--apply`, removes those
+  nothing would be lost from and nothing uses: not the main one, the current one, the script's own, a locked one or a
+  `--keep`; no process's working directory in it and no file changed within `--days` (3); its commit on some ref; every
+  uncommitted path as main has it or under `node_modules/`. The branch stays. `--archive` also takes those kept for
+  their contents, saving a patch and a tarball under `build/worktree_archive/` and an unreachable commit as an `attic/`
+  branch. Tested on a throwaway repository (every verdict, `--apply`, `--archive`, bash 3.2). Its dry run here: `wt_ir`
+  (3.0 GB) and `wt_s361` (47 MB; only an untracked `node_modules`) to remove; `wt360` kept for 14 uncommitted paths
+  (util.inspect work of 2026-10-30, not on main); `wt_vr` kept as changed within 3 days (with `--days 1` it goes: its one
+  untracked file is main's); `wt_dc` kept (the script is in it).
+
 State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
 of the location).
 
