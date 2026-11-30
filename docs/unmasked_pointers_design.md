@@ -448,7 +448,7 @@ drivers built with the flag; tsc-ts 0.9996).
   C names `ts_coro` members removed long ago, in either representation).
 - Measured at the same code, tsc-ts (the TypeScript 6.0.3 compiler project on one thread, five rounds, outputs identical)
   against representation 0's build of it: instructions -8.1%, cycles -5.4%, `__TEXT` 29.2 -> 28.4 MB (-2.9%).
-- Not measured: a default run's processes, the pattern kernels against Node, the instruction classes. They belong to the
+- Not measured: a default run's processes, the pattern kernels against Node, the instruction classes (`scripts/insnclass.py`). They belong to the
   profile of the runtime's hot functions (`ts_obj_ptr` where `ts_ptr` still masks).
 
 **Slice 5, representation 0 removed** (Session 370, Kaz: representation 0 need not be kept):

@@ -265,6 +265,8 @@ When an exporter/analyzer change produces a new IR/optimization pattern, **the f
   on the 66k-instruction selfhost (`scripts/bench_selfcompile.sh`'s emit-native takes hundreds of seconds = heavy. **Requires an agreed time window**).
 - **Don't leave heavy gates/benchmarks running in the background**: keep them in the foreground + a watchdog (detect a stuck fixture binary via etime×cpu and kill it).
   Absolute numbers under machine load are untrustworthy → **for A/B, alternate runs on the same input (ABAB)**, via rt.o swap or a full-build comparison.
+  The instruction A/Bs that do: `scripts/tsc_ts_insn_ab.sh <rounds> <A> <B>` for tsc-ts, `scripts/real_insn_ab.sh <rounds> <A> <B>` run inside
+  `build/real/<name>` for a real project's drivers (`build/real/<name>-work/driver.<tag>`); both compare the outputs.
 - **-0 (negative zero)**: behavior diverges between a `< 0` test (which treats -0 as non-negative) and a sign-bit test. `%f`/printf prints -0 as "-0", so
   route the absolute-value path through `fabs`.
 - **cell / capture**: when a closure captures a loop variable, variable writes must go through the capture cell (StoreField VALUE).
@@ -367,6 +369,18 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   libraries 6%; in the generated code, stack loads and stores (frame slots
   and the C compiler's spills) 20%, prologues and epilogues 14%, boxing
   moves 7%.
+- Over the same histograms, `scripts/insnclass.py <binary> <pcs>...` counts
+  the samples in generated code by the class of the instruction they fall on
+  (an upper bound for what removing that kind of work saves: frame set-up,
+  loads, the frozen byte's check, number conversions) and
+  `scripts/framefns.py <binary> <pcs>...` the frame instructions by
+  function, with their size and call sites. Over the IR after SROA
+  (`analyzer/target/release/tsaot <program.json> sroa > ir.json`),
+  `scripts/entrypot.py <ir.json> <binary> <pcs>...` bounds an entry without
+  a frame (functions with a return reachable through instructions that
+  change nothing) and `scripts/deadcaps.py <ir.json>` finds the capture
+  parameters no function reads. (Session 367's; in its build/s367 until
+  Session 370.)
 - A **measurement variant** settles what a profile only suggests: build the
   binary with one mechanism removed (a header copy with a function stubbed,
   a regex over the generated C, an env knob) and compare instructions and

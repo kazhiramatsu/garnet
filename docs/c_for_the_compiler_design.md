@@ -176,7 +176,7 @@ proof) or the encoding's (a pointer stored as itself); no statement to the C com
   that changes nothing (loads, tests, returns) under the function's name, every path that would call
   or store leaving by `return f_rest(args)`, a call in tail position; `f_rest` is the function as it
   is. In a plain build 3.5 to 5% of all samples are the frames of functions that have such a return
-  (`build/s367/entrypot.py`); under a profile the frames of functions of at most a thousand
+  (`scripts/entrypot.py`); under a profile the frames of functions of at most a thousand
   instructions are 2.6% in all, so it is worth little there. The failing side of a guard in the entry
   must leave, not run the generic read: `f_rest` would run it again.
 - **`pure` on what the analyzer proves pure and total**: the C compiler reloads every field after an
