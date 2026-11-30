@@ -170,6 +170,21 @@ function isSyntaxError(d: ts.Diagnostic): boolean {
   return true;
 }
 
+/** garnet's root (the checkout the exporter runs from), with forward slashes. */
+const GARNET_ROOT = path.resolve(__dirname, "..").split(path.sep).join("/");
+/** A file's absolute path with forward slashes. */
+function posixAbsolute(fileName: string): string {
+  return path.resolve(fileName).split(path.sep).join("/");
+}
+/** A file of garnet's own that a program can include (its modules under lib/, the generated prelude under
+ *  build/prelude/), named by its path from garnet's root; undefined for any other file. */
+function garnetRelativeName(posixPath: string): string | undefined {
+  for (const dir of ["/lib/", "/build/prelude/"]) {
+    if (posixPath.startsWith(GARNET_ROOT + dir)) return posixPath.slice(GARNET_ROOT.length + 1);
+  }
+  return undefined;
+}
+
 function garnetModulePaths(): ts.MapLike<string[]> {
   const lib = path.join(__dirname, "..", "lib");
   const paths: ts.MapLike<string[]> = {
@@ -1195,13 +1210,17 @@ class Exporter {
     if (id === undefined) { id = this.moduleNames.length; this.moduleNames.push(fileName); this.moduleIds.set(fileName, id); }
     return id;
   }
-  /* The module paths relative to the directory that contains them all, so
-     the units do not depend on where the build runs. */
-  relativeModuleNames(): string[] {
-    // a root file given relative to the working directory keeps its relative name
-    const files = this.moduleNames.map((f) => path.resolve(f).split(path.sep).join("/"));
+  /* The names the IR carries for source files (the module names the units are split by, the name of a binding that
+     is a file's module) are relative: garnet's own files (lib/, the generated prelude) to garnet's root, the
+     program's to the directory that holds all of the program's own modules. So nothing the exporter writes depends
+     on where the program or garnet lies (Session 370: tsc-ts built in two directories was partitioned into units two
+     ways, its module names having been relative to a directory that held garnet's lib/ as well). */
+  private programRootDir: string | undefined;
+  private programRoot(): string {
+    if (this.programRootDir !== undefined) return this.programRootDir;
+    const files = this.modules.map((m) => posixAbsolute(m.fileName)).filter((f) => garnetRelativeName(f) === undefined);
     const under = (d: string, c: string) => d === c || d.startsWith(c.endsWith("/") ? c : c + "/");
-    let common = files.length > 0 ? path.posix.dirname(files[0]) : "";
+    let common = files.length > 0 ? path.posix.dirname(files[0]) : posixAbsolute(".");
     for (const f of files) {
       while (!under(path.posix.dirname(f), common)) {
         const up = path.posix.dirname(common);
@@ -1209,7 +1228,24 @@ class Exporter {
         common = up;
       }
     }
-    return files.map((f) => path.posix.relative(common, f));
+    return (this.programRootDir = common);
+  }
+  /** A source file's name as the IR carries it (see programRoot). */
+  canonicalFileName(fileName: string): string {
+    const f = posixAbsolute(fileName);
+    return garnetRelativeName(f) ?? path.posix.relative(this.programRoot(), f);
+  }
+  /** A symbol's name where the IR makes a name of it: a file's module, which TypeScript names by the file's absolute
+   *  path in quotes, by the file's name as the IR carries it. */
+  irSymbolName(s: ts.Symbol): string | undefined {
+    const n = (s as { name?: string }).name;
+    if (n !== undefined && n.length > 2 && n.startsWith('"') && n.endsWith('"') && path.isAbsolute(n.slice(1, -1))) {
+      return `"${this.canonicalFileName(n.slice(1, -1))}"`;
+    }
+    return n;
+  }
+  relativeModuleNames(): string[] {
+    return this.moduleNames.map((f) => this.canonicalFileName(f));
   }
   noteFnModule(fnId: number, fileName: string | undefined = this.curModuleFile): void {
     if (fileName !== undefined) this.fnModule.set(fnId, this.moduleId(fileName));
@@ -3901,7 +3937,7 @@ class Exporter {
       for (const sym of syms) {
         // the variable's name after the binding id, for diagnostics (the
         // field name is internal: records are never reflected on)
-        const vname = ((sym as { name?: string }).name ?? "").replace(/[^A-Za-z0-9_$]/g, "");
+        const vname = (this.irSymbolName(sym) ?? "").replace(/[^A-Za-z0-9_$]/g, "");
         const fname = vname ? `c${this.bindingIdOf(sym)}_${vname}` : `c${this.bindingIdOf(sym)}`;
         ownFields.push(fname);
         fields.set(sym, this.internField(fname));
@@ -3928,7 +3964,7 @@ class Exporter {
           let t: ts.Type;
           try { t = this.checker.getTypeOfSymbolAtLocation(sym, decl); } catch { continue; }
           if (this.classify(t) !== "primitive") continue;
-          const vname = ((sym as { name?: string }).name ?? "").replace(/[^A-Za-z0-9_$]/g, "");
+          const vname = (this.irSymbolName(sym) ?? "").replace(/[^A-Za-z0-9_$]/g, "");
           m.set(vname ? `c${this.bindingIdOf(sym)}_${vname}` : `c${this.bindingIdOf(sym)}`, new Set([this.isInt32ValuedType(t) ? "int32" : "number"]));
         }
         if (m.size > 0) this.instFieldTypes.set(classId, m);
@@ -16993,9 +17029,9 @@ class Exporter {
     }
     return this.debugNameOf(p);
   }
-  /** `file:line:col` of a function's source (the file relative to the working directory), carried
-   *  by the IR function and written as a comment at the head of its C body; undefined for a
-   *  synthesized node. */
+  /** `file:line:col` of a function's source (the file relative to the working directory; outside it,
+   *  garnet's own files from garnet's root and any other whole), carried by the IR function and written
+   *  as a comment at the head of its C body; undefined for a synthesized node. */
   private srcFileNames = new Map<string, string>();
   srcOf(node: ts.Node): string | undefined {
     try {
@@ -17004,7 +17040,7 @@ class Exporter {
       let rel = this.srcFileNames.get(sf.fileName);
       if (rel === undefined) {
         rel = path.relative(process.cwd(), sf.fileName).replace(/\\/g, "/");
-        if (rel.startsWith("..")) rel = sf.fileName;
+        if (rel.startsWith("..")) rel = garnetRelativeName(posixAbsolute(sf.fileName)) ?? sf.fileName;
         this.srcFileNames.set(sf.fileName, rel);
       }
       const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -18782,7 +18818,7 @@ class Exporter {
     for (const md of this.methodDecls) {
       for (const s of this.freeVars(md.node as unknown as FnLike)) {
         if (!this.isScriptGlobalVarSymbol(s) && this.moduleScopeSyms.has(s) && !this.moduleCellGlobal.has(s)) {
-          const gid = this.internGlobal(`__modcell_${(s as any).name ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`);
+          const gid = this.internGlobal(`__modcell_${this.irSymbolName(s) ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`);
           this.moduleCellGlobal.set(s, gid);
           this.cellBindings.add(s); // ensure it's cell-allocated in __module_init
         }
@@ -18792,7 +18828,7 @@ class Exporter {
     // `const f = () => ...` threads the record alone (constFnSymbols): its callers hold no such cell. Published too.
     for (const s of this.tdzBindings) {
       if (!this.isScriptGlobalVarSymbol(s) && this.moduleScopeSyms.has(s) && !this.moduleCellGlobal.has(s)) {
-        this.moduleCellGlobal.set(s, this.internGlobal(`__modcell_${(s as any).name ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`));
+        this.moduleCellGlobal.set(s, this.internGlobal(`__modcell_${this.irSymbolName(s) ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`));
         this.cellBindings.add(s);
       }
     }
@@ -18806,7 +18842,7 @@ class Exporter {
       if (!this.isVarRef(id)) return;
       const s = this.symbolOf(id);
       if (s && !this.isScriptGlobalVarSymbol(s) && this.moduleScopeSyms.has(s) && !this.moduleCellGlobal.has(s)) {
-        const gid = this.internGlobal(`__modcell_${(s as any).name ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`);
+        const gid = this.internGlobal(`__modcell_${this.irSymbolName(s) ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`);
         this.moduleCellGlobal.set(s, gid);
         this.cellBindings.add(s);
       }
