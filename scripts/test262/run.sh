@@ -4,10 +4,12 @@
 # under build/test262_out; a chunk with a log is skipped, so a stopped run resumes (delete the logs to redo).
 #   scripts/test262/run.sh [subpath...]     default: all of test/, split at the second level
 # TSAOT_CONF_JOBS (default 3), TSAOT_CONF_TIMEOUT (default 20 s), TSAOT_T262_SRC (default build/test262_src).
+# TSAOT_T262_OUT (default build/test262_out) for another directory; TSAOT_T262_CHUNK_LIMIT (default 21600 s) stops a
+# chunk that runs longer (a hung export; language/expressions, the largest, is 11,214 cases), its log marked.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC="${TSAOT_T262_SRC:-$ROOT/build/test262_src}"
-OUT="$ROOT/build/test262_out"; GEN="$ROOT/build/test262_gen"
+OUT="${TSAOT_T262_OUT:-$ROOT/build/test262_out}"; GEN="$ROOT/build/test262_gen"
 mkdir -p "$OUT"
 export TSAOT_CC="${TSAOT_CC:-cc -O1}"
 RT_OBJ="$OUT/rt.o"
@@ -27,7 +29,10 @@ for c in "${chunks[@]}"; do
   t0=$(date +%s)
   TSAOT_CONF_DIR="$GEN/$name" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 \
     TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-20}" TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" \
-    nice -n 12 bash "$ROOT/scripts/run_conformance.sh" dir > "$OUT/$name.log" 2>&1
+    nice -n 12 perl -e 'alarm shift; exec @ARGV' "${TSAOT_T262_CHUNK_LIMIT:-21600}" \
+    bash "$ROOT/scripts/run_conformance.sh" dir > "$OUT/$name.log" 2>&1
+  rc=$?
+  [[ $rc -eq 142 ]] && echo "[test262] chunk stopped after ${TSAOT_T262_CHUNK_LIMIT:-21600} s (rc 142)" >> "$OUT/$name.log"
   echo "[test262] $c: $(wc -l < "$GEN/$name/META.tsv") cases in $(( $(date +%s) - t0 )) s: $(tail -1 "$OUT/$name.log" | cut -c1-60)"
   rm -rf "${GEN:?}/${name:?}"
 done
