@@ -13918,6 +13918,48 @@ The other half of the second question, whether representation 0 stays buildable,
     (`attic/wt360-inspect-draft`, `s367-startup`, `s361-wip`). Left: the main checkout (`s362-wip`, clean, its commit on
     `origin/s363-dc`) and `build/wt_dc`.
 
+- **test262 resumed** (Kaz: back to passing all of test262; the measurement runs quietly at night, fixes until then).
+  Branch `s370-test262`. The state recalled from Sessions 363 and 366 (the last full `language/expressions` 9,260 of
+  11,152 is Session 363's middle; Session 366's sample 99.7% of the runnable).
+  - **The night run**: `scripts/test262/night.sh` (every directory run.sh covers, at background priority under caffeinate,
+    resumable; `--new` keeps the previous `build/test262_out` aside, whose six sample chunks would otherwise be skipped).
+    run.sh takes `TSAOT_T262_OUT` and stops a chunk past six hours (a hung export). `scripts/test262/cases.sh <paths>`
+    runs given cases in `build/test262_cases` for the check of a fix.
+  - **Where the cases are** (test262 91c70759): language 23,828, built-ins 23,852, annexB 1,086, intl402 3,382, staging
+    1,487. By feature, Temporal alone is 4,613 of language, built-ins and annexB (9.5%), not implemented, nor Intl. The
+    newer built-ins exist (a probe against V8: the Set methods, the copying array methods, isWellFormed, ArrayBuffer's
+    transfer and resize, groupBy, Promise.withResolvers and try, RegExp's duplicate named groups and modifiers).
+    Rough counts of what Session 363 left open: `super()` in an arrow 12 files, more than one `super()` 7, an
+    assignment to a function declaration's binding 5.
+  - **A class value relinked by Object.setPrototypeOf** (`target-super-{identifier,computed}-reference-null`, and a probe
+    found more, all silent): `C[k]`, `C.m` through a key and C's own keys lost its statics, what the new prototype gives
+    was not inherited where the class was named, a static `super` read the declared parent, and a function relinked to
+    null answered Function.prototype. A class value whose static container is its own (own_statics, set by the
+    generated code) takes the prototype on the container, behind its statics. The container of a class with no
+    ancestor's statics had Object.prototype behind it: `C.call` was undefined, a static `super.toString` was
+    Object.prototype's; Function.prototype now. A static `super.x = v` is [[Set]] on the class's prototype with the
+    receiver; OrdinarySet's receiver part takes a class value's own properties from its container.
+  - **Reflect.set over a function target** wrote on the target (`super.x = v` in a static method wrote
+    Function.prototype.x; `Reflect.set(fn, k, v, r)` too): the receiver's now.
+  - **`super` in a class without `extends`**: untyped mode refused it (TypeScript's 2335 counted as an early error, which
+    it is for `super()` alone); `super.m()` of a member no class on the chain declares stopped at the unimplemented
+    dynamic dispatch: read off the home object's prototype at run time.
+  - **The global object's built-ins were enumerable** (V8: not): `Object.keys(globalThis)` and `for..in` listed them.
+  - test262: the two reference-null cases pass; `language/expressions/super` 87 pass, the rest no-eval or refused by V8 as
+    well. Fixtures `classes/static_super_relinked`, `classes/static_super_assign`, `classes/super_base_class`,
+    `stdlib/global_object_builtins`.
+  - Gates (`build/gates_s370e`, and unit and conformance again after the Reflect.set fix): unit; conformance 842 / 842
+    plain and strict; bundler 56 / 56; bench within its budgets; tsc-ts, hono, hono_app and vue outputs identical,
+    instructions 1.0000 each. ir-parity: 194 files differ, only in `__static_init` functions and the functions with the
+    changed operations (`class.ownStatics`, `function.prototype`, `super.set`, a class value, `reflect.apply`), and 9 new
+    (the fixtures, and `classes/super_assign` untyped, which 2335 refused); the snapshot taken again.
+  - Left, recorded: a static `super.m()` that resolves at compile time does not see a relink of the class (a relink and a
+    static super call together); a second `super()` and `super()` through an arrow in untyped code (the constructor's
+    this-binding state shared with arrows, the field initializers after an arrow's `super()`); an assignment to a
+    function declaration's binding is a compile-time reject (the plan: such a declaration rewritten to a hoisted
+    `var f = function () {}` before the checker); the global object holds only the built-ins a program names (each set
+    up with its use), and no Intl.
+
 State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
 of the location). Every `analyzer/target` under the checkout was deleted at Kaz's request (0.93 GB: the caches of
 `wt_dc` and `wt_ir`, and copied `release/tsaot` binaries elsewhere); `wt_dc`'s release build was made again for the
@@ -13925,6 +13967,9 @@ worktrees' work (26 s), any other checkout builds tsaot first (`cargo build --re
 rebuilds it but `gate.sh ci`). tsc-ts built at this code: `build/tsc_ts_native_loc1` (the next A/B's base).
 
 Next session, in order:
+0. test262 (Kaz's goal): the night's measurement (`bash scripts/test262/night.sh --new`, then without `--new` until it
+   ends), then the failures by cause, the largest first, each with a fixture. Open with Kaz: whether "all" counts the
+   cases no compiled strict module can run (`v8-also`, `no-eval`), and whether Temporal, intl402 and staging are in.
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
    mask).
 2. Slice 4's measurements not taken: a default run of tsc-ts (all processes), the pattern kernels against Node, the
