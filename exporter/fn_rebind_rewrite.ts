@@ -98,6 +98,11 @@ function assignedIdentifiers(sf: ts.SourceFile): ts.Identifier[] {
       }
     }
   };
+  /** the identifiers of a `var`'s binding name (an identifier or a pattern) */
+  const names = (b: ts.BindingName): void => {
+    if (ts.isIdentifier(b)) out.push(b);
+    else for (const e of b.elements) if (!ts.isOmittedExpression(e)) names(e.name);
+  };
   const visit = (n: ts.Node): void => {
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
       if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) pattern(n.left);
@@ -107,6 +112,10 @@ function assignedIdentifiers(sf: ts.SourceFile): ts.Identifier[] {
       out.push(n.operand);
     } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
       pattern(n.initializer);
+    } else if (ts.isVariableDeclarationList(n) && (n.flags & ts.NodeFlags.BlockScoped) === 0) {
+      // `var f = v` beside `function f` writes the declaration's binding, as does `for (var f of xs)` each iteration
+      const loopHead = (ts.isForInStatement(n.parent) || ts.isForOfStatement(n.parent)) && n.parent.initializer === n;
+      for (const d of n.declarations) if (d.initializer !== undefined || loopHead) names(d.name);
     }
     ts.forEachChild(n, visit);
   };
