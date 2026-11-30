@@ -163,7 +163,16 @@ Where it differs from the design above:
   the project or the build is (the native build scripts copy the project
   into each work directory and give the entry relative to it; before the
   paths were resolved, that one relative name made every path relative to
-  `/`, and an edit moved the modules between the bins).
+  `/`, and an edit moved the modules between the bins). Garnet's own modules
+  (`lib/`, the generated prelude under `build/prelude/`) count apart since
+  Session 370: they are named from garnet's root, and the directory is the
+  one that holds the program's own modules. Before, a program that imported
+  a Node module had that directory above both the project and garnet's
+  checkout, so the work directory's name was in every path: tsc-ts built in
+  two directories was partitioned two ways (35 of 46 files of C differed,
+  +-0.04% of instructions). A binding that is a file's module takes the
+  same relative name in the IR's names (TypeScript names the module by its
+  absolute path).
 - **The partition.** A module above 20,000 lines gets chunks of its own
   (`m_<stem>_<hash>_<k>.c`, a tail under a quarter of a chunk joining the
   chunk before it); the smaller modules share 16 bins by a hash of their

@@ -13860,9 +13860,29 @@ The other half of the second question, whether representation 0 stays buildable,
     the units' names follow, and so does the partition into units: d1's and d2's `program.json` differ in 206 bytes (all
     `1` -> `2`), their C in 35 of 46 files, their `__text` by 416 bytes. An A/B between two such builds carries that
     (+-0.04% of instructions: Session 370's 0.9996 between the default and the flagged build was this too). A change that
-    should not move the code is shown by compiling one build's C against both sources, as above.
+    should not move the code is shown by compiling one build's C against both sources, as above. Fixed the same day
+    (below).
+- **The IR's names no longer carry where the program or garnet lies** (Kaz: fix the above). The module names the units
+  are split by were relative to the directory holding every module, garnet's `lib/` and generated prelude included, so
+  that directory sat above both the project and garnet's checkout. Now garnet's own files are named from garnet's root
+  (`lib/node/fs.ts`) and the program's from the directory holding the program's own modules (`compiler/scanner.ts`); a
+  binding that is a file's module (TypeScript names it by its absolute path) takes the same name in the capture records'
+  fields and the module cells' globals (`c351_Usershiramatsudevgarnetbuildwt_dclibnodefs` -> `c351_libnodefs`); a
+  function's `src` comment names a garnet file outside the working directory from garnet's root.
+  `docs/build_split_design.md` says so.
+  - tsc-ts built in `tsc_ts_native_loc1` and in `tsc_ts_native_location_two`: `program.json`, `labels.json`,
+    `units.order` and all 46 files of C identical (the second build took 56 s: every unit a cache hit), the binaries'
+    code and data sections identical. They differ only in `__LINKEDIT`: the debug map's object paths (120 bytes for the
+    longer name) and the UUID that follows.
+  - ir-parity: 224 files differed from the morning's snapshot, every difference a name less its location prefix (222
+    module paths, 25 field names, one module cell's name). The snapshot taken again (the morning's kept as
+    `build/ir_parity/snap_2026-11-30`). What still names a location in the corpus is `import.meta`'s path in
+    `functions/new_target_import_meta` (the program's own path is its meaning) and one bundler reject's message.
+  - Gates (`build/gates_s370d`): unit; conformance 836 / 836; bench within its budgets; bundler 56 / 56; tsc-ts against
+    d2: outputs identical, instructions 1.0001 (its units partitioned the new way, once).
 
-State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed).
+State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
+of the location).
 
 Next session, in order:
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
