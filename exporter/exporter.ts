@@ -22,6 +22,7 @@ import * as path from "path";
 import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, dynamicClasses } from "./class_extract";
 import { jsEarlyErrors } from "./early_errors";
 import { rewriteUsing } from "./using_rewrite";
+import { rewriteReboundFunctions } from "./fn_rebind_rewrite";
 import { uniquePrivateNames, privateDisplayName, privateBrand, PRIVATE_MARK } from "./private_names";
 import { JSX_ENTITIES } from "./jsx_entities";
 /** A regexp literal's text split into its source and flags (`/src/flags`). */
@@ -597,6 +598,9 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
       if (sf && !sf.isDeclarationFile) {
         const rewritten = rewriteUsing(sf);
         if (rewritten !== undefined) sf = ts.createSourceFile(fileName, rewritten, languageVersion, true);
+        // a function declaration the unchecked program assigns: a hoisted `var f = function () {}` (fn_rebind_rewrite.ts)
+        const rebound = rewriteReboundFunctions(sf, process.env.TSAOT_UNTYPED === "1");
+        if (rebound !== undefined) sf = ts.createSourceFile(fileName, rebound, languageVersion, true);
         uniquePrivateNames(sf);
       }
       return sf;
