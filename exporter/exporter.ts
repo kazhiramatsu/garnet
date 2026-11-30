@@ -1787,6 +1787,11 @@ class Exporter {
     const dst = this.newLocal(ctx, "reference", "this");
     if (this.sourceMode === "script" && ctx.id === this.moduleInitId) {
       ctx.body.push({ kind: "LoadBuiltinFn", dst, builtin: "globalThis" });
+    } else {
+      // undefined (a module's top level, a strict function's): written, not left to the local's start, which a
+      // coroutine's frame does not keep past a suspension (the zero word was read after a top-level `await`:
+      // the number 0 in representation 0, an object at address 0, a fault, in representation 1)
+      ctx.body.push({ kind: "Const", dst, value: { kind: "Undef" } });
     }
     return dst;
   }
