@@ -13953,12 +13953,24 @@ The other half of the second question, whether representation 0 stays buildable,
     instructions 1.0000 each. ir-parity: 194 files differ, only in `__static_init` functions and the functions with the
     changed operations (`class.ownStatics`, `function.prototype`, `super.set`, a class value, `reflect.apply`), and 9 new
     (the fixtures, and `classes/super_assign` untyped, which 2335 refused); the snapshot taken again.
+  - **A function declaration's binding assigned in unchecked code** (a lazily redefined function, a destructuring or
+    `for..of` target) was a compile-time reject: such a declaration is a hoisted `var f = function () {}` before the
+    checker now (`exporter/fn_rebind_rewrite.ts`, a syntactic scope walk; checked code keeps TypeScript's 2630, overloads
+    and a default export keep the reject). Fixture `functions/function_binding_rebound`.
+  - **A module's top-level `this` after an `await` faulted** (found by running `language/module-code` for the rewrite):
+    `lowerUnboundThis` wrote nothing, and the module's coroutine does not keep such a local past a suspension, so the
+    zero word was read (silently 0 under representation 0). It writes undefined. `top-level-await` 219 of 251 pass, the
+    rest V8's refusals and two of TypeScript's parser (TS1005 on an object literal after `await`). Fixture
+    `async/top_level_this_after_await`.
+  - Seen in `language/module-code` (1,051 cases with `statements/function`: 770 pass, 179 V8's, 71 no-eval), for after
+    the night: 12 negative cases run where V8 refuses at link time (ambiguous and missing exports through a star),
+    `export * as "a string"` and empty import attributes are rejects, `import source` (a proposal) too;
+    `statements/function` S13.2.2_A1_T1 (`isPrototypeOf` of a constructed object) and S13_A19_T2.
   - Left, recorded: a static `super.m()` that resolves at compile time does not see a relink of the class (a relink and a
     static super call together); a second `super()` and `super()` through an arrow in untyped code (the constructor's
-    this-binding state shared with arrows, the field initializers after an arrow's `super()`); an assignment to a
-    function declaration's binding is a compile-time reject (the plan: such a declaration rewritten to a hoisted
-    `var f = function () {}` before the checker); the global object holds only the built-ins a program names (each set
-    up with its use), and no Intl.
+    this-binding state shared with arrows, the field initializers after an arrow's `super()`); the global object holds
+    only the built-ins a program names (each set up with its use), and no Intl; private names are one per class
+    declaration, not per evaluation (CLAUDE.md's known items).
 
 State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
 of the location). Every `analyzer/target` under the checkout was deleted at Kaz's request (0.93 GB: the caches of
