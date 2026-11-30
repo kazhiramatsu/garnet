@@ -4622,7 +4622,15 @@ tsv ts_global_get(const char* name){
   if (!name) return TS_UNDEFINED;
   return ts_get(g_global_this_v, ts_intern_field(name, (uint32_t)strlen(name)));
 }
+/* A built-in on the global object: writable, not enumerable, configurable, as V8 defines them (`Object.keys(globalThis)`
+   lists none). A host's global that Node makes enumerable (fetch) is ts_global_set_enumerable. */
 void ts_global_set(const char* name, tsv val){
+  ts_global_this_init();
+  ts_gc_root(&val);
+  ts_define_data(g_global_this_v, ts_intern_field(name, (uint32_t)strlen(name)), val, 0, 1, 1);
+  ts_gc_unroot(1);
+}
+void ts_global_set_enumerable(const char* name, tsv val){
   ts_global_this_init();
   ts_set_cstr(g_global_this_v, name, val);
 }

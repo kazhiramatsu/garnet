@@ -15916,7 +15916,7 @@ fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_global
     }
     if needs_fetch {
         s.push_str(
-            "  ts_global_set(\"fetch\", ts_make_global_fn(ts_fnval_global_fetch, 1u, \"fetch\", 0));\n",
+            "  ts_global_set_enumerable(\"fetch\", ts_make_global_fn(ts_fnval_global_fetch, 1u, \"fetch\", 0));\n",
         );
     }
     if needs_typed_array_globals {
