@@ -13929,11 +13929,14 @@ The other half of the second question, whether representation 0 stays buildable,
     pid in `build/test262_night.pid`, a second start refused) and `--stop` ends the whole process group. A chunk's log is
     `<name>.log.part` until the chunk ends: a run stopped inside a chunk kept a partial log, and the resumed run skipped
     the rest of that chunk as done. The generated cases follow `TSAOT_T262_OUT` (`<out>_gen`), so a trial run does not
-    share them. At background priority every process of the run is on the efficiency cores (PRI 4, the fan off): a case
-    takes about 1.0 s of a three-job run against 0.6 s on the performance cores (111 cases of
-    `language/statements/switch`; a small chunk pays about 20 s more for its export), so the scope's 44,161 cases are
-    about 12 to 13 hours, and a test's watchdog is 40 s there (run.sh's 20 s at the same margin). Checked on two small
-    chunks: started, a second start refused, stopped inside a chunk, resumed, ended with SUMMARY.txt.
+    share them. At background priority every process of the run is on the efficiency cores (PRI 4, the fan off), and a
+    test's watchdog is 40 s there (run.sh's 20 s). Checked on two small chunks: started, a second start refused,
+    stopped inside a chunk, resumed, ended with SUMMARY.txt. The speed: a sample of 111 light cases
+    (`language/statements/switch`, a quarter no-eval) gave 1.0 s a case of a three-job run, and the first estimate (12
+    to 13 hours) was made from it; the real chunks take 2 to 3 s a case (`arguments-object` 263 in 797 s, `asi` 102 in
+    200 s; Session 366 had 0.6 s on the performance cores), so the scope is about 30 hours. The three jobs keep about
+    2.8 of the six efficiency cores busy (CPU-bound, not I/O): more jobs there would scale with the fan still off, but
+    three is Kaz's limit, asked about.
   - **Where the cases are** (test262 91c70759): language 23,828, built-ins 23,852, annexB 1,086, intl402 3,382, staging
     1,487. By feature, Temporal alone is 4,613 of language, built-ins and annexB (9.5%), not implemented, nor Intl. The
     newer built-ins exist (a probe against V8: the Set methods, the copying array methods, isWellFormed, ArrayBuffer's
