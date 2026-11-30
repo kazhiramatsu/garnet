@@ -13892,7 +13892,9 @@ The other half of the second question, whether representation 0 stays buildable,
   untracked file is main's); `wt_dc` kept (the script is in it).
 
 State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
-of the location).
+of the location). Every `analyzer/target` under the checkout was deleted at Kaz's request (0.93 GB: the caches of
+`wt_dc` and `wt_ir`, and copied `release/tsaot` binaries elsewhere): build tsaot first (`cargo build --release` in
+`analyzer/`); nothing else rebuilds it but `gate.sh ci`.
 
 Next session, in order:
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
