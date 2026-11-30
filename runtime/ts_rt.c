@@ -23024,9 +23024,12 @@ tsv ts_super_set(tsv proto, tsv k, tsv v, tsv receiver){
 }
 tsv ts_reflect_set_recv(tsv t, tsv k, tsv v, tsv r){
   reflect_require(t, "set");
-  if (r == t || !ts_is_obj(t) || ts_same_cell(r, t)) return ts_reflect_set(t, k, v);
+  /* a function target (a class value, Function.prototype: a static method's `super`) walks as an object does: a
+     property it lacks is the receiver's to create, not the target's (`super.x = v` wrote Function.prototype.x) */
+  if (r == t || !ts_is_propbag(t) || ts_same_cell(r, t)) return ts_reflect_set(t, k, v);
   if (g_has_proxies && ts_is_proxy(t)) return ts_bool(ts_proxy_set_v(t, k, v, r));
-  if (((ts_gc_header*)ts_ptr(t))->kind != TS_KIND_OBJECT) return ts_reflect_set(t, k, v);
+  uint8_t tkind = ((ts_gc_header*)ts_ptr(t))->kind;
+  if (tkind != TS_KIND_OBJECT && tkind != TS_KIND_FUNC) return ts_reflect_set(t, k, v);
   ts_gc_root(&t); ts_gc_root(&v); ts_gc_root(&r);
   ts_key key;
   int ok = ts_key_from_value(k, &key) ? ordinary_set_recv(t, key, v, r) : 0;
