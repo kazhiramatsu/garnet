@@ -13891,6 +13891,31 @@ The other half of the second question, whether representation 0 stays buildable,
   (util.inspect work of 2026-10-30, not on main); `wt_vr` kept as changed within 3 days (with `--days 1` it goes: its one
   untracked file is main's); `wt_dc` kept (the script is in it).
 
+- **The worktrees' leftovers put away** (Kaz: move what is uncommitted and the scripts that are needed; finish each piece
+  of work properly every time). What sat outside git:
+  - `build/wt360`: a month-old uncommitted draft of util.inspect on a detached 910d035 (a `runtime/inspect.c` of its own,
+    the Node modules over it, five fixtures, the probes it was compared with). The feature landed on main another way
+    (8de4714). The draft is the branch `attic/wt360-inspect-draft` now (b7b762b, pushed; the probes as sources only), and
+    the exporter's two stray outputs at the worktree's root are gone. Of its five fixtures two pass on main and are on
+    main now: `functions/bound_name_length` (bound functions, through console.log too) and
+    `stdlib/console_inspect_layout` (the draft's `console_inspect`, a different fixture from main's). Three fail on main
+    and stay on the branch, each a difference from Node: `node/util_inspect` (the `sorted` option, colors through
+    `formatWithOptions`, `%o`'s `[length]` of a nested array), `stdlib/console_format` (`%j` of a cycle throws where
+    Node prints `[Circular]`, and the run ends there), `errors/error_inspect` (an error whose `name` is a number or
+    null, a `stack` that is an object; console.error's line printed before stdout's).
+  - `s361-wip` (wt_s361's branch, not merged into main) existed only here: pushed.
+  - The scripts every session used and git did not have: `scripts/real_insn_ab.sh` (the drivers' instruction A/B; a
+    copy in each gate runner's directory since Session 363; `build/real` is a link into the main checkout's `build/`,
+    so it is called by its path from the checkout) and Session 367's profile tools from `wt_dc/build/s367`:
+    `scripts/insnclass.py`, `scripts/framefns.py`, `scripts/entrypot.py`, `scripts/deadcaps.py` (`docs/agent_workflow.md`
+    says how to use them). Each was run from its new place: the A/B on hono's v1 and d1 drivers (outputs identical,
+    instructions 1.0000), the four tools on a fresh profile of tsc-ts or of a small program and its IR after SROA. The
+    rest of `build/s367` is that session's one-off edits and measurements.
+  - ir-parity: the two new fixtures added 12 files and moved nothing else; the snapshot taken again (the afternoon's not
+    kept: it is this one less those files).
+  - `scripts/clean_worktrees.sh`'s dry run now lists `wt360`, `wt_ir` and `wt_s361` for removal and keeps `wt_dc`
+    (the script is in it) and `wt_vr` (an exporter output of 2026-11-28 counts as use; `--days 1` lists it). Kaz runs it.
+
 State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
 of the location). Every `analyzer/target` under the checkout was deleted at Kaz's request (0.93 GB: the caches of
 `wt_dc` and `wt_ir`, and copied `release/tsaot` binaries elsewhere): build tsaot first (`cargo build --release` in
@@ -13900,4 +13925,6 @@ Next session, in order:
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
    mask).
 2. Slice 4's measurements not taken: a default run of tsc-ts (all processes), the pattern kernels against Node, the
-   instruction classes.
+   instruction classes (`scripts/insnclass.py`).
+3. The three fixtures of `attic/wt360-inspect-draft` that fail on main (`node/util_inspect`, `stdlib/console_format`,
+   `errors/error_inspect`): the differences from Node listed above, then the fixtures on main.
