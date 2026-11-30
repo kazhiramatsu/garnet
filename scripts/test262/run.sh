@@ -6,8 +6,9 @@
 #   scripts/test262/run.sh [subpath...]     default: what is in scope (language, built-ins but Temporal, annexB),
 #                                            split at the second level
 # TSAOT_CONF_JOBS (default 3), TSAOT_CONF_TIMEOUT (default 20 s), TSAOT_T262_SRC (default build/test262_src).
-# TSAOT_T262_OUT (default build/test262_out) for another directory; TSAOT_T262_CHUNK_LIMIT (default 21600 s) stops a
-# chunk that runs longer (a hung export; language/expressions, the largest, is 11,214 cases), its log marked.
+# TSAOT_T262_OUT (default build/test262_out) for another directory; TSAOT_T262_CHUNK_LIMIT stops a chunk that runs
+# longer (a hung export), its log marked: by default 6 s a case, an hour at least (twice the slowest rate seen, three
+# jobs on the efficiency cores; language/expressions, the largest chunk, is 11,214 cases: 18.7 hours).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC="${TSAOT_T262_SRC:-$ROOT/build/test262_src}"
@@ -33,15 +34,17 @@ for c in "${chunks[@]}"; do
   rm -rf "${GEN:?}/${name:?}"
   node "$ROOT/scripts/test262/gen.mjs" "$SRC" "$GEN/$name" "$c" > "$OUT/$name.gen" 2>&1 || { echo "[test262] gen failed: $c"; continue; }
   cp "$GEN/$name/META.tsv" "$OUT/$name.meta"
+  n=$(( $(wc -l < "$GEN/$name/META.tsv") ))
+  limit="${TSAOT_T262_CHUNK_LIMIT:-$(( n * 6 > 3600 ? n * 6 : 3600 ))}"
   t0=$(date +%s)
   TSAOT_CONF_DIR="$GEN/$name" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 \
     TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-20}" TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" \
-    nice -n 12 perl -e 'alarm shift; exec @ARGV' "${TSAOT_T262_CHUNK_LIMIT:-21600}" \
+    nice -n 12 perl -e 'alarm shift; exec @ARGV' "$limit" \
     bash "$ROOT/scripts/run_conformance.sh" dir > "$OUT/$name.log.part" 2>&1
   rc=$?
-  [[ $rc -eq 142 ]] && echo "[test262] chunk stopped after ${TSAOT_T262_CHUNK_LIMIT:-21600} s (rc 142)" >> "$OUT/$name.log.part"
+  [[ $rc -eq 142 ]] && echo "[test262] chunk stopped after $limit s (rc 142)" >> "$OUT/$name.log.part"
   mv "$OUT/$name.log.part" "$OUT/$name.log"
-  echo "[test262] $c: $(wc -l < "$GEN/$name/META.tsv") cases in $(( $(date +%s) - t0 )) s: $(tail -1 "$OUT/$name.log" | cut -c1-60)"
+  echo "[test262] $c: $n cases in $(( $(date +%s) - t0 )) s: $(tail -1 "$OUT/$name.log" | cut -c1-60)"
   rm -rf "${GEN:?}/${name:?}"
 done
 python3 "$ROOT/scripts/test262/summary.py" "$OUT" --top 40 > "$OUT/SUMMARY.txt"

@@ -10,10 +10,11 @@
 #   bash scripts/test262/night.sh --stop               stop it (the chunk it was in is redone the next time)
 # A subpath list (run.sh's arguments) measures those directories only. Progress: build/test262_night.log (a line
 # per chunk); the result: build/test262_out/SUMMARY.txt.
-# TSAOT_CONF_JOBS (default 3, Kaz's limit). On the efficiency cores a case takes 2 to 3 s of a three-job run (the
-# first chunks, 2026-12-01: arguments-object 3.0 s, asi 2.0 s; Session 366 had 0.6 s on the performance cores), so the
-# whole scope (44,161 cases) is about 30 hours; the three jobs keep about 2.8 of the six efficiency cores busy. The
-# watchdog of a test's run is 40 s here (TSAOT_CONF_TIMEOUT; run.sh has 20 s).
+# TSAOT_CONF_JOBS (default 5: Kaz, 2026-12-01, for this run on the efficiency cores only, where it keeps the fan off;
+# elsewhere the limit is 3). On the efficiency cores a case took 2 to 3 s of a three-job run (the first chunks,
+# 2026-12-01: arguments-object 3.0 s, asi 2.0 s; Session 366 had 0.6 s on the performance cores), the three jobs
+# keeping about 2.8 of the six cores busy. The watchdog of a test's run is 40 s here (TSAOT_CONF_TIMEOUT; run.sh has
+# 20 s).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${TSAOT_T262_OUT:-$ROOT/build/test262_out}"
@@ -48,7 +49,7 @@ if [[ -z "${TSAOT_T262_SRC:-}" ]]; then
 fi
 [[ -d "$TSAOT_T262_SRC/test" ]] || { echo "no test262 checkout at $TSAOT_T262_SRC" >&2; exit 1; }
 [[ -x "$ROOT/analyzer/target/release/tsaot" ]] || { echo "build tsaot first: cargo build --release in analyzer/" >&2; exit 1; }
-export TSAOT_T262_SRC TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-40}"
+export TSAOT_T262_SRC TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-5}" TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-40}"
 echo "[night] start $(date '+%Y-%m-%d %H:%M') at $(git -C "$ROOT" rev-parse --short HEAD), $TSAOT_CONF_JOBS jobs" >> "$LOG"
 nohup perl -MPOSIX -e 'defined(POSIX::setsid()) or die "setsid: $!\n"; exec @ARGV' \
   bash "$ROOT/scripts/test262/night.sh" --body "$@" < /dev/null >> "$LOG" 2>&1 &
