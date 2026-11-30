@@ -13913,8 +13913,10 @@ The other half of the second question, whether representation 0 stays buildable,
     rest of `build/s367` is that session's one-off edits and measurements.
   - ir-parity: the two new fixtures added 12 files and moved nothing else; the snapshot taken again (the afternoon's not
     kept: it is this one less those files).
-  - `scripts/clean_worktrees.sh`'s dry run now lists `wt360`, `wt_ir` and `wt_s361` for removal and keeps `wt_dc`
-    (the script is in it) and `wt_vr` (an exporter output of 2026-11-28 counts as use; `--days 1` lists it). Kaz runs it.
+  - Kaz ran `scripts/clean_worktrees.sh --apply --days 1` (`--days 1`: an exporter output of 2026-11-28 in `wt_vr`
+    counted as use): `wt360`, `wt_ir`, `wt_s361` and `wt_vr` removed (2.7 GB), their branches kept
+    (`attic/wt360-inspect-draft`, `s367-startup`, `s361-wip`). Left: the main checkout (`s362-wip`, clean, its commit on
+    `origin/s363-dc`) and `build/wt_dc`.
 
 State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed, the IR's names free
 of the location). Every `analyzer/target` under the checkout was deleted at Kaz's request (0.93 GB: the caches of
