@@ -15136,7 +15136,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     uint8_t est = ((ts_func*)ts_ptr(ctorv))->inst_slots;
     tsv inst = ts_new_object_n(est ? est : 12u);
     ts_gc_root(&inst);
-    ((ts_object*)ts_ptr(inst))->proto = ts_is_obj(proto) ? proto : ts_object_proto();
+    ((ts_object*)ts_ptr(inst))->proto = ts_proto_ref(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
     g_new_target = ts_is_undef(target) ? ctorv : target;
     g_new_target_code = ((ts_func*)ts_ptr(ctorv))->code;
     int pm = n + 1;
@@ -15186,7 +15186,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     ts_gc_unroot(1);
     if ((ts_is_obj(tp) || ts_is_func(tp)) && tp != proto){ proto = tp; retargeted = 1; }
   }
-  ((ts_object*)ts_ptr(inst))->proto = ts_is_obj(proto) ? proto : g_class_proto_tab[cid];
+  ((ts_object*)ts_ptr(inst))->proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
   if (cid < g_class_index_n){
     ((ts_object*)ts_ptr(inst))->cls = g_class_index_tab[cid];
     ts_instance_of_evaluation(inst);
@@ -23118,7 +23118,7 @@ tsv ts_construct_begin_n(tsv ctorv, uint32_t min_slots){
   tsv inst = g_pretenure_ctors ? ts_new_object_n_pretenured(est) : ts_new_object_n(est);
   ts_object* io = (ts_object*)ts_ptr(inst);
   obj_mark_proto(proto);
-  io->proto = ts_is_obj(proto) ? proto : ts_object_proto();
+  io->proto = ts_proto_ref(proto) ? proto : ts_object_proto();
   if (g_pretenure_ctors) ts_write_barrier(inst, io->proto);
   ts_gc_unroot(1);
   return inst;
