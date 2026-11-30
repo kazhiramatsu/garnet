@@ -1655,6 +1655,10 @@ typedef struct ts_func {
   uint8_t dyn_class : 1;
   /* 1: a generator function: `prototype` is the one its generators get (docs/generator_functions_design.md) */
   uint8_t gen_fn : 1;
+  /* 1: a class value whose `o.proto` is its own static container (the class declares statics): its own
+     static members are the container's properties, so the [[Prototype]] a program gives it goes behind
+     them, on the container (ts_set_proto_user, ts_get_proto). Set by the generated code (ts_class_own_statics). */
+  uint8_t own_statics : 1;
   /* For a CLASS VALUE (a class used as a runtime value, `const K = C`): the
      class id PLUS ONE (0 = ordinary function/closure, not a constructor). `new K()`
      reads this via ts_construct. code holds the constructor cfunc; env holds the
@@ -1710,6 +1714,7 @@ tsv  ts_objproto_propertyIsEnumerable(tsv* args, int n);
 tsv  ts_get_proto(tsv obj);            /* Object.getPrototypeOf: returns proto or null */
 tsv  ts_set_proto(tsv obj, tsv proto); /* Object.setPrototypeOf: relinks proto, returns obj */
 tsv  ts_set_proto_user(tsv obj, tsv proto); /* Object/Reflect.setPrototypeOf: may raise g_typed_slow */
+tsv  ts_class_own_statics(tsv class_value);  /* the class value's o.proto is its own static container (own_statics) */
 /* Built-in Error family: shared prototype objects + instance constructor so that
    `new Error()` / thrown errors are `instanceof Error` and inherit `name`.
    kind: 0=Error 1=TypeError 2=RangeError 3=SyntaxError 4=ReferenceError

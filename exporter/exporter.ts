@@ -9323,6 +9323,9 @@ class Exporter {
       const cont = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "LoadGlobal", dst: cont, gref: this.classStaticGlobal.get(ccc)! });
       ctx.body.push({ kind: "SetProto", obj: dst, proto: cont });
+      // the container holds this class's own statics (not an ancestor's): a [[Prototype]] the program gives
+      // the class value goes behind it (ts_class_own_statics)
+      if (ccc === classId) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "class.ownStatics", args: [dst] });
     }
   }
 
@@ -14894,26 +14897,13 @@ class Exporter {
         // matching the super-method call shape (exporter.ts:2207): this is what lets
         // SROA's inline_callee fully scalar-replace the setter's `this.field` write on
         // a non-escaping instance (the same recursion that expands super.method()).
-        // static method/block body: `this` is the static container.
+        // static method/block body: [[Set]] on the class's [[Prototype]] (the static container's, which a
+        // program can relink: `Object.setPrototypeOf(C, P)`, null among them) with the receiver `this`; a
+        // resolution against the declared parent would miss the relink.
         if (ctx.staticClass !== undefined && ctx.thisLocal !== undefined) {
-          const parent = this.parentIdOf(ctx.staticClass);
-          const sfn = parent !== undefined ? this.staticSetterFnOf(parent, nm) : undefined;
-          if (sfn !== undefined) {
-            ctx.body.push({ kind: "Call", dst: this.newLocal(ctx, "reference"), recv: ctx.thisLocal, callee: { kind: "Direct", func: sfn }, args: [rhs] });
-            return;
-          }
-          if (parent !== undefined && this.staticGetterFnOf(parent, nm) !== undefined) {
-            // parent static accessor has a getter but no setter -> JS throws TypeError.
-            this.emitThrowTypeError(ctx, lhs, `Cannot set property ${nm} of class which has only a getter`);
-            return;
-          }
-          if (this.staticSetterFunc.has(`${ctx.staticClass}:static:${nm}`)) {
-            // receiver (this class) has its OWN static setter the parent lacks: the
-            // receiver's own accessor blocks the data write -> JS throws TypeError.
-            this.emitThrowTypeError(ctx, lhs, `Cannot set property ${nm} of class which has only a getter`);
-            return;
-          }
-          ctx.body.push({ kind: "StoreField", obj: ctx.thisLocal, field: this.internField(nm), src: rhs });
+          const proto = this.superBase(ctx)!;
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "super.set",
+            args: [proto, this.constString(ctx, nm), rhs, ctx.thisLocal] });
           return;
         }
         // instance method body: `this` is the instance.
@@ -18116,6 +18106,12 @@ class Exporter {
       const pcont = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "LoadGlobal", dst: pcont, gref: this.classStaticGlobal.get(pcc)! });
       ctx.body.push({ kind: "SetProto", obj: container, proto: pcont });
+    } else {
+      // no ancestor with statics: the class's [[Prototype]] is Function.prototype (`C.call`, `C.bind`, a static
+      // method's `super.toString`), not the Object.prototype a fresh object starts with
+      const fproto = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: fproto, builtin: "function.prototype", args: [] });
+      ctx.body.push({ kind: "SetProto", obj: container, proto: fproto });
     }
     // Register OWN static methods and accessors as properties of the container
     // (before field/block init, so static blocks can call them). Methods are boxed

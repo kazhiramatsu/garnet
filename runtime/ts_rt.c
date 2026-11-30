@@ -2185,7 +2185,13 @@ tsv ts_get_proto(tsv obj){
     /* a function's [[Prototype]]: Function.prototype unless relinked (a class value's base, a derived
        constructor over a runtime value: `Object.getPrototypeOf(Derived) === Base`) */
     ts_object* o = ts_ptr(obj);
-    if (((ts_func*)o)->class_id != 0 && !((ts_func*)o)->user_proto){
+    if (((ts_func*)o)->user_proto){
+      /* what the program gave it, null included; a class value with statics keeps it behind them */
+      tsv p = o->proto;
+      if (((ts_func*)o)->own_statics && ts_is_obj(p)) p = ((ts_object*)ts_ptr(p))->proto;
+      return ts_proto_ref(p) ? p : TS_NULL;
+    }
+    if (((ts_func*)o)->class_id != 0){
       /* a class value's `o.proto` is the container of the statics: its base is the constructor of the
          prototype's prototype */
       tsv p = ((ts_func*)o)->prototype_prop;
@@ -2341,9 +2347,23 @@ static const char* set_proto_refused(tsv obj, tsv proto){
   }
   return NULL;
 }
+/* A class value's own statics are the properties of its static container, its `o.proto` (own_statics): a
+   [[Prototype]] given to it goes on the container, behind them, so `C[k]`, `C.m`, its own keys and a static
+   method's `super` (the container's prototype) keep to the specification (C's own properties stay). */
+tsv ts_class_own_statics(tsv class_value){
+  if (ts_is_func(class_value)) ((ts_func*)ts_ptr(class_value))->own_statics = 1;
+  return TS_UNDEFINED;
+}
 tsv ts_set_proto_user(tsv obj, tsv proto){
   g_for_in_changes++;
   { const char* refused = set_proto_refused(obj, proto); if (refused) ts_throw_type_error_msg(refused); }
+  if (ts_is_func(obj) && ((ts_func*)ts_ptr(obj))->own_statics && ts_is_obj(((ts_object*)ts_ptr(obj))->proto)){
+    ((ts_func*)ts_ptr(obj))->user_proto = 1;
+    ts_gc_root(&obj);
+    ts_set_proto_user(((ts_object*)ts_ptr(obj))->proto, proto);
+    ts_gc_unroot(1);
+    return obj;
+  }
   if (ts_is_func(obj)) ((ts_func*)ts_ptr(obj))->user_proto = 1;
   /* A sized instance relinked leaves its class's interval; a class's prototype relinked changes
      its instances' chains (docs/class_index_dispatch_design.md), and so does the relink of any
@@ -22932,7 +22952,8 @@ static int ordinary_set_recv(tsv t, ts_key key, tsv v, tsv r){
       p = ts_next_proto(p);
     }
   }
-  /* the receiver's part */
+  /* the receiver's part (a class value's own properties are its static container's: own_statics) */
+  if (ts_is_func(r) && ((ts_func*)ts_ptr(r))->own_statics && ts_is_obj(((ts_object*)ts_ptr(r))->proto)) r = ((ts_object*)ts_ptr(r))->proto;
   if (!ts_is_propbag(r)){ ok = 0; goto done; }
   if (g_has_proxies && ts_is_proxy(r)){ ok = proxy_receiver_set(r, key, v); goto done; }
   ok = receiver_part_set(r, key, v);

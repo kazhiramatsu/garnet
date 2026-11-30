@@ -24574,6 +24574,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "dynclass.this" => (format!("ts_dyn_this({})", v(0)), false),
                 "dynclass.thisCheck" => (format!("ts_dyn_this_check({})", v(0)), false),
                 "super.set" => (format!("ts_super_set({}, {}, {}, {})", v(0), v(1), v(2), v(3)), false),
+                "class.ownStatics" => (format!("ts_class_own_statics({})", v(0)), false),
+                "function.prototype" => ("ts_function_proto()".to_string(), false),
                 "object.groupBy" => (format!("ts_object_group_by((tsv[]){{{}, {}}}, 2)", v(0), v(1)), false),
                 _ if builtin.starts_with("bigint.literal:") => (format!("ts_bigint_literal({})", c_string_lit(&builtin["bigint.literal:".len()..])), false),
                 _ if builtin.starts_with("bigint.op:") => (format!("ts_numeric_op({}, {}, {})", &builtin["bigint.op:".len()..], v(0), v(1)), false),
