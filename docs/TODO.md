@@ -13963,9 +13963,15 @@ The other half of the second question, whether representation 0 stays buildable,
     rest V8's refusals and two of TypeScript's parser (TS1005 on an object literal after `await`). Fixture
     `async/top_level_this_after_await`.
   - Seen in `language/module-code` (1,051 cases with `statements/function`: 770 pass, 179 V8's, 71 no-eval), for after
-    the night: 12 negative cases run where V8 refuses at link time (ambiguous and missing exports through a star),
-    `export * as "a string"` and empty import attributes are rejects, `import source` (a proposal) too;
-    `statements/function` S13.2.2_A1_T1 (`isPrototypeOf` of a constructed object) and S13_A19_T2.
+    the night: 12 negative cases run where V8 refuses at link time (ambiguous and missing exports through a star:
+    the fixtures are `@ts-nocheck`, so TypeScript's 2308 does not refuse them; the exporter has to resolve the star
+    exports itself), `export * as "a string"` and empty import attributes are rejects, `import source` (a proposal)
+    too.
+  - **Third batch**: `var f = 1` (a `var` loop head, a `var` pattern) beside `function f` writes the declaration's binding
+    (`statements/function/S13_A19_T2`; the rewrite counted assignment expressions only); a function as a constructor's
+    `prototype` is what `new F()` inherits from (`S13.2.2_A1_T1`: an ES5 constructor, a guarded construction and a
+    class retargeted through new.target took Object.prototype, the test being `ts_is_obj`). Fixtures
+    `functions/function_binding_var_redeclared`, `objects/constructor_prototype_function`.
   - Left, recorded: a static `super.m()` that resolves at compile time does not see a relink of the class (a relink and a
     static super call together); a second `super()` and `super()` through an arrow in untyped code (the constructor's
     this-binding state shared with arrows, the field initializers after an arrow's `super()`); the global object holds
