@@ -6,8 +6,13 @@ the compile refuses it or the run throws the expected error. Otherwise, by what 
   reject     the compile stopped (loud)        wrong    ran, and differs from V8
   crash      killed by a signal                timeout  killed by the watchdog
   v8-also    V8 fails as well in this harness (a sloppy-only case in a strict module, a host hook)
-  no-eval    needs code from strings at run time, which a compiled program has no engine for"""
+  no-eval    needs code from strings at run time, which a compiled program has no engine for
+  out-of-scope  Temporal, Intl (intl402 and the cases naming an Intl feature) and staging, whatever the verdict
+The goal (Kaz, 2026-11-30) is every case in scope: the total less v8-also, no-eval and out-of-scope."""
 import collections, glob, os, re, sys
+OUT_OF_SCOPE_DIRS = ("staging__", "intl402__", "built-ins__Temporal__")
+def out_of_scope_features(features):
+    return any(f == "Temporal" or f.startswith("Temporal.") or f == "Intl" or f.startswith("Intl.") for f in features if f)
 out = sys.argv[1]
 top = int(sys.argv[sys.argv.index("--top") + 1]) if "--top" in sys.argv else 30
 prefix = sys.argv[sys.argv.index("--dir") + 1] if "--dir" in sys.argv else ""
@@ -20,6 +25,8 @@ kinds = collections.Counter(); reasons = collections.Counter(); dirs = collectio
 OK = ("", "Test262:AsyncTestComplete|")
 def note(slug, kind, why=""):
     if prefix and not slug.startswith(prefix): return
+    m = meta.get(slug)
+    if slug.startswith(OUT_OF_SCOPE_DIRS) or (m and out_of_scope_features(m[4].split(","))): kind, why = "out-of-scope", ""
     kinds[kind] += 1
     dirs["/".join(slug.split("__")[:3])][kind] += 1
     if why:
@@ -78,6 +85,10 @@ for log in sorted(glob.glob(os.path.join(out, "*.log"))):
     if pending: note(pending, "reject", "(no reason line)")
 total = sum(kinds.values())
 print("total", total, " ".join(f"{k}={v}" for k, v in kinds.most_common()))
+in_scope = total - kinds["v8-also"] - kinds["no-eval"] - kinds["out-of-scope"]
+failing = in_scope - kinds["pass"]
+print(f"in scope {in_scope}: pass {kinds['pass']} ({100.0 * kinds['pass'] / in_scope if in_scope else 100.0:.2f}%), not passing {failing}"
+      + (" (" + " ".join(f"{k}={kinds[k]}" for k in ("wrong", "reject", "crash", "timeout") if kinds[k]) + ")" if failing else ""))
 print("-- by reason")
 for (k, why), v in reasons.most_common(top): print(f"{v:7} {k:8} {why}   e.g. {samples[(k, why)]}")
 print("-- by directory (not passing)")

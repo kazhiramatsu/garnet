@@ -2,7 +2,8 @@
 # test262 through the conformance runner, directory by directory: compose the cases, compile each in untyped
 # mode (a test is plain JavaScript: no annotation to trust) at -O1, compare with V8. Every chunk's log stays
 # under build/test262_out; a chunk with a log is skipped, so a stopped run resumes (delete the logs to redo).
-#   scripts/test262/run.sh [subpath...]     default: all of test/, split at the second level
+#   scripts/test262/run.sh [subpath...]     default: what is in scope (language, built-ins but Temporal, annexB),
+#                                            split at the second level
 # TSAOT_CONF_JOBS (default 3), TSAOT_CONF_TIMEOUT (default 20 s), TSAOT_T262_SRC (default build/test262_src).
 # TSAOT_T262_OUT (default build/test262_out) for another directory; TSAOT_T262_CHUNK_LIMIT (default 21600 s) stops a
 # chunk that runs longer (a hung export; language/expressions, the largest, is 11,214 cases), its log marked.
@@ -15,9 +16,14 @@ export TSAOT_CC="${TSAOT_CC:-cc -O1}"
 RT_OBJ="$OUT/rt.o"
 $TSAOT_CC -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$RT_OBJ" || exit 1
 if [[ $# -gt 0 ]]; then chunks=("$@"); else
+  # what is in scope (Kaz, 2026-11-30): language, built-ins but Temporal, annexB; staging, intl402 and Temporal run
+  # only when named (summary.py counts them out of scope)
   chunks=()
-  for top in language built-ins annexB staging intl402; do
-    for d in "$SRC/test/$top"/*; do chunks+=("${d#$SRC/test/}"); done
+  for top in language built-ins annexB; do
+    for d in "$SRC/test/$top"/*; do
+      [[ "${d#$SRC/test/}" == "built-ins/Temporal" ]] && continue
+      chunks+=("${d#$SRC/test/}")
+    done
   done
 fi
 for c in "${chunks[@]}"; do

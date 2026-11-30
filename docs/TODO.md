@@ -13972,6 +13972,10 @@ The other half of the second question, whether representation 0 stays buildable,
     `prototype` is what `new F()` inherits from (`S13.2.2_A1_T1`: an ES5 constructor, a guarded construction and a
     class retargeted through new.target took Object.prototype, the test being `ts_is_obj`). Fixtures
     `functions/function_binding_var_redeclared`, `objects/constructor_prototype_function`.
+  - **The scope** (Kaz, 2026-11-30: 「すべて対象外でいいです」): the cases no compiled strict module can run (v8-also, no-eval),
+    Temporal, intl402 and staging are out of it; annexB stays. run.sh's default runs language, built-ins but Temporal
+    and annexB (93 chunks); summary.py counts Temporal and Intl cases, intl402 and staging as `out-of-scope` and
+    prints the pass rate in scope (Session 366's sample: 1,317 of 1,321, 99.70%).
   - Left, recorded: a static `super.m()` that resolves at compile time does not see a relink of the class (a relink and a
     static super call together); a second `super()` and `super()` through an arrow in untyped code (the constructor's
     this-binding state shared with arrows, the field initializers after an arrow's `super()`); the global object holds
@@ -13986,8 +13990,9 @@ rebuilds it but `gate.sh ci`). tsc-ts built at this code: `build/tsc_ts_native_l
 
 Next session, in order:
 0. test262 (Kaz's goal): the night's measurement (`bash scripts/test262/night.sh --new`, then without `--new` until it
-   ends), then the failures by cause, the largest first, each with a fixture. Open with Kaz: whether "all" counts the
-   cases no compiled strict module can run (`v8-also`, `no-eval`), and whether Temporal, intl402 and staging are in.
+   ends), then the failures by cause, the largest first, each with a fixture. In scope (Kaz, 2026-11-30): language,
+   built-ins and annexB, less v8-also, no-eval, Temporal and Intl; summary.py's "in scope" line is the number to
+   bring to 100%.
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
    mask).
 2. Slice 4's measurements not taken: a default run of tsc-ts (all processes), the pattern kernels against Node, the

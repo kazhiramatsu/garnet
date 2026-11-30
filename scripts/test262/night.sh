@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# night.sh: the full test262 measurement, run quietly (at night): every directory run.sh covers (language,
-# built-ins, annexB, staging, intl402), chunk by chunk, at background priority (macOS: the efficiency cores and
-# throttled I/O, so the fan stays down) and kept awake by caffeinate. A stopped run resumes where it stopped: run.sh
-# skips each chunk it has a log for, so the next night goes on.
+# night.sh: the full test262 measurement, run quietly (at night): every directory in scope (run.sh's default:
+# language, built-ins but Temporal, annexB; staging, intl402 and Temporal are out of scope), chunk by chunk, at
+# background priority (macOS: the efficiency cores and throttled I/O, so the fan stays down) and kept awake by
+# caffeinate. A stopped run resumes where it stopped: run.sh skips each chunk it has a log for, so the next night
+# goes on.
 #   bash scripts/test262/night.sh --new   start a measurement: the previous build/test262_out is kept as
 #                                          build/test262_out_<date>, so no chunk is skipped on an old log
 #   bash scripts/test262/night.sh         go on with the current one
