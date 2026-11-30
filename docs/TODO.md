@@ -13841,12 +13841,31 @@ The other half of the second question, whether representation 0 stays buildable,
   626 -> 621 MB, `__TEXT` 29.2 -> 28.4 MB (-2.9%). Against Session 369's representation-1 build (`v1b`): 0.9996 / 1.0000.
 - Not run on this tip in representation 1, each passed with the flag in Session 369 with nothing it covers changed since:
   conformance strict and protect, the GC stress, tsc-ts's corpus.
+- **Representation 0 removed** (Kaz, later the same day: representation 0 need not be kept; slice 5 of
+  `docs/unmasked_pointers_design.md`). Gone: the `TS_VALUE_REP` switch and every `#if` on it; the stack tag's helpers
+  (`TS_PTR_STACK_TAG`, `ts_payload_stack_tagged`, `ts_payload_addr`, `ts_payload_nonheap`: a constant or the identity in
+  representation 1) and `ts_heap_ref_value` (representation 0's out-of-line boxing, called by nothing else); `TS_SEL_BASE`
+  (`TS_NUM_XOR` is the constant). The cage limit is `2^48`, the payload's width (`2^47` was the tag's). The definitions'
+  markers read `value representation definitions`, and the source gate drops the removed names and the tag's shift by 47.
+  The link guard stays (`ts_value_rep_1`): an object compiled for representation 0 does not link. The comments, the
+  scripts' notes on the runtime object's cache, `TSAOT_UNDEF_FIELDS=0`'s help and CLAUDE.md's lesson say what the one
+  representation does.
+  - Verified by identity before any gate: tsc-ts d1's 45 generated units compiled
+    against the old and the new header are byte-identical objects; the runtime object (plain, checking build, stack check,
+    tsc-ts's flags) has the same instructions in every function but the removed one and the cage check's constant.
+  - Gates (`build/gates_s370c`, 8.5 minutes): unit; conformance 836 / 836; bench within its budgets; bundler 56 / 56;
+    tsc-ts built (`tsc_ts_native_d2`), outputs identical, instructions 1.0003 / cycles 0.994 against d1.
+  - Found: **two tsc-ts builds in directories of different names are different programs.** The exporter's names carry the
+    absolute source path (`c5516_Usershiramatsudevgarnetbuildtsc_ts_native_d1sourcesrcapibackend`), the module hashes in
+    the units' names follow, and so does the partition into units: d1's and d2's `program.json` differ in 206 bytes (all
+    `1` -> `2`), their C in 35 of 46 files, their `__text` by 416 bytes. An A/B between two such builds carries that
+    (+-0.04% of instructions: Session 370's 0.9996 between the default and the flagged build was this too). A change that
+    should not move the code is shown by compiling one build's C against both sources, as above.
 
-State at the end of the session: main is `s370-rep1-default`'s tip, pushed.
+State at the end of the session: main is `s370-rep1-default`'s tip, pushed (representation 0 removed).
 
 Next session, in order:
 1. `ts_obj_ptr` in the runtime's hot functions, guided by a profile of representation 1 (each `ts_ptr` left there is a
    mask).
 2. Slice 4's measurements not taken: a default run of tsc-ts (all processes), the pattern kernels against Node, the
    instruction classes.
-3. Kaz: how long representation 0 stays buildable.

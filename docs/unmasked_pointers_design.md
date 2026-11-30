@@ -1,8 +1,10 @@
 # Object pointers stored as themselves
 
-Status: **slices 2, 2b and 3 built** (Session 369, 2026-11-28; "Built" at the end says what was
-found on the way). The design and the audit below are Session 368's (2026-11-24; every line number is at
-commit `f9439c5`). The expected gain is an estimate until slice 4 measures it.
+Status: **built, and representation 1 is the only one** (slices 2, 2b and 3 in Session 369, 2026-11-28;
+slice 4, the default, and slice 5, representation 0 removed, in Session 370, 2026-11-30; "Built" at the end
+says what was found on the way). The design and the audit below are Session 368's (2026-11-24; every line
+number is at commit `f9439c5`), written while representation 0 was the only one. Slice 4 measured the gain on
+tsc-ts: instructions -8.1%, cycles -5.4%.
 
 A value is a 64-bit word that holds a double, or a selector in its top 16 bits (`0xFFF8` to `0xFFFE`)
 over a 48-bit payload. An object's word is `0xFFF8` over its address, so every use of the object masks
@@ -369,12 +371,11 @@ representations.
   hono's dynamic paths, JSON.
 - **Two representations to keep**: until the default moves, every gate that builds the runtime says
   which one it built. After it moves, representation 0 stays buildable only as long as something
-  needs it (the frozen twin, a bisect); deciding that is part of slice 4.
+  needs it (the frozen twin, a bisect); deciding that is part of slice 4. (Moot since slice 5.)
 
 ## Open for Kaz
 
-- Whether representation 0 is kept after the default moves, and for how long (the default moved in Session 370;
-  representation 0 is kept as `-DTS_VALUE_REP=0` until Kaz says otherwise).
+- Whether representation 0 is kept after the default moves: no (Kaz, Session 370); slice 5 removed it.
 - Small integers as values outside their slots (a second form of number): not in this change; whether
   to count the int32 share of boxed numbers on vue and hono, to decide it later.
 
@@ -449,3 +450,26 @@ drivers built with the flag; tsc-ts 0.9996).
   against representation 0's build of it: instructions -8.1%, cycles -5.4%, `__TEXT` 29.2 -> 28.4 MB (-2.9%).
 - Not measured: a default run's processes, the pattern kernels against Node, the instruction classes. They belong to the
   profile of the runtime's hot functions (`ts_obj_ptr` where `ts_ptr` still masks).
+
+**Slice 5, representation 0 removed** (Session 370, Kaz: representation 0 need not be kept):
+- The `TS_VALUE_REP` switch and every `#if` on it are gone: the header's two definitions blocks, the checking build's
+  tests of the zero word, the collector's marker, its test for a cell outside the heap, the scan of a coroutine frame
+  without a map, the link guard's definition. With them went representation 0's vocabulary for the stack tag:
+  `TS_PTR_STACK_TAG`, `ts_payload_stack_tagged`, `ts_payload_addr` and `ts_payload_nonheap` (a constant 0 or the identity
+  in representation 1, so the barriers' and the collector's tests of them compiled to nothing), and `ts_heap_ref_value`
+  (representation 0's boxing out of line; nothing else called it). `TS_SEL_BASE` is gone (the selectors start at 0) and
+  `TS_NUM_XOR` is the constant itself. Comments that named the two representations say what the one does.
+- `TS_CELL_ADDR_LIMIT` is `2^48`, the payload's width; `2^47` was the tag's. The cage is checked against it where it is
+  mapped, as before.
+- The markers read `value representation definitions: begin` / `end`; the source gate keeps its rules, less the removed
+  names and the tag's shift by 47.
+- The link guard stays: every unit refers to `ts_value_rep_1`, so a runtime or a unit compiled for representation 0
+  (`ts_value_rep_0`, from Session 369 to the switch) does not link with the new ones. A bisect across the switch builds
+  commits from before it.
+- **Verified by identity** against the previous sources: tsc-ts's 45 generated units (`tsc_ts_native_d1`'s C) compiled
+  against the new header are byte-identical objects; the runtime object, in the plain build, the checking build, the
+  stack check and with tsc-ts's flags, has the same instructions in every function but two (`ts_heap_ref_value` is gone,
+  which clang had already made the box alone; the cage check loads 2^48), and its strings differ in that check's message.
+- Gates: unit (the source gate, the runtime's tests), conformance 836 / 836, bench within its budgets, bundler 56 / 56,
+  tsc-ts built again with outputs identical (instructions 1.0003 against slice 4's build: the two builds' C differ by
+  their directories' names, which the exporter's names carry, so their units are partitioned differently).
