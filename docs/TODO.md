@@ -14145,3 +14145,17 @@ What is left of the finished chunks (in scope, after the three batches), largest
    a dynamic import of a specifier built by concatenation, through a patched `Array.prototype.toString`; two
    top-level-await orderings; `yield*` over a boolean through a patched `Boolean.prototype[Symbol.iterator]`;
    `arguments[Symbol.iterator]` as an own property and `delete arguments.length` (CLAUDE.md).
+
+State at the end of the session: `s371-test262` (in `build/wt_fix`) pushed, three commits on `s370-test262`, not merged
+into main. ir-parity's snapshot taken at its tip (the morning's kept as `build/ir_parity/snap_2026-12-01`). The night
+run goes on in `build/wt_dc` with the harness of 743290a.
+
+Next session, in order:
+0. The night run's results, once it ends (about 21:40 on 2026-12-01), read with this branch's harness: its logs were
+   made with the old one, so every case that imports a fixture or itself counts as V8's failure there, and so does
+   every `asyncTest` case (`built-ins/Array/fromAsync`, much of `Promise`, `AsyncGenerator...`). Summarize with this
+   branch's `scripts/test262/summary.py`, then run again with `scripts/test262/cases.sh` from `build/wt_fix` the
+   directories with `flags: [async]` or fixtures, and fix the largest causes first, each with a fixture.
+1. The items left above, the dead zone of an imported binding first.
+2. Session 370's list: `ts_obj_ptr` in the runtime's hot functions; slice 4's measurements; the three fixtures of
+   `attic/wt360-inspect-draft`.
