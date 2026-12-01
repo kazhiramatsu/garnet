@@ -14160,6 +14160,11 @@ the lexical scopes of `for` and `catch` heads (`scope-*-lex-open/close`), 4 abor
 yet implemented" (`derived-class-return-override-*-arrow`: loud, a crash), 4 private names per evaluation, and single
 ones. The list: `scripts/test262/cases.sh` with those paths, from `build/t262_saved` in `build/wt_fix`.
 
+**The night run stopped** (Kaz, 12:59): every directory of `language` and `built-ins/AbstractModuleSource`,
+`AggregateError` done, `built-ins/Array` redone when it goes on. **The list of what is not implemented**, from all of
+them run again on this branch where they failed or the old harness had hidden them: `docs/test262_language_gaps.md`
+(166 cases not passing, 156 of them garnet's, by cause and size; implementation not started, Kaz's word).
+
 Next session, in order:
 0. The night run's results, once it ends (about 21:40 on 2026-12-01), read with this branch's harness: its logs were
    made with the old one, so every case that imports a fixture or itself counts as V8's failure there, and so does
