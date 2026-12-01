@@ -14150,6 +14150,16 @@ State at the end of the session: `s371-test262` (in `build/wt_fix`) pushed, thre
 into main. ir-parity's snapshot taken at its tip (the morning's kept as `build/ir_parity/snap_2026-12-01`). The night
 run goes on in `build/wt_dc` with the harness of 743290a.
 
+`language/statements` ended during the session (9,399 cases, in scope 98.59%, 122 not passing under the old build):
+its 122 run again on this branch's tip, 8 pass and 7 are V8's failures under the fixed harness; 107 are left, by
+cause: 26 early errors of `await using` (in a `switch` clause and the like), 13 `this` before `super()` (the
+constructor's this-binding state, item 4 above), 11 a private field set on an object without it is no TypeError, 8 a
+`for..of` iterator's close (`return` null or a getter, after break / continue / throw / return), 6 private methods
+and accessors installed before `super()` returns, 5 `for await` over a sync iterable refused, 5 `extends Function`, 5
+the lexical scopes of `for` and `catch` heads (`scope-*-lex-open/close`), 4 aborts of "dynamic method dispatch is not
+yet implemented" (`derived-class-return-override-*-arrow`: loud, a crash), 4 private names per evaluation, and single
+ones. The list: `scripts/test262/cases.sh` with those paths, from `build/t262_saved` in `build/wt_fix`.
+
 Next session, in order:
 0. The night run's results, once it ends (about 21:40 on 2026-12-01), read with this branch's harness: its logs were
    made with the old one, so every case that imports a fixture or itself counts as V8's failure there, and so does
