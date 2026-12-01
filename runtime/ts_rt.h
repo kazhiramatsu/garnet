@@ -4392,7 +4392,11 @@ tsv ts_proxy_revocable(tsv target, tsv handler);
 tsv ts_proxy_ctor_value(void);
 tsv ts_import_unknown(tsv spec);
 tsv ts_import_bundled(tsv record, tsv options);
+tsv ts_import_select(tsv spec, tsv options, tsv specs, tsv records);
+tsv ts_import_source(tsv spec, tsv known, tsv dir);
+tsv ts_class_static_key(tsv key);
 tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps);
+tsv ts_import_failed(tsv record, tsv message);
 tsv ts_proxy_revoke_thunk(tsv* args, int n);
 /* Promise + coroutine frame (async/await) */
 typedef struct ts_promise {

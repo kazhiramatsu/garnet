@@ -39,10 +39,17 @@ const meta = [];
 // The case builds code from a string at run time, which a compiled program has no engine for.
 const usesRuntimeCode = (body) => /\beval\s*\(|\(\s*0\s*,\s*eval\s*\)|\bnew\s+\w*Function\s*\(|(^|[^.\w])(\w*Function)\s*\(\s*['"`]/m.test(body);
 function compose(file, rel) {
+  // a module's dependency: beside it, not a case (the `dir` tier passes over *_FIXTURE*); a JSON, text or bytes
+  // module's as it is
+  if (rel.includes("_FIXTURE") && !rel.endsWith(".js")) {
+    const dst = path.join(out, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(file, dst);
+    return;
+  }
   const text = fs.readFileSync(file, "utf8");
   const dst = dstOf(rel);
   fs.mkdirSync(path.dirname(dst), { recursive: true });
-  // a module's dependency: beside it, not a case (the `dir` tier passes over *_FIXTURE*)
   if (rel.includes("_FIXTURE")) { fs.writeFileSync(dst, "// @ts-nocheck\n" + text); return; }
   const m = text.match(/\/\*---([\s\S]*?)---\*\//);
   const front = m ? m[1] : "";
@@ -61,7 +68,9 @@ function compose(file, rel) {
   const parts = ["// @ts-nocheck"];
   if (!flags.includes("raw")) {
     parts.push("var print = console.log;", harness("assert.js"), harness("sta.js"));
-    if (flags.includes("async")) parts.push(harness("doneprintHandle.js"));
+    // `$DONE` as the global object's property, as a script's top-level function is: asyncHelpers.js's asyncTest
+    // looks for it there, and a module's own top-level names are not the global object's
+    if (flags.includes("async")) parts.push(harness("doneprintHandle.js"), "globalThis.$DONE = $DONE;");
     for (const i of includes) parts.push(harness(i));
   }
   parts.push(text);
@@ -72,7 +81,7 @@ const walk = (dir, rel) => {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name), r = rel ? rel + "/" + e.name : e.name;
     if (e.isDirectory()) walk(p, r);
-    else if (e.name.endsWith(".js")) compose(p, r);
+    else if (e.name.endsWith(".js") || e.name.includes("_FIXTURE")) compose(p, r);
   }
 };
 const fixturesDone = new Set();
@@ -85,7 +94,7 @@ for (const s of subs) {
   if (fixturesDone.has(dir)) continue;
   fixturesDone.add(dir);
   for (const e of fs.readdirSync(path.dirname(base), { withFileTypes: true })) {
-    if (e.isFile() && e.name.includes("_FIXTURE") && e.name.endsWith(".js")) compose(path.join(path.dirname(base), e.name), dir + "/" + e.name);
+    if (e.isFile() && e.name.includes("_FIXTURE")) compose(path.join(path.dirname(base), e.name), dir + "/" + e.name);
   }
 }
 fs.mkdirSync(out, { recursive: true });

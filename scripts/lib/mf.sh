@@ -42,6 +42,9 @@ for (const f of fs.readdirSync(dir)) {
   js = js.replace(/(from\s*['"])(\.\.?\/[^'"]+?)(['"])/g, relative);
   js = js.replace(/(import\s*['"])(\.\.?\/[^'"]+?)(['"])/g, relative);
   js = js.replace(/(import\(\s*['"])(\.\.?\/[^'"]+?)(['"])/g, relative);
+  // a sibling module's specifier spelled as a string elsewhere (an import() of a value, import.source)
+  js = js.replace(/(['"])(\.\.?\/[^'"\s]+?)\1/g, (m, q, p) =>
+    !p.endsWith(".mjs") && (fs.existsSync(path.join(dir, p + ".ts")) || fs.existsSync(path.join(dir, p + ".tsx"))) ? q + p + ".mjs" + q : m);
   fs.writeFileSync(path.join(dir, f.replace(/\.tsx?$/, ".mjs")), js);
 }
 JS

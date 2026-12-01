@@ -67,17 +67,23 @@ for log in sorted(glob.glob(os.path.join(out, "*.log"))):
         if not m: continue
         slug, rest = m.groups()
         if rest.startswith("export"):
-            pending = slug; v8_refused = "SyntaxError" in rest; continue
+            # V8 fails it as well when the runner's note has what V8 said (run_conformance.sh: V8=[] is a pass)
+            v8n = re.search(r" V8=\[(.*)\]$", rest)
+            pending = slug; v8_refused = bool(v8n and v8n.group(1).strip()); continue
         a = re.match(r"AOT=\[(.*)\] V8=\[(.*)\]$", rest)
         if not a:
             note(slug, "reject", rest[:80]); continue
         aot, v8 = a.groups()
         n = meta.get(slug)
+        # a function built from a string at run time (an eval, a Function constructor reached through a value), a
+        # negative case's expected error among them
+        if "eval is not defined" in aot or "Code generation from strings" in aot or "but got a EvalError" in aot or (n and len(n) > 5 and n[5] == "eval"):
+            note(slug, "no-eval"); continue
         if n and n[2]:
+            # a negative case V8 does not refuse either (a script's early error, which a module does not have)
+            if n[3] and n[3] not in aot and n[3] not in v8: note(slug, "v8-also"); continue
             note(slug, "pass" if n[3] and n[3] in aot else "wrong", "" if n[3] and n[3] in aot else "negative: " + re.sub(r"\d+", "N", aot)[:60]); continue
         short = re.sub(r"\d+", "N", aot.replace("tsaot: Uncaught exception: ", ""))[:70]
-        if "eval is not defined" in aot or "Code generation from strings" in aot or (n and len(n) > 5 and n[5] == "eval"):
-            note(slug, "no-eval"); continue
         sig = re.search(r"\[signal (\d+)\]", aot)
         if sig: note(slug, "timeout" if sig.group(1) == "14" else "crash", "signal " + sig.group(1) + ": " + short)
         elif v8 not in OK: note(slug, "v8-also")

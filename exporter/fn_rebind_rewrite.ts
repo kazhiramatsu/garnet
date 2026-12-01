@@ -4,7 +4,9 @@
 // binding is a variable the exporter stores to, initialized before any statement of the scope runs (the hoisting of a
 // declaration) with the function, whose name is inferred from the binding. TypeScript refuses the assignment in checked
 // code (2630), and that verdict stays: only an untyped program, a `// @ts-nocheck` file or a JavaScript file is
-// rewritten. A declaration with overloads or a default export keeps the exporter's compile-time reject.
+// rewritten. A default export (`export default function f() { f = 2; }`) becomes the variable and `export { f as
+// default }` where it stood: the module's default is the binding, which the assignment changes. A declaration with
+// overloads keeps the exporter's compile-time reject.
 import * as ts from "typescript";
 
 type Edit = { pos: number; end: number; text: string };
@@ -141,7 +143,8 @@ export function rewriteReboundFunctions(source: ts.SourceFile, untyped: boolean)
     const mods = ts.getModifiers(decl) ?? [];
     const list = decl.parent;
     const statements = ts.isSourceFile(list) || ts.isBlock(list) || ts.isModuleBlock(list) ? list.statements : undefined;
-    if (!decl.body || !statements || mods.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword || m.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+    if (!decl.body || !statements || mods.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+    const isDefault = mods.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
     // overloads, or a second declaration of the name in the list: left as they are (the exporter refuses them)
     if (statements.some((s) => s !== decl && ts.isFunctionDeclaration(s) && s.name?.text === name.text)) continue;
     const exported = mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
@@ -155,8 +158,8 @@ export function rewriteReboundFunctions(source: ts.SourceFile, untyped: boolean)
     let at = statements.findIndex((s) => !(ts.isExpressionStatement(s) && ts.isStringLiteral(s.expression)));
     if (at < 0) at = statements.length;
     const pos = at < statements.length ? statements[at].getStart(sf) : (ts.isBlock(list) ? list.statements.end : sf.end);
-    edits.push({ pos, end: pos, text: `${exported ? "export " : ""}${kw} ${name.text} = ${expr};\n` });
-    edits.push({ pos: decl.getStart(sf), end: decl.end, text: "" });
+    edits.push({ pos, end: pos, text: `${exported && !isDefault ? "export " : ""}${kw} ${name.text} = ${expr};\n` });
+    edits.push({ pos: decl.getStart(sf), end: decl.end, text: isDefault ? `export { ${name.text} as default };` : "" });
   }
   if (edits.length === 0) return undefined;
   // from the end, an insertion before a removal at one position applied after it (the removal's range is the original's)

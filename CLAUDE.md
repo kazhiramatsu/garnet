@@ -155,7 +155,8 @@ Rust in §315; selfhost is kept as a performance metric).
   representation for a missing number (Session 350 x32 note).
 - An `any` value that holds a non-number, assigned to a `number`-typed local, is unboxed in
   typed mode (V8 keeps the value; garnet reads NaN): typed mode trusts the annotation (Session 350
-  x53 note). An explicit `x as number` with nothing behind it, and a number field out of JSON, are `any`
+  x53 note). So does a `var` TypeScript types as a number, read through a closure before its initializer runs
+  (TypeScript assumes the closure runs after; garnet reads NaN where V8 has undefined, Session 371). An explicit `x as number` with nothing behind it, and a number field out of JSON, are `any`
   used in place and a TypeError flowing into a number slot (`docs/cast_to_number_design.md`).
 - A property read through an index signature (`d.zz` with `d: Record<string, number>`, the key absent)
   is typed `number` by the annotation and read unboxed in typed mode: garnet reads NaN and `typeof`
@@ -197,8 +198,10 @@ Rust in §315; selfhost is kept as a performance metric).
   JSX file as TypeScript resolves the synthetic import. A typed `.toString()` / `.valueOf()` on a
   receiver that is not a string (a cast lied, a String wrapper) takes the receiver's own method.
 - A dynamic `import()` of a module the program does not have rejects at run time with an Error (hono's
-  `cloudflare:workers` probe, any specifier known at run time only); of a bundled module it is evaluated
-  when asked (`docs/dynamic_import_design.md`). `new X()` of a constructor the environment declares but the runtime lacks
+  `cloudflare:workers` probe, a specifier made at run time that names no module the importing module spells as a
+  relative string or its type allows); of a bundled module it is evaluated when asked, and a lazy module that cannot be
+  linked rejects with its SyntaxError (`docs/dynamic_import_design.md`, `docs/module_linking_design.md`). An imported
+  binding read before its module evaluated (an import cycle) is not a ReferenceError, through a namespace object neither. `new X()` of a constructor the environment declares but the runtime lacks
   (CustomEvent, WebSocket) is a ReferenceError where it is reached (Node without the
   global throws there too); `console.trace` as a value is the error writer (no stack).
 - `Promise.prototype.finally` called on a thenable that is not a promise is a garnet TypeError (V8

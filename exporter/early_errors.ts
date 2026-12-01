@@ -70,13 +70,16 @@ export function jsEarlyErrors(sf: ts.SourceFile): EarlyError[] {
       }
     }
   };
-  /** LexicallyDeclaredNames of a block or a case block: a duplicate. In strict code a function in a block is one of them. */
-  const checkLexicalDuplicates = (statements: readonly ts.Statement[]): void => {
+  /** LexicallyDeclaredNames of a block or a case block: a duplicate. In strict code a function in a block is one of them.
+   *  At a module's top level an import's binding is one too (and its functions are lexical, as a block's). An ambient
+   *  declaration (`declare const x`) binds nothing. */
+  const checkLexicalDuplicates = (statements: readonly ts.Statement[], imports: ts.Identifier[] = []): void => {
     const seen = new Set<string>();
     const note = (name: ts.Identifier): void => {
       if (seen.has(name.text)) out.push({ node: name, message: `Identifier '${name.text}' has already been declared` });
       seen.add(name.text);
     };
+    for (const name of imports) note(name);
     // the VarDeclaredNames under the statements: a `var` hoists through the block
     const vars: ts.Identifier[] = [];
     const walkVars = (n: ts.Node): void => {
@@ -88,6 +91,7 @@ export function jsEarlyErrors(sf: ts.SourceFile): EarlyError[] {
     };
     for (const s of statements) walkVars(s);
     for (const s of statements) {
+      if (ts.canHaveModifiers(s) && ts.getModifiers(s)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) continue;
       if (ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.BlockScoped)) {
         for (const d of s.declarationList.declarations) if (ts.isIdentifier(d.name)) note(d.name);
       } else if ((ts.isClassDeclaration(s) || (ts.isFunctionDeclaration(s) && s.body !== undefined)) && s.name !== undefined) note(s.name);
@@ -119,6 +123,17 @@ export function jsEarlyErrors(sf: ts.SourceFile): EarlyError[] {
   const visit = (n: ts.Node): void => {
     if (ts.isBlock(n) && !ts.isFunctionLike(n.parent)) checkLexicalDuplicates(n.statements);
     else if (ts.isSourceFile(n)) {
+      // a module's top level: its functions, classes, `let` / `const` and imports, against each other and its `var`s
+      const imports: ts.Identifier[] = [];
+      for (const s of n.statements) {
+        const clause = ts.isImportDeclaration(s) ? s.importClause : undefined;
+        if (!clause || clause.isTypeOnly) continue;
+        if (clause.name) imports.push(clause.name);
+        const nb = clause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) imports.push(nb.name);
+        else if (nb && ts.isNamedImports(nb)) for (const e of nb.elements) if (!e.isTypeOnly) imports.push(e.name);
+      }
+      checkLexicalDuplicates(n.statements, imports);
       // two default exports, or an exported name twice
       const exported = new Set<string>();
       const exportName = (node: ts.Node, name: string): void => {
@@ -152,6 +167,10 @@ export function jsEarlyErrors(sf: ts.SourceFile): EarlyError[] {
       else if (!privateScopes.some((s) => s.has(n.name.text))) out.push({ node: n.name, message: `the private name '${n.name.text}' is not declared in an enclosing class` });
     } else if (ts.isArrowFunction(n)) {
       for (const p of n.parameters) checkArrowParameters(p);
+    } else if (ts.isStringLiteral(n) && (ts.isExportSpecifier(n.parent) || ts.isImportSpecifier(n.parent) || ts.isNamespaceExport(n.parent)) &&
+               /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(n.text)) {
+      // a module's string export name is well-formed Unicode
+      out.push({ node: n, message: "an export name may not contain a lone surrogate" });
     }
     if (ts.isClassLike(n)) {
       // the heritage runs in the enclosing classes' scope, the body in this class's too

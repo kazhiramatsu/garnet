@@ -24662,7 +24662,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 // an object literal's `__proto__: v` member: the prototype when v is an object or null, else nothing
                 "object.literalProto" => (
                     format!(
-                        "((ts_is_obj({v}) || ts_is_func({v}) || ts_is_null({v})) ? {f}({o}, {v}) : {o})",
+                        // (a symbol or a BigInt has the object selector: a primitive, ignored as a number is)
+                        "(((ts_is_obj({v}) && !ts_is_prim_cell({v})) || ts_is_func({v}) || ts_is_null({v})) ? {f}({o}, {v}) : {o})",
                         o = v(0), v = v(1), f = user_set_proto_fn()
                     ),
                     false,
@@ -24722,7 +24723,10 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "proxy.new" => (format!("ts_proxy_new({}, {})", v(0), v(1)), false),
                 "import.unknown" => (format!("ts_import_unknown({})", v(0)), false),
                 "import.bundled" => (format!("ts_import_bundled({}, {})", v(0), v(1)), false),
+                "import.select" => (format!("ts_import_select({}, {}, {}, {})", v(0), v(1), v(2), v(3)), false),
+                "import.source" => (format!("ts_import_source({}, {}, {})", v(0), v(1), v(2)), false),
                 "import.register" => (format!("ts_import_register({}, {}, {}, {})", v(0), v(1), v(2), v(3)), false),
+                "import.failed" => (format!("ts_import_failed({}, {})", v(0), v(1)), false),
                 "proxy.revocable" => (format!("ts_proxy_revocable({}, {})", v(0), v(1)), false),
                 "symbol.new" => (format!("ts_symbol_new({})", v(0)), false),
                 "symbol.get" => (format!("ts_get_symkey({}, {})", v(0), v(1)), false),
@@ -24739,6 +24743,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "iter.checkResult" => (format!("(ts_iter_check_result({}), TS_UNDEFINED)", v(0)), false),
                 "object.coercible" => (format!("ts_recv_coercible({})", v(0)), false),
                 "key.normalize" => (format!("ts_property_key_value({})", v(0)), false),
+                "class.staticKey" => (format!("ts_class_static_key({})", v(0)), false),
                 _ if builtin.starts_with("class.proto:") => (format!("CLASS_PROTO[{}]", &builtin["class.proto:".len()..]), false),
                 "newtarget.ofThis" => (format!("ts_new_target_of({})", v(0)), false),
                 _ if builtin.starts_with("newtarget.take:") => (format!("ts_take_new_target((ts_code)FN_TABLE[{}])", &builtin["newtarget.take:".len()..]), false),

@@ -14023,3 +14023,81 @@ Next session, in order:
    instruction classes (`scripts/insnclass.py`).
 3. The three fixtures of `attic/wt360-inspect-draft` that fail on main (`node/util_inspect`, `stdlib/console_format`,
    `errors/error_inspect`): the differences from Node listed above, then the fixtures on main.
+
+## Session 371 (2026-12-01): test262, what the night run had finished: the harness's module cases, import() of values, module linking, silent hoisting values
+
+Kaz: implement what is not implemented, from what the night's measurement has finished so far. The night run was still
+going in `build/wt_dc` (`language/statements`), so the work is in a new worktree, `build/wt_fix`, branch `s371-test262`
+from `s370-test262` (743290a). The finished chunks (`language` up to `statementList`, 14,249 cases): in scope 12,210,
+pass 12,035 (98.57%), not passing 175 (68 wrong, 107 refused).
+
+- **The harness hid the module cases.** The `dir` tier's V8 oracle was one flat directory of the cases: a case that
+  imports a fixture (or itself) failed under V8 with ERR_MODULE_NOT_FOUND, and the summary counted it as V8's failure
+  (`v8-also`): 137 cases of `language/module-code`, 45 of `expressions`, 7 of `import` so far, among them garnet's own
+  failures. Now `run_conformance.sh` writes the oracle as a tree, each case where it is beside its fixtures
+  (`exporter.js --transpile-batch` makes a name's directories), and `gen.mjs` copies a JSON, text or bytes fixture as
+  it is (it took `.js` only: every JSON module case was refused as an import of a missing module). asyncHelpers.js
+  looks for `$DONE` on the global object, which a module's top-level function is not: every `asyncTest` case (335
+  files) failed under V8 too; `gen.mjs` writes `globalThis.$DONE = $DONE`. A refused case is V8's failure as well when
+  V8 fails it in any way (it took a SyntaxError only, and V8's failures that print `TypeError [ERR_...]` were not
+  seen), a negative case V8 does not refuse either (a script's early error, which a module has not) is `v8-also`, and a
+  function built from a string reached through a value (`ctor('#!\n')`) is `no-eval`, negative cases included.
+  `language/module-code`, `language/import` and `language/expressions/dynamic-import` with the fixed harness on the
+  unchanged compiler: in scope 1,357, pass 1,161 (85.56%).
+- **import() of a value** (`docs/dynamic_import_design.md`): the modules a value can name are bundled, lazily, as a
+  literal's are: the string literals its type allows (`const m = "./a.js"`, a union) and the relative specifiers its
+  module spells as strings (`import(table[k])`, a specifier built at run time), as a bundler takes them; the program's
+  roots grow by the files TypeScript does not take as imports (`dynamicImportRoots`). The value's ToString picks the
+  module at run time (`ts_import_select`), a string that names none rejects as before. The literal-typed case no
+  longer trusts the type: a compile-time reject ("a static import is its compiled form") came from the file not being
+  in the program.
+- **`import.source(x)`** (source phase imports): the specifier's ToString rejects the promise when it throws; a module
+  the program has, or a file a relative specifier names at run time, is a JavaScript module with no source object (a
+  SyntaxError, as V8 rejects); another is not found (an Error). TypeScript 5.9's 18061 on it is not an error.
+- **Module linking** (`exporter/module_link.ts`, `docs/module_linking_design.md`): ResolveExport and the link errors of
+  each import and indirect export, through star exports, before anything is compiled. A missing export, a star
+  export's ambiguity and a cycle of indirect exports are SyntaxErrors: a compile error for a module the program runs
+  statically, a failed record for a lazy one (`ts_import_failed`: every `import()` of it, or of a lazy module importing
+  it, rejects with the SyntaxError, and none of it runs), its early errors and syntax errors too. A name a star export
+  reaches through a cycle resolved to nothing in TypeScript (garnet read undefined: silent); it takes ResolveExport's
+  binding. A namespace leaves out an ambiguous name. An import with `with { type: "json" }` of a name other than the
+  default is a link error (without the attribute the named exports stay, as a bundler's). A module's top level is
+  checked for lexical duplicates (its functions, classes, `let`/`const` and imports against each other and its vars:
+  `var f; function f() {}`); a string export name with a lone surrogate, a default or named import in `import defer`
+  (18058, 18059) are early errors. A namespace import's object is made at the start of the module initialization (its
+  binding exists before any module's code runs). An anonymous `export default function () {}` (or `function*`) is
+  hoisted as a named declaration (an importer in a cycle called undefined).
+- **A default-exported function its body assigns** (`export default function fn() { fn = 2; }`): the rebinding
+  rewrite takes it (`var fn = function () {}` and `export { fn as default }`); the default is the binding.
+- **Silent values found on the way**, each also wrong in typed programs:
+  - `function f(x) { var x; return x; }` was undefined (the hoisting set every var to undefined, a parameter's and a
+    function declaration's too): FunctionDeclarationInstantiation keeps them.
+  - A captured `var` read before its initializer (through a hoisted function: `var r = h(); var y = 1; function h() {
+    return y; }`) read 0: its record field had an integer representation, whose scalar starts at 0, not undefined.
+    Undefined is stored at the prologue where a read may come first (`capturedVarMayBeReadFirst`: no initialized
+    declaration as a statement of the body, a use before it, or a hoisted function's use with code running before
+    it). A var TypeScript types as a number stays that number's slot in a typed program (TypeScript assumes a closure
+    runs after the initializer; its 2454 reports direct reads only).
+  - A method's or an accessor's computed name in an object literal inside a function read an unset local: the free
+    variable analysis skipped the member with its name (`{ get [K]() {} }` defined "undefined", `get [f()]` called
+    undefined).
+  - An object literal's dynamic key `"__proto__"` set the prototype in a program that names `__proto__` (it defines an
+    own property): defined there, as is the literal `["__proto__"]`; a symbol or a BigInt as `{ __proto__: v }` was
+    taken as the prototype (cells with the object selector).
+- Smaller: a static member whose computed name is "prototype" is a TypeError where the class is defined
+  (`class.staticKey`); a symbol-keyed method of an object literal is named `[description]`; a computed method key's
+  ToPropertyKey runs once; `new undefined` is a TypeError (it was the ReferenceError of a missing global); a BigInt
+  literal as a property name is its decimal string (`rewriteBigIntPropertyNames`); `with {}` is accepted; a static
+  method called with spread arguments takes the general call. `dt` and `mf` relinked a stale `build/fetch/ts_rt_fetch.o`
+  (made once, never again: a link error after a runtime change); it follows the runtime's sources now.
+- Fixtures: bundler `dynamic_import_value`, `module_link`, `reject_link_missing` (EXPECT-REJECT), `default_fn_hoisted`;
+  conformance `objects/literal_proto_keys`, `objects/symbol_method_names`, `objects/bigint_property_names`,
+  `objects/computed_member_key_scope`, `classes/static_prototype_key`, `classes/static_call_spread`,
+  `expressions/new_undefined`, `hoisting/var_redeclares_parameter`, `hoisting/captured_var_read_first` (the last
+  three fail on the previous build). `mf`'s Node baseline names a sibling module spelled as a string with `.mjs`.
+- Gates (`build/gates_s371c`, the final state; `gates_s371b` the round before the last four changes): unit; conformance
+  855 / 855 plain; bundler 60 / 60; bench within its budgets; tsc-ts (`tsc_ts_native_s371c`) outputs identical,
+  instructions 1.0000 against Session 370's last build (`t3`); hono 1.0000, hono_app 1.0001, vue 0.9999, outputs
+  identical. ir-parity: 233 files differ, every difference one of the changes (a symbol-keyed method named, a computed
+  method key normalized once, a static computed key checked, `__proto__` keys defined, a captured var's undefined
+  stored, the namespace objects made first, `import.meta`'s and a reject's path in this worktree), 62 new.

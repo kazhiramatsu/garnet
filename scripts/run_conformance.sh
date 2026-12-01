@@ -117,16 +117,36 @@ t0=$(now_ms)
 # (monomorphized numeric fields, specialization) are otherwise untested here.
 STRICT_FLAG=""; [[ "${TSAOT_CONF_STRICT:-0}" == 1 ]] && STRICT_FLAG="--strict"
 node "$EX" $STRICT_FLAG --batch "$LIST" "$WORK/json" >"$WORK/exp.status" 2>"$WORK/exp.err" || true
-node "$EX" --transpile-batch "$LIST" "$WORK/v8" >"$WORK/tr.status" 2>"$WORK/tr.err" || true
+if [[ "$TIER" == dir ]]; then
+  # The V8 oracle as a tree of its own, each case where it is beside its modules: what a case imports (a
+  # fixture, the case itself) resolves from there; a JSON, text or bytes fixture is copied as it is
+  V8LIST="$WORK/v8list.tsv"
+  { while IFS=$'\t' read -r _slug _path; do _r="${_path#"$TSAOT_CONF_DIR"/}"; printf '%s\t%s\n' "${_r%.ts}" "$_path"; done < "$LIST"
+    (cd "$TSAOT_CONF_DIR" && find . -name '*_FIXTURE*.ts' | sed 's#^\./##') | while IFS= read -r _r; do printf '%s\t%s\n' "${_r%.ts}" "$TSAOT_CONF_DIR/$_r"; done
+  } > "$V8LIST"
+  node "$EX" --transpile-batch "$V8LIST" "$WORK/v8" >"$WORK/tr.status" 2>"$WORK/tr.err" || true
+  (cd "$TSAOT_CONF_DIR" && find . -type f -name '*_FIXTURE*' ! -name '*.ts' | sed 's#^\./##') | while IFS= read -r _r; do
+    mkdir -p "$WORK/v8/$(dirname "$_r")" && cp "$TSAOT_CONF_DIR/$_r" "$WORK/v8/$_r"
+  done
+else
+  node "$EX" --transpile-batch "$LIST" "$WORK/v8" >"$WORK/tr.status" 2>"$WORK/tr.err" || true
+fi
 t1=$(now_ms)
 echo "[conf:$TIER] $ntotal tests | export+transpile ${ntotal} in $((t1-t0))ms"
 
 while IFS=$'\t' read -r slug path; do
   prog="$WORK/json/$slug.program.json"; jsref="$WORK/v8/$slug.js"
+  if [[ "$TIER" == dir ]]; then _r="${path#"$TSAOT_CONF_DIR"/}"; jsref="$WORK/v8/${_r%.ts}.js"; fi
   estatus="$(awk -F'\t' -v n="$slug" '$1==n{print $2}' "$WORK/exp.status")"
   if [[ "$estatus" != "OK" || ! -f "$prog" ]]; then
     # a refused program: does V8 refuse it too? (the `dir` tier's summary tells the two apart)
-    v8note=""; [[ "$TIER" == dir ]] && v8note=" V8=[$(LC_ALL=en_US.UTF-8 watchdog node "$jsref" 2>&1 | grep -m1 -E 'SyntaxError|Error:' | cut -c1-100)]"
+    # (V8=[] when it runs the case through, else its first error line, or its exit status)
+    v8note=""
+    if [[ "$TIER" == dir ]]; then
+      v8o="$(LC_ALL=en_US.UTF-8 watchdog node "$jsref" 2>&1)"; v8rc=$?
+      if (( v8rc == 0 )) && [[ -z "$v8o" || "$v8o" == "Test262:AsyncTestComplete" ]]; then v8note=" V8=[]"
+      else v8e="$(printf '%s\n' "$v8o" | grep -m1 -E 'Error|Test262:AsyncTestFailure' | cut -c1-100)"; v8note=" V8=[${v8e:-exit $v8rc}]"; fi
+    fi
     echo "[conf] FAIL ${slug}: export ${estatus:-?}${v8note}"; grep "\[$slug\]" "$WORK/exp.err" | head -2; nfail=$((nfail+1)); fail=1; rm -f "$jsref"; continue
   fi
   # Default-locale fixtures (Date.toLocale*String without arguments) expect the

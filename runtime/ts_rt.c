@@ -25044,6 +25044,22 @@ tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps){
   ts_gc_unroot(4);
   return TS_UNDEFINED;
 }
+/* A module that cannot be linked (an early error of its own or of a module it imports, an import that resolves to no
+   binding): every import of it rejects with the SyntaxError, and none of it runs */
+tsv ts_import_failed(tsv record, tsv message){
+  static int rooted = 0;
+  ts_root_static_once(&g_import_records, &rooted);
+  ts_gc_root(&message);
+  if (ts_is_undef(g_import_records)) g_import_records = ts_new_array(0);
+  tsv e = ts_new_error(TS_ERR_SYNTAX, message); ts_gc_root(&e);
+  tsv r = ts_new_array(0); ts_gc_root(&r);
+  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, TS_UNDEFINED); ts_array_push(r, ts_new_string("", 0));
+  ts_array_push(r, ts_num(IS_FAILED));
+  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, e);
+  ts_array_set(g_import_records, (uint32_t)ts_to_num(record), r);
+  ts_gc_unroot(3);
+  return TS_UNDEFINED;
+}
 static tsv import_next_dep(tsv* a, int n){ (void)n; return a[0]; }
 /* a dependency that was still waiting for its top-level await, then the module */
 static tsv import_after_deps(tsv* a, int n){
@@ -25165,6 +25181,112 @@ tsv ts_import_bundled(tsv record, tsv options){
   ts_queue_microtask(ts_make_fn_t(import_job, env, 2, 0));
   ts_gc_unroot(2);
   return p;
+}
+/* A static member's computed key, in ClassDefinitionEvaluation: the class's own `prototype` is neither writable nor
+   configurable, and a static method, accessor or field of that name cannot be defined over it */
+tsv ts_class_static_key(tsv key){
+  if (ts_is_str(key)){
+    uint32_t n = 0; char* s = ts_string_cstr_copy(key, &n);
+    int proto = n == 9 && memcmp(s, "prototype", 9) == 0;
+    free(s);
+    if (proto) ts_throw_type_error_msg("Cannot redefine property: prototype");
+  }
+  return key;
+}
+#include <sys/stat.h>
+/* The ToString of an import call's specifier, made before anything is loaded (EvaluateImportCall): 1 with the string
+   in *text, or 0 with *rejected the promise rejected with what it threw */
+static int import_specifier_text(tsv spec, tsv* text, tsv* rejected){
+  ts_gc_root(&spec);
+  ts_handler* h = ts_eh_push();
+  if (ts_setjmp(h->buf) != 0){
+    ts_gc_set_root_depth(h->gc_root_len);
+    ts_frame_restore(h->frame_top);
+    ts_eh_pop();
+    tsv e = ts_current_exception(); ts_gc_root(&e);
+    *rejected = ts_promise_rejected(e);
+    ts_gc_unroot(2);
+    return 0;
+  }
+  *text = ts_to_string_template(spec);
+  ts_eh_pop();
+  ts_gc_unroot(1);
+  return 1;
+}
+/* The line of `lines` (one per line) that is `text`, counted from 0, or -1 */
+static long import_line_index(tsv text, tsv lines){
+  uint32_t tn = 0, ln = 0;
+  char* t = ts_string_cstr_copy(text, &tn);
+  char* all = ts_string_cstr_copy(lines, &ln);
+  long found = -1, i = 0;
+  for (char* p = all; p && found < 0; i++){
+    char* end = strchr(p, '\n');
+    size_t n = end ? (size_t)(end - p) : strlen(p);
+    if (n == tn && memcmp(p, t, n) == 0) found = i;
+    if (!end) break;
+    p = end + 1;
+  }
+  free(t); free(all);
+  return found;
+}
+/* import(specifier) through a value the program types as the specifier of a module it has (`const m = "./a.js";
+   import(m)`, a union of such strings): the value's ToString picks the module among `specs` (one per line), whose
+   records are `records` (comma-separated, in the same order); another string is a module the program does not have */
+tsv ts_import_select(tsv spec, tsv options, tsv specs, tsv records){
+  ts_gc_root(&options); ts_gc_root(&specs); ts_gc_root(&records);
+  tsv text = TS_UNDEFINED, r = TS_UNDEFINED; ts_gc_root(&text); ts_gc_root(&r);
+  if (import_specifier_text(spec, &text, &r)){
+    long i = import_line_index(text, specs);
+    long record = -1;
+    if (i >= 0){
+      uint32_t rn = 0; char* rs = ts_string_cstr_copy(records, &rn);
+      char* p = rs;
+      for (long k = 0; p && k < i; k++){ p = strchr(p, ','); if (p) p++; }
+      if (p && *p) record = strtol(p, NULL, 10);
+      free(rs);
+    }
+    r = record >= 0 ? ts_import_bundled(ts_num((double)record), options) : ts_import_unknown(text);
+  }
+  ts_gc_unroot(5);
+  return r;
+}
+/* import.source(specifier), the source phase: the specifier's ToString (a throw rejects with it), then a module the
+   program has is a JavaScript module, which has no source object (a SyntaxError, as V8 rejects), and another string
+   is a module that cannot be found. `known`: the specifiers that name the program's modules, one per line; `dir`: the
+   directory of the module that asks, where a relative specifier known only at run time is looked for (a file there is
+   a module, as Node finds it) */
+tsv ts_import_source(tsv spec, tsv known, tsv dir){
+  ts_gc_root(&known); ts_gc_root(&dir);
+  tsv text = TS_UNDEFINED, r = TS_UNDEFINED; ts_gc_root(&text); ts_gc_root(&r);
+  if (import_specifier_text(spec, &text, &r)){
+    int js = import_line_index(text, known) >= 0;
+    uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
+    if (!js && (strncmp(u, "./", 2) == 0 || strncmp(u, "../", 3) == 0)){
+      /* the file, or the TypeScript source a `.js` specifier names (the resolution the program was compiled with) */
+      static const char* const swaps[][2] = { { "", "" }, { ".js", ".ts" }, { ".js", ".tsx" }, { ".mjs", ".mts" }, { ".cjs", ".cts" },
+                                               { "", ".ts" }, { "", ".tsx" }, { "", ".js" } };
+      uint32_t dn = 0; char* d = ts_string_cstr_copy(dir, &dn);
+      size_t pn = (size_t)dn + 1 + n + 8;
+      char* path = (char*)malloc(pn);
+      for (size_t k = 0; !js && k < sizeof swaps / sizeof swaps[0]; k++){
+        size_t from = strlen(swaps[k][0]);
+        if (from > n || strcmp(u + n - from, swaps[k][0]) != 0) continue;
+        snprintf(path, pn, "%s/%.*s%s", d, (int)(n - from), u, swaps[k][1]);
+        struct stat st;
+        js = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+      }
+      free(path); free(d);
+    }
+    char buf[256];
+    int len = js ? snprintf(buf, sizeof buf, "Source phase import object is not defined for module '%.180s'", u)
+                 : snprintf(buf, sizeof buf, "Cannot find module '%.180s'", u);
+    free(u);
+    tsv err = ts_new_error(js ? TS_ERR_SYNTAX : TS_ERR_ERROR, ts_new_string(buf, (uint32_t)len)); ts_gc_root(&err);
+    r = ts_promise_rejected(err);
+    ts_gc_unroot(1);
+  }
+  ts_gc_unroot(4);
+  return r;
 }
 static void ts_queue_microtask(tsv cb){
   ts_gc_root(&cb);
