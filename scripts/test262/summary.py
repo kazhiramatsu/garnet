@@ -86,6 +86,9 @@ for log in sorted(glob.glob(os.path.join(out, "*.log"))):
         short = re.sub(r"\d+", "N", aot.replace("tsaot: Uncaught exception: ", ""))[:70]
         sig = re.search(r"\[signal (\d+)\]", aot)
         if sig: note(slug, "timeout" if sig.group(1) == "14" else "crash", "signal " + sig.group(1) + ": " + short)
+        # garnet did what the case asks (nothing printed, or the async harness's completion) where V8 does not: a
+        # V8 bug (a key converted twice), what V8 leaves out (proper tail calls) -- the case passes
+        elif aot in OK: note(slug, "pass")
         elif v8 not in OK: note(slug, "v8-also")
         else: note(slug, "wrong", short)
     if pending: note(pending, "reject", "(no reason line)")

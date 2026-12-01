@@ -4192,6 +4192,13 @@ static inline void ts_array_set_inline_f64(tsv arr, double d, tsv v){
    iterator; ts_forof_next returns the next element or TS_ITER_DONE (a marker
    no user value can be: selector 0xFFFE is internal, like the array hole). */
 #define TS_ITER_DONE TS_BOX(TS_SEL_SHORTSTR, 0x444F4E45u)
+/* ToPropertyKey of a key an assignment reads and writes through (`o[k] += v`, `o[k]++`): an object's conversion runs
+   the program's code, so it is made once, at the read; a primitive's is left where it is. */
+tsv ts_property_key_value(tsv v);
+static inline tsv ts_property_key_once(tsv v){ return (ts_is_obj(v) && !ts_is_prim_cell(v)) || ts_is_func(v) ? ts_property_key_value(v) : v; }
+/* What a derived dynamic class's constructor answers for a `return` of a primitive other than undefined: the
+   construction throws the TypeError once the constructor has completed (ts_construct), past its own catches. */
+#define TS_DYN_BAD_RETURN TS_BOX(TS_SEL_SHORTSTR, 0x44524554u)
 /* String accumulators (docs/string_accumulators_design.md): a private buffer
    string a local appends into; each function also accepts an ordinary string. */
 tsv ts_sb_new(tsv init);

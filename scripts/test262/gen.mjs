@@ -74,7 +74,14 @@ function compose(file, rel) {
     for (const i of includes) parts.push(harness(i));
   }
   parts.push(text);
-  fs.writeFileSync(dst, parts.join("\n"));
+  // a hashbang comment is only one at the very start of the source: the header goes after its line
+  let composed = parts.join("\n");
+  if (text.startsWith("#!")) {
+    const eol = text.search(/[\n\r\u2028\u2029]/);
+    const line = eol < 0 ? text : text.slice(0, eol);
+    composed = line + "\n" + [...parts.slice(0, -1), text.slice(line.length)].join("\n");
+  }
+  fs.writeFileSync(dst, composed);
   meta.push([slugOf(rel), flags.join(","), phase, type, listField(front, "features").join(","), usesRuntimeCode(text.replace(m?.[0] ?? "", "")) ? "eval" : ""].join("\t"));
 }
 const walk = (dir, rel) => {

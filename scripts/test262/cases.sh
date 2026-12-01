@@ -20,7 +20,7 @@ if [[ ! -f "$RT_OBJ" || "$ROOT/runtime/ts_rt.c" -nt "$RT_OBJ" || "$ROOT/runtime/
 fi
 node "$ROOT/scripts/test262/gen.mjs" "$SRC" "$W/gen" "$@" > "$W/gen.log" 2>&1 || { cat "$W/gen.log"; exit 1; }
 cp "$W/gen/META.tsv" "$W/cases.meta"
-TSAOT_CONF_DIR="$W/gen" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 \
+TSAOT_CONF_DIR="$W/gen" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 TSAOT_CONF_UNHANDLED_REJECTIONS=none \
   TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-20}" TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" \
   nice -n 12 bash "$ROOT/scripts/run_conformance.sh" dir > "$W/cases.log" 2>&1
 python3 "$ROOT/scripts/test262/summary.py" "$W" --top 40

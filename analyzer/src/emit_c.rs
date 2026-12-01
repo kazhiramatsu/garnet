@@ -24749,6 +24749,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "iter.checkResult" => (format!("(ts_iter_check_result({}), TS_UNDEFINED)", v(0)), false),
                 "object.coercible" => (format!("ts_recv_coercible({})", v(0)), false),
                 "key.normalize" => (format!("ts_property_key_value({})", v(0)), false),
+                // ToPropertyKey of a key an assignment reads and writes through (`o[k] += v`): an object's, once
+                "key.once" => (format!("ts_property_key_once({})", v(0)), false),
                 "class.staticKey" => (format!("ts_class_static_key({})", v(0)), false),
                 "object.markNamespace" => (format!("ts_mark_module_namespace({})", v(0)), false),
                 _ if builtin.starts_with("class.proto:") => (format!("CLASS_PROTO[{}]", &builtin["class.proto:".len()..]), false),

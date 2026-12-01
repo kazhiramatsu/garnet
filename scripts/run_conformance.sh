@@ -143,7 +143,7 @@ while IFS=$'\t' read -r slug path; do
     # (V8=[] when it runs the case through, else its first error line, or its exit status)
     v8note=""
     if [[ "$TIER" == dir ]]; then
-      v8o="$(LC_ALL=en_US.UTF-8 watchdog node "$jsref" 2>&1)"; v8rc=$?
+      v8o="$(LC_ALL=en_US.UTF-8 watchdog node ${TSAOT_CONF_UNHANDLED_REJECTIONS:+--unhandled-rejections=$TSAOT_CONF_UNHANDLED_REJECTIONS} "$jsref" 2>&1)"; v8rc=$?
       if (( v8rc == 0 )) && [[ -z "$v8o" || "$v8o" == "Test262:AsyncTestComplete" ]]; then v8note=" V8=[]"
       else v8e="$(printf '%s\n' "$v8o" | grep -m1 -E 'Error|Test262:AsyncTestFailure' | cut -c1-100)"; v8note=" V8=[${v8e:-exit $v8rc}]"; fi
     fi
@@ -152,6 +152,8 @@ while IFS=$'\t' read -r slug path; do
   # Default-locale fixtures (Date.toLocale*String without arguments) expect the
   # runtime's fixed en-US subset; pin the oracle so a ja_JP shell does not flip.
   nodeflags=""; grep -q "garnet:" "$jsref" && nodeflags="--import $ROOT/scripts/garnet_scheme_loader.mjs"
+  # TSAOT_CONF_UNHANDLED_REJECTIONS=none (test262): a rejection nothing handles is no failure, for V8 and for garnet
+  [[ -n "${TSAOT_CONF_UNHANDLED_REJECTIONS:-}" ]] && nodeflags="$nodeflags --unhandled-rejections=$TSAOT_CONF_UNHANDLED_REJECTIONS"
   v8="$(LC_ALL=en_US.UTF-8 watchdog node $nodeflags "$jsref" 2>&1 | tr '\n' '|')"
   if [[ "$UNITS" == 1 ]]; then
     "$TSAOT" "$prog" emit --units "$WORK/$slug.units" > /dev/null 2>"$WORK/$slug.an.err" || { echo "[conf] FAIL ${slug}: analyze"; cat "$WORK/$slug.an.err"|head -2; nfail=$((nfail+1)); fail=1; continue; }
@@ -178,7 +180,7 @@ while IFS=$'\t' read -r slug path; do
     echo "[conf] FAIL ${slug}: gcc"; head -3 "$WORK/$slug.cc.err"; nfail=$((nfail+1)); fail=1; continue
   fi
   if [[ "$TIER" == dir ]]; then
-    aot="$( { watchdog "$WORK/$slug.bin" 2>&1; rc=$?; (( rc >= 128 )) && echo "[signal $((rc-128))]"; } | tr '\n' '|')"
+    aot="$( { TSAOT_UNHANDLED_REJECTIONS="${TSAOT_CONF_UNHANDLED_REJECTIONS:-}" watchdog "$WORK/$slug.bin" 2>&1; rc=$?; (( rc >= 128 )) && echo "[signal $((rc-128))]"; } | tr '\n' '|')"
     rm -rf "$WORK/$slug".* "$prog" "$jsref"
   else
     aot="$(watchdog "$WORK/$slug.bin" 2>&1 | tr '\n' '|')"

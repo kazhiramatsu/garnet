@@ -24,6 +24,7 @@ import { jsEarlyErrors } from "./early_errors";
 import { ModuleLinker } from "./module_link";
 import { rewriteUsing } from "./using_rewrite";
 import { rewriteDefaultExportedBindings, rewriteReboundFunctions } from "./fn_rebind_rewrite";
+import { rewriteEscapedKeywordMembers } from "./escaped_keyword_rewrite";
 import { uniquePrivateNames, privateDisplayName, privateBrand, PRIVATE_MARK } from "./private_names";
 import { JSX_ENTITIES } from "./jsx_entities";
 /** A regexp literal's text split into its source and flags (`/src/flags`). */
@@ -648,6 +649,9 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
       let sf = base.getSourceFile(fileName, languageVersion, onError, shouldCreate);
       if (sf && fileName.endsWith(".json")) return ts.createSourceFile(fileName, jsonModuleSource(sf.text), languageVersion, true, ts.ScriptKind.TS);
       if (sf && !sf.isDeclarationFile) {
+        // a class field named by an escaped contextual keyword (`s\u0065t` then a line break): a string name
+        const escaped = rewriteEscapedKeywordMembers(sf);
+        if (escaped !== undefined) sf = ts.createSourceFile(fileName, escaped, languageVersion, true);
         const rewritten = rewriteUsing(sf);
         if (rewritten !== undefined) sf = ts.createSourceFile(fileName, rewritten, languageVersion, true);
         // a function declaration the unchecked program assigns: a hoisted `var f = function () {}` (fn_rebind_rewrite.ts)
@@ -7737,9 +7741,10 @@ class Exporter {
       } else if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.dynCtor !== undefined) {
         return this.lowerDynamicSuper(ctx, node);
       } else if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.currentClass !== undefined) {
-        // super(...) constructor call -> Direct to the parent's constructor.
+        // super(...) constructor call -> Direct to the parent's constructor. `this` is bound once the call has
+        // returned: its arguments still see it unbound (`super(this)` is a ReferenceError), thisBeforeSuper drops
+        // after the call (below, and at the general call's end)
         ctx.superCallLowered = true;   // the derived class's inits follow this statement (lowerStmt)
-        ctx.thisBeforeSuper = false;
         const parent = this.parentIdOf(ctx.currentClass);
         const cfunc = parent !== undefined ? this.methodFunc.get(`${parent}:ctor`) : undefined;
         if (cfunc !== undefined) {
@@ -7751,6 +7756,7 @@ class Exporter {
           if (cells !== null && cells.length > 0) {
             const argLs = this.lowerSequenced(ctx, node.arguments);
             ctx.body.push({ kind: "Call", args: [...cells, ctx.thisLocal!, ...argLs], callee: { kind: "Direct", func: cfunc } });
+            ctx.thisBeforeSuper = false;
             const u = this.newLocal(ctx, "reference");
             ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
             return u;
@@ -7775,6 +7781,7 @@ class Exporter {
           } else if (parent !== undefined && ctx.thisLocal !== undefined) {
             this.emitImplicitConstruction(ctx, parent, ctx.thisLocal, argLs);
           }
+          ctx.thisBeforeSuper = false;
           const u = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
           return u;
@@ -8316,6 +8323,7 @@ class Exporter {
         // prototype (docs/conformance_fixes.md, "super calls through a
         // dynamic parent").
         if (fn.expression.kind === ts.SyntaxKind.SuperKeyword && ctx.currentClass !== undefined) {
+          this.checkThisBound(ctx);   // `super.m()` calls with `this`: unbound before super() in a derived constructor
           const parent = this.parentIdOf(ctx.currentClass);
           const func = parent !== undefined ? this.resolveMemberFunc(parent, fn.name.text, "method") : undefined;
           if (func !== undefined) {
@@ -8515,6 +8523,7 @@ class Exporter {
       const inst: any = { kind: "Call", dst, callee, args };
       if (recv !== undefined) inst.recv = recv;
       ctx.body.push(inst);
+      if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.dynCtor === undefined) ctx.thisBeforeSuper = false;   // super() returned
       return dst;
     }
     // instanceof: resolved at compile time from the LHS's static class and the
@@ -8757,7 +8766,7 @@ class Exporter {
         // prototype targets have no double-eval hazard, so keep the simple path.
         const useRef = ts.isElementAccessExpression(lhs) || (ts.isPropertyAccessExpression(lhs) && this.isPlainFieldStoreTarget(lhs));
         if (useRef) {
-          const pre = this.lowerAssignRefPre(ctx, lhs, this.mayHaveSideEffect(node.right));
+          const pre = this.lowerAssignRefPre(ctx, lhs, this.mayHaveSideEffect(node.right), true);
           const cur = this.lowerReadFromRef(ctx, lhs, pre);
           const rhs = this.lowerExpr(ctx, node.right);
           const res = this.newLocal(ctx, this.refKindOf(node));
@@ -8783,7 +8792,7 @@ class Exporter {
       // the target's reference is evaluated once, whatever is read and written through it
       const target = this.unwrapAssignTarget(node.left);
       const pre = ts.isElementAccessExpression(target) || (ts.isPropertyAccessExpression(target) && this.isPlainFieldStoreTarget(target))
-        ? this.lowerAssignRefPre(ctx, target, this.mayHaveSideEffect(node.right)) : undefined;
+        ? this.lowerAssignRefPre(ctx, target, this.mayHaveSideEffect(node.right), true) : undefined;
       const cur = pre ? this.lowerReadFromRef(ctx, target, pre) : this.lowerExpr(ctx, node.left);
       const res = this.newLocal(ctx, this.refKindOf(node));
       ctx.body.push({ kind: "Copy", dst: res, src: cur });
@@ -9027,9 +9036,10 @@ class Exporter {
       const update = op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken;
       const updateTarget = update ? this.unwrapAssignTarget(node.operand) : undefined;
       const updatePre = updateTarget && ((ts.isElementAccessExpression(updateTarget) &&
-          (this.mayHaveSideEffect(updateTarget.expression) || this.mayHaveSideEffect(updateTarget.argumentExpression))) ||
+          (this.mayHaveSideEffect(updateTarget.expression) || this.mayHaveSideEffect(updateTarget.argumentExpression) ||
+           this.keyMayBeObject(updateTarget.argumentExpression))) ||
         (ts.isPropertyAccessExpression(updateTarget) && this.isPlainFieldStoreTarget(updateTarget) && this.mayHaveSideEffect(updateTarget.expression)))
-        ? this.lowerAssignRefPre(ctx, updateTarget, false) : undefined;
+        ? this.lowerAssignRefPre(ctx, updateTarget, false, true) : undefined;
       const operand = updatePre ? this.lowerReadFromRef(ctx, updateTarget!, updatePre) : this.lowerExpr(ctx, node.operand);
       if (op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken) {
         // ++/-- always operate numerically: oldValue = ToNumber(operand),
@@ -15046,7 +15056,19 @@ class Exporter {
    *  snapshot of bare-variable object/key when the RHS may mutate them. Returns
    *  pre-lowered locals to hand to lowerAssignTarget. Only for element access and
    *  plain-field property access (the eval-order-sensitive targets). */
-  lowerAssignRefPre(ctx: FnCtx, lhs: ts.Expression, rhsMayMutate: boolean): { obj?: number; key?: number } {
+  /** Could an element key be an object, whose ToPropertyKey runs the program's code (`o[k] += 1` with k an object)? */
+  private keyMayBeObject(key: ts.Expression): boolean {
+    let e = key;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    if (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return false;
+    if (this.untyped) return true;
+    const t = this.checker.getTypeAtLocation(e);
+    const prim = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
+      ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null;
+    const parts = t.isUnion() ? t.types : [t];
+    return parts.some((u) => (u.flags & prim) === 0);
+  }
+  lowerAssignRefPre(ctx: FnCtx, lhs: ts.Expression, rhsMayMutate: boolean, keyOnce = false): { obj?: number; key?: number } {
     const snap = (loc: number, e: ts.Expression): number => {
       if (rhsMayMutate && this.isMutableStorageLocal(ctx, loc)) {
         const s = this.newLocal(ctx, this.refKindOf(e));
@@ -15065,7 +15087,14 @@ class Exporter {
       return { key: snap(this.lowerExpr(ctx, ea.argumentExpression), ea.argumentExpression) };
     }
     const obj = snap(this.lowerExpr(ctx, ea.expression), ea.expression);
-    const key = snap(this.lowerExpr(ctx, ea.argumentExpression), ea.argumentExpression);
+    let key = snap(this.lowerExpr(ctx, ea.argumentExpression), ea.argumentExpression);
+    // a read and a write through one reference (`o[k] += v`, `o[k]++`): ToPropertyKey once, at the read (GetValue
+    // keeps the key it made); a primitive's conversion runs no code and stays where it is
+    if (keyOnce && this.keyMayBeObject(ea.argumentExpression)) {
+      const k = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: k, builtin: "key.once", args: [key] });
+      key = k;
+    }
     return { obj, key };
   }
 
@@ -15932,6 +15961,29 @@ class Exporter {
     if (ctx.thisBeforeSuper) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
     else if (ctx.dynCtor?.derived) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [ctx.thisLocal!] });
   }
+  /** A derived constructor that completes before any super() call was lowered (its end, a `return;`): `this` is
+   *  unbound, a ReferenceError. A super() made by an arrow of the constructor is no lowering of this one: unknown here. */
+  private checkDerivedReturn(ctx: FnCtx, at: ts.Node): void {
+    if (!ctx.thisBeforeSuper) return;
+    let ctor: ts.Node | undefined = at;
+    while (ctor && !ts.isConstructorDeclaration(ctor)) ctor = ctor.parent;
+    if (!ctor || this.superCallInArrow(ctor)) return;
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
+  }
+  /** Does an arrow function of this constructor (or an arrow inside one) call super()? */
+  private superCallInArrow(ctor: ts.Node): boolean {
+    let found = false;
+    const visit = (n: ts.Node, inArrow: boolean): void => {
+      if (found) return;
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword && inArrow) { found = true; return; }
+      if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) || ts.isAccessor(n) || ts.isClassLike(n)) {
+        if (n !== ctor) return;
+      }
+      ts.forEachChild(n, (c) => visit(c, inArrow || ts.isArrowFunction(n)));
+    };
+    visit(ctor, false);
+    return found;
+  }
   /** `super[k]`, and a call of it. */
   private isComputedSuper(node: ts.Expression): boolean {
     const t = ts.isCallExpression(node) ? node.expression : node;
@@ -16405,8 +16457,10 @@ class Exporter {
       let v: number;
       if (stmt.expression) v = this.lowerExpr(ctx, stmt.expression);
       else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
+      this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
       this.emitDynamicReturn(ctx, v);
     } else if (ts.isReturnStatement(stmt)) {
+      if (ctx.thisBeforeSuper && !stmt.expression) this.checkDerivedReturn(ctx, stmt);
       if (stmt.expression) {
         let src=this.lowerExpr(ctx, stmt.expression);
         if (ctx.isAsync && ctx.isGenerator) {
@@ -17810,7 +17864,10 @@ class Exporter {
             const u = this.newLocal(ctx, "reference");
             ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
             this.emitDynamicReturn(ctx, u);
-          } else ctx.body.push({ kind: "Return" });
+          } else {
+            this.checkDerivedReturn(ctx, node);
+            ctx.body.push({ kind: "Return" });
+          }
         }
       } else ctx.body.push({ kind: "Return", src: this.lowerExpr(ctx, node.body) });
     }

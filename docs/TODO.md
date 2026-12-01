@@ -14226,3 +14226,30 @@ test262 on this branch (cases.sh): `language/statements/for-of` 713 of 717 in sc
 `await-using` 811 of 812; `module-code`, `export`, `import` 563 of 584; the early-error cases 26 of 26.
 
 Gates (`build/gates_s371f`): unit, conf all 866/866, bundler 64/64, bench in budget.
+
+Later the same evening (second batch):
+- **B5 / B6, derived constructors**: `this` stays unbound through super()'s own arguments (`super(this)`, `super(super.m())`,
+  `super.m()` before super()), and a derived constructor that completes or returns before any super() is a ReferenceError
+  (`checkDerivedReturn`; left alone when an arrow of the constructor calls super()). A dynamic derived class's `return`
+  of a primitive is a TypeError of the construction, not of the `return` (a catch of the constructor's own saw it):
+  `ts_dyn_result` answers `TS_DYN_BAD_RETURN` and `ts_construct` throws; a Symbol is no object to return; a `return` in
+  a dynamic constructor closes the `for..of` loops it leaves. Left: super() through an arrow in a dynamic class (an
+  abort), a `return;` before a finally's super(), `this` in an arrow before super().
+- **B8, a class declaration the program assigns** (unchecked code): `let C = class C {};` where it stands
+  (`fn_rebind_rewrite.ts`). `new C()` after `C = null` made an instance of the class (static resolution), a method read
+  the outer binding, an assignment in the class body was no TypeError.
+- **v8-also** (Kaz: implement what the specification settles, V8's failure or not). `summary.py` counted a case garnet
+  passes and V8 fails as V8's: 496 of them in the night run's logs (proper tail calls the C compiler made loops, the
+  key V8 converts twice). Of the 766 left after the sloppy-only (`noStrict`, 726) and the unsettled proposals (import
+  defer, source phase, decorators, 231), 522 pass on this branch. Fixed: an assignment that reads and writes `o[k]`
+  converts an object key once (`key.once`; V8 converts it twice, so `tests/spec_over_v8.sh` in ci_fast holds it, not a
+  differential fixture), a class field named by an escaped contextual keyword before a line break
+  (`escaped_keyword_rewrite.ts`, 23 cases), a hashbang case keeps its first line first (gen.mjs), and test262 runs leave
+  an unhandled rejection unreported (`TSAOT_UNHANDLED_REJECTIONS=none`, Node's `--unhandled-rejections=none` for the
+  oracle). What stays V8's: the script-goal cases (a module reserves `await`, has no global `this`, refuses a function and
+  a `var` of one name at its top level), host hooks (`$262.createRealm`), Unicode 16/17 identifiers (TypeScript's
+  scanner), `with`.
+
+test262 on this branch: `language/statements/class` 4,240 of 4,276 in scope (no case the night run passed fails);
+the v8-also candidates 522 of 540 in scope; `summary.py` over the night run's logs: 21,235 of 21,501 (98.76%).
+Gates (`build/gates_s371f`): unit, conf all 868/868, bundler 64/64, bench in budget, ci (with `tests/spec_over_v8.sh`).

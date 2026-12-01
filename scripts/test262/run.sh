@@ -37,7 +37,7 @@ for c in "${chunks[@]}"; do
   n=$(( $(wc -l < "$GEN/$name/META.tsv") ))
   limit="${TSAOT_T262_CHUNK_LIMIT:-$(( n * 6 > 3600 ? n * 6 : 3600 ))}"
   t0=$(date +%s)
-  TSAOT_CONF_DIR="$GEN/$name" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 \
+  TSAOT_CONF_DIR="$GEN/$name" TSAOT_CONF_VERBOSE=1 TSAOT_CONF_RT_OBJ="$RT_OBJ" TSAOT_UNTYPED=1 TSAOT_CONF_ORACLE_ESNEXT=1 TSAOT_CONF_UNHANDLED_REJECTIONS=none \
     TSAOT_CONF_TIMEOUT="${TSAOT_CONF_TIMEOUT:-20}" TSAOT_CONF_JOBS="${TSAOT_CONF_JOBS:-3}" \
     nice -n 12 perl -e 'alarm shift; exec @ARGV' "$limit" \
     bash "$ROOT/scripts/run_conformance.sh" dir > "$OUT/$name.log.part" 2>&1

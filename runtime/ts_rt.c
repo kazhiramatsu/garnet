@@ -15109,7 +15109,8 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
       g_native_new = 1;
       tsv r = ts_call(ctorv, args, n);
       g_native_new = 0;
-      if (!ts_is_obj(r) && !ts_is_func(r)) ts_throw_type_error("constructor returned a non-object");
+      if (TS_RT_UNLIKELY(r == TS_DYN_BAD_RETURN)) ts_throw_type_error_msg("Derived constructors may only return object or undefined");
+      if ((!ts_is_obj(r) || ts_is_prim_cell(r)) && !ts_is_func(r)) ts_throw_type_error("constructor returned a non-object");
       /* a built-in under another new.target: its instance, behind that target's prototype */
       if (!dyn && !ts_is_undef(target)) construct_relink(r, target);
       ts_gc_unroot(1);
@@ -21560,8 +21561,10 @@ tsv ts_dyn_super(tsv active, tsv new_target, tsv args){
 /* A constructor's completion: an object wins; a derived class's other value is a TypeError, and it has
    to have called super(). */
 tsv ts_dyn_result(tsv v, tsv self, int derived){
-  if (ts_is_obj(v) || ts_is_func(v)) return v;
-  if (derived && !ts_is_undef(v)) ts_throw_type_error_msg("Derived constructors may only return object or undefined");
+  if ((ts_is_obj(v) && !ts_is_prim_cell(v)) || ts_is_func(v)) return v;   /* an Object (a Symbol's cell is none) */
+  /* a derived constructor's primitive is a TypeError of the construction, not of the `return` (a catch of the
+     constructor's own does not see it): the marker, which ts_construct throws for */
+  if (derived && !ts_is_undef(v)) return TS_DYN_BAD_RETURN;
   return ts_dyn_this_check(self);
 }
 /* `new` of Object, Number or Boolean: 1 and the object; their adapters are plain functions otherwise. */
@@ -24445,6 +24448,15 @@ static void unhandled_remove(tsv pv){
 }
 static void unhandled_report(void){
   if (g_unhandled_len == 0) return;
+  /* TSAOT_UNHANDLED_REJECTIONS=none: Node's --unhandled-rejections=none, a rejection nothing handles is no failure (the
+     test262 runner's mode, where a case that leaves a promise rejected has not thrown) */
+  static int silent = -1;
+  if (silent < 0){ const char* e = getenv("TSAOT_UNHANDLED_REJECTIONS"); silent = e != NULL && strcmp(e, "none") == 0; }
+  if (silent){
+    for (int i = 0; i < g_unhandled_len; i++){ ts_promise* p = ts_promise_ptr(g_unhandled[i]); if (p) p->unhandled_slot = 0; }
+    g_unhandled_len = 0;
+    return;
+  }
   tsv pv = g_unhandled[0];
   tsv value = TS_UNDEFINED;
   (void)promise_state_value_v(pv, &value);

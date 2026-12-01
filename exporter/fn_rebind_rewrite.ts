@@ -128,16 +128,34 @@ function assignedIdentifiers(sf: ts.SourceFile): ts.Identifier[] {
 export function rewriteReboundFunctions(source: ts.SourceFile, untyped: boolean): string | undefined {
   const fileName = source.fileName;
   const unchecked = untyped || /\.(c|m)?jsx?$/.test(fileName) || /^\s*(\/\/[^\n]*\n\s*)*\/\/\s*@ts-nocheck\b/.test(source.text);
-  if (!unchecked || !/\bfunction\b/.test(source.text)) return undefined;
+  if (!unchecked || !/\b(function|class)\b/.test(source.text)) return undefined;
   const sf = ts.createSourceFile(fileName, source.text, source.languageVersion, true);   /* with parents */
   const scopes = collectScopes(sf);
   const rebound = new Set<ts.FunctionDeclaration>();
+  const reboundClasses = new Set<ts.ClassDeclaration>();
   for (const id of assignedIdentifiers(sf)) {
     const d = resolve(id, scopes);
     if (d && ts.isFunctionDeclaration(d)) rebound.add(d);
+    else if (d && ts.isClassDeclaration(d)) reboundClasses.add(d);
   }
-  if (rebound.size === 0) return undefined;
+  if (rebound.size === 0 && reboundClasses.size === 0) return undefined;
   const edits: Edit[] = [];
+  // A class declaration the program assigns (`class C {}; C = null`, or `C = 1` in its own body): `let C = class C
+  // {};` where it stands. The declaration's binding is a variable, as a `let` is (its dead zone included), and the
+  // class's own name inside it is the expression's immutable inner binding, which an assignment does not change (a
+  // TypeError) and an outside one does not reach (ClassDefinitionEvaluation's classScope). A decorated, abstract or
+  // ambient class is left as it is.
+  for (const decl of reboundClasses) {
+    const name = decl.name!;
+    const mods = ts.getModifiers(decl) ?? [];
+    if (ts.getDecorators(decl)?.length || mods.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword || m.kind === ts.SyntaxKind.AbstractKeyword)) continue;
+    const isDefault = mods.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+    const exported = mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    const classKw = decl.getChildren(sf).find((c) => c.kind === ts.SyntaxKind.ClassKeyword);
+    if (!classKw) continue;
+    edits.push({ pos: decl.getStart(sf), end: classKw.getStart(sf), text: `${exported && !isDefault ? "export " : ""}let ${name.text} = ` });
+    edits.push({ pos: decl.end, end: decl.end, text: isDefault ? `; export { ${name.text} as default };` : ";" });
+  }
   for (const decl of rebound) {
     const name = decl.name!;
     const mods = ts.getModifiers(decl) ?? [];
