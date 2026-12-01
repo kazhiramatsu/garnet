@@ -19,7 +19,8 @@ becomes, on the same lines,
   hoisted within the list as before, and `A` sees it.
 - The stack records what was registered, so a throw in `A` disposes nothing and a throw in `f` disposes `x`.
 - `await using` makes the finally `await __garnet_dispose_async(s)`. A `for (using x of it)` has one stack per iteration, a
-  `for (using x = e; ...)` one around the loop, a `switch` one around the statement.
+  `for (using x = e; ...)` one around the loop. A `using` directly in a `case` or `default` clause, and a `for..of` head with
+  an initializer, are early errors (`early_errors.ts`): the rewrite leaves them for it.
 - A module's `using` wraps the statements after the imports, so an `export` declaration after it is a syntax error of
   the rewritten text: loud.
 - What the rewrite leaves alone (a binding pattern, no initializer, `for (using x in o)`) meets the exporter's reject.

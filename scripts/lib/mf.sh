@@ -28,7 +28,7 @@ const ts = require(process.env.ROOT + "/exporter/node_modules/typescript");
 const fs = require("fs"), path = require("path");
 const dir = process.argv[2];
 for (const f of fs.readdirSync(dir)) {
-  if (!f.endsWith(".ts") && !f.endsWith(".tsx")) continue;
+  if (!f.endsWith(".ts") && !f.endsWith(".tsx") && !f.endsWith(".mts")) continue;   // an .mts is what "./x.mjs" names
   const src = fs.readFileSync(path.join(dir, f), "utf8");
   // JSX: the classic transform, or the automatic runtime where the file asks for it by pragma
   // (`@jsxImportSource`, `@jsxRuntime automatic`), as the exporter decides (docs/jsx_react_ssr_design.md)
@@ -45,7 +45,7 @@ for (const f of fs.readdirSync(dir)) {
   // a sibling module's specifier spelled as a string elsewhere (an import() of a value, import.source)
   js = js.replace(/(['"])(\.\.?\/[^'"\s]+?)\1/g, (m, q, p) =>
     !p.endsWith(".mjs") && (fs.existsSync(path.join(dir, p + ".ts")) || fs.existsSync(path.join(dir, p + ".tsx"))) ? q + p + ".mjs" + q : m);
-  fs.writeFileSync(path.join(dir, f.replace(/\.tsx?$/, ".mjs")), js);
+  fs.writeFileSync(path.join(dir, f.replace(/\.(tsx?|mts)$/, ".mjs")), js);
 }
 JS
 

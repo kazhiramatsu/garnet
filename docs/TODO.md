@@ -14174,3 +14174,55 @@ Next session, in order:
 1. The items left above, the dead zone of an imported binding first.
 2. Session 370's list: `ts_obj_ptr` in the runtime's hot functions; slice 4's measurements; the three fixtures of
    `attic/wt360-inspect-draft`.
+
+## Session 371 (2) (2026-12-01): test262's list fixed from the small and silent end; the silent bugs found on the way
+
+Kaz: "fix whatever can be fixed, one after another", from `docs/test262_language_gaps.md`. Worked in `build/wt_fix`
+(`s371-test262`); the night run stays stopped.
+
+Silent miscompiles found while fixing the list (each a fixture):
+- **`for (let ...)` heads with captured bindings** (`closures/for_let_per_iteration_decls.ts`): only a head of one
+  identifier got a binding per iteration, so `for (let i = 0, n = 3; i < n; i++) fns.push(() => i)` gave `3,3,3`
+  (a pattern too); and the copy between iterations went through a number local, so a string or an object became NaN
+  (`for (let s = "a"; s.length < 4; s += "a")` ran once, typed and untyped). Every captured name of the head is a cell per
+  iteration now, copied as a reference; a closure an initializer made keeps the first environment (the copy before
+  the first test).
+- **Closures made in a try block and in its catch** (`exceptions/closures_in_try_and_catch.ts`): LLVM's stack coloring
+  takes a stack slot's lifetime to start at its first use and the CFG has no edge for the longjmp, so a stack closure
+  first touched in a try body and one first touched in the catch body shared a slot: the try's closure ran the catch's
+  (typed, `-O1` and up). emit_c initializes the stack cells where they are declared in a function with a try
+  (`= {0}`, `emit_stack_cell_decls`).
+- **`export default x` was an alias of x** (bundler `default_export_value`): a later `x = 2` changed what importers saw,
+  and an unresolvable x was no ReferenceError (list A3). A source rewrite reads x into a const where the statement
+  stands when the two can differ (`rewriteDefaultExportedBindings`, `docs/module_linking_design.md`).
+- **A static field over a member of its name** (`classes/static_field_define.ts`, list B10): it was a [[Set]], so an
+  ancestor's static setter ran instead of the definition, and the class's own static method of the name stayed what
+  `C.g` resolved to. A static field over a method or accessor, its own or an ancestor's, is defined now, and such a name
+  is not resolved to the method at compile time.
+- **The Error constructors** (`errors/error_constructor_edges.ts`, F2): a Symbol message was stored as "Symbol(s)" (a
+  TypeError), `Error.prototype = {}` replaced the prototype (not writable: a TypeError in a module), AggregateError's
+  length was 1.
+- **A function's `prototype`** (`functions/prototype_not_an_object.ts`, F3): set to undefined it stopped being an own
+  property (and a generator's could not be written again), a Symbol or a BigInt one became the instance's [[Prototype]],
+  and Reflect.construct's newTarget whose `prototype` is not an object gave the target's prototype instead of
+  Object.prototype (`proto_undef`, `proto_value_is_object`).
+- **A `for..of` over a value of no known iterable type** (`iteration/forof_any_close.ts`, C1): a `break`, a `continue` of
+  an outer loop or a `return` left the iterator open (an `any` generator's `finally` never ran). They close it now where
+  they jump (`emitLoopExitCloses`), a throw only in untyped programs (a try/finally around the loop there; the typed gap is
+  in `KNOWN_GAPS.md`).
+- **A catch parameter's closure** was right; what looked like one was the stack-slot bug above.
+
+The list's items done: D1-D4 (early errors: `using` in a case clause and a `for..of` head with an initializer, hidden
+by the using rewrite; a catch parameter redeclared, `return` in a static block, a for head's name redeclared by `var`,
+an assignment pattern's rest not last; `early_errors.ts`, `tests/rejects_syntax.sh`), A3, A6 (`export * as "a b"`), A7
+(a lazy module whose static import names no file fails its `import()`), A8 (2 of 3: concatenated `import()` specifiers,
+`concatenatedStrings`; the third patches `Array.prototype.toString`), B7 (`extends` a Proxy of a non-constructor, the
+message without the program's code), B10, C1, C2 (`for await` over a value whose type shows no iterator: GetIterator at
+run time), C4 (the head scopes: per-iteration cells, a pattern's names in the head expression's dead zone), E1 (a `for
+(using x of [x])` reads its own binding uninitialized; an `await using` never evaluated makes no await; `delete C.name` of
+a class with statics), F2, F3, F6 (`Object.constructor` as a value).
+
+test262 on this branch (cases.sh): `language/statements/for-of` 713 of 717 in scope; `for`, `for-in`, `try`, `using`,
+`await-using` 811 of 812; `module-code`, `export`, `import` 563 of 584; the early-error cases 26 of 26.
+
+Gates (`build/gates_s371f`): unit, conf all 866/866, bundler 64/64, bench in budget.

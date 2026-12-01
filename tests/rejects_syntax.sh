@@ -82,5 +82,19 @@ chk_untyped "an escaped async" 'const f = \u0061sync () => {}; console.log(f);'
 chk_untyped "a module var beside its function" 'var smoosh; function smoosh() {} console.log(smoosh);'
 chk_untyped "a lone surrogate in an export name" 'function Foo() {} export { Foo as "\uD83D" };'
 acc_untyped "a static method named constructor" 'class C { static constructor() { return 1; } static async constructor2() {} } console.log(C.constructor());'
+# Session 371 (2): the early errors of `using` the source rewrite hid (a declaration directly in a case clause, a
+# `for..of` head with an initializer), and the ones `// @ts-nocheck` hides or TypeScript does not make: a catch
+# parameter redeclared in its block, `return` in a static block, a for head's lexical name declared again by a `var`
+# of the body, an assignment pattern's rest that is not last (a `for..in` head's included).
+chk_untyped "using directly in a case clause" 'switch (0) { case 0: using x = null; }'
+chk_untyped "a for..of using with an initializer" 'const o = { [Symbol.dispose]() {} }; for (using x = o of []) {}'
+chk_untyped "a for..in head with an initializer" 'for (var x = 1 in {}) {}'
+chk_untyped "a catch parameter redeclared by let" 'try {} catch (e) { let e; }'
+chk_untyped "a catch parameter redeclared by a function" 'try {} catch (e) { function e() {} }'
+chk_untyped "return in a static block" 'class C { static { return; } }'
+chk_untyped "a for head name redeclared by var" 'for (let x of []) { var x; }'
+chk_untyped "a rest not last in a for..in head" 'var x, y; for ([...x, y] in {}) ;'
+acc_untyped "var redeclaring an identifier catch parameter" 'try {} catch (e) { var e; } console.log(1);'
+acc_untyped "a spread in a default of a pattern" 'var x, a = [1]; [x = [...a, 2]] = []; console.log(x);'
 [ $fail -eq 0 ] && echo "[reject-syntax] PASS: finally-crossing-label / import-linkage / TDZ / number-method-value rejected"
 exit $fail

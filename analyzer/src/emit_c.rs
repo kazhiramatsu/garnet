@@ -12081,6 +12081,12 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
     }
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(body, &mut flat);
+    // In a function with a setjmp (a try), every stack cell is initialized where it is declared. LLVM's stack
+    // coloring takes a slot's lifetime to start at its first use, and the CFG has no edge for the longjmp: a cell
+    // first touched in a try body and one first touched in its catch body look disjoint and share a slot, so a
+    // closure made in the try and called after the catch ran the catch's (silent, -O1 and up, Session 371). An
+    // initializer is a use at the entry.
+    let init = if flat.iter().any(|inst| matches!(inst, Inst::TryCatch { .. })) { " = {0}" } else { "" };
     for inst in &flat {
         match inst {
             Inst::AllocClosure {
@@ -12089,9 +12095,9 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
                 site,
                 ..
             } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
-                let _ = writeln!(s, "  ts_func sfn{};", dst.0);
+                let _ = writeln!(s, "  ts_func sfn{}{};", dst.0, init);
                 if !captures.is_empty() {
-                    let _ = writeln!(s, "  tsv senv{}[{}];", dst.0, captures.len());
+                    let _ = writeln!(s, "  tsv senv{}[{}]{};", dst.0, captures.len(), init);
                 }
             }
             Inst::AllocObject {
@@ -12100,7 +12106,7 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
                 class_id: Some(c),
                 ..
             } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
-                let _ = writeln!(s, "  {} sobj{};", struct_name(c.0), dst.0);
+                let _ = writeln!(s, "  {} sobj{}{};", struct_name(c.0), dst.0, init);
             }
             _ => {}
         }

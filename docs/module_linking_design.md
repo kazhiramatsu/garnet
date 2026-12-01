@@ -17,10 +17,17 @@ compiled:
   of phase `resolution`); a module only `import()` reaches (a lazy module, `docs/dynamic_import_design.md`) is a failed
   module instead, with every lazy module that imports it statically: its record (`ts_import_failed`) answers every
   `import()` of it with the SyntaxError, and none of it is compiled or runs, as no module of a graph that fails to link
-  is evaluated. A lazy module's early errors (`early_errors.ts`, and TypeScript's syntax errors) fail it the same way.
+  is evaluated. A lazy module's early errors (`early_errors.ts`, and TypeScript's syntax errors) fail it the same way, and so
+  does a static import of a relative specifier no file answers (a resolution error: `unloadableImports`).
 - **A star export through a cycle.** An import TypeScript resolved to nothing takes the binding ResolveExport finds
   (`unwrapImportAlias`).
-- **A namespace object** leaves out a name two star exports provide differently (GetModuleNamespace).
+- **A namespace object** leaves out a name two star exports provide differently (GetModuleNamespace). `export * as "a
+  string" from` binds one as an identifier's name does.
+- **`export default x`** is ExportDeclaration : export default AssignmentExpression: x is read where the statement stands
+  and the *default* binding keeps the value. TypeScript resolves the export to x itself, an alias; where the two can differ
+  (x a `var` / `let` / function / class the module assigns, a lexical declaration after the statement, or in unchecked
+  code a name the module does not declare, whose read is the ReferenceError) a source rewrite reads x into a `const` the
+  export names (`rewriteDefaultExportedBindings`, `fn_rebind_rewrite.ts`).
 - **JSON modules.** An import with `with { type: "json" }` of a name other than `default` is a link error, as the JSON
   module's only export is its default. Without the attribute (a bundler's import, TypeScript's `resolveJsonModule`) the
   named exports garnet synthesizes for an object's keys stay.

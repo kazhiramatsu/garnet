@@ -199,7 +199,7 @@ Rust in §315; selfhost is kept as a performance metric).
   receiver that is not a string (a cast lied, a String wrapper) takes the receiver's own method.
 - A dynamic `import()` of a module the program does not have rejects at run time with an Error (hono's
   `cloudflare:workers` probe, a specifier made at run time that names no module the importing module spells as a
-  relative string or its type allows); of a bundled module it is evaluated when asked, and a lazy module that cannot be
+  relative string, its type allows or its concatenations of those make); of a bundled module it is evaluated when asked, and a lazy module that cannot be
   linked rejects with its SyntaxError (`docs/dynamic_import_design.md`, `docs/module_linking_design.md`). An imported
   binding read before its module evaluated (an import cycle) is not a ReferenceError, through a namespace object neither. `new X()` of a constructor the environment declares but the runtime lacks
   (CustomEvent, WebSocket) is a ReferenceError where it is reached (Node without the

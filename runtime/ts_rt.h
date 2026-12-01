@@ -1633,11 +1633,14 @@ typedef struct ts_func {
                             a constructor; construction falls back to
                             Object.prototype). Known gap: a bound function is
                             constructable in V8 but not marked here. */
-  uint8_t ctor_pending;  /* 1 while the fresh prototype's own `constructor`
+  uint8_t ctor_pending : 1;  /* 1 while the fresh prototype's own `constructor`
                             data property has not been materialized yet. The
                             runtime defines it on the first observation of
                             fn.prototype (get, construct, descriptor). Occupies
                             former padding, so the cell layout is unchanged. */
+  /* 1 while the own `prototype` holds undefined (`fn.prototype = undefined`): prototype_prop's TS_UNDEFINED
+     otherwise means the function has none. Same byte as ctor_pending. */
+  uint8_t proto_undef : 1;
   uint8_t proto_lazy : 1; /* 1 while the function owns a `.prototype` whose
                             object has not been created yet (prototype_prop is
                             still TS_UNDEFINED). Created, together with its

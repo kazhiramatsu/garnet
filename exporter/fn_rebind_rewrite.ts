@@ -168,3 +168,54 @@ export function rewriteReboundFunctions(source: ts.SourceFile, untyped: boolean)
   for (const e of ordered) text = text.slice(0, e.pos) + e.text + text.slice(e.end);
   return text;
 }
+
+/** `export default x;` (ExportDeclaration : export default AssignmentExpression) reads x where it stands and keeps the value in
+ *  the module's *default* binding: a later `x = 2` does not change what an importer sees, and an x nothing declares is a
+ *  ReferenceError there. TypeScript resolves the export to x itself, an alias the exporter takes for x's binding (live, and
+ *  never read). A source rewrite reads the value into a `const` where the statement stands and exports that, when the two
+ *  can differ: x a `var` / `let` / function / class the module assigns, a `let` / `const` / class declared after the
+ *  statement (its dead zone), or, in unchecked code, a name the module does not declare (a global, or nothing). An import,
+ *  an enum, a namespace and a binding nothing assigns stay aliases. */
+export function rewriteDefaultExportedBindings(source: ts.SourceFile, untyped: boolean): string | undefined {
+  if (!/\bexport\s+default\s+[A-Za-z_$\\]/.test(source.text)) return undefined;
+  const fileName = source.fileName;
+  const unchecked = untyped || /\.(c|m)?jsx?$/.test(fileName) || /^\s*(\/\/[^\n]*\n\s*)*\/\/\s*@ts-nocheck\b/.test(source.text);
+  const sf = ts.createSourceFile(fileName, source.text, source.languageVersion, true);   /* with parents */
+  const exports = sf.statements.filter((s): s is ts.ExportAssignment => ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(s.expression));
+  if (exports.length === 0) return undefined;
+  const scopes = collectScopes(sf);
+  let assigned: Set<ts.Node> | undefined;
+  const isAssigned = (d: ts.Node): boolean => {
+    if (!assigned) {
+      assigned = new Set();
+      for (const id of assignedIdentifiers(sf)) {
+        const target = resolve(id, scopes);
+        // a `var` / `let` declaration's own initializer is no assignment of it
+        if (target && !(ts.isVariableDeclaration(target) && target.name === id)) assigned.add(target);
+      }
+    }
+    return assigned.has(d);
+  };
+  const edits: Edit[] = [];
+  for (const st of exports) {
+    const id = st.expression as ts.Identifier;
+    const d = resolve(id, scopes);
+    let rewrite: boolean;
+    if (d === undefined) rewrite = unchecked;
+    else if (ts.isVariableDeclaration(d)) {
+      const list = d.parent as ts.VariableDeclarationList;
+      const isConst = (list.flags & ts.NodeFlags.Const) !== 0 && (list.flags & ts.NodeFlags.Using) === 0;
+      const lexical = (list.flags & ts.NodeFlags.BlockScoped) !== 0;
+      rewrite = (!isConst && isAssigned(d)) || (lexical && d.getStart(sf) > st.getStart(sf));
+    } else if (ts.isFunctionDeclaration(d)) rewrite = d.body !== undefined && isAssigned(d);
+    else if (ts.isClassDeclaration(d)) rewrite = isAssigned(d) || d.getStart(sf) > st.getStart(sf);
+    else rewrite = false;
+    if (!rewrite) continue;
+    const local = "__garnet_default_export";
+    edits.push({ pos: st.getStart(sf), end: st.end, text: `const ${local} = ${id.text}; export default ${local};` });
+  }
+  if (edits.length === 0) return undefined;
+  let text = sf.text;
+  for (const e of edits.sort((a, b) => b.pos - a.pos)) text = text.slice(0, e.pos) + e.text + text.slice(e.end);
+  return text;
+}

@@ -38,10 +38,9 @@ function isAssignmentPattern(n: ts.Expression): boolean {
     const p: ts.Node = e.parent;
     if (ts.isParenthesizedExpression(p)) { e = p; continue; }
     if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      if (p.left === e) return true;
-      // a default inside a pattern (`[x = 1] = a`): the pattern decides
-      if (ts.isArrayLiteralExpression(p.parent) || ts.isPropertyAssignment(p.parent)) { e = p; continue; }
-      return false;
+      // the left of `=` is a target (`[a] = b`, a default's target `[[a] = []] = b`); the right is a value, a
+      // default's included (`[x = [...a, b]] = c`)
+      return p.left === e;
     }
     if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === e) return true;
     if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) { e = p; continue; }
@@ -49,6 +48,35 @@ function isAssignmentPattern(n: ts.Expression): boolean {
     return false;
   }
 }
+
+/** BoundNames of a binding: the identifier, or every name a pattern binds. */
+function boundNames(n: ts.BindingName, out: ts.Identifier[] = []): ts.Identifier[] {
+  if (ts.isIdentifier(n)) out.push(n);
+  else for (const e of n.elements) if (!ts.isOmittedExpression(e)) boundNames(e.name, out);
+  return out;
+}
+
+/** VarDeclaredNames of a statement: what its `var` declarations bind, through blocks and nested statements, not into
+ *  a function or a class. */
+function varDeclaredNames(n: ts.Node, out: ts.Identifier[] = []): ts.Identifier[] {
+  if (ts.isFunctionLike(n) || ts.isClassLike(n)) return out;
+  if (ts.isVariableDeclarationList(n) && !(n.flags & ts.NodeFlags.BlockScoped)) for (const d of n.declarations) boundNames(d.name, out);
+  ts.forEachChild(n, (c) => { varDeclaredNames(c, out); });
+  return out;
+}
+
+/** LexicallyDeclaredNames of a statement list (strict code: a function in a block is one). */
+function lexicallyDeclaredNames(statements: readonly ts.Statement[]): ts.Identifier[] {
+  const out: ts.Identifier[] = [];
+  for (const s of statements) {
+    if (ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.BlockScoped)) for (const d of s.declarationList.declarations) boundNames(d.name, out);
+    else if ((ts.isClassDeclaration(s) || (ts.isFunctionDeclaration(s) && s.body !== undefined)) && s.name !== undefined) out.push(s.name);
+  }
+  return out;
+}
+
+/** `using` or `await using` (NodeFlags.AwaitUsing includes the Using bit). */
+const isUsingList = (l: ts.VariableDeclarationList): boolean => (l.flags & ts.NodeFlags.Using) !== 0;
 
 /** A class body's private names, with the duplicates its members declare: one getter and one setter of a
  *  name (both static or neither) are the one pair the grammar allows. */
@@ -140,7 +168,55 @@ export function jsEarlyErrors(sf: ts.SourceFile): EarlyError[] {
     if (isFunctionBoundary(n) || ts.isArrowFunction(n) || ts.isClassLike(n)) return;
     ts.forEachChild(n, checkArrowParameters);
   };
+  /** A name a head's lexical declaration binds, declared again by a `var` of the loop's body or the catch's block. */
+  const checkRedeclaredBy = (names: ts.Identifier[], vars: ts.Identifier[]): void => {
+    const bound = new Set(names.map((x) => x.text));
+    for (const v of vars) if (bound.has(v.text)) out.push({ node: v, message: `Identifier '${v.text}' has already been declared` });
+  };
+  /** The rules of an assignment pattern's rest: last, no trailing comma, a target that is no pattern with a default
+   *  (an array's) and no pattern at all (an object's). TypeScript's 2462 sees `=` and `for..of`, not a `for..in` head. */
+  const checkPatternRest = (n: ts.ArrayLiteralExpression | ts.ObjectLiteralExpression): void => {
+    const elems: readonly ts.Node[] = ts.isArrayLiteralExpression(n) ? n.elements : n.properties;
+    const trailing = ts.isArrayLiteralExpression(n) ? n.elements.hasTrailingComma : n.properties.hasTrailingComma;
+    elems.forEach((el, i) => {
+      if (!ts.isSpreadElement(el) && !ts.isSpreadAssignment(el)) return;
+      if (i < elems.length - 1 || trailing) out.push({ node: el, message: "Rest element must be last element" });
+      const target = el.expression;
+      if (ts.isSpreadElement(el) && ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+        out.push({ node: target, message: "Invalid destructuring assignment target" });
+      if (ts.isSpreadAssignment(el) && (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)))
+        out.push({ node: target, message: "`...` must be followed by an assignable reference in assignment contexts" });
+    });
+  };
   const visit = (n: ts.Node): void => {
+    if (ts.isCaseClause(n) || ts.isDefaultClause(n)) {
+      for (const s of n.statements) {
+        if (ts.isVariableStatement(s) && isUsingList(s.declarationList))
+          out.push({ node: s, message: "a using declaration may not be directly in a case or default clause" });
+      }
+    } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && ts.isVariableDeclarationList(n.initializer)) {
+      const l = n.initializer, kind = ts.isForInStatement(n) ? "for-in" : "for-of";
+      if (l.declarations.length > 1) out.push({ node: l.declarations[1], message: `Invalid left-hand side in ${kind} loop: Must have a single binding.` });
+      else if (l.declarations.length === 1 && l.declarations[0].initializer)
+        out.push({ node: l.declarations[0], message: `${kind} loop variable declaration may not have an initializer.` });
+      if (ts.isForInStatement(n) && isUsingList(l)) out.push({ node: l, message: "a using declaration may not be the head of a for-in loop" });
+      if (l.flags & ts.NodeFlags.BlockScoped) checkRedeclaredBy(l.declarations.flatMap((d) => boundNames(d.name)), varDeclaredNames(n.statement));
+    } else if (ts.isForStatement(n) && n.initializer && ts.isVariableDeclarationList(n.initializer) && (n.initializer.flags & ts.NodeFlags.BlockScoped)) {
+      checkRedeclaredBy(n.initializer.declarations.flatMap((d) => boundNames(d.name)), varDeclaredNames(n.statement));
+    } else if (ts.isCatchClause(n) && n.variableDeclaration) {
+      // the parameter's names against the block's lexical names; a `var` of them only when the parameter is a pattern
+      // (an identifier's is Annex B's, which V8 takes in a module too)
+      const names = boundNames(n.variableDeclaration.name);
+      checkRedeclaredBy(names, lexicallyDeclaredNames(n.block.statements));
+      if (!ts.isIdentifier(n.variableDeclaration.name)) checkRedeclaredBy(names, varDeclaredNames(n.block));
+    } else if (ts.isReturnStatement(n)) {
+      // a return in a class static block, or outside every function (a module's top level)
+      let p: ts.Node = n.parent;
+      while (!ts.isSourceFile(p) && !ts.isClassStaticBlockDeclaration(p) && !ts.isFunctionLike(p)) p = p.parent;
+      if (!ts.isFunctionLike(p)) out.push({ node: n, message: "Illegal return statement" });
+    } else if ((ts.isArrayLiteralExpression(n) || ts.isObjectLiteralExpression(n)) && isAssignmentPattern(n)) {
+      checkPatternRest(n);
+    }
     if (ts.isBlock(n) && !ts.isFunctionLike(n.parent)) checkLexicalDuplicates(n.statements);
     else if (ts.isSourceFile(n)) {
       // a module's top level: its functions, classes, `let` / `const` and imports, against each other and its `var`s

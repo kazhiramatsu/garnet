@@ -23,7 +23,7 @@ import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicCla
 import { jsEarlyErrors } from "./early_errors";
 import { ModuleLinker } from "./module_link";
 import { rewriteUsing } from "./using_rewrite";
-import { rewriteReboundFunctions } from "./fn_rebind_rewrite";
+import { rewriteDefaultExportedBindings, rewriteReboundFunctions } from "./fn_rebind_rewrite";
 import { uniquePrivateNames, privateDisplayName, privateBrand, PRIVATE_MARK } from "./private_names";
 import { JSX_ENTITIES } from "./jsx_entities";
 /** A regexp literal's text split into its source and flags (`/src/flags`). */
@@ -653,6 +653,9 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
         // a function declaration the unchecked program assigns: a hoisted `var f = function () {}` (fn_rebind_rewrite.ts)
         const rebound = rewriteReboundFunctions(sf, process.env.TSAOT_UNTYPED === "1");
         if (rebound !== undefined) sf = ts.createSourceFile(fileName, rebound, languageVersion, true);
+        // `export default x` of a binding whose value can change after it: the value where it stands
+        const defaults = rewriteDefaultExportedBindings(sf, process.env.TSAOT_UNTYPED === "1");
+        if (defaults !== undefined) sf = ts.createSourceFile(fileName, defaults, languageVersion, true);
         const bigintNames = rewriteBigIntPropertyNames(sf);
         if (bigintNames !== undefined) sf = ts.createSourceFile(fileName, bigintNames, languageVersion, true);
         const staticCtors = rewriteStaticConstructorMethods(sf);
@@ -683,6 +686,29 @@ function relativeSpecifierLiterals(sf: ts.SourceFile): string[] {
   return [...out];
 }
 /** Does the module call `import()` with an argument that is not a string literal? */
+/** The strings an `import()` argument can make by concatenation (`dir + name`, `x += ".js"`, a template), each name it
+ *  reads taken as its declaration's initializer: as a bundler takes `import(dir + name)` from what the source spells.
+ *  Undefined past what can be known, or past a bound of 32 strings. */
+function concatenatedStrings(e: ts.Expression, checker: ts.TypeChecker, depth = 0): string[] | undefined {
+  if (depth > 8) return undefined;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isStringLiteralLike(e)) return [e.text];
+  const product = (l: string[] | undefined, r: string[] | undefined): string[] | undefined =>
+    l && r && l.length * r.length <= 32 ? l.flatMap((a) => r.map((b) => a + b)) : undefined;
+  if (ts.isIdentifier(e)) {
+    const d = checker.getSymbolAtLocation(e)?.valueDeclaration;
+    return d && ts.isVariableDeclaration(d) && d.initializer && ts.isIdentifier(d.name) ? concatenatedStrings(d.initializer, checker, depth + 1) : undefined;
+  }
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.PlusToken || e.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken)) {
+    return product(concatenatedStrings(e.left, checker, depth + 1), concatenatedStrings(e.right, checker, depth + 1));
+  }
+  if (ts.isTemplateExpression(e)) {
+    let acc: string[] | undefined = [e.head.text];
+    for (const span of e.templateSpans) acc = product(product(acc, concatenatedStrings(span.expression, checker, depth + 1)), [span.literal.text]);
+    return acc;
+  }
+  return undefined;
+}
 function hasValueImport(sf: ts.SourceFile): boolean {
   if (!/\bimport\s*\(/.test(sf.text)) return false;
   let found = false;
@@ -710,6 +736,7 @@ function dynamicImportRoots(program: ts.Program, options: ts.CompilerOptions, ho
       if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments.length > 0 && !ts.isStringLiteralLike(n.arguments[0])) {
         checker ??= program.getTypeChecker();
         for (const spec of stringLiteralsOfType(checker.getTypeAtLocation(n.arguments[0]))) add(spec, f);
+        for (const spec of concatenatedStrings(n.arguments[0], checker) ?? []) if (/^\.\.?\//.test(spec)) add(spec, f);
       }
       n.forEachChild(visit);
     };
@@ -1029,6 +1056,8 @@ interface FnCtx {
   // unlabeled continue skips their entries when resolving its actual target.
   loopStack?: string[];
   loopLabels?: (string | undefined)[]; // label of each loop on loopStack (parallel)
+  /** Parallel to loopStack: a `for..of` whose iterator a jump out of it closes (lowerDynamicForOf), else undefined. */
+  loopCloses?: ({ it: number; loop: ts.Node } | undefined)[];
   pendingLabel?: string;               // label to attach to the next loop entered
   hoistedFns: Set<ts.Node>;            // function decls already hoisted at prologue (Step D)
   ownThisCells?: Set<number>;          // lexical-this cells this function made (not an inherited parameter)
@@ -1951,9 +1980,12 @@ class Exporter {
       if (parameterOf(decl) !== undefined && parameterOf(node) !== undefined) lexical = true;
     }
     if (!lexical) return false;
+    // the declaration a name of a pattern belongs to (`for (let [x] of expr)`)
+    let headDecl: ts.Node = decl;
+    while (ts.isBindingElement(headDecl) || ts.isArrayBindingPattern(headDecl) || ts.isObjectBindingPattern(headDecl)) headDecl = headDecl.parent;
     // (a closure in the expression of `for (let x of expr)` keeps that scope, whose binding never initializes)
-    if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)) {
-      const loop = decl.parent.parent;
+    if (ts.isVariableDeclaration(headDecl) && ts.isVariableDeclarationList(headDecl.parent)) {
+      const loop = headDecl.parent.parent;
       if ((ts.isForInStatement(loop) || ts.isForOfStatement(loop)) && node.pos >= loop.expression.pos && node.end <= loop.expression.end) return true;
     }
     if (this.enclosingFunction(node) !== this.enclosingFunction(decl)) return false;
@@ -1965,8 +1997,8 @@ class Exporter {
     const declPos = decl.getStart(sf);
     if (usePos < declPos) return true;
     // the expression of `for (let x of expr)` sees the binding uninitialized
-    if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)) {
-      const loop = decl.parent.parent;
+    if (ts.isVariableDeclaration(headDecl) && ts.isVariableDeclarationList(headDecl.parent)) {
+      const loop = headDecl.parent.parent;
       if ((ts.isForInStatement(loop) || ts.isForOfStatement(loop)) && usePos >= loop.expression.getStart(sf) && usePos < loop.expression.getEnd()) return true;
     }
 
@@ -5009,7 +5041,7 @@ class Exporter {
   }
   /** The namespace object of the module `moduleSpecifier` names, bound as `name` (`import * as name` and
    *  `export * as name from`): the module's exports as fields (getters for the exports that live in cells). */
-  private materializeNamespace(ctx: FnCtx, moduleSpecifier: ts.Expression, name: ts.Identifier, stmt: ts.Statement): void {
+  private materializeNamespace(ctx: FnCtx, moduleSpecifier: ts.Expression, name: ts.Identifier | ts.StringLiteral, stmt: ts.Statement): void {
     const target = this.resolveModuleSf(moduleSpecifier);
     if (!target) return;
     const modSym = this.moduleSymbolOf(target);
@@ -7251,9 +7283,10 @@ class Exporter {
           ctx.body.push({ kind: "Const", dst, value: { kind: "Undef" } });
           return dst;
         }
-        // the members the runtime or a library puts on the object itself
+        // the members the runtime or a library puts on the object itself, and its inherited `constructor` (Function for a
+        // constructor, Object for Math / JSON / Reflect)
         if ((nsName === "Promise" && this.promiseProtocol) || LIBRARY_NAMESPACE_MEMBERS.has(node.name.text) ||
-            node.name.text === "length" || node.name.text === "name") {
+            node.name.text === "length" || node.name.text === "name" || node.name.text === "constructor") {
           const nsObj = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadBuiltinFn", dst: nsObj, builtin: `globalobj.${nsName}` });
           const dst = this.newLocal(ctx, "reference");
@@ -9227,8 +9260,7 @@ class Exporter {
       // runtime (silent miscompile). Loud-reject until the namespace object is
       // materialized at this export site.
       if (named && ts.isNamespaceExport(named)) {
-        if (!ts.isIdentifier(named.name)) this.unsupported(stmt, "`export * as \"string name\"` (a string export name) is not supported");
-        return true;   // the identifier form is lowered by materializeNamespace (lowerStatement)
+        return true;   // lowered by materializeNamespace (lowerStatement), a string name (`export * as "a b" from`) too
       }
       // `export {x}` / `export {x} from "m"` / `export * from "m"`: re-exports are
       // resolved by the alias chain at the importing site — no runtime code. A
@@ -13891,7 +13923,9 @@ class Exporter {
     const rk = this.builtinReceiverKind(expr);
     const objSymSync = plainObject && (this.typeHasSymbolIterator(expr, "iterator") || (!!opts.forceAsync && (rk === "array" || rk === "string")));
     const unknownSource = (this.checker.getTypeAtLocation(expr).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-    const objSymAsync = plainObject && (this.typeHasSymbolIterator(expr, "asyncIterator") || (!!opts.forceAsync && unknownSource));
+    // for-await over a value its type does not settle (`any`, or an object whose iterator an unchecked program assigned:
+    // `const o = {}; o[Symbol.asyncIterator] = f`): GetIterator(async) at run time, a TypeError if it has none
+    const objSymAsync = plainObject && (this.typeHasSymbolIterator(expr, "asyncIterator") || (!!opts.forceAsync && (unknownSource || !objSymSync)));
     // for-await takes [Symbol.asyncIterator] when there is one; a sync loop needs [Symbol.iterator]
     const useAsyncSym = objSymAsync && (!!opts.forceAsync || !objSymSync);
     const objSymIterable = useAsyncSym || objSymSync;
@@ -14379,9 +14413,9 @@ class Exporter {
   /** `for..of` over a value whose iteration protocol is a run-time question
    *  (docs/array_iterators_design.md): `forof.open` gives an array (walked by
    *  index, no iterator object) or an iterator (GetIterator); `forof.next`
-   *  returns the next element or the done marker. The iterator is not closed
-   *  on an abrupt exit (KNOWN_GAPS.md): a try/finally per loop entry costs
-   *  more than the loops it would serve. */
+   *  returns the next element or the done marker. A jump out of the loop closes the iterator
+   *  (emitLoopExitCloses); a throw does in an untyped program only (KNOWN_GAPS.md): a try/finally
+   *  per loop entry costs more than the typed loops it would serve. */
   private lowerDynamicForOf(ctx: FnCtx, init: ts.ForInitializer, statement: ts.Statement, expr: ts.Expression): void {
     const src = this.lowerExpr(ctx, expr);
     const it = this.newLocal(ctx, "reference", "forofIter");
@@ -14396,15 +14430,29 @@ class Exporter {
     const decl = ts.isVariableDeclarationList(init) ? init.declarations[0] : undefined;
     const captureCells = decl && (init.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
       ? this.setupForOfCaptureCells(ctx, decl.name, decl) : [];
+    // An untyped program closes the iterator on every abrupt exit, a throw's included: the loop runs in a try whose
+    // finally closes it unless the record is done (a step that ended it, or threw: `open` false across a step). A typed
+    // one closes it at the jumps that leave the loop (emitLoopExitCloses), with no handler around the loop.
+    const guarded = this.untyped;
+    let open = -1, yes = -1, no = -1;
+    if (guarded) {
+      open = this.newLocal(ctx, "primitive");
+      yes = this.constBool(ctx, true);
+      no = this.constBool(ctx, false);
+      ctx.body.push({ kind: "Copy", dst: open, src: no });
+    }
     let condLocal = -1;
     const condBody = this.captureBody(ctx, () => {
+      if (guarded) ctx.body.push({ kind: "Copy", dst: open, src: no });
       ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: "forof.next", recv: it, args: [idx, nextMethod] });
       const done = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "CallBuiltin", dst: done, builtin: "forof.isDone", recv: elem, args: [] });
       condLocal = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "UnOp", dst: condLocal, op: "!", operand: done });
     });
+    const loopNode = statement.parent;
     const bodyB = this.captureLoopBody(ctx, "forof", () => {
+      if (guarded) ctx.body.push({ kind: "Copy", dst: open, src: yes });
       // the index advances before user code (continue must not skip it)
       this.emitIndexStep(ctx, idx, 1);
       for (const c of captureCells) {
@@ -14414,12 +14462,31 @@ class Exporter {
       else this.lowerAssignTarget(ctx, init as ts.Expression, elem);
       this.emitPerIterationBodyCells(ctx, statement);
       this.lowerStmt(ctx, statement);
-    });
+    }, guarded ? undefined : { it, loop: loopNode });
     for (const c of captureCells) {
       if (c.saved !== undefined) ctx.cellAccess.set(c.sym, c.saved);
       else ctx.cellAccess.delete(c.sym);
     }
-    ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB });
+    if (!guarded) { ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB }); return; }
+    const threw = this.newLocal(ctx, "primitive");
+    ctx.body.push({ kind: "Copy", dst: threw, src: no });
+    const thrown = this.newLocal(ctx, "reference");
+    const close = (): void => {
+      ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.close:${this.internName("return")}`, recv: it, args: [] });
+    };
+    const finallyBody = this.captureBody(ctx, () => {
+      // on a throw completion what the close throws is dropped for the throw in flight
+      const dropping = this.captureBody(ctx, () => {
+        ctx.body.push({ kind: "TryCatch", tryBody: this.captureBody(ctx, close), catchVar: this.newLocal(ctx, "reference"), catchBody: [], finallyBody: [] });
+      });
+      const closing = this.captureBody(ctx, close);
+      ctx.body.push({ kind: "If", cond: open, thenBody: [{ kind: "If", cond: threw, thenBody: dropping, elseBody: closing }], elseBody: [] });
+    });
+    ctx.body.push({ kind: "TryCatch",
+      tryBody: [{ kind: "Loop", cond: condLocal, condBody, body: bodyB }],
+      catchVar: thrown,
+      catchBody: [{ kind: "Copy", dst: threw, src: yes }, { kind: "Throw", src: thrown }],
+      finallyBody });
   }
   /** `TSAOT_ARRAY_ITER_FOROF=0`: `for..of` over `arr.values()` / `keys()` /
    *  `entries()` iterates the builtin's result instead of the array itself. */
@@ -16144,17 +16211,40 @@ class Exporter {
   }
   // capture a loop/switch body with its kind on the loopStack so break/continue
   // inside it lower correctly.
-  captureLoopBody(ctx: FnCtx, kind: string, fn: () => void): any[] {
+  captureLoopBody(ctx: FnCtx, kind: string, fn: () => void, close?: { it: number; loop: ts.Node }): any[] {
     if (!ctx.loopStack) ctx.loopStack = [];
     if (!ctx.loopLabels) ctx.loopLabels = [];
+    if (!ctx.loopCloses) ctx.loopCloses = [];
     ctx.loopStack.push(kind);
     // consume a pending label (from an enclosing LabeledStatement) for THIS loop
     ctx.loopLabels.push(ctx.pendingLabel);
+    ctx.loopCloses.push(close);
     ctx.pendingLabel = undefined;
     const body = this.captureBody(ctx, fn);
     ctx.loopStack.pop();
     ctx.loopLabels.pop();
+    ctx.loopCloses.pop();
     return body;
+  }
+  /** A jump that leaves the innermost `exited` loops (a break, a continue of an outer loop, a return): IteratorClose of
+   *  each `for..of` among them whose iterator is still open (innermost first, an array's a no-op), before the jump. A loop
+   *  past a try with a finally on the way is left open: the finally runs first, which this cannot order. */
+  emitLoopExitCloses(ctx: FnCtx, jump: ts.Node, exited: number): void {
+    const closes = ctx.loopCloses ?? [];
+    for (let i = closes.length - 1; i >= 0 && i >= closes.length - exited; i--) {
+      const c = closes[i];
+      if (c === undefined) continue;
+      if (this.tryFinallyBetween(jump, c.loop)) return;
+      ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.close:${this.internName("return")}`, recv: c.it, args: [] });
+    }
+  }
+  /** Is a try with a finally block between a node and an enclosing one (the node in its try or catch block)? */
+  private tryFinallyBetween(node: ts.Node, outer: ts.Node): boolean {
+    let child: ts.Node = node;
+    for (let p = node.parent; p && p !== outer; child = p, p = p.parent) {
+      if (ts.isTryStatement(p) && p.finallyBlock && (child === p.tryBlock || child === p.catchClause)) return true;
+    }
+    return false;
   }
   constBool(ctx: FnCtx, b: boolean): number {
     const dst = this.newLocal(ctx, "primitive");
@@ -16324,8 +16414,12 @@ class Exporter {
           ctx.body.push({ kind:"Await",dst:awaited,operand:src });
           src=awaited;
         }
+        this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
         ctx.body.push({ kind: "Return", src });
-      } else ctx.body.push({ kind: "Return" });
+      } else {
+        this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
+        ctx.body.push({ kind: "Return" });
+      }
     } else if (ts.isThrowStatement(stmt)) {
       ctx.body.push({ kind: "Throw", src: this.lowerExpr(ctx, stmt.expression) });
     } else if (ts.isIfStatement(stmt)) {
@@ -16353,96 +16447,90 @@ class Exporter {
       // observe iter-N's value, not the final value. Detect this and emit a
       // per-iteration cell-allocation structure (the captured-let path).
       // Non-captured `let` and `var` keep the single-cell fast path.
-      let capturedLetSym: ts.Symbol | undefined;
-      let capturedLetDecl: ts.VariableDeclaration | undefined;
-      if (stmt.initializer && ts.isVariableDeclarationList(stmt.initializer) &&
-          (stmt.initializer.flags & ts.NodeFlags.Let) !== 0 &&
-          stmt.initializer.declarations.length === 1) {
-        const d = stmt.initializer.declarations[0];
-        if (ts.isIdentifier(d.name)) {
-          const sym = this.symbolOf(d.name);
-          if (sym && this.cellBindings.has(sym)) {
-            capturedLetSym = sym;
-            capturedLetDecl = d;
-          }
-        }
+      // the head's `let` bindings a closure captures: every declaration's, a pattern's names included (`let i = 0,
+      // n = a.length`, `let [a, b] = ...`): each one a cell per iteration
+      const capturedLets: { sym: ts.Symbol; id: ts.Identifier }[] = [];
+      if (stmt.initializer && ts.isVariableDeclarationList(stmt.initializer) && (stmt.initializer.flags & ts.NodeFlags.Let) !== 0) {
+        const collect = (n: ts.BindingName): void => {
+          if (ts.isIdentifier(n)) {
+            const sym = this.symbolOf(n);
+            if (sym && this.cellBindings.has(sym)) capturedLets.push({ sym, id: n });
+          } else for (const el of n.elements) if (!ts.isOmittedExpression(el)) collect(el.name);
+        };
+        for (const d of stmt.initializer.declarations) collect(d.name);
       }
 
-      if (capturedLetSym && capturedLetDecl) {
-        // CAPTURED-LET PER-ITERATION PATH (closures__capture semantics).
-        // Allocate the iter-0 cell directly (bypassing the prologue cell which
-        // is dead for this loop), then per cond_body allocate a fresh cell
-        // seeded from the previous one's value. cellAccess is overridden inside
-        // the loop so reads/writes of `i` (and the update, which is `i++` etc.)
-        // route through the live per-iteration cell.
-        const sym = capturedLetSym;
-        const d = capturedLetDecl;
-        const nameTxt = (d.name as ts.Identifier).text;
-        const bindingId = this.bindingIdOf(sym);
-
-        // local that always points to the CURRENT iteration's cell
-        const cellLocal = this.newLocal(ctx, "reference", `cell_${nameTxt}`, bindingId);
-
-        // 1. allocate iter-0 cell and seed with E_init
-        const initSite = this.site++;
-        this.labels[initSite] = `cell:${nameTxt}@iter0`;
-        this.recordSite(initSite, "cell", "once", true, d, true);
-        ctx.body.push({ kind: "AllocObject", dst: cellLocal, typeId: 0, site: initSite, classId: this.cellClassId });
-        if (d.initializer) {
-          const r = this.lowerExpr(ctx, d.initializer, nameTxt);
-          ctx.body.push({ kind: "StoreField", obj: cellLocal, field: this.VALUE, src: r });
-        }
-        // 2. first-iteration flag
+      if (capturedLets.length > 0) {
+        // CAPTURED-LET PER-ITERATION PATH (closures__capture semantics, ForBodyEvaluation's
+        // CreatePerIterationEnvironment). The declarations store into iteration-0 cells (a closure an
+        // initializer makes keeps those), then each iteration copies every cell into a fresh one: before the
+        // first test when an initializer made a closure (it must not see the iterations' writes), and before
+        // each increment. cellAccess is overridden inside the loop so reads and writes of the bindings (the
+        // update's `i++` included) route through the live cells.
+        const cells = capturedLets.map(({ sym, id }) => {
+          const nameTxt = id.text;
+          const cellLocal = this.newLocal(ctx, "reference", `cell_${nameTxt}`, this.bindingIdOf(sym));
+          const initSite = this.site++;
+          this.labels[initSite] = `cell:${nameTxt}@iter0`;
+          this.recordSite(initSite, "cell", "once", true, id.parent, true);
+          ctx.body.push({ kind: "AllocObject", dst: cellLocal, typeId: 0, site: initSite, classId: this.cellClassId });
+          // the per-iteration site: allocated once here, reused by every iteration (multiplicity "many")
+          const perSite = this.site++;
+          this.labels[perSite] = `cell:${nameTxt}@per_iter`;
+          this.recordSite(perSite, "cell", "many", true, id.parent, true);
+          const saved = ctx.cellAccess.get(sym);
+          ctx.cellAccess.set(sym, cellLocal);
+          return { sym, cellLocal, perSite, saved };
+        });
+        this.lowerStmt(ctx, ts.factory.createVariableStatement(undefined, stmt.initializer as ts.VariableDeclarationList));
+        const copyCells = (): void => {
+          // each cell's value as it is (a reference local: a string or an object is no number)
+          const values = cells.map((c) => {
+            const v = this.newLocal(ctx, "reference");
+            ctx.body.push({ kind: "LoadField", dst: v, obj: c.cellLocal, field: this.VALUE });
+            return v;
+          });
+          cells.forEach((c, i) => {
+            ctx.body.push({ kind: "AllocObject", dst: c.cellLocal, typeId: 0, site: c.perSite, classId: this.cellClassId });
+            ctx.body.push({ kind: "StoreField", obj: c.cellLocal, field: this.VALUE, src: values[i] });
+          });
+        };
+        let initializerMakesClosure = false;
+        const scan = (n: ts.Node): void => {
+          if (initializerMakesClosure) return;
+          if (isFunctionLike(n) || ts.isClassLike(n)) { initializerMakesClosure = true; return; }
+          ts.forEachChild(n, scan);
+        };
+        scan(stmt.initializer!);
+        if (initializerMakesClosure) copyCells();
         const firstFlag = this.newLocal(ctx, "primitive");
         const trueK = this.newLocal(ctx, "primitive");
         ctx.body.push({ kind: "Const", dst: trueK, value: { kind: "Bool", value: true } });
         ctx.body.push({ kind: "Copy", dst: firstFlag, src: trueK });
 
-        // The per-iteration site is allocated ONCE here (the SAME site id is
-        // reused for every iteration's AllocObject; site multiplicity is "many").
-        const perSite = this.site++;
-        this.labels[perSite] = `cell:${nameTxt}@per_iter`;
-        this.recordSite(perSite, "cell", "many", true, d, true);
-
-        // Override cellAccess so any reads/writes of `sym` inside cond/update/body
-        // route through cellLocal. Save and restore.
-        const savedCell = ctx.cellAccess.get(sym);
-        ctx.cellAccess.set(sym, cellLocal);
-
         let condLocal = -1;
         const condBody = this.captureBody(ctx, () => {
-          // if (!first) { prev_val = cellLocal.value; cellLocal = freshCell;
-          //               cellLocal.value = prev_val; run_update_via_cellLocal }
+          // if (!first) { copy the cells; run the update through the new ones }
           const notFirstBody = this.captureBody(ctx, () => {
-            const prevVal = this.newLocal(ctx, "primitive");
-            ctx.body.push({ kind: "LoadField", dst: prevVal, obj: cellLocal, field: this.VALUE });
-            ctx.body.push({ kind: "AllocObject", dst: cellLocal, typeId: 0, site: perSite, classId: this.cellClassId });
-            ctx.body.push({ kind: "StoreField", obj: cellLocal, field: this.VALUE, src: prevVal });
-            // run the update — with cellAccess pointing to cellLocal, `i++` etc.
-            // becomes LoadField/BinOp/StoreField on the NEW cell.
+            copyCells();
             if (stmt.incrementor) this.lowerExpr(ctx, stmt.incrementor);
           });
           ctx.body.push({ kind: "If", cond: firstFlag, thenBody: [], elseBody: notFirstBody });
-          // first = false
           const falseK = this.newLocal(ctx, "primitive");
           ctx.body.push({ kind: "Const", dst: falseK, value: { kind: "Bool", value: false } });
           ctx.body.push({ kind: "Copy", dst: firstFlag, src: falseK });
-          // condition
           condLocal = stmt.condition ? this.lowerCond(ctx, stmt.condition) : this.constBool(ctx, true);
         });
-        // continue jumps to cond_body where the update is — so a real C continue
-        // is correct. Use the "forc" loop kind we already wired up.
+        // continue jumps to cond_body where the update is: a real C continue ("forc")
         const bodyB = this.captureLoopBody(ctx, "forc", () => {
           this.emitPerIterationBodyCells(ctx, stmt.statement);
           this.lowerStmt(ctx, stmt.statement);
         });
         ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB });
-
-        // Restore cellAccess. After the loop, reads of `i` (if any — usually
-        // out-of-scope) would fall back to savedCell, but `let` is block-scoped
-        // so this is mostly defensive.
-        if (savedCell !== undefined) ctx.cellAccess.set(sym, savedCell);
-        else ctx.cellAccess.delete(sym);
+        for (const c of cells) {
+          if (c.saved !== undefined) ctx.cellAccess.set(c.sym, c.saved);
+          else ctx.cellAccess.delete(c.sym);
+        }
         return;
       }
 
@@ -16676,6 +16764,7 @@ class Exporter {
             return;
           }
           if (isBreak) {
+            this.emitLoopExitCloses(ctx, stmt, depth + 1);
             ctx.body.push({ kind: "Break", up: depth });
           } else {
             const targetKind = stack[stack.length - 1 - depth];
@@ -16683,6 +16772,7 @@ class Exporter {
               this.unsupported(stmt, `labeled continue '${targetLabel}' to a ${targetKind} loop (increment-skipping not yet modeled)`);
               return;
             }
+            this.emitLoopExitCloses(ctx, stmt, depth);
             ctx.body.push({ kind: "Continue", up: depth });
           }
           return;
@@ -16699,7 +16789,7 @@ class Exporter {
         while (stack[stack.length - 1 - depth] === "block") depth++;
         if (stack[stack.length - 1 - depth] === undefined) this.unsupported(stmt, "break outside any loop/switch");
         else if (this.insideTryWithFinally(stmt)) this.unsupported(stmt, "break out of a labeled block inside a try/finally");
-        else ctx.body.push({ kind: "Break", up: depth });
+        else { this.emitLoopExitCloses(ctx, stmt, depth + 1); ctx.body.push({ kind: "Break", up: depth }); }
       } else if (ctxKind === "switch" || ctxKind === "block") {
         if (isBreak) ctx.body.push({ kind: "Break" });
         else {
@@ -16707,12 +16797,13 @@ class Exporter {
           while (stack[stack.length - 1 - depth] === "switch" || stack[stack.length - 1 - depth] === "block") depth++;
           const targetKind = stack[stack.length - 1 - depth];
           if (ctxKind === "block" && this.insideTryWithFinally(stmt)) this.unsupported(stmt, "continue out of a labeled block inside a try/finally");
-          else if (continueSafe(targetKind)) ctx.body.push({ kind: "Continue", up: depth });
+          else if (continueSafe(targetKind)) { this.emitLoopExitCloses(ctx, stmt, depth); ctx.body.push({ kind: "Continue", up: depth }); }
           else this.unsupported(stmt, "continue without an enclosing iteration statement");
         }
       } else if (ctxKind === "do") {
         this.unsupported(stmt, `${ts.SyntaxKind[stmt.kind]} in do-while (not yet modeled)`);
       } else if (isBreak) {
+        this.emitLoopExitCloses(ctx, stmt, 1);
         ctx.body.push({ kind: "Break" });
       } else {
         // Every supported loop advances before the user body or in condBody.
@@ -16891,7 +16982,7 @@ class Exporter {
       // `export default <expression>`: the value bound to the default export's symbol in __module_init
       const v = this.lowerExpr(ctx, stmt.expression);
       this.bindDefaultExport(ctx, stmt, v);
-    } else if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined && ts.isIdentifier(stmt.exportClause.name)) {
+    } else if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined) {
       // `export * as ns from "m"`: the namespace object of m, bound as this module's `ns` (as `import * as ns` is)
       this.materializeNamespace(ctx, stmt.moduleSpecifier, stmt.exportClause.name, stmt);
     } else if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) {
@@ -16989,9 +17080,9 @@ class Exporter {
       (ts.isClassDeclaration(stmt) && stmt.name === undefined);
   }
   /** The binding of a namespace statement (`import * as name from` or `export * as name from`), else undefined. */
-  private namespaceBindingName(stmt: ts.Node): ts.Identifier | undefined {
+  private namespaceBindingName(stmt: ts.Node): ts.Identifier | ts.StringLiteral | undefined {
     if (ts.isImportDeclaration(stmt) && this.isNamespaceImportStmt(stmt)) return (stmt.importClause!.namedBindings as ts.NamespaceImport).name;
-    if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined && ts.isIdentifier(stmt.exportClause.name)) return stmt.exportClause.name;
+    if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined) return stmt.exportClause.name;
     return undefined;
   }
   /** Binds a default export's value to its symbol in __module_init (a cell when importers capture it). */
@@ -17941,6 +18032,9 @@ class Exporter {
   resolveStaticMethod(classId: number, name: string): { fnId: number; declClass: number } | undefined {
     let cur: number | undefined = classId;
     while (cur !== undefined) {
+      // a static field of the name replaces the method when it is defined (`static g() {}; static g = this.g()`): the
+      // container's property, the method before that and the field's value after
+      if (this.classStaticFieldNames.get(cur)?.has(name)) return undefined;
       const fn = this.staticMethodFunc.get(`${cur}:static:${name}`);
       if (fn !== undefined) return { fnId: fn, declClass: cur };
       cur = this.parentIdOf(cur);
@@ -18350,16 +18444,27 @@ class Exporter {
     ctx.body.push({ kind: "LoadGlobal", dst: cont, gref: this.classStaticGlobal.get(containerClass)! });
     return cont;
   }
+  /** Does a static field `name` of `classId` meet a member a [[Set]] would not replace: a static method or accessor of the
+   *  class itself, an ancestor's static accessor (its setter would run)? The field is then defined. */
+  private staticFieldOverMember(classId: number, name: string): boolean {
+    const key = (c: number): string => `${c}:static:${name}`;
+    if (this.staticMethodFunc.has(key(classId))) return true;
+    for (let cur: number | undefined = classId; cur !== undefined; cur = this.parentIdOf(cur)) {
+      if (this.staticGetterFunc.has(key(cur)) || this.staticSetterFunc.has(key(cur))) return true;
+    }
+    return false;
+  }
   /** A static accessor of `name` reached from `classId` up the chain, unless a class below the accessor's
    *  declares a static data field of the name (its own property shadows the inherited accessor). */
   staticAccessorBeforeField(classId: number, name: string, which: "get" | "set"): number | undefined {
     const table = which === "get" ? this.staticGetterFunc : this.staticSetterFunc;
     let cur: number | undefined = classId;
     while (cur !== undefined) {
+      // a field of the class replaces its own accessor of the name when it is defined: the container's property
+      if (this.classStaticFieldNames.get(cur)?.has(name)) return undefined;
       const fn = table.get(`${cur}:static:${name}`);
       if (fn !== undefined) return fn;
       if (this.staticGetterFunc.has(`${cur}:static:${name}`) || this.staticSetterFunc.has(`${cur}:static:${name}`)) return undefined;   // the other half only
-      if (this.classStaticFieldNames.get(cur)?.has(name)) return undefined;
       cur = this.parentIdOf(cur);
     }
     return undefined;
@@ -18547,8 +18652,9 @@ class Exporter {
         else { src = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: src, value: { kind: "Undef" } }); }
         const c2 = this.newLocal(ctx, "reference");
         ctx.body.push({ kind: "LoadGlobal", dst: c2, gref: gid });
-        // a field defines: `name` and `length` of the class are read only, not its fields' business
-        if (sfname === "name" || sfname === "length") defineStaticData(c2, sfname, src, 1, 1, 1);
+        // a field defines (CreateDataPropertyOrThrow): `name` and `length` of the class are read only, not its fields'
+        // business; a static method or accessor of the class of its name is replaced, an ancestor's accessor is not called
+        if (sfname === "name" || sfname === "length" || this.staticFieldOverMember(classId, sfname)) defineStaticData(c2, sfname, src, 1, 1, 1);
         else if (ts.isPrivateIdentifier(m.name!)) defineStaticData(c2, sfname, src, 0, 1, 1);   // no reflection sees it
         else ctx.body.push({ kind: "StoreField", obj: c2, field: this.internField(sfname), src });
       } else if (ts.isClassStaticBlockDeclaration(m)) {
@@ -18776,7 +18882,8 @@ class Exporter {
     const from = arg.getSourceFile();
     let spelled = this.relativeSpecifierCache.get(from);
     if (spelled === undefined) this.relativeSpecifierCache.set(from, spelled = relativeSpecifierLiterals(from));
-    for (const spec of [...typed, ...spelled]) {
+    const concatenated = (concatenatedStrings(arg, this.rawChecker) ?? []).filter((spec) => /^\.\.?\//.test(spec));
+    for (const spec of [...typed, ...concatenated, ...spelled]) {
       if (seen.has(spec)) continue;
       seen.add(spec);
       const r = ts.resolveModuleName(spec, from.fileName, this.program.getCompilerOptions(), ts.sys).resolvedModule;
@@ -18818,6 +18925,21 @@ class Exporter {
   /** Link the module graph before anything is compiled: a module's early errors and the link errors of its imports and
    *  indirect exports (module_link.ts). A module the program runs statically stops the compile with them; a lazy one,
    *  only `import()` reaches, is a failed module instead, with every lazy module that imports it statically. */
+  /** A lazy module's static imports of a relative specifier no file answers (neither a module of the program nor one
+   *  TypeScript resolves): HostLoadImportedModule fails, and the module fails with every lazy module importing it, as
+   *  nothing of a graph that cannot load is evaluated (an `import defer` too: loading is not deferred). A module the
+   *  program runs statically meets the exporter's reject of the import instead. */
+  private unloadableImports(m: ts.SourceFile): { node: ts.Node; message: string }[] {
+    const out: { node: ts.Node; message: string }[] = [];
+    for (const st of m.statements) {
+      const spec = ts.isImportDeclaration(st) ? (st.importClause?.isTypeOnly ? undefined : st.moduleSpecifier)
+        : ts.isExportDeclaration(st) && !st.isTypeOnly ? st.moduleSpecifier : undefined;
+      if (!spec || !ts.isStringLiteral(spec) || !/^\.\.?\//.test(spec.text)) continue;
+      if (this.resolveModuleSf(spec) || this.checker.getSymbolAtLocation(spec)) continue;
+      out.push({ node: st, message: `Cannot find module '${spec.text}'` });
+    }
+    return out;
+  }
   private linkModules(): void {
     if (this.sourceMode !== "module") return;
     this.linker = new ModuleLinker((spec) => this.resolveModuleSf(spec));
@@ -18827,7 +18949,7 @@ class Exporter {
       // checks its entry only, and an untyped program's other modules here, a typed one's being TypeScript's verdict)
       const syntax = lazy || this.untyped ? this.program.getSyntacticDiagnostics(m).filter(isSyntaxError).map((d) =>
         ({ node: m as ts.Node, message: ts.flattenDiagnosticMessageText(d.messageText, " ") })) : [];
-      const errors = [...syntax, ...jsEarlyErrors(m), ...this.linker.linkErrors(m)];
+      const errors = [...syntax, ...jsEarlyErrors(m), ...this.linker.linkErrors(m), ...(lazy ? this.unloadableImports(m) : [])];
       if (errors.length === 0) continue;
       if (lazy) this.failedModules.set(m, errors[0].message);
       else for (const e of errors) this.unsupported(e.node, `SyntaxError: ${e.message}`);

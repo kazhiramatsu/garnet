@@ -5,8 +5,10 @@
 import * as ts from "typescript";
 
 function hasUsing(list: ts.VariableDeclarationList): "sync" | "await" | undefined {
-  // a binding pattern or a missing initializer is left as it is: the exporter refuses what it finds
-  if (list.declarations.some((d) => !ts.isIdentifier(d.name) || d.initializer === undefined && !ts.isForOfStatement(list.parent))) return undefined;
+  // a binding pattern or a missing initializer is left as it is: the exporter refuses what it finds. So is a
+  // `for..of` head with an initializer, an early error (early_errors.ts) the rewrite would hide.
+  const forOf = ts.isForOfStatement(list.parent);
+  if (list.declarations.some((d) => !ts.isIdentifier(d.name) || (forOf ? d.initializer !== undefined : d.initializer === undefined))) return undefined;
   const kind = list.flags & ts.NodeFlags.BlockScoped;
   if (kind === ts.NodeFlags.Using) return "sync";
   if (kind === ts.NodeFlags.AwaitUsing) return "await";
@@ -41,8 +43,12 @@ export function rewriteUsing(source: ts.SourceFile): string | undefined {
     }
   };
   const prologue = (stack: string): string => `const ${stack}: any = (globalThis as any).__garnet_using_stack(); try { `;
+  // an `await using` that was never evaluated (a jump past it) leaves nothing to dispose, and no await is made: the
+  // statements after the block run in the same job
   const epilogue = (stack: string, isAwait: boolean): string =>
-    ` } catch (${stack}c) { ${stack}.failure.has = true; ${stack}.failure.error = ${stack}c; } finally { ${isAwait ? `await (globalThis as any).__garnet_dispose_async(${stack})` : `(globalThis as any).__garnet_dispose(${stack})`}; }`;
+    ` } catch (${stack}c) { ${stack}.failure.has = true; ${stack}.failure.error = ${stack}c; } finally { ${isAwait
+      ? `if (${stack}.list.length > 0) await (globalThis as any).__garnet_dispose_async(${stack}); else if (${stack}.failure.has) throw ${stack}.failure.error`
+      : `(globalThis as any).__garnet_dispose(${stack})`}; }`;
   /** A statement list with using declarations: all of it goes into the try, so function hoisting is what it was. */
   const wrap = (statements: readonly ts.Statement[], start: number, end: number, found: { list: ts.VariableDeclarationList; kind: "sync" | "await" }[]): void => {
     const stack = `__garnet_u${counter++}`;
@@ -61,27 +67,17 @@ export function rewriteUsing(source: ts.SourceFile): string | undefined {
         const firstBody = n.statements.findIndex((s) => !ts.isImportDeclaration(s) && !ts.isImportEqualsDeclaration(s));
         wrap(n.statements.slice(firstBody), n.statements[firstBody].getFullStart(), n.end, found);
       }
-    } else if (ts.isCaseBlock(n)) {
-      const statements = n.clauses.flatMap((c) => [...c.statements]);
-      const found = declarationsIn(statements);
-      if (found.length > 0) {
-        const stack = `__garnet_u${counter++}`;
-        for (const d of found) rewriteList(d.list, d.kind, stack);
-        const sw = n.parent;
-        insert(sw.getStart(sf), `{ ${prologue(stack)}`);
-        insert(sw.end, `${epilogue(stack, found.some((d) => d.kind === "await"))} }`);
-      }
     } else if ((ts.isForOfStatement(n) || ts.isForStatement(n)) && n.initializer !== undefined && ts.isVariableDeclarationList(n.initializer)) {
       const kind = hasUsing(n.initializer);
       if (kind !== undefined) {
         const stack = `__garnet_u${counter++}`;
         any = true;
         if (ts.isForOfStatement(n)) {
-          // each iteration has its resource
+          // each iteration has its resource; the binding stays the loop's (a `const`), whose dead zone covers the
+          // expression as the `using` binding's does (`for (using x of [x])` reads it uninitialized)
           const d = n.initializer.declarations[0];
-          const value = `${stack}v`;
-          edits.push({ pos: n.initializer.getStart(sf), end: n.initializer.end, text: `const ${value}` });
-          insert(n.statement.getStart(sf), `{ ${prologue(stack)}const ${d.name.getText(sf)} = __garnet_use_of(${value}, ${stack}, ${kind === "await" ? 1 : 0}); `);
+          edits.push({ pos: n.initializer.getStart(sf), end: d.getStart(sf), text: "const " });
+          insert(n.statement.getStart(sf), `{ ${prologue(stack)}__garnet_use_of(${d.name.getText(sf)}, ${stack}, ${kind === "await" ? 1 : 0}); `);
           insert(n.statement.end, `${epilogue(stack, kind === "await")} }`);
         } else {
           rewriteList(n.initializer, kind, stack);

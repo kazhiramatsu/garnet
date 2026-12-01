@@ -2218,6 +2218,9 @@ tsv ts_get_proto(tsv obj){
    the new chain via ts_get, matching JS semantics. */
 /* The cell `proto` is about to be some object's [[Prototype]] (ts_rt.h TS_HDR_IS_PROTO); a published
    cell (a shared worker's region, possibly mapped read-only) is not written. */
+/* GetPrototypeFromConstructor's test of a `prototype` value: an Object (a Symbol's or a BigInt's cell has the object
+   selector too); anything else takes the intrinsic default */
+static inline int proto_value_is_object(tsv v){ return ts_proto_ref(v) && !ts_is_prim_cell(v); }
 static inline void obj_mark_proto(tsv proto){
   if (ts_is_obj(proto) || ts_is_func(proto)){
     ts_gc_header* h = (ts_gc_header*)ts_ptr(proto);
@@ -2492,9 +2495,9 @@ void ts_set_fn_prototype_lazy(tsv fn){
   f->proto_lazy = 1;
 }
 static void gen_fn_prototype_stored(ts_func* f, tsv val);
-/* An own `.prototype` exists while the slot holds an object or is pending. */
+/* An own `.prototype` exists while the slot holds a value or is pending, undefined included (proto_undef). */
 static inline int fn_has_own_prototype(const ts_func* f){
-  return !ts_is_undef(f->prototype_prop) || f->proto_lazy;
+  return !ts_is_undef(f->prototype_prop) || f->proto_lazy || f->proto_undef;
 }
 /* Create the pending prototype and/or its `constructor` before fn.prototype
    becomes observable. The lazy object allocation may run a moving
@@ -4506,9 +4509,10 @@ void ts_set(tsv obj, ts_key key, tsv val){
     ts_func* f = (ts_func*)ts_ptr(obj);
     fn_keys_init();
     if (key == g_fn_key_prototype && fn_has_own_prototype(f)){
-      /* a class's prototype is not writable, nor a frozen function's */
-      if (ts_is_class_value(obj) || f->dyn_class || (ts_obj_integrity(&f->o) & 1u)){ ts_throw_readonly_write(obj, key); return; }
-      f->prototype_prop = val; f->ctor_pending = 0; f->proto_lazy = 0; ts_write_barrier(obj, val);
+      /* a class's prototype is not writable, nor a runtime constructor's (an Error kind's) or a frozen function's: what
+         its descriptor says */
+      if (ts_is_class_value(obj) || f->dyn_class || f->native_ctor || (ts_obj_integrity(&f->o) & 1u)){ ts_throw_readonly_write(obj, key); return; }
+      f->prototype_prop = val; f->ctor_pending = 0; f->proto_lazy = 0; f->proto_undef = ts_is_undef(val); ts_write_barrier(obj, val);
       if (TS_RT_UNLIKELY(f->gen_fn)) gen_fn_prototype_stored(f, val);
       return;
     }
@@ -12816,7 +12820,7 @@ tsv ts_error_ctor_value(int kind){
   tsv env[1] = { ts_num((double)kind) };
   tsv f = ts_make_fn_t(ts_error_ctor_thunk, env, 1, 0);
   ts_gc_root(&f);
-  ts_set_fn_meta(f, 1, TS_ERROR_NAMES[kind]);
+  ts_set_fn_meta(f, kind == TS_ERR_AGGREGATE ? 2 : 1, TS_ERROR_NAMES[kind]);   /* (errors, message) or (message) */
   ts_set_fn_prototype(f, ts_error_proto(kind));   /* constructable; `constructor` defined on the first observation */
   ((ts_func*)ts_ptr(f))->native_ctor = 1;
   g_error_ctor_values[kind] = f;
@@ -12856,7 +12860,7 @@ tsv ts_new_error(int kind, tsv msg){
     ts_gc_root(&e);
     /* `message` is an own data property but NON-enumerable (JS semantics): it must
        not show up in Object.keys / JSON.stringify of the error. */
-    ts_define_data(e, ts_intern_field("message", 7), ts_to_string_v(msg), 0, 1, 1);
+    ts_define_data(e, ts_intern_field("message", 7), ts_to_string_template(msg), 0, 1, 1);   /* ToString: a Symbol throws */
     ts_gc_unroot(1);
   }
   ts_gc_unroot(1);
@@ -12975,7 +12979,8 @@ void ts_error_init(tsv e, int kind, tsv* args, int n){
   tsv msg = n > agg ? args[agg] : TS_UNDEFINED;
   tsv opts = n > agg + 1 ? args[agg + 1] : TS_UNDEFINED;
   ts_gc_root(&e); ts_gc_root(&errors); ts_gc_root(&msg); ts_gc_root(&opts);
-  if (!ts_is_undef(msg)) ts_define_data(e, ts_intern_field("message", 7), ts_to_string_v(msg), 0, 1, 1);
+  /* ToString: a Symbol message is a TypeError (String(sym) would describe it) */
+  if (!ts_is_undef(msg)) ts_define_data(e, ts_intern_field("message", 7), ts_to_string_template(msg), 0, 1, 1);
   if (ts_is_obj(opts) || ts_is_func(opts)){
     ts_key cause = ts_intern_field("cause", 5);
     if (ts_has_prop(opts, cause)) ts_define_data(e, cause, ts_get(opts, cause), 0, 1, 1);
@@ -15139,7 +15144,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
       ts_gc_root(&target);
       tsv tp = ts_get(target, ts_intern_field("prototype", 9));
       ts_gc_unroot(1);
-      if (ts_is_obj(tp) || ts_is_func(tp)) proto = tp;
+      proto = proto_value_is_object(tp) ? tp : ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
     }
     /* In-object slack tracking: the first instance gets a generous inline
        area; afterwards the learned count (largest instance so far plus a
@@ -15147,7 +15152,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     uint8_t est = ((ts_func*)ts_ptr(ctorv))->inst_slots;
     tsv inst = ts_new_object_n(est ? est : 12u);
     ts_gc_root(&inst);
-    ((ts_object*)ts_ptr(inst))->proto = ts_proto_ref(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
+    ((ts_object*)ts_ptr(inst))->proto = proto_value_is_object(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
     g_new_target = ts_is_undef(target) ? ctorv : target;
     g_new_target_code = ((ts_func*)ts_ptr(ctorv))->code;
     int pm = n + 1;
@@ -15195,7 +15200,8 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     ts_gc_root(&inst);
     tsv tp = ts_get(target, ts_intern_field("prototype", 9));
     ts_gc_unroot(1);
-    if ((ts_is_obj(tp) || ts_is_func(tp)) && tp != proto){ proto = tp; retargeted = 1; }
+    if (!proto_value_is_object(tp)) tp = ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
+    if (tp != proto){ proto = tp; retargeted = 1; }
   }
   ((ts_object*)ts_ptr(inst))->proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
   if (cid < g_class_index_n){
@@ -17243,6 +17249,12 @@ static int fn_delete(tsv obj, ts_key key, int strict){
     if (sealed){ if (strict) fn_delete_refused(key); return 0; }
     if (which == FN_VIRTUAL_NAME) f->name_gone = 1; else f->length_gone = 1;
     prop_add_epoch_bump();
+    /* a class value with statics keeps its `name` and `length` on the container too (the static initializer
+       defines them there): the one own property goes from both */
+    if (f->class_id){
+      ts_object* sc = ts_class_static_container(obj);
+      if (sc && find_slot(sc, key, 0)) (void)props_delete_own(sc, key);
+    }
     return 1;
   }
   ts_object* holder = find_slot(&f->o, key, 0) ? &f->o : NULL;
@@ -17253,6 +17265,9 @@ static int fn_delete(tsv obj, ts_key key, int strict){
   if (!holder) return 1;
   int r = props_delete_own(holder, key);
   if (!r && strict) fn_delete_refused(key);
+  /* the own `name` / `length` an entry stood for is gone: the metadata's must not come back in its place */
+  if (r && key == g_fn_key_name) f->name_gone = 1;
+  else if (r && key == g_fn_key_length) f->length_gone = 1;
   return r;
 }
 int ts_delete_prop(tsv obj, ts_key key){
@@ -21458,15 +21473,23 @@ void ts_register_primitive_ctors(tsv object, tsv number, tsv boolean){ g_ctor_ob
 void ts_register_symbol_ctor(tsv symbol){ g_ctor_symbol = symbol; }
 /* ---- dynamic classes (docs/dynamic_classes_design.md) ---- */
 static int ts_value_is_constructor(tsv v){
-  if (g_has_proxies && ts_is_proxy(v)) return ts_is_callable(v);
+  /* a Proxy has [[Construct]] when its target has (ProxyCreate), revoked or not: an arrow's or a generator's
+     Proxy is callable and no constructor */
+  if (g_has_proxies && ts_is_proxy(v)) return ts_value_is_constructor(((ts_proxy*)ts_ptr(v))->target);
   if (!ts_is_func(v)) return 0;
   ts_func* f = (ts_func*)ts_ptr(v);
   if (f->code == (void*)ts_bound_thunk) return ts_value_is_constructor(f->env[0]);
   return f->class_id != 0 || f->constructable || f->native_ctor || v == g_ctor_string || v == g_ctor_object || v == g_ctor_number || v == g_ctor_boolean || v == g_ctor_symbol;
 }
 static void dyn_throw_named(const char* before, tsv v, const char* after){
+  /* the message renders the value as V8 does, running no code of the program's: a Proxy as its target, a function
+     in the NativeFunction form, any other object as [object Object] (a ToString would call its traps and methods) */
+  while (g_has_proxies && ts_is_proxy(v)) v = ((ts_proxy*)ts_ptr(v))->target;
   ts_gc_root(&v);
-  tsv text = ts_is_symbol(v) ? ts_new_string("Symbol()", 8) : ts_to_string_v(v);
+  tsv text = ts_is_symbol(v) ? ts_new_string("Symbol()", 8)
+           : ts_is_func(v) ? ts_funcproto_toString(&v, 1)
+           : ts_is_obj(v) && !ts_is_prim_cell(v) ? ts_new_string("[object Object]", 15)
+           : ts_to_string_v(v);
   uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
   char buf[192];
   snprintf(buf, sizeof buf, "%s%.100s%s", before, u, after);
@@ -23179,8 +23202,9 @@ tsv ts_construct_begin_n(tsv ctorv, uint32_t min_slots){
      generation mostly dead turns this off for the rest of the run. */
   tsv inst = g_pretenure_ctors ? ts_new_object_n_pretenured(est) : ts_new_object_n(est);
   ts_object* io = (ts_object*)ts_ptr(inst);
+  if (!proto_value_is_object(proto)) proto = ts_object_proto();
   obj_mark_proto(proto);
-  io->proto = ts_proto_ref(proto) ? proto : ts_object_proto();
+  io->proto = proto;
   if (g_pretenure_ctors) ts_write_barrier(inst, io->proto);
   ts_gc_unroot(1);
   return inst;
@@ -28581,7 +28605,8 @@ static void gen_fn_prototype_stored(ts_func* f, tsv val){
 }
 static tsv gen_instance_proto(uint32_t fnid, int async){
   tsv p = gen_slot_of(fnid, async)->proto;
-  return ts_proto_ref(p) ? p : g_generator_protos[async];
+  /* an Object, or the intrinsic default (a Symbol's cell has the object selector too) */
+  return ts_proto_ref(p) && !ts_is_prim_cell(p) ? p : g_generator_protos[async];
 }
 /* %GeneratorFunction.prototype%, %AsyncGeneratorFunction.prototype%, %AsyncFunction.prototype%. Their
    constructors build code from strings, so they throw. */
