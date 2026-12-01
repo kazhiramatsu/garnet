@@ -14253,3 +14253,24 @@ Later the same evening (second batch):
 test262 on this branch: `language/statements/class` 4,240 of 4,276 in scope (no case the night run passed fails);
 the v8-also candidates 522 of 540 in scope; `summary.py` over the night run's logs: 21,235 of 21,501 (98.76%).
 Gates (`build/gates_s371f`): unit, conf all 868/868, bundler 64/64, bench in budget, ci (with `tests/spec_over_v8.sh`).
+
+Third batch:
+- **A regression of the second batch, found by running the expression directories**: converting an object key once
+  (`key.once`) ran the key's `toString` before the read's ToObject of the base, so `null[key] ^= v` threw the key's
+  error instead of the TypeError (33 cases of compound-assignment, logical-assignment and the update expressions).
+  `ts_property_key_once(base, key)` tests the base first; `expressions/compound_assignment_null_base.ts`.
+- **F4, a primitive's property write**: `0..x = v` goes through Number.prototype's chain (a setter or a Proxy's set
+  trap runs with the primitive as the receiver: `primitive_set_through_chain`), else the TypeError; a Symbol's write was
+  silently ignored and is a TypeError now; a string's own `length` and indices say "read only" as V8 does.
+- **F5, a primitive's iteration**: `yield*`, `for..of`, a spread and an array pattern over a number, a boolean, a Symbol
+  or a BigInt take the iterator its wrapper's prototype has (`ts_iter_acquire`, `forof_open_limit`, the spread):
+  `objects/primitive_wrapper_chain.ts`.
+- **A1, part**: the dead zone of a module's `let` / `const` read back through an import cycle from a closure (the TDZ
+  pass follows an import that names the module's own binding, `tdzScope`). Classes stay outside the pass.
+- **The test262 runner's silent unhandled rejections** kept a top-level await's rejection quiet too (4 negative cases):
+  the entry module's evaluation promise is handed to the runtime (`ts_entry_result`, emit_c) and reported whatever the
+  mode.
+
+test262: compound-assignment, logical-assignment, prefix/postfix 567 of 567 in scope; `module-code` 552 of 571 (the
+rest A1 classes, A2, A4, A5); `top-level-await` 245 of 249. Gates: unit, conf all 870/870, bundler 64/64, bench in
+budget, ci.

@@ -3980,10 +3980,19 @@ class Exporter {
         }
       }
     }
-    // only these names matter: what the scope declares
+    // only these names matter: what the scope declares, and a module's imports that name one of them back through an
+    // import cycle (`import { B } from "./m"` where m re-exports this module's `let A` as B: `B` reads A)
     const interest = new Set<string>();
     for (const s of lexical) interest.add((s as { name?: string }).name ?? "");
     for (const s of bodies.keys()) interest.add((s as { name?: string }).name ?? "");
+    for (const it of items) {
+      const clause = ts.isImportDeclaration(it) ? it.importClause : undefined;
+      if (!clause || clause.isTypeOnly) continue;
+      const names: ts.Identifier[] = [];
+      if (clause.name) names.push(clause.name);
+      if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) for (const e of clause.namedBindings.elements) names.push(e.name);
+      for (const nm of names) { const s = this.symbolOf(nm); if (s && (lexical.has(s) || bodies.has(s))) interest.add(nm.text); }
+    }
     const reached = new Set<ts.Symbol>();
     const walk = (n: ts.Node): void => {
       if (ts.isIdentifier(n)) {
@@ -3998,7 +4007,7 @@ class Exporter {
         return;
       }
       if (ts.isTypeNode(n) && n.kind !== K.ExpressionWithTypeArguments) return;
-      if (ts.isExportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+      if (ts.isExportDeclaration(n) || ts.isImportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
       n.forEachChild(walk);
     };
     const runClass = (c: ts.ClassLikeDeclaration): void => {
@@ -15092,7 +15101,7 @@ class Exporter {
     // keeps the key it made); a primitive's conversion runs no code and stays where it is
     if (keyOnce && this.keyMayBeObject(ea.argumentExpression)) {
       const k = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "CallBuiltinStatic", dst: k, builtin: "key.once", args: [key] });
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: k, builtin: "key.once", args: [obj, key] });
       key = k;
     }
     return { obj, key };

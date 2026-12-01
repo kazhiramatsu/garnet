@@ -4348,6 +4348,37 @@ TS_RT_NORETURN static void ts_throw_not_extensible(ts_key key){
    Internal heap kinds without the common header (promise/coro) keep the
    historical no-op — their props are unmodeled (U-5), and V8 treats them as
    ordinary objects, so throwing would be the wrong direction for those. */
+/* PutValue on a primitive base is ToObject(base).[[Set]](key, v, base): the wrapper's prototype chain decides, a
+   setter or a Proxy's set trap running with the primitive itself as the receiver; a data property or nothing ends the
+   walk at the receiver, which is no object (false: the strict TypeError). 1 when the chain took the write. */
+static int primitive_set_through_chain(tsv prim, ts_key key, tsv val){
+  tsv proto = ts_is_num(prim) ? ts_number_proto() : ts_is_str(prim) ? ts_string_proto() : ts_is_bool(prim) ? ts_boolean_proto()
+            : ts_is_symbol(prim) ? ts_symbol_proto() : ts_is_bigint(prim) ? ts_bigint_proto() : TS_NULL;
+  if (!ts_proto_ref(proto)) return 0;
+  if (ts_is_str(prim)){   /* a string's own `length` and indices are its data properties */
+    uint32_t idx;
+    if (key == ts_intern_field("length", 6) || (prop_key_is_array_index(key, &idx) && idx < ts_str_len_typed(prim))) return 0;
+  }
+  for (ts_object* p = ts_proto_ptr(proto); p; ){
+    if (chain_link_exotic(p)){
+      ts_object* next;
+      ts_gc_root(&prim); ts_gc_root(&val);
+      int done = chain_exotic_set(p, key, prim, val, &next);
+      ts_gc_unroot(2);
+      if (done) return 1;
+      p = next;
+      continue;
+    }
+    tsv* sl = find_slot(p, key, 0);
+    if (sl){
+      if (!is_accessor(*sl)) return 0;
+      invoke_setter((ts_accessor*)ts_ptr(*sl), prim, key, val);
+      return 1;
+    }
+    p = ts_next_proto(p);
+  }
+  return 0;
+}
 static void ts_throw_bad_write_receiver(tsv obj, ts_key key){
   const char* nm = ts_field_name(key);
   char buf[256];
@@ -4369,8 +4400,11 @@ static void ts_throw_bad_write_receiver(tsv obj, ts_key key){
     ts_throw_type_error_msg(buf);
   }
   if (ts_is_str(obj)){
-    uint32_t sl; char* sc = ts_string_cstr_copy(obj, &sl);
-    snprintf(buf, sizeof buf, "Cannot create property '%s' on string '%s'", nm ? nm : "?", sc ? sc : "?");
+    uint32_t sl, idx; char* sc = ts_string_cstr_copy(obj, &sl);
+    /* the string's own `length` and indices are read-only data properties */
+    int own = key == ts_intern_field("length", 6) || (prop_key_is_array_index(key, &idx) && idx < ts_str_len_typed(obj));
+    snprintf(buf, sizeof buf, own ? "Cannot assign to read only property '%s' of string '%s'" : "Cannot create property '%s' on string '%s'",
+             nm ? nm : "?", sc ? sc : "?");
     free(sc);
     ts_throw_type_error_msg(buf);
   }
@@ -4379,7 +4413,19 @@ static void ts_throw_bad_write_receiver(tsv obj, ts_key key){
              nm ? nm : "?", ts_truthy(obj) ? "true" : "false");
     ts_throw_type_error_msg(buf);
   }
-  /* other non-propbag kinds (symbol, promise, coro, ...): historical no-op */
+  if (ts_is_symbol(obj)){
+    uint32_t sl; char* sc = ts_string_cstr_copy(ts_to_string_v(obj), &sl);   /* String(sym): Symbol(description) */
+    snprintf(buf, sizeof buf, "Cannot create property '%s' on symbol '%s'", nm ? nm : "?", sc ? sc : "?");
+    free(sc);
+    ts_throw_type_error_msg(buf);
+  }
+  /* other non-propbag kinds (promise, coro, ...): historical no-op */
+}
+/* A write to a property of a primitive: its wrapper's chain, else the strict TypeError. */
+static void primitive_or_bad_write(tsv obj, ts_key key, tsv val){
+  if (!ts_is_undef(obj) && !ts_is_null(obj) && (ts_is_num(obj) || ts_is_str(obj) || ts_is_bool(obj) || ts_is_symbol(obj) || ts_is_bigint(obj)) &&
+      primitive_set_through_chain(obj, key, val)) return;
+  ts_throw_bad_write_receiver(obj, key);
 }
 static ts_pref ts_set_named_prop(tsv obj, ts_object* o, ts_key key, tsv val,
                                   int check_struct_fields){
@@ -4504,7 +4550,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
       }
     }
   }
-  if (!ts_is_propbag(obj)){ ts_throw_bad_write_receiver(obj, key); return; }
+  if (!ts_is_propbag(obj)){ primitive_or_bad_write(obj, key, val); return; }
   if (ts_is_func(obj)){
     ts_func* f = (ts_func*)ts_ptr(obj);
     fn_keys_init();
@@ -4528,6 +4574,8 @@ void ts_set(tsv obj, ts_key key, tsv val){
      the first ts_set), matching V8's fast->dictionary transition; their indexed
      elements still use the ts_array_set fast path. */
   if (!kind_has_common_header(o->h.kind)){
+    /* a Symbol or a BigInt is a primitive: its wrapper's chain, else the strict TypeError */
+    if (o->h.kind == TS_KIND_SYMBOL || o->h.kind == TS_KIND_BIGINT){ primitive_or_bad_write(obj, key, val); return; }
     /* a promise (a generator object, an accessor) carries no property map: a write was a silent no-op,
        a miscompile (hono's css helper keeps a class name's data on a Promise); a TypeError names it */
     const char* nm = ts_field_name(key);
@@ -16628,7 +16676,8 @@ void ts_array_push_all(tsv dst, tsv src){
     ts_gc_unroot(2);
     return;
   }
-  if (ts_object_like(src)){
+  if (ts_object_like(src) || (!ts_is_undef(src) && !ts_is_null(src))){
+    /* (a number, a boolean, a Symbol, a BigInt: what its wrapper's prototype gives it, a program's iterator) */
     /* An ITERABLE (object with [Symbol.iterator]) or an ITERATOR/generator. First
        acquire the iterator: call src[Symbol.iterator]() if present (a user iterable
        returns a SEPARATE iterator object); a generator is its own iterator (no such
@@ -16641,6 +16690,7 @@ void ts_array_push_all(tsv dst, tsv src){
     tsv itf = ts_get(src, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
     if (itf != TS_UNDEFINED && itf != TS_NULL && !ts_is_callable(itf))
       ts_throw_type_error_msg("Symbol.iterator is not callable");
+    if (!ts_object_like(src) && !ts_is_callable(itf)){ ts_gc_unroot(2); ts_throw_type_error_msg("Value is not iterable"); }
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = src;
@@ -16803,8 +16853,14 @@ static tsv forof_open_limit(tsv v, double limit){
   if (ts_is_str(v)){
     r = ts_new_array(0);
     array_push_code_points(r, v, limit < 0 ? UINT32_MAX : (uint32_t)limit);
-  } else if (ts_iter_object(v)){
+  } else if (ts_iter_object(v) || (!ts_is_undef(v) && !ts_is_null(v))){
+    /* (a number, a boolean, a Symbol, a BigInt: its wrapper's prototype may give it an iterator) */
     tsv itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+    if (!ts_iter_object(v) && !ts_is_callable(itf)){
+      char buf[96];
+      snprintf(buf, sizeof(buf), "%s is not iterable", ts_is_num(v) ? "number" : ts_is_bool(v) ? "boolean" : "value");
+      ts_throw_type_error_msg(buf);
+    }
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = v;
@@ -21365,6 +21421,13 @@ tsv ts_import_meta(uint32_t module, tsv path){
   return o;
 }
 /* ToPropertyKey as a value: a computed class member's key is taken once, at the definition. */
+/* An assignment's object key, converted once at the read (ts_property_key_once): the read's ToObject of the base comes
+   first, so a null or undefined base is the TypeError and the key's toString does not run. */
+tsv ts_property_key_once_slow(tsv base, tsv k){
+  if (ts_is_undef(base) || ts_is_null(base))
+    ts_throw_type_error_msg(ts_is_null(base) ? "Cannot read properties of null" : "Cannot read properties of undefined");
+  return ts_property_key_value(k);
+}
 tsv ts_property_key_value(tsv v){
   if (ts_is_str(v) || ts_is_symbol(v)) return v;
   if (ts_object_like(v)){
@@ -22690,7 +22753,7 @@ static void elem_set_other(tsv obj, tsv keyv, tsv v){
     }
   }
   ts_key key;
-  if (ts_key_from_value(keyv, &key)) ts_throw_bad_write_receiver(obj, key);
+  if (ts_key_from_value(keyv, &key)) primitive_or_bad_write(obj, key, v);
 }
 tsv ts_array_get_key_i64(tsv arr, int64_t i){
   if ((uint64_t)i < TS_ARRAY_INDEX_LIMIT && elem_read_receiver(arr)) return ts_array_get(arr, (uint32_t)i);
@@ -24446,18 +24509,31 @@ static void unhandled_remove(tsv pv){
   tsv last = g_unhandled[--g_unhandled_len];
   if (i < g_unhandled_len){ g_unhandled[i] = last; ts_promise_ptr(last)->unhandled_slot = i + 1; }
 }
+/* The entry module's evaluation promise (a top-level await): its rejection is the program's failure, reported whatever
+   the unhandled-rejection mode, as a module that threw is. */
+static tsv g_entry_promise = TS_UNDEFINED;
+void ts_entry_result(tsv r){
+  static int rooted;
+  if (!ts_is_promise(r)) return;
+  g_entry_promise = r;
+  ts_root_static_once(&g_entry_promise, &rooted);
+}
 static void unhandled_report(void){
   if (g_unhandled_len == 0) return;
   /* TSAOT_UNHANDLED_REJECTIONS=none: Node's --unhandled-rejections=none, a rejection nothing handles is no failure (the
      test262 runner's mode, where a case that leaves a promise rejected has not thrown) */
   static int silent = -1;
   if (silent < 0){ const char* e = getenv("TSAOT_UNHANDLED_REJECTIONS"); silent = e != NULL && strcmp(e, "none") == 0; }
+  int entry = -1;
   if (silent){
-    for (int i = 0; i < g_unhandled_len; i++){ ts_promise* p = ts_promise_ptr(g_unhandled[i]); if (p) p->unhandled_slot = 0; }
-    g_unhandled_len = 0;
-    return;
+    for (int i = 0; i < g_unhandled_len; i++) if (g_unhandled[i] == g_entry_promise) entry = i;
+    if (entry < 0){
+      for (int i = 0; i < g_unhandled_len; i++){ ts_promise* p = ts_promise_ptr(g_unhandled[i]); if (p) p->unhandled_slot = 0; }
+      g_unhandled_len = 0;
+      return;
+    }
   }
-  tsv pv = g_unhandled[0];
+  tsv pv = g_unhandled[entry < 0 ? 0 : entry];
   tsv value = TS_UNDEFINED;
   (void)promise_state_value_v(pv, &value);
   fflush(stdout);
@@ -28958,7 +29034,27 @@ tsv ts_iter_acquire(tsv v, int async){
     ts_gc_unroot(2);
     return it;
   }
-  if (!ts_iter_object(v)) ts_throw_type_error_msg("value is not iterable");
+  if (!ts_iter_object(v)){
+    /* a number, a boolean, a Symbol or a BigInt: GetMethod reads the wrapper's prototype, to which a program may
+       give an iterator (`Boolean.prototype[Symbol.iterator] = function* () {}`); undefined and null have none */
+    if (!ts_is_undef(v) && !ts_is_null(v)){
+      ts_gc_root(&v);
+      tsv pf = async ? ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ASYNC_ITERATOR)) : TS_UNDEFINED;
+      int pasync = ts_is_callable(pf);
+      if (!pasync) pf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+      if (ts_is_callable(pf)){
+        ts_gc_root(&pf);
+        tsv a0 = v;
+        tsv it = ts_call_method(pf, &a0, 1);
+        ts_gc_unroot(2);
+        if (!ts_iter_object(it)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
+        g_iter_acquired_sync = !pasync;
+        return it;
+      }
+      ts_gc_unroot(1);
+    }
+    ts_throw_type_error_msg("value is not iterable");
+  }
   ts_gc_root(&v);
   tsv itf = TS_UNDEFINED;
   if (async) itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ASYNC_ITERATOR));

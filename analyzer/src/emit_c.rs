@@ -1313,7 +1313,7 @@ fn emit_program_with_string_plans(
         }
     }
     if let Some(mf) = entry_fn {
-        emit_entry_call(&mut s, mf);
+        emit_entry_call_noting(&mut s, mf);
     }
     // Drive the microtask/I/O event loop so async work (promises, fetch, awaits)
     // completes before the program exits, like a JS runtime.
@@ -4153,6 +4153,21 @@ fn emit_entry_call(s: &mut String, f: &Function) {
         );
     } else {
         let _ = writeln!(s, "  {}(0, 0);", cname(f));
+    }
+}
+/* The entry module's evaluation, its result handed to the runtime: a top-level await leaves a promise, whose rejection
+   is the program's failure whatever the unhandled-rejection mode (ts_entry_result). */
+fn emit_entry_call_noting(s: &mut String, f: &Function) {
+    let ncap = own_capture_count(f);
+    if ncap > 0 {
+        let _ = writeln!(
+            s,
+            "  {{ tsv _e[{0}]; for (int _i = 0; _i < {0}; _i++) _e[_i] = TS_UNDEFINED; g_ts_cur_env = _e; ts_entry_result({1}(0, 0)); }}",
+            ncap,
+            cname(f)
+        );
+    } else {
+        let _ = writeln!(s, "  ts_entry_result({}(0, 0));", cname(f));
     }
 }
 fn own_capture_count(f: &Function) -> usize {
@@ -24750,7 +24765,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "object.coercible" => (format!("ts_recv_coercible({})", v(0)), false),
                 "key.normalize" => (format!("ts_property_key_value({})", v(0)), false),
                 // ToPropertyKey of a key an assignment reads and writes through (`o[k] += v`): an object's, once
-                "key.once" => (format!("ts_property_key_once({})", v(0)), false),
+                "key.once" => (format!("ts_property_key_once({}, {})", v(0), v(1)), false),
                 "class.staticKey" => (format!("ts_class_static_key({})", v(0)), false),
                 "object.markNamespace" => (format!("ts_mark_module_namespace({})", v(0)), false),
                 _ if builtin.starts_with("class.proto:") => (format!("CLASS_PROTO[{}]", &builtin["class.proto:".len()..]), false),

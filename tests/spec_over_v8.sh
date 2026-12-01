@@ -38,6 +38,7 @@ check "escaped keyword fields" 'class C {
 const c = new C();
 console.log(Object.keys(c).join(), Object.keys(C).join(), c.a(), c.b);' "get,b static 1 2|"
 check "an unhandled rejection, none" 'Promise.reject(new Error("x")); setTimeout(() => console.log("still running"), 0);' "still running|" "TSAOT_UNHANDLED_REJECTIONS=none"
+check "a top-level await's rejection, none" 'await Promise.reject(new Error("tla"));' "tsaot: Unhandled promise rejection: Error: tla|" "TSAOT_UNHANDLED_REJECTIONS=none"
 check "an unhandled rejection, default" 'Promise.reject(new Error("x")); setTimeout(() => console.log("still running"), 0);' "tsaot: Unhandled promise rejection: Error: x|"
 
 [ $fail -eq 0 ] && echo "[spec-over-v8] PASS: object keys converted once, escaped keyword fields, unhandled rejections none"
