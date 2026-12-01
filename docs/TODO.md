@@ -14101,3 +14101,38 @@ pass 12,035 (98.57%), not passing 175 (68 wrong, 107 refused).
   identical. ir-parity: 233 files differ, every difference one of the changes (a symbol-keyed method named, a computed
   method key normalized once, a static computed key checked, `__proto__` keys defined, a captured var's undefined
   stored, the namespace objects made first, `import.meta`'s and a reject's path in this worktree), 62 new.
+- Measured after the batch (`language/module-code`, `language/import`, `language/expressions/dynamic-import`, the fixed
+  harness): in scope 1,385, pass 1,348 (97.33%), from 1,161 of 1,357 (85.56%) on the unchanged compiler. The other
+  directories the night had finished, run again where a fix touched them (`expressions/object`,
+  `computed-property-names`, `expressions/new`, `arguments-object`, `expressions/assignment/dstr`, `class/elements`):
+  98.3% and up, what is left listed below.
+- **Second batch** (`gates_s371d`): JavaScript's early errors TypeScript reports as type errors only or lets through
+  unchecked: `delete ((x))` in strict code, two `__proto__: v` of one literal (not of a destructuring pattern), an
+  escaped `async`. `static constructor() {}` (and its async, generator and accessor forms) is a static method named
+  "constructor": written `static ["constructor"]()` before the program is built (TypeScript takes it for a
+  constructor, 1089). `tests/rejects_syntax.sh` has the new rejects, fixture `classes/static_constructor_method`.
+  - `gate.sh ci`'s fetch-aot check looked for `ts_global_set("fetch"`, which Session 370's 5860fe5 made
+    `ts_global_set_enumerable`: the gate had failed since (the gates after it ran no `ci`). Updated.
+  - Gates: ci (after the fix); conformance 856 / 856; bundler 60 / 60; bench within its budgets; ir-parity identical,
+    6 new (the fixture); tsc-ts outputs identical, instructions 1.0000 against the first batch's build.
+
+What is left of the finished chunks (in scope, after both batches), largest first:
+1. **A module namespace object's own semantics** (19 of `module-code/namespace` and `dynamic-import/namespace`): its
+   properties are getters, where the specification's are data properties read live (`{ value, writable: true,
+   enumerable: true, configurable: false }`); `[[DefineOwnProperty]]` answers true for a compatible descriptor,
+   `[[Set]]` and `[[Delete]]` of an export are TypeErrors with V8's messages, an uninitialized binding read through it
+   is a ReferenceError. A flag on the namespace object and the four paths in the runtime.
+2. **An imported binding's dead zone in a cycle** (12 of `module-code`: `instn-iee-bndng-*`, `instn-named-bndng-*`):
+   a `let`/`const`/`class` export read before its module evaluated is a ReferenceError (`docs/tdz_design.md` does not
+   see through an import cycle).
+3. **Private names per class evaluation** (7 of `expressions/class`): CLAUDE.md's known item.
+4. **The constructor's this-binding state** (3): a second `super()` calls the parent and then throws a ReferenceError,
+   `this` through an arrow before `super()` too.
+5. TypeScript's parser: an escaped `get` / `static` as a class field's name before a line break (6, TS1260/1005),
+   Unicode 16 and 17 identifier characters (4, TS1127), `export const x = await {}` (2, TS1005), a hashbang after the
+   harness's header (1).
+6. One each: a function's own `prototype` set to undefined drops the property (`async-generator/default-proto`); the
+   key order of a class prototype with computed members; `export * as "a string"`; `import defer` of a missing module;
+   a dynamic import of a specifier built by concatenation, through a patched `Array.prototype.toString`; two
+   top-level-await orderings; `yield*` over a boolean through a patched `Boolean.prototype[Symbol.iterator]`;
+   `arguments[Symbol.iterator]` as an own property and `delete arguments.length` (CLAUDE.md).

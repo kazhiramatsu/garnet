@@ -71,5 +71,16 @@ chk_untyped(){ echo "$2" > "$tmp/t.ts"; if TSAOT_UNTYPED=1 node exporter/exporte
 acc_untyped(){ echo "$2" > "$tmp/t.ts"; if ! TSAOT_UNTYPED=1 node exporter/exporter.js "$tmp/t.ts" "$tmp/t.json" "$tmp/tl.json" >/dev/null 2>&1; then echo "[reject-syntax] FAIL: $1 refused"; fail=1; fi; }
 chk_untyped "super() in a base class" 'class C { constructor() { super(); } } console.log(new C());'
 acc_untyped "a super property in a base class" 'class C { static s() { return super.toString === Function.prototype.toString; } m() { return super.toString(); } } console.log(C.s(), new C().m());'
+# Session 371 (test262): JavaScript's early errors TypeScript reports as type errors only or lets through in
+# untyped code: a parenthesized name deleted in strict code, two `__proto__: v` of one literal (a destructuring
+# pattern's are targets), an escaped `async`, a module's `var` beside its function of one name, a lone surrogate in
+# an export name, a default import in `import defer`.
+chk_untyped "delete of a parenthesized name" 'let x = 1; console.log(delete ((x)));'
+chk_untyped "two __proto__ in a literal" 'console.log({ __proto__: null, other: 1, "__proto__": null });'
+acc_untyped "two __proto__ in a destructuring pattern" 'let a, b; ({ __proto__: a, __proto__: b } = {}); console.log(a === b);'
+chk_untyped "an escaped async" 'const f = \u0061sync () => {}; console.log(f);'
+chk_untyped "a module var beside its function" 'var smoosh; function smoosh() {} console.log(smoosh);'
+chk_untyped "a lone surrogate in an export name" 'function Foo() {} export { Foo as "\uD83D" };'
+acc_untyped "a static method named constructor" 'class C { static constructor() { return 1; } static async constructor2() {} } console.log(C.constructor());'
 [ $fail -eq 0 ] && echo "[reject-syntax] PASS: finally-crossing-label / import-linkage / TDZ / number-method-value rejected"
 exit $fail

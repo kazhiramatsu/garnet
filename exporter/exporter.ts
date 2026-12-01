@@ -619,6 +619,28 @@ function rewriteBigIntPropertyNames(sf: ts.SourceFile): string | undefined {
   for (const e of edits.sort((a, b) => b.pos - a.pos)) text = text.slice(0, e.pos) + e.text + text.slice(e.end);
   return text;
 }
+/** `static constructor() {}` (or its async, generator or accessor form) is a static method named "constructor", which
+ *  TypeScript takes for a constructor (1089): written `static ["constructor"]() {}` before the program is built. */
+function rewriteStaticConstructorMethods(sf: ts.SourceFile): string | undefined {
+  if (!/\bstatic\b[\s\S]*\bconstructor\b/.test(sf.text)) return undefined;
+  const edits: { pos: number; end: number }[] = [];
+  const visit = (n: ts.Node): void => {
+    const isStatic = ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+    if (isStatic && ts.isConstructorDeclaration(n)) {
+      const kw = n.getChildren(sf).find((c) => c.kind === ts.SyntaxKind.ConstructorKeyword);
+      if (kw) edits.push({ pos: kw.getStart(sf), end: kw.end });
+    } else if (isStatic && (ts.isMethodDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) &&
+               ts.isIdentifier(n.name) && n.name.text === "constructor") {
+      edits.push({ pos: n.name.getStart(sf), end: n.name.end });
+    }
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  if (edits.length === 0) return undefined;
+  let text = sf.text;
+  for (const e of edits.sort((a, b) => b.pos - a.pos)) text = text.slice(0, e.pos) + '["constructor"]' + text.slice(e.end);
+  return text;
+}
 function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | undefined): ts.CompilerHost {
   const base = host ?? ts.createCompilerHost(options);
   return Object.assign({}, base, {
@@ -633,6 +655,8 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
         if (rebound !== undefined) sf = ts.createSourceFile(fileName, rebound, languageVersion, true);
         const bigintNames = rewriteBigIntPropertyNames(sf);
         if (bigintNames !== undefined) sf = ts.createSourceFile(fileName, bigintNames, languageVersion, true);
+        const staticCtors = rewriteStaticConstructorMethods(sf);
+        if (staticCtors !== undefined) sf = ts.createSourceFile(fileName, staticCtors, languageVersion, true);
         uniquePrivateNames(sf);
       }
       return sf;

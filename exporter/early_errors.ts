@@ -30,6 +30,26 @@ function isBindingOrReference(n: ts.Identifier): boolean {
   return true;
 }
 
+/** Is an object or array literal the target of a destructuring assignment (`({ a } = o)`, `[x] = a`, a `for..of`
+ *  head), directly or as an element of one? Its duplicate keys are then targets, not definitions. */
+function isAssignmentPattern(n: ts.Expression): boolean {
+  let e: ts.Node = n;
+  for (;;) {
+    const p: ts.Node = e.parent;
+    if (ts.isParenthesizedExpression(p)) { e = p; continue; }
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      if (p.left === e) return true;
+      // a default inside a pattern (`[x = 1] = a`): the pattern decides
+      if (ts.isArrayLiteralExpression(p.parent) || ts.isPropertyAssignment(p.parent)) { e = p; continue; }
+      return false;
+    }
+    if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === e) return true;
+    if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) { e = p; continue; }
+    if (ts.isPropertyAssignment(p) && p.initializer === e) { e = p.parent; continue; }
+    return false;
+  }
+}
+
 /** A class body's private names, with the duplicates its members declare: one getter and one setter of a
  *  name (both static or neither) are the one pair the grammar allows. */
 function privateNamesOf(c: ts.ClassLikeDeclaration, out: EarlyError[]): Set<string> {
@@ -167,10 +187,30 @@ export function jsEarlyErrors(sf: ts.SourceFile): EarlyError[] {
       else if (!privateScopes.some((s) => s.has(n.name.text))) out.push({ node: n.name, message: `the private name '${n.name.text}' is not declared in an enclosing class` });
     } else if (ts.isArrowFunction(n)) {
       for (const p of n.parameters) checkArrowParameters(p);
+    } else if (ts.isDeleteExpression(n) && ts.isParenthesizedExpression(n.expression)) {
+      // `delete ((x))`: strict code deletes no binding, in parentheses either (TypeScript's 1102 sees a bare name only)
+      let e: ts.Expression = n.expression;
+      while (ts.isParenthesizedExpression(e)) e = e.expression;
+      if (ts.isIdentifier(e)) out.push({ node: n, message: "Delete of an unqualified identifier in strict mode." });
+    } else if (ts.isObjectLiteralExpression(n) && !isAssignmentPattern(n)) {
+      // two `__proto__: v` of one literal (not computed, not shorthand, not a method): TypeScript's 1117 says so of any
+      // duplicate, which JavaScript allows of every other name
+      let seen = false;
+      for (const p of n.properties) {
+        if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) || p.name.text !== "__proto__") continue;
+        if (seen) out.push({ node: p.name, message: "Duplicate __proto__ fields are not allowed in object literals" });
+        seen = true;
+      }
     } else if (ts.isStringLiteral(n) && (ts.isExportSpecifier(n.parent) || ts.isImportSpecifier(n.parent) || ts.isNamespaceExport(n.parent)) &&
                /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(n.text)) {
       // a module's string export name is well-formed Unicode
       out.push({ node: n, message: "an export name may not contain a lone surrogate" });
+    }
+    // `\u0061sync () => {}`: a keyword written with an escape is no keyword (the parser's 1260 is let through for a
+    // class field named `async`)
+    if ((ts.isArrowFunction(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)) &&
+        (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword && m.getText().includes("\\"))) {
+      out.push({ node: n, message: "Keyword must not contain escaped characters" });
     }
     if (ts.isClassLike(n)) {
       // the heritage runs in the enclosing classes' scope, the body in this class's too
