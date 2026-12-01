@@ -14116,15 +14116,24 @@ pass 12,035 (98.57%), not passing 175 (68 wrong, 107 refused).
   - Gates: ci (after the fix); conformance 856 / 856; bundler 60 / 60; bench within its budgets; ir-parity identical,
     6 new (the fixture); tsc-ts outputs identical, instructions 1.0000 against the first batch's build.
 
-What is left of the finished chunks (in scope, after both batches), largest first:
-1. **A module namespace object's own semantics** (19 of `module-code/namespace` and `dynamic-import/namespace`): its
-   properties are getters, where the specification's are data properties read live (`{ value, writable: true,
-   enumerable: true, configurable: false }`); `[[DefineOwnProperty]]` answers true for a compatible descriptor,
-   `[[Set]]` and `[[Delete]]` of an export are TypeErrors with V8's messages, an uninitialized binding read through it
-   is a ReferenceError. A flag on the namespace object and the four paths in the runtime.
-2. **An imported binding's dead zone in a cycle** (12 of `module-code`: `instn-iee-bndng-*`, `instn-named-bndng-*`):
-   a `let`/`const`/`class` export read before its module evaluated is a ReferenceError (`docs/tdz_design.md` does not
-   see through an import cycle).
+- **Third batch: the module namespace object** (`gates_s371e`). Its exports were getters, which
+  `getOwnPropertyDescriptor` showed and `defineProperty` refused to turn into data properties. Marked now
+  (`TS_HDR_MODULE_NS`, `object.markNamespace`), it answers as the specification's exotic object: an export's
+  descriptor is a data property of the binding's current value, `[[DefineOwnProperty]]` succeeds only as what the
+  export already is (`module_ns_define` under `define_own_property`, so the literal descriptors' emitted forms too),
+  `Object.freeze` of a namespace with an export is a TypeError (`docs/module_linking_design.md`). Bundler fixture
+  `namespace_object`. `dynamic-import/namespace` 59 of 59 in scope, `module-code/namespace` 30 of 37 (the rest an
+  uninitialized binding read through the namespace); `built-ins/Object/defineProperty` 1,110 of 1,112 (the two a
+  JSON method as a value). Gates: unit; conformance 856 / 856; bundler 61 / 61; bench within its budgets; ir-parity
+  23 differ, each a namespace's mark, 3 new; tsc-ts instructions 1.0001, hono 0.9999, hono_app 1.0000, vue 1.0001,
+  outputs identical.
+
+What is left of the finished chunks (in scope, after the three batches), largest first:
+1. **An imported binding's dead zone in a cycle** (12 of `module-code`: `instn-iee-bndng-*`, `instn-named-bndng-*`,
+   and 7 of `module-code/namespace`, read through the namespace): a `let`/`const`/`class` export read before its
+   module evaluated is a ReferenceError (`docs/tdz_design.md` does not see through an import cycle, and a class
+   binding keeps the undefined test of `binding.check`).
+2. A namespace's `[[Set]]` and `[[Delete]]` messages (V8 fails those cases too, as it runs them sloppy-only).
 3. **Private names per class evaluation** (7 of `expressions/class`): CLAUDE.md's known item.
 4. **The constructor's this-binding state** (3): a second `super()` calls the parent and then throws a ReferenceError,
    `this` through an arrow before `super()` too.

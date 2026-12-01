@@ -30,7 +30,16 @@ alias) is a name its module provides, so a type-only use of an import resolves; 
 (its names resolve to "unknown", no error), nor is a module outside the program (a declaration file, a package garnet
 does not bundle).
 
-Not covered: the dead zone of an imported binding read before its module evaluated (an import cycle), the namespace
-object's own semantics (`[[DefineOwnProperty]]`, the descriptors of its properties, an uninitialized binding read
-through it), and a syntax error of a lazy module in the single-file driver, which checks every file's syntax before the
-module graph is known (a compile error there, a rejected `import()` in the conformance runner's batch).
+**The namespace object** (10.4.6) is a plain object with a null prototype, @@toStringTag "Module" and no extensions,
+its exports getters over the bindings' cells (sorted by name), marked `TS_HDR_MODULE_NS` (`ts_mark_module_namespace`).
+The runtime answers for the mark where the getters would show: an export's descriptor is a data property of the
+binding's current value, `{ value, writable: true, enumerable: true, configurable: false }`; `[[DefineOwnProperty]]`
+of an export succeeds only as what the export already is (no `configurable: true`, no `enumerable: false`, no accessor,
+no `writable: false`, a value that is SameValue to the binding's), of another string key never, of @@toStringTag as an
+ordinary property (`module_ns_define`, under every definition path, the literal descriptors' included); `Object.freeze`
+of a namespace with an export is a TypeError.
+
+Not covered: the dead zone of an imported binding read before its module evaluated (an import cycle), through a
+namespace object too; a namespace's `[[Set]]` and `[[Delete]]` messages (the getter's "has only a getter"); and a syntax
+error of a lazy module in the single-file driver, which checks every file's syntax before the module graph is known (a
+compile error there, a rejected `import()` in the conformance runner's batch).

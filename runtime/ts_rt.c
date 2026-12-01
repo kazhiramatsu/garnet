@@ -4068,7 +4068,18 @@ static tsv proxy_test_integrity(tsv pv, int frozen);
 /* TestIntegrityLevel of a non-extensible object without the mark: what its properties say (an object
    with no properties left that could change, or none at all) */
 static int object_test_integrity(tsv v, int frozen);
-tsv ts_object_freeze(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set_integrity(v, 1); if (ts_is_propbag(v)){ ta_integrity_check(v, 1); ts_obj_add_integrity((ts_object*)ts_ptr(v), 1u); prop_add_epoch_bump(); } return v; }
+static void module_ns_freeze_refused(tsv v);
+tsv ts_object_freeze(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set_integrity(v, 1); if (ts_is_propbag(v)){ if (TS_RT_UNLIKELY(((ts_object*)ts_ptr(v))->h.flags & TS_HDR_MODULE_NS)) module_ns_freeze_refused(v); ta_integrity_check(v, 1); ts_obj_add_integrity((ts_object*)ts_ptr(v), 1u); prop_add_epoch_bump(); } return v; }
+/* Object.freeze of a module namespace object: an export is a writable binding, which a definition cannot make
+   read-only (module_ns_define refuses `writable: false`), so a namespace with any export is a TypeError */
+static void module_ns_freeze_refused(tsv v){
+  tsv keys = ts_object_keys(v);
+  if (ts_array_len(keys) == 0) return;
+  uint32_t n = 0; char* nm = ts_string_cstr_copy(ts_array_get(keys, 0), &n);
+  char buf[200]; snprintf(buf, sizeof buf, "Cannot redefine property: %.150s", nm);
+  free(nm);
+  ts_throw_type_error_msg(buf);
+}
 /* Object.freeze as a value in a program whose scan found no freezer (`may_freeze_instances_init`):
    only a key computed at run time reaches it. That program's typed stores test no frozen bit, so a
    class instance is refused here, loudly, rather than left writable. */
@@ -17319,6 +17330,26 @@ static tsv descriptor_from_prop_map(ts_object* o, ts_key key){
   ts_pref p = prop_find(o, key);
   return pref_ok(p) ? descriptor_from_prop(p, ts_obj_integrity(o)) : TS_UNDEFINED;
 }
+/* A module namespace object's export (TS_HDR_MODULE_NS): the binding's value, a getter's for a live binding (an
+   uninitialized one throws there); @@toStringTag is an ordinary read-only data property. */
+static tsv module_ns_value(tsv obj, ts_pref p){
+  if (!pref_is_accessor(p)) return pref_val(p);
+  ts_accessor* ac = (ts_accessor*)ts_ptr(pref_val(p));
+  if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
+  if (ac->g_this){ tsv a0 = obj; return ts_call(ac->getter, &a0, 1); }
+  return ts_call(ac->getter, NULL, 0);
+}
+static tsv module_ns_descriptor(tsv obj, ts_key key){
+  ts_object* o = ts_ptr(obj);
+  ts_pref p = prop_find(o, key);
+  if (!pref_ok(p)) return TS_UNDEFINED;
+  if (!pref_is_accessor(p) && !pref_is_writable(p)) return descriptor_from_prop(p, ts_obj_integrity(o));
+  ts_gc_root(&obj);
+  tsv v = module_ns_value(obj, p); ts_gc_root(&v);
+  tsv d = build_data_descriptor(v, 1, 1, 0);
+  ts_gc_unroot(2);
+  return d;
+}
 /* descriptor for an already-interned own key (used by the public entry + the
    getOwnPropertyDescriptors walker). */
 static tsv ts_own_descriptor_by_key(tsv obj, ts_key key){
@@ -17366,6 +17397,7 @@ static tsv ts_own_descriptor_by_key(tsv obj, ts_key key){
     }
   }
   ts_object* o = ts_ptr(obj);
+  if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_MODULE_NS)) return module_ns_descriptor(obj, key);
   if (o->h.kind == TS_KIND_OBJECT){ size_t off; int numeric;
     if (class_field_lookup(o, key, &off, &numeric)){
       /* writable unless frozen; enumerable and configurable as the instance's record says (the defaults
@@ -17637,7 +17669,15 @@ static int array_define_length(tsv obj, ts_key key, unsigned present, tsv value,
   if (!ok && throws) define_property_error("Cannot redefine property: %s", key);
   return ok;
 }
+static int define_own_property_ordinary(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws);
+static int module_ns_define(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws);
+/* [[DefineOwnProperty]]: a module namespace object's own (module_ns_define), else the ordinary one */
 static int define_own_property(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws){
+  if (TS_RT_UNLIKELY(ts_is_propbag(obj) && (((ts_object*)ts_ptr(obj))->h.flags & TS_HDR_MODULE_NS)))
+    return module_ns_define(obj, key, present, value, getter, setter, e, w, c, throws);
+  return define_own_property_ordinary(obj, key, present, value, getter, setter, e, w, c, throws);
+}
+static int define_own_property_ordinary(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws){
   uint32_t array_index = 0; int is_element = 0;
   { uint32_t idx;
     if (TS_RT_UNLIKELY(ts_is_typed_array(obj)) && ta_numeric_key(key, &idx))
@@ -17838,6 +17878,28 @@ static int define_property_from(tsv obj, tsv keyv, tsv desc, int throws){
   ts_key key;
   int ok = ts_key_from_value(keyv, &key) ? define_own_property(obj, key, present, value, getter, setter, e, w, c, throws) : 1;
   ts_gc_unroot(6);
+  return ok;
+}
+/* [[DefineOwnProperty]] of a module namespace object (10.4.6.6): an export's definition succeeds only as what the
+   export already is (a data property, writable, enumerable, not configurable, its current value); another key is
+   refused; @@toStringTag is ordinary. */
+static int module_ns_define(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws){
+  ts_object* o = ts_ptr(obj);
+  ts_pref p = prop_find(o, key);
+  if (pref_ok(p) && !pref_is_accessor(p) && !pref_is_writable(p)) return define_own_property_ordinary(obj, key, present, value, getter, setter, e, w, c, throws);
+  int ok = pref_ok(p) && !((present & DEF_CONFIGURABLE) && c) && !((present & DEF_ENUMERABLE) && !e) &&
+           !(present & (DEF_GET | DEF_SET)) && !((present & DEF_WRITABLE) && !w);
+  if (ok && (present & DEF_VALUE)){
+    ts_gc_root(&obj); ts_gc_root(&value);
+    tsv cur = module_ns_value(obj, p);
+    ok = ts_object_is(value, cur);
+    ts_gc_unroot(2);
+  }
+  if (!ok && throws){
+    const char* nm = ts_field_name(key);
+    char buf[200]; snprintf(buf, sizeof buf, "Cannot redefine property: %.150s", nm ? nm : "?");
+    ts_throw_type_error(buf);
+  }
   return ok;
 }
 void ts_define_property(tsv obj, tsv keyv, tsv desc){ (void)define_property_from(obj, keyv, desc, 1); }
@@ -25181,6 +25243,11 @@ tsv ts_import_bundled(tsv record, tsv options){
   ts_queue_microtask(ts_make_fn_t(import_job, env, 2, 0));
   ts_gc_unroot(2);
   return p;
+}
+/* A module namespace object, made by the generated code (TS_HDR_MODULE_NS) */
+tsv ts_mark_module_namespace(tsv obj){
+  if (ts_is_obj(obj) && !ts_is_prim_cell(obj)) ((ts_object*)ts_ptr(obj))->h.flags |= TS_HDR_MODULE_NS;
+  return obj;
 }
 /* A static member's computed key, in ClassDefinitionEvaluation: the class's own `prototype` is neither writable nor
    configurable, and a static method, accessor or field of that name cannot be defined over it */

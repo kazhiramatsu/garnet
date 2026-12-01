@@ -5070,6 +5070,8 @@ class Exporter {
     ctx.body.push({ kind: "CallBuiltinStatic", dst: tag, builtin: "symbol.wksym:4", args: [] });
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.defineData:0:0:0", args: [obj, tag, this.constString(ctx, "Module")] });
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.preventExtensions", args: [obj] });
+    // its exports read as data properties of the live bindings, a definition answers as the exotic object's
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.markNamespace", args: [obj] });
     return obj;
   }
   /** At the start of __module_init, after the import records: the namespace object of each `import * as ns` of a

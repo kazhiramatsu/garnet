@@ -342,6 +342,10 @@ typedef struct ts_gc_header {
    evaluation. The caches keyed by the word hold the first evaluation's chain, so an instance of a
    later one carries TS_CLS_RELINKED (ts_instance_of_evaluation) and takes the full lookup. */
 #define TS_HDR_LATER_EVAL 32u
+/* A module namespace object (docs/module_linking_design.md): its exports read as data properties of the live
+   bindings ({ value, writable: true, enumerable: true, configurable: false }), and a definition answers as the
+   specification's exotic object does (true only for a compatible descriptor). */
+#define TS_HDR_MODULE_NS 64u
 /* 8 bytes (docs/cell_header_design.md; docs/gc_v2_design.md §4.4): a heap
    reference is the address, so the cell carries no handle and no list link,
    and its size is its size class's (or its large run's), so it carries no
@@ -4395,6 +4399,7 @@ tsv ts_import_bundled(tsv record, tsv options);
 tsv ts_import_select(tsv spec, tsv options, tsv specs, tsv records);
 tsv ts_import_source(tsv spec, tsv known, tsv dir);
 tsv ts_class_static_key(tsv key);
+tsv ts_mark_module_namespace(tsv obj);
 tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps);
 tsv ts_import_failed(tsv record, tsv message);
 tsv ts_proxy_revoke_thunk(tsv* args, int n);
