@@ -3923,7 +3923,7 @@ static inline int chain_link_field(ts_object* o, ts_key key, tsv* out){
 static int array_link_get(ts_object* o, ts_key key, tsv* out){
   ts_array* a = (ts_array*)o;
   uint32_t idx;
-  if (field_name_is(key, "length")){ *out = ts_num((double)a->len); return 1; }
+  if (field_name_is(key, "length")){ *out = ts_num_nonnan((double)a->len); return 1; }
   if (a->sparse != TS_ARRAY_DICT && prop_key_is_array_index(key, &idx) && ts_array_has_index(ts_obj(a), idx)){
     *out = ts_array_get(ts_obj(a), idx);
     return 1;
@@ -4216,7 +4216,7 @@ tsv ts_get(tsv obj, ts_key key){
     const char* nm = ts_field_name(key);
     if (nm){
       uint32_t nm_len = ts_field_name_len(key);
-      if (field_bytes_is(nm, nm_len, "length")) return ts_num((double)ts_array_len(obj));
+      if (field_bytes_is(nm, nm_len, "length")) return ts_num_nonnan((double)ts_array_len(obj));
       uint32_t idx;
       if (prop_key_is_array_index(key, &idx) && idx < ts_array_len(obj) && ((ts_array*)o)->sparse != TS_ARRAY_DICT){
         return ts_array_get(obj, idx);
@@ -4816,7 +4816,7 @@ static int ts_string_own_prop(tsv obj, ts_key key, tsv* out){
   uint32_t str_len = ts_str_len_typed(obj);
   uint32_t nm_len = ts_field_name_len(key);
   if (field_bytes_is(nm, nm_len, "length")){
-    if (out) *out = ts_num((double)str_len);
+    if (out) *out = ts_num_nonnan((double)str_len);
     return 1;
   }
   long ix = ts_canonical_array_index(nm, nm_len);
@@ -6609,6 +6609,26 @@ static tsv ts_str_add2(tsv sa, tsv sb){
   out->hash = 0; /* lazy: content consumers hash on first demand */
   tsv r=ts_str_v(out); ts_gc_unroot(2); return r;
 }
+/* Beyond 2^53, JS prints the rounded double, which can differ from the integer. */
+static inline int ts_i64_exact_digits(int64_t i, char* digits, uint32_t* len){
+  if ((uint64_t)i + (1ULL << 53) > (1ULL << 54)) return 0;
+  *len = (uint32_t)ts_i64_to_str(i, digits);
+  return 1;
+}
+static inline tsv ts_add_i64_operand(tsv v, int64_t i, int digits_first){
+  if (TS_RT_LIKELY(ts_is_str(v))){
+    char digits[24]; uint32_t len; tsv out;
+    if (ts_i64_exact_digits(i, digits, &len) &&
+        (ts_add_str_int_fast(v, digits, len, digits_first, &out) ||
+         ts_add_str_digits_builder(v, digits, len, digits_first, &out))) return out;
+  }
+  if (ts_is_num(v)) return ts_num(digits_first ? (double)i + ts_to_num(v) : ts_to_num(v) + (double)i);
+  tsv n = ts_num_nonnan((double)i);
+  return digits_first ? ts_add(n, v) : ts_add(v, n);
+}
+tsv ts_str_add_i64(tsv a, int64_t b){ return ts_add_i64_operand(a, b, 0); }
+tsv ts_i64_add_str(int64_t a, tsv b){ return ts_add_i64_operand(b, a, 1); }
+
 tsv ts_add(tsv a, tsv b){
   if (ts_is_num(a)&&ts_is_num(b)) return ts_num(ts_to_num(a)+ts_to_num(b));
   if (ts_is_str(a) && ts_is_str(b)) return ts_str_add2(a, b);
@@ -8563,10 +8583,10 @@ tsv ts_str_codepointat(tsv s, double idx){
     uint16_t lo = ts_str_cu_at_view(xs, (uint32_t)i + 1);
     if (lo >= 0xDC00u && lo <= 0xDFFFu){
       uint32_t cp = 0x10000u + (((uint32_t)hi - 0xD800u) << 10) + ((uint32_t)lo - 0xDC00u);
-      return ts_num((double)cp);
+      return ts_num_nonnan((double)cp);
     }
   }
-  return ts_num((double)hi);
+  return ts_num_nonnan((double)hi);
 }
 
 int ts_str_is_well_formed(tsv s){
@@ -9149,7 +9169,7 @@ tsv ts_array_map(tsv arr, tsv cb){
     a=as_arr(arr);
     if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
-    tsv args[3]={ elem, ts_num((double)i), arr };
+    tsv args[3]={ elem, ts_num_nonnan((double)i), arr };
     ts_array_set(out, i, cb_call(&cbf, cb, args, 3));
   }
   ts_gc_unroot(3);
@@ -9169,7 +9189,7 @@ tsv ts_array_filter(tsv arr, tsv cb){
     a=as_arr(arr);
     if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
-    tsv args[3]={ elem, ts_num((double)i), arr };
+    tsv args[3]={ elem, ts_num_nonnan((double)i), arr };
     if(ts_truthy(cb_call(&cbf, cb, args, 3))) ts_array_push(out, elem);
   }
   ts_gc_unroot(3);
@@ -9186,7 +9206,7 @@ tsv ts_array_foreach(tsv arr, tsv cb){
     a=as_arr(arr);
     if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
-    tsv args[3]={ elem, ts_num((double)i), arr };
+    tsv args[3]={ elem, ts_num_nonnan((double)i), arr };
     cb_call(&cbf, cb, args, 3);
   }
   ts_gc_unroot(2);
@@ -9212,7 +9232,7 @@ tsv ts_array_reduce(tsv arr, tsv cb, tsv init, int has_init){
     a = as_arr(arr); /* re-fetch: callback may have triggered GC/realloc */
     if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
-    tsv args[4]={ acc, elem, ts_num((double)i), arr };
+    tsv args[4]={ acc, elem, ts_num_nonnan((double)i), arr };
     acc=cb_call(&cbf, cb, args, 4);
   }
   ts_gc_unroot(3);
@@ -9236,7 +9256,7 @@ tsv ts_array_reduce_right(tsv arr, tsv cb, tsv init, int has_init){
     a = as_arr(arr);                      /* re-fetch: cb may have triggered GC/realloc */
     if (!a || (uint32_t)i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
-    tsv args[4]={ acc, elem, ts_num((double)i), arr };
+    tsv args[4]={ acc, elem, ts_num_nonnan((double)i), arr };
     acc=cb_call(&cbf, cb, args, 4);
   }
   ts_gc_unroot(3);
@@ -9274,7 +9294,7 @@ tsv ts_array_entries(tsv arr){
     tsv elem=ts_array_get(arr, i);
     tsv pair=ts_new_array(0);
     ts_gc_root(&pair);
-    ts_array_push(pair, ts_num((double)i)); ts_array_push(pair, elem);
+    ts_array_push(pair, ts_num_nonnan((double)i)); ts_array_push(pair, elem);
     ts_array_push(out, pair);
     ts_gc_unroot(1);
   }
@@ -9288,7 +9308,7 @@ tsv ts_array_keys_arr(tsv arr){
   ts_gc_root(&out);
   a=as_arr(arr);
   uint32_t len=a ? a->len : 0;
-  for(uint32_t i=0;i<len;i++) ts_array_push(out, ts_num((double)i));
+  for(uint32_t i=0;i<len;i++) ts_array_push(out, ts_num_nonnan((double)i));
   ts_gc_unroot(2);
   return out;
 }
@@ -12008,7 +12028,7 @@ tsv ts_array_find(tsv arr, tsv cb){
   uint32_t len=a->len;
   ts_gc_root(&arr); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
-  for(uint32_t i=0;i<len;i++){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num((double)i),arr};
+  for(uint32_t i=0;i<len;i++){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num_nonnan((double)i),arr};
     if(ts_truthy(cb_call(&cbf, cb, args, 3))){ ts_gc_unroot(2); return elem; } }
   ts_gc_unroot(2);
   return TS_UNDEFINED;
@@ -12020,7 +12040,7 @@ tsv ts_array_findlast(tsv arr, tsv cb){
   uint32_t len=a->len;
   ts_gc_root(&arr); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
-  for(uint32_t i=len; i-- > 0;){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num((double)i),arr};
+  for(uint32_t i=len; i-- > 0;){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num_nonnan((double)i),arr};
     if(ts_truthy(cb_call(&cbf, cb, args, 3))){ ts_gc_unroot(2); return elem; } }
   ts_gc_unroot(2);
   return TS_UNDEFINED;
@@ -12032,7 +12052,7 @@ double ts_array_findlastindex(tsv arr, tsv cb){
   uint32_t len=a->len;
   ts_gc_root(&arr); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
-  for(uint32_t i=len; i-- > 0;){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num((double)i),arr};
+  for(uint32_t i=len; i-- > 0;){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num_nonnan((double)i),arr};
     if(ts_truthy(cb_call(&cbf, cb, args, 3))){ ts_gc_unroot(2); return (double)i; } }
   ts_gc_unroot(2);
   return -1;
@@ -12077,7 +12097,7 @@ tsv ts_array_flatmap(tsv arr, tsv cb){
     a=as_arr(arr);
     if (!a || i>=a->len || array_is_hole(a->data[i])) continue;
     tsv elem = a->data[i];
-    tsv args[3]={ elem, ts_num((double)i), arr };
+    tsv args[3]={ elem, ts_num_nonnan((double)i), arr };
     tsv mapped=cb_call(&cbf, cb, args, 3);
     if(ts_is_array(mapped)){
       ts_gc_root(&mapped);
@@ -12097,7 +12117,7 @@ double ts_array_findindex(tsv arr, tsv cb){
   uint32_t len=a->len;
   ts_gc_root(&arr); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
-  for(uint32_t i=0;i<len;i++){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num((double)i),arr};
+  for(uint32_t i=0;i<len;i++){ a=as_arr(arr); tsv elem=ts_array_get(arr,i); tsv args[3]={elem,ts_num_nonnan((double)i),arr};
     if(ts_truthy(cb_call(&cbf, cb, args, 3))){ ts_gc_unroot(2); return (double)i; } }
   ts_gc_unroot(2);
   return -1;
@@ -12111,7 +12131,7 @@ int ts_array_some(tsv arr, tsv cb){
   ts_cb cbf; cb_resolve(&cbf, cb);
   for(uint32_t i=0;i<len;i++){
     a=as_arr(arr); if(!a || i>=a->len || array_is_hole(a->data[i])) continue;
-    tsv elem=a->data[i]; tsv args[3]={elem,ts_num((double)i),arr};
+    tsv elem=a->data[i]; tsv args[3]={elem,ts_num_nonnan((double)i),arr};
     if(ts_truthy(cb_call(&cbf, cb, args, 3))){ ts_gc_unroot(2); return 1; } }
   ts_gc_unroot(2);
   return 0;
@@ -12125,7 +12145,7 @@ int ts_array_every(tsv arr, tsv cb){
   ts_cb cbf; cb_resolve(&cbf, cb);
   for(uint32_t i=0;i<len;i++){
     a=as_arr(arr); if(!a || i>=a->len || array_is_hole(a->data[i])) continue;
-    tsv elem=a->data[i]; tsv args[3]={elem,ts_num((double)i),arr};
+    tsv elem=a->data[i]; tsv args[3]={elem,ts_num_nonnan((double)i),arr};
     if(!ts_truthy(cb_call(&cbf, cb, args, 3))){ ts_gc_unroot(2); return 0; } }
   ts_gc_unroot(2);
   return 1;
@@ -15445,7 +15465,7 @@ void ts_throw_int_field_key(double d, uint32_t key){
 }
 static tsv struct_field_get(ts_object* o, size_t off, int numeric){
   char* base=(char*)o;
-  if (numeric >= 2){ long long i; memcpy(&i, base+off, sizeof(long long)); return ts_num((double)i); }
+  if (numeric >= 2){ long long i; memcpy(&i, base+off, sizeof(long long)); return ts_num_nonnan((double)i); }
   if (numeric){ double d; memcpy(&d, base+off, sizeof(double)); return ts_num(d); }
   tsv v; memcpy(&v, base+off, sizeof(tsv)); return v;
 }
@@ -15505,7 +15525,7 @@ static tsv class_reg_field_value(ts_class_reg* r, ts_object* o, int i){
   char* base=(char*)o;
   if (r->fields[i].numeric >= 2){
     long long n; memcpy(&n, base+r->fields[i].offset, sizeof(long long));
-    return ts_num((double)n);
+    return ts_num_nonnan((double)n);
   }
   if (r->fields[i].numeric){
     double d; memcpy(&d, base+r->fields[i].offset, sizeof(double));
@@ -16726,6 +16746,28 @@ tsv ts_sb_append(tsv sb, tsv e){
   if (!add_ascii) b->flags &= ~TS_STR_FLAG_ASCII;
   ts_string_write_terminator(b, n);
   ts_gc_unroot(2);
+  return sb;
+}
+tsv ts_sb_append_i64(tsv sb, int64_t e){
+  char nb[24]; uint32_t nl;
+  if (TS_RT_UNLIKELY(!ts_i64_exact_digits(e, nb, &nl)))
+    return ts_sb_append(sb, ts_num_nonnan((double)e));
+  ts_gc_root(&sb);
+  if (!sb_is_builder(sb)) sb = sb_from_view_value(ts_is_str(sb) ? sb : ts_to_string_v(sb), nl, 0);
+  ts_string* b = ts_str_ptr_typed(sb);
+  uint64_t n64 = (uint64_t)b->len + nl;
+  if (TS_RT_UNLIKELY(n64 > TS_STR_MAX_LENGTH)){ ts_gc_unroot(1); ts_throw_range_error_msg("Invalid string length"); }
+  uint32_t n = (uint32_t)n64;
+  if (TS_RT_UNLIKELY(n > ts_string_storage_capacity(b))){
+    sb = sb_from_view_value(sb, nl, 0);
+    b = ts_str_ptr_typed(sb);
+  }
+  uint32_t at = b->len;
+  for (uint32_t i = 0; i < nl; i++) ts_str_cu_set(b->data, b->flags, at + i, (uint16_t)(unsigned char)nb[i]);
+  b->len = n;
+  b->hash = 0;
+  ts_string_write_terminator(b, n);
+  ts_gc_unroot(1);
   return sb;
 }
 /* Append units [start, end) of string `s` (no slice string). */
@@ -20333,9 +20375,9 @@ static tsv ta_get_key(tsv obj, ts_key key){
   if (numeric) return idx < t->length ? ta_value(t, idx) : TS_UNDEFINED;
   tsv* own = find_slot(&t->o, key, 0);
   if (own) return ta_slot_value(obj, *own);
-  if (key == g_ta_k_length) return ts_num((double)t->length);
-  if (key == g_ta_k_byte_length) return ts_num((double)t->length * g_ta_size[t->elem]);
-  if (key == g_ta_k_byte_offset) return ts_num(t->out_of_bounds ? 0.0 : (double)t->byte_offset);
+  if (key == g_ta_k_length) return ts_num_nonnan((double)t->length);
+  if (key == g_ta_k_byte_length) return ts_num_nonnan((double)t->length * g_ta_size[t->elem]);
+  if (key == g_ta_k_byte_offset) return ts_num_nonnan(t->out_of_bounds ? 0.0 : (double)t->byte_offset);
   if (key == g_ta_k_buffer) return t->buffer;
   if (key == TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG)) return ts_new_string(g_ta_name[t->elem], (uint32_t)strlen(g_ta_name[t->elem]));
   tsv found;
@@ -20346,7 +20388,7 @@ static tsv ab_get_key(tsv obj, ts_key key){
   ts_arraybuffer* b = (ts_arraybuffer*)ts_ptr(obj);
   tsv* own = find_slot(&b->o, key, 0);
   if (own) return ta_slot_value(obj, *own);
-  if (key == g_ta_k_byte_length) return ts_num((double)b->byte_length);
+  if (key == g_ta_k_byte_length) return ts_num_nonnan((double)b->byte_length);
   if (key == TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG)) return b->shared ? ts_new_string("SharedArrayBuffer", 17) : ts_new_string("ArrayBuffer", 11);
   tsv found;
   if (lookup_prop_chain(obj, ts_next_proto(&b->o), key, &found)) return found;
@@ -20379,11 +20421,11 @@ static void ta_set_key(tsv obj, ts_key key, tsv val){
    and optional chains, which use the ordinary property lookup path. */
 static tsv ts_mapproto_size(tsv* a, int n){
   if (!n || !ts_is_map(a[0])) ts_throw_type_error_msg("Map size getter called on incompatible receiver");
-  return ts_num(ts_map_size(a[0]));
+  return ts_num_nonnan(ts_map_size(a[0]));
 }
 static tsv ts_setproto_size(tsv* a, int n){
   if (!n || !ts_is_set(a[0])) ts_throw_type_error_msg("Set size getter called on incompatible receiver");
-  return ts_num(ts_set_size(a[0]));
+  return ts_num_nonnan(ts_set_size(a[0]));
 }
 static void ts_collection_size_accessor(tsv proto, ts_code code){
   ts_gc_root(&proto);
@@ -21944,7 +21986,7 @@ static void prop_ic_fill_struct(ts_prop_ic* ic, ts_object* o, ts_key key, size_t
 static tsv ts_prop_ic_struct_read(ts_object* o, const ts_prop_location* e){
   /* the slot's kind as the class registered it: 2 an integer slot (a long
      long holding an int32), 1 a double, 0 a boxed value */
-  if (e->numeric >= 2){ long long n; memcpy(&n, (char*)o + e->slot, sizeof n); return ts_num((double)n); }
+  if (e->numeric >= 2){ long long n; memcpy(&n, (char*)o + e->slot, sizeof n); return ts_num_nonnan((double)n); }
   if (e->numeric){ double value; memcpy(&value, (char*)o + e->slot, sizeof value); return ts_num(value); }
   tsv value; memcpy(&value, (char*)o + e->slot, sizeof value); return value;
 }
@@ -22076,7 +22118,7 @@ __attribute__((noinline)) static tsv ts_get_pic_sized(tsv obj, ts_key key, ts_pr
       TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT();
       if (kind == 0){ memcpy(&v, at, sizeof v); return v; }
       if (kind == 1){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
-      long long n; memcpy(&n, at, sizeof n); return ts_num((double)n);
+      long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
     }
   }
   return ts_get_pic_checked_slow(obj, key, ic);
@@ -22101,7 +22143,7 @@ static inline tsv sized_field_read(const ts_object* o, uint32_t off, uint32_t ki
   const char* at = (const char*)o + off;
   if (kind == 0){ tsv v; memcpy(&v, at, sizeof v); return v; }
   if (kind == 1){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
-  long long n; memcpy(&n, at, sizeof n); return ts_num((double)n);
+  long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
 }
 tsv ts_get_pic_checked(tsv obj, ts_key key, ts_prop_ic* ic){
   if (prop_absent_site_hit(obj, key, ic)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }
@@ -22554,7 +22596,7 @@ void ts_lit_store_int_slow(tsv obj, uint32_t i, long long v){
     if (v >= INT32_MIN && v <= INT32_MAX){ ts_int_slot_store(ts_obj_slot_ptr(o, i), (int32_t)v); return; }
     obj_generalize_slot(o, i);
   }
-  ts_lit_store(obj, i, ts_num((double)v));
+  ts_lit_store(obj, i, ts_num_nonnan((double)v));
 }
 /* The linked slow paths of a lazy frame with register homes (ts_rt.h): the
    caller filled the frame; link it, run the generic operation, unlink. */
@@ -22606,7 +22648,7 @@ static void elem_set_other(tsv obj, tsv keyv, tsv v){
 }
 tsv ts_array_get_key_i64(tsv arr, int64_t i){
   if ((uint64_t)i < TS_ARRAY_INDEX_LIMIT && elem_read_receiver(arr)) return ts_array_get(arr, (uint32_t)i);
-  return ts_get_dyn_checked(arr, ts_num((double)i));
+  return ts_get_dyn_checked(arr, ts_num_nonnan((double)i));
 }
 tsv ts_array_get_key_f64(tsv arr, double d){
   uint32_t i;
@@ -22615,7 +22657,7 @@ tsv ts_array_get_key_f64(tsv arr, double d){
 }
 void ts_array_set_key_i64(tsv arr, int64_t i, tsv v){
   if ((uint64_t)i < TS_ARRAY_INDEX_LIMIT && elem_write_receiver(arr)){ ts_array_set(arr, (uint32_t)i, v); return; }
-  elem_set_other(arr, ts_num((double)i), v);
+  elem_set_other(arr, ts_num_nonnan((double)i), v);
 }
 void ts_array_set_key_f64(tsv arr, double d, tsv v){
   uint32_t i;

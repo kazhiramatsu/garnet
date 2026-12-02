@@ -26,7 +26,7 @@ import json, subprocess, sys, os, collections
 
 SEEDS = {'gc_before_alloc', 'ts_gc_collect', 'ts_gc_collect_young'}
 # Never produce a heap reference (numbers, booleans, keys): not stale-able.
-NONHEAP_TSV = {'ts_num', 'ts_bool', 'ts_num_i', 'ts_int', 'ts_box_num', 'ts_box_bool'}
+NONHEAP_TSV = {'ts_num', 'ts_num_nonnan', 'ts_bool', 'ts_num_i', 'ts_int', 'ts_box_num', 'ts_box_bool'}
 # Pointers to cells of the kinds a minor collection moves (promises,
 # coroutines and proxies are allocated outside the nursery and never move).
 CELL_TYPES = ('ts_object *', 'ts_array *', 'ts_string *', 'ts_func *', 'ts_map *',

@@ -1672,6 +1672,25 @@ int main(){
   tsv cat=ts_add(s, ts_num(5)); /* "hi"+5 = "hi5" */
   CK("str concat num", ts_is_short_str(cat) &&
      ts_strict_eq(cat,ts_new_string("hi5",3)));
+  /* An unboxed i64 can carry bits that its JS Number has already rounded away. */
+  const struct { int64_t value; const char* text; } i64_cases[] = {
+    { 9007199254740992LL, "9007199254740992" }, { 9007199254740993LL, "9007199254740992" },
+    { -9007199254740993LL, "-9007199254740992" }, { INT64_MIN, "-9223372036854776000" },
+    { INT64_MAX, "9223372036854776000" }
+  };
+  for (size_t i = 0; i < sizeof i64_cases / sizeof *i64_cases; i++){
+    int64_t n = i64_cases[i].value;
+    tsv empty = ts_new_string("", 0);
+    tsv expect = ts_new_string(i64_cases[i].text, (uint32_t)strlen(i64_cases[i].text));
+    ts_gc_root(&expect);
+    tsv result = ts_str_add_i64(empty, n);
+    CK("string + i64 rounds as a JS number", ts_strict_eq(result, expect));
+    result = ts_i64_add_str(n, empty);
+    CK("i64 + string rounds as a JS number", ts_strict_eq(result, expect));
+    result = ts_sb_finish(ts_sb_append_i64(ts_sb_new(empty), n));
+    CK("builder + i64 rounds as a JS number", ts_strict_eq(result, expect));
+    ts_gc_unroot(1);
+  }
   int replace_short_ok = replace_unit_metrics_match(ts_new_string("a-+a", 4));
   CK("replace unit metrics short", replace_short_ok);
   int replace_empty_ok = replace_unit_metrics_match(ts_new_string("", 0));

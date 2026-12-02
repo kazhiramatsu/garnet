@@ -18,7 +18,7 @@ if [[ "${TSAOT_CI_GC_STRESS:-0}" == "1" ]]; then
 fi
 env \
   -u TSAOT_CC \
-  -u TSAOT_STACK_PROTECTOR \
+  -u TSAOT_NUM_NONNAN -u TSAOT_STACK_PROTECTOR \
   -u TSAOT_ANALYZER \
   -u TSAOT_UNTYPED \
   -u TSAOT_PROP_PIC \

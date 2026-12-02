@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 export ROOT
 CC="${TSAOT_CC:-gcc -O2}"
 TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
-. "$ROOT/scripts/lib/mimalloc_flags.sh" || return 1
+. "$ROOT/scripts/lib/runtime_flags.sh" || return 1
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || return 1
 . "$ROOT/scripts/lib/generated_c_flags.sh" || return 1
 mkdir -p "$ROOT/build"

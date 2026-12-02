@@ -432,7 +432,7 @@ if [ "$rt_stats" -eq 1 ]; then CC="$CC -DTSAOT_RT_STATS"; rt_suffix="${rt_suffix
 if [ "$stack_check" -eq 1 ]; then CC="$CC -DTSAOT_STACK_CHECK"; rt_suffix="${rt_suffix}_sc"; fi
 if [ "$profile" -eq 1 ]; then CC="$CC -g -fno-omit-frame-pointer"; rt_suffix="${rt_suffix}_prof"; fi
 export ROOT CC
-. "$ROOT/scripts/lib/mimalloc_flags.sh" || die "failed to load mimalloc flags"
+. "$ROOT/scripts/lib/runtime_flags.sh" || die "failed to load runtime flags"
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || die "failed to load regexp link flags"
 . "$ROOT/scripts/lib/pgo.sh" || die "failed to load the profile-guided build helpers"
 . "$ROOT/scripts/lib/generated_c_flags.sh" || die "failed to load generated C flags"

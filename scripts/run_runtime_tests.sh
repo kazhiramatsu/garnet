@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC="${TSAOT_CC:-gcc -O2}"
 TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
-. "$ROOT/scripts/lib/mimalloc_flags.sh" || exit 1
+. "$ROOT/scripts/lib/runtime_flags.sh" || exit 1
 bash "$ROOT/tests/runtime_inline_policy_gate.sh"
 bash "$ROOT/tests/header_bytes_gate.sh"
 bash "$ROOT/tests/propmap_access_gate.sh"

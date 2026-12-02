@@ -2305,7 +2305,7 @@ impl<'a> Ctx<'a> {
         if self.json_locals.contains(&id) {
             format!("ts_json_dom_to_tsv(j{})", id)
         } else if self.int_local.contains(&id) {
-            format!("ts_num((double)d{})", id)
+            format!("{}((double)d{})", nonnan_boxer(), id)
         } else if self.unboxed.contains(&id) {
             format!("ts_num(d{})", id)
         } else {
@@ -2403,7 +2403,7 @@ impl<'a> Ctx<'a> {
                 if self.int_local.contains(&id) {
                     format!("  d{} = {};\n", id, call)
                 } else {
-                    self.set_num(id, &format!("(double)({})", call))
+                    self.set_num_nonnan(id, &format!("(double)({})", call))
                 }
             }
             RetKind::Bool => {
@@ -2421,10 +2421,16 @@ impl<'a> Ctx<'a> {
         if self.int_local.contains(&id) {
             format!("  d{} = {};\n", id, e)
         } else {
-            self.set_num(id, &format!("(double)({})", e))
+            self.set_num_nonnan(id, &format!("(double)({})", e))
         }
     }
     fn set_num(&self, id: u32, e: &str) -> String {
+        self.set_num_with(id, e, "ts_num")
+    }
+    fn set_num_nonnan(&self, id: u32, e: &str) -> String {
+        self.set_num_with(id, e, nonnan_boxer())
+    }
+    fn set_num_with(&self, id: u32, e: &str, boxer: &str) -> String {
         if self.int32_use.contains(&id) {
             if int32_codegen_enabled() {
                 format!("  d{} = ts_to_int32({});\n", id, e)
@@ -2434,7 +2440,7 @@ impl<'a> Ctx<'a> {
         } else if self.unboxed.contains(&id) {
             format!("  d{} = {};\n", id, e)
         } else {
-            format!("  {} = ts_num({});\n", self.vname(id), e)
+            format!("  {} = {boxer}({});\n", self.vname(id), e)
         }
     }
     fn set_val(&self, id: u32, e: &str) -> String {
@@ -5523,7 +5529,7 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
     let boxed = match sig.ret {
         RetKind::Boxed => call,
         RetKind::F64 => format!("ts_num({})", call),
-        RetKind::I64 => format!("ts_num((double)({}))", call),
+        RetKind::I64 => format!("{}((double)({}))", nonnan_boxer(), call),
         RetKind::Bool => format!("ts_bool({})", call),
     };
     let _ = writeln!(s, "  return {};\n}}\n", boxed);
@@ -5544,10 +5550,19 @@ fn barrier_fast_enabled() -> bool {
     })
 }
 
+/// TSAOT_NUM_NONNAN=0 retains general number boxing and boxed addition.
+fn num_nonnan_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_NUM_NONNAN").as_deref() != Ok("0"))
+}
+fn nonnan_boxer() -> &'static str {
+    if num_nonnan_enabled() { "ts_num_nonnan" } else { "ts_num" }
+}
+
 /// A rendered value that cannot be a heap reference: a boxed number or
 /// boolean, undefined, null.
 fn non_heap_value_expr(e: &str) -> bool {
-    e.starts_with("ts_num(") || e.starts_with("ts_bool(") || e == "TS_UNDEFINED" || e == "TS_NULL"
+    e.starts_with("ts_num(") || e.starts_with("ts_num_nonnan(") || e.starts_with("ts_bool(") || e == "TS_UNDEFINED" || e == "TS_NULL"
 }
 
 /// Static-slot hints (docs/static_slots_design.md): `TSAOT_STATIC_SLOTS=0`
@@ -15020,9 +15035,9 @@ fn fnval_adapter_body(builtin: &str) -> Option<String> {
         "math.round" => h1n("ts_math_round"), "math.trunc" => h1n("ts_math_trunc"),
         "math.sign" => h1n("ts_math_sign"), "math.log2" => h1n("ts_math_log2"),
         "math.log10" => h1n("ts_math_log10"), "math.cbrt" => h1n("ts_math_cbrt"),
-        "math.clz32" => h1n("ts_math_clz32"),
+        "math.clz32" => hv(format!("{}(ts_math_clz32({}))", nonnan_boxer(), num(0))),
         // ---- Math: 2-arg ----
-        "math.imul" => hv(format!("ts_num(ts_math_imul(ts_number_coerce({}), ts_number_coerce({})))", val(0), val(1))),
+        "math.imul" => hv(format!("{}(ts_math_imul(ts_number_coerce({}), ts_number_coerce({})))", nonnan_boxer(), val(0), val(1))),
         // two arguments, coerced in order
         "math.pow" if coerce => Some(format!("double x0={}; double x1={}; return ts_num({}(x0, x1));", num(0), num(1), lm("pow"))),
         "math.atan2" if coerce => Some(format!("double x0={}; double x1={}; return ts_num({}(x0, x1));", num(0), num(1), lm("atan2"))),
@@ -15036,7 +15051,7 @@ fn fnval_adapter_body(builtin: &str) -> Option<String> {
         "math.max" => Some("double m=-INFINITY; for(int i=0;i<n;i++){ double x=ts_to_num(a[i]); if(x!=x) return ts_num(0.0/0.0); if(x>m||(x==0&&m==0&&!signbit(x))) m=x; } return ts_num(m);".to_string()),
         "math.min" => Some("double m=INFINITY; for(int i=0;i<n;i++){ double x=ts_to_num(a[i]); if(x!=x) return ts_num(0.0/0.0); if(x<m||(x==0&&m==0&&signbit(x))) m=x; } return ts_num(m);".to_string()),
         "math.hypot" => Some("double s=0; for(int i=0;i<n;i++){ double x=ts_to_num(a[i]); s+=x*x; } return ts_num(sqrt(s));".to_string()),
-        "math.random" => Some("return ts_num(ts_math_random());".to_string()),
+        "math.random" => Some(format!("return {}(ts_math_random());", nonnan_boxer())),
         // ---- Number / global numeric ----
         "number.isInteger" => hv(format!("ts_bool(ts_number_is_integer({}))", val(0))),
         "number.isFinite" => hv(format!("ts_bool(ts_number_is_finite({}))", val(0))),
@@ -15085,7 +15100,7 @@ fn fnval_adapter_body(builtin: &str) -> Option<String> {
         "json.stringify" => hv(format!("ts_json_stringify_replacer({}, {}, {})", val(0), val(1), val(2))),
         "json.stringify.len" => hv(format!("ts_num(ts_json_stringify_len({}))", val(0))),
         "json.stringify.indent.len" => hv(format!("ts_num(ts_json_stringify_indent_len({}, {}))", val(0), val(1))),
-        "json.num.len" => hv(format!("ts_num(ts_json_num_len(ts_number_coerce({})))", val(0))),
+        "json.num.len" => hv(format!("{}(ts_json_num_len(ts_number_coerce({})))", nonnan_boxer(), val(0))),
         "json.string.len" => hv(format!("ts_num(ts_json_string_len({}))", val(0))),
         "json.parse" => hv(format!("ts_json_parse({})", val(0))),
         // ---- Object ----
@@ -15160,7 +15175,8 @@ fn fnval_adapter_body(builtin: &str) -> Option<String> {
             val(2)
         )),
         "regexp.quickSearch" => hv(format!(
-            "ts_num(ts_regexp_adapter_search_tsv({}, {}, (uint32_t)ts_to_num({}), NULL, NULL))",
+            "{}(ts_regexp_adapter_search_tsv({}, {}, (uint32_t)ts_to_num({}), NULL, NULL))",
+            nonnan_boxer(),
             val(0),
             val(1),
             val(2)
@@ -15931,6 +15947,7 @@ fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_global
 /// index, linked like the array read's slow path. An unboxed destination
 /// takes the double; a boxed one keeps undefined for an index out of range.
 fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, elem: u8) {
+    let boxer = if elem <= 6 { nonnan_boxer() } else { "ts_num" };
     let a = ctx.val(arr);
     let int_key = ctx.unboxed.contains(&index) && ctx.int_local.contains(&index);
     let (try_fn, i, slow_fn) = if int_key {
@@ -15953,7 +15970,7 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
                     } else if ctx.unboxed.contains(&dst) {
                         s.push_str(&ctx.set_num(dst, &format!("ts_ta_elem_load_v({}, {}, {})", tad, ix, elem)));
                     } else {
-                        s.push_str(&ctx.set_val(dst, &format!("ts_num(ts_ta_elem_load_v({}, {}, {}))", tad, ix, elem)));
+                        s.push_str(&ctx.set_val(dst, &format!("{boxer}(ts_ta_elem_load_v({}, {}, {}))", tad, ix, elem)));
                     }
                     return;
                 }
@@ -15973,7 +15990,7 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
                     } else if ctx.unboxed.contains(&dst) && !ctx.int_local.contains(&dst) {
                         s.push_str(&ctx.set_num(dst, &format!("ts_ta_elem_load({}->data, (uint32_t)d{}, {})", tah, index, elem)));
                     } else {
-                        s.push_str(&ctx.set_val(dst, &format!("ts_num(ts_ta_elem_load({}->data, (uint32_t)d{}, {}))", tah, index, elem)));
+                        s.push_str(&ctx.set_val(dst, &format!("{boxer}(ts_ta_elem_load({}->data, (uint32_t)d{}, {}))", tah, index, elem)));
                     }
                     return;
                 }
@@ -15992,7 +16009,7 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
                     s.push_str(&ctx.set_num(dst, &e));
                 } else {
                     let e = format!(
-                        "({} ? ts_num(ts_ta_elem_load({}->data, (uint32_t)d{}, {})) : {})",
+                        "({} ? {boxer}(ts_ta_elem_load({}->data, (uint32_t)d{}, {})) : {})",
                         inb, tah, index, elem, slow
                     );
                     s.push_str(&ctx.set_val(dst, &e));
@@ -16023,7 +16040,7 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
         s.push_str(&ctx.set_num(dst, &e));
     } else {
         let e = format!(
-            "({{ double _ta; tsv _tv; if ({}({}, {}, {}, &_ta)) _tv = ts_num(_ta); else _tv = {}; _tv; }})",
+            "({{ double _ta; tsv _tv; if ({}({}, {}, {}, &_ta)) _tv = {boxer}(_ta); else _tv = {}; _tv; }})",
             try_fn, a, i, elem, slow
         );
         s.push_str(&ctx.set_val(dst, &e));
@@ -17849,7 +17866,7 @@ fn try_emit_fused_concat_chain_metric_loop(
     let _ = writeln!(s, "    long long {} = d{} - 1LL;", last_num, counter);
     s.push_str("    { tsv _fccm_args[5];\n");
     let _ = writeln!(s, "      _fccm_args[0] = {};", prefix);
-    let _ = writeln!(s, "      _fccm_args[1] = ts_num((double){});", last_num);
+    let _ = writeln!(s, "      _fccm_args[1] = {}((double){});", nonnan_boxer(), last_num);
     let _ = writeln!(s, "      _fccm_args[2] = {};", sep);
     let _ = writeln!(s, "      _fccm_args[3] = {};", marker);
     let _ = writeln!(s, "      _fccm_args[4] = {};", tail);
@@ -22821,7 +22838,7 @@ fn emit_cand_load_open(s: &mut String, ctx: &Ctx, dst: u32, obj: u32, field: u32
             if ctx.int_local.contains(&dst) {
                 s.push_str(&ctx.set_int_or_num(dst, &st));
             } else {
-                s.push_str(&ctx.set_num(dst, &format!("(double){}", st)));
+                s.push_str(&ctx.set_num_nonnan(dst, &format!("(double){}", st)));
             }
         } else if numeric_field(f.decl, field, ctx.classes) {
             s.push_str(&ctx.set_num(dst, &st));
@@ -23000,7 +23017,8 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
         };
         let get_expr = if let Some(top) = hoisted_len {
             format!(
-                "((_tah{a}_{t} && obj_map_plain(&_tah{a}_{t}->o)->len == 0) ? ts_num((double)_tal{a}_{t}) : {g})",
+                "((_tah{a}_{t} && obj_map_plain(&_tah{a}_{t}->o)->len == 0) ? {boxer}((double)_tal{a}_{t}) : {g})",
+                boxer = nonnan_boxer(),
                 a = obj.0,
                 t = top,
                 g = get_expr
@@ -23974,7 +23992,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         .first()
                         .map(|a| ctx.jval(a.0))
                         .unwrap_or_else(|| "NULL".to_string());
-                    s.push_str(&ctx.set_num(d.0, &format!("ts_json_dom_length({})", base)));
+                    s.push_str(&ctx.set_num_nonnan(d.0, &format!("ts_json_dom_length({})", base)));
                 }
                 return;
             }
@@ -24165,7 +24183,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     // The IR offset counts cells and receiver; cells are not in
                     // the argument array under the environment ABI.
                     let offset = (offset as usize).saturating_sub(ctx.cur_capture_count);
-                    s.push_str(&ctx.set_num(d.0, &format!("(double)(nargs > {0} ? nargs - {0} : 0)", offset)));
+                    s.push_str(&ctx.set_num_nonnan(d.0, &format!("(double)(nargs > {0} ? nargs - {0} : 0)", offset)));
                 }
                 return;
             }
@@ -24733,7 +24751,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     (format!("ts_iter_acquire({}, {})", v(0), async_first), false)
                 }
                 "iter.acquiredSync" => ("(double)g_iter_acquired_sync".to_string(), true),
-                "yield.resumeKind" => ("ts_num((double)ts_coro_resume_kind(ts_obj(&_fr->c)))".to_string(), false),
+                "yield.resumeKind" => (format!("{}((double)ts_coro_resume_kind(ts_obj(&_fr->c)))", nonnan_boxer()), false),
                 "yield.resumeValue" => ("_fr->c.result".to_string(), false),
                 "iter.invoke" => (format!("ts_iter_invoke({}, {}, {})", v(0), v(1), v(2)), false),
                 "iter.checkResult" => (format!("(ts_iter_check_result({}), TS_UNDEFINED)", v(0)), false),
@@ -26170,20 +26188,20 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
         Inst::ArrayLen { dst, arr } => {
             if ctx.json_locals.contains(&arr.0) {
                 s.push_str(
-                    &ctx.set_num(dst.0, &format!("ts_json_dom_length({})", ctx.jval(arr.0))),
+                    &ctx.set_num_nonnan(dst.0, &format!("ts_json_dom_length({})", ctx.jval(arr.0))),
                 );
                 return;
             }
-            s.push_str(&ctx.set_num(dst.0, &format!("ts_array_len_fast({})", ctx.val(arr.0))));
+            s.push_str(&ctx.set_num_nonnan(dst.0, &format!("ts_array_len_fast({})", ctx.val(arr.0))));
         }
         Inst::StringLen { dst, src } => {
             if ctx.accums.locals.contains(&src.0) {
-                s.push_str(&ctx.set_num(dst.0, &format!("ts_sb_len({})", ctx.val(src.0))));
+                s.push_str(&ctx.set_num_nonnan(dst.0, &format!("ts_sb_len({})", ctx.val(src.0))));
                 return;
             }
             if ctx.json_locals.contains(&src.0) {
                 s.push_str(
-                    &ctx.set_num(dst.0, &format!("ts_json_dom_length({})", ctx.jval(src.0))),
+                    &ctx.set_num_nonnan(dst.0, &format!("ts_json_dom_length({})", ctx.jval(src.0))),
                 );
                 return;
             }
@@ -26192,15 +26210,15 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     .exact_len
                     .map(|n| format!("(ss_fast{} ? {} : ss_len{})", spec.root, n, spec.root))
                     .unwrap_or_else(|| format!("ss_len{}", spec.root));
-                s.push_str(&ctx.set_num(dst.0, &expr));
+                s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
                 return;
             }
-            s.push_str(&ctx.set_num(dst.0, &format!("ts_str_len_typed({})", ctx.val(src.0))));
+            s.push_str(&ctx.set_num_nonnan(dst.0, &format!("ts_str_len_typed({})", ctx.val(src.0))));
         }
         Inst::GenericLen { dst, src } => {
             if ctx.json_locals.contains(&src.0) {
                 s.push_str(
-                    &ctx.set_num(dst.0, &format!("ts_json_dom_length({})", ctx.jval(src.0))),
+                    &ctx.set_num_nonnan(dst.0, &format!("ts_json_dom_length({})", ctx.jval(src.0))),
                 );
                 return;
             }
@@ -26579,7 +26597,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                                 let _ = writeln!(s, "  d{} = {};", d.0, call);
                             }
                             Some(d) => {
-                                s.push_str(&ctx.set_num(d.0, &format!("(double)({})", call)));
+                                s.push_str(&ctx.set_num_nonnan(d.0, &format!("(double)({})", call)));
                             }
                             None => {
                                 let _ = writeln!(s, "  {};", call);
@@ -27015,12 +27033,13 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     if ctx.int_local.contains(&dst.0) {
                         s.push_str(&format!("  d{} = {};\n", dst.0, *value as i64));
                     } else {
-                        s.push_str(&ctx.set_num(dst.0, &format!("{:?}", value)));
+                        let boxer = if value.is_nan() { "ts_num" } else { nonnan_boxer() };
+                        s.push_str(&ctx.set_num_with(dst.0, &format!("{:?}", value), boxer));
                     }
                 }
                 ConstVal::Bool { value } => {
                     if ctx.unboxed.contains(&dst.0) {
-                        s.push_str(&ctx.set_num(dst.0, if *value { "1" } else { "0" }));
+                        s.push_str(&ctx.set_num_nonnan(dst.0, if *value { "1" } else { "0" }));
                     } else {
                         s.push_str(&ctx.set_val(
                             dst.0,
@@ -27058,16 +27077,16 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     s.push_str(&ctx.set_num(dst.0, "(0.0/0.0)"));
                 }
                 ConstVal::PosInf => {
-                    s.push_str(&ctx.set_num(dst.0, "(1.0/0.0)"));
+                    s.push_str(&ctx.set_num_nonnan(dst.0, "(1.0/0.0)"));
                 }
                 ConstVal::NegInf => {
-                    s.push_str(&ctx.set_num(dst.0, "(-1.0/0.0)"));
+                    s.push_str(&ctx.set_num_nonnan(dst.0, "(-1.0/0.0)"));
                 }
                 // The `-0` / `-0.0` literal: a genuine double -0.0 (NegZero is never
                 // an int local — infer_int_locals only marks Num/Bool int-eligible —
                 // so the sign bit survives, unlike (long long)(-0.0)==0).
                 ConstVal::NegZero => {
-                    s.push_str(&ctx.set_num(dst.0, "(-0.0)"));
+                    s.push_str(&ctx.set_num_nonnan(dst.0, "(-0.0)"));
                 }
             }
         }
@@ -27078,7 +27097,12 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 // emits this `+` itself leaves an ordinary string, which the
                 // ts_sb_* functions accept as well)
                 debug_assert!(op == "+" && lhs.0 == l && rhs.0 == e);
-                s.push_str(&ctx.set_val(dst.0, &format!("ts_sb_append({}, {})", ctx.val(l), ctx.val(e))));
+                let call = if num_nonnan_enabled() && ctx.int_local.contains(&e) {
+                    format!("ts_sb_append_i64({}, d{})", ctx.val(l), e)
+                } else {
+                    format!("ts_sb_append({}, {})", ctx.val(l), ctx.val(e))
+                };
+                s.push_str(&ctx.set_val(dst.0, &call));
                 return;
             }
             // integer fast path: both operands int-typed and op int-closed
@@ -27112,7 +27136,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 } else if is_cmp {
                     s.push_str(&ctx.set_val(dst.0, &format!("ts_bool({})", expr)));
                 } else {
-                    s.push_str(&ctx.set_num(dst.0, &expr));
+                    s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
                 }
                 return;
             }
@@ -27295,10 +27319,14 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         ));
                         return;
                     } else {
-                        s.push_str(&ctx.set_val(
-                            dst.0,
-                            &format!("ts_add({}, {})", ctx.val(lhs.0), ctx.val(rhs.0)),
-                        ));
+                        let call = if num_nonnan_enabled() && ctx.int_local.contains(&rhs.0) {
+                            format!("ts_str_add_i64({}, d{})", ctx.val(lhs.0), rhs.0)
+                        } else if num_nonnan_enabled() && ctx.int_local.contains(&lhs.0) {
+                            format!("ts_i64_add_str(d{}, {})", lhs.0, ctx.val(rhs.0))
+                        } else {
+                            format!("ts_add({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
+                        };
+                        s.push_str(&ctx.set_val(dst.0, &call));
                         return;
                     }
                 }
@@ -27444,6 +27472,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
             );
             if is_cmp && !ctx.unboxed.contains(&dst.0) {
                 s.push_str(&ctx.set_val(dst.0, &format!("ts_bool({})", expr)));
+            } else if matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>" | ">>>") {
+                s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
             } else {
                 s.push_str(&ctx.set_num(dst.0, &expr));
             }
@@ -27456,13 +27486,13 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     }
                 }
                 "nullish" => {
-                    s.push_str(&ctx.set_num(
+                    s.push_str(&ctx.set_num_nonnan(
                         dst.0,
                         &format!("ts_is_nullish_fast({})", ctx.val(operand.0)),
                     ));
                 }
                 "isundef" => {
-                    s.push_str(&ctx.set_num(
+                    s.push_str(&ctx.set_num_nonnan(
                         dst.0,
                         &format!("ts_is_undefined_fast({})", ctx.val(operand.0)),
                     ));
@@ -27472,7 +27502,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         // logical not yields a boolean: keep raw 0/1 if unboxed, else ts_bool.
                         let expr = format!("(!{})", ctx.truthy(operand.0));
                         if ctx.unboxed.contains(&dst.0) {
-                            s.push_str(&ctx.set_num(dst.0, &expr));
+                            s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
                         } else {
                             s.push_str(&ctx.set_val(dst.0, &format!("ts_bool({})", expr)));
                         }
@@ -27493,7 +27523,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                             }
                             _ => "0".to_string(),
                         };
-                        s.push_str(&ctx.set_num(dst.0, &expr));
+                        let boxer = if op == "~" { nonnan_boxer() } else { "ts_num" };
+                        s.push_str(&ctx.set_num_with(dst.0, &expr, boxer));
                     }
                 }
             }

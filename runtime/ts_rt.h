@@ -228,12 +228,33 @@ TS_RT_NORETURN void ts_value_check_failed(const char* what, tsv v);
 #define ts_payload(v) ((uint64_t)(v) & TS_PAYLOAD_MASK)
 
 /* ---- numbers ---- */
+#ifndef TSAOT_NUM_NONNAN
+#define TSAOT_NUM_NONNAN 1
+#endif
 static inline tsv ts_num(double d) {
   uint64_t b; memcpy(&b, &d, 8);
   /* a NaN whose word would read as a selector (its top 16 bits are 0xFFF8 to 0xFFFF): the canonical NaN */
   if ((b & 0x7FF8000000000000ULL) == 0x7FF8000000000000ULL && (uint16_t)(b >> 48) >= 0xFFF8U)
     b = 0x7FF8000000000000ULL;
-  return (tsv)(b ^ TS_NUM_XOR);
+  tsv r = (tsv)(b ^ TS_NUM_XOR);
+#if TSAOT_NUM_NONNAN
+  if (TS_TOP16(r) <= TS_SEL_SHORTSTR) __builtin_unreachable();
+#endif
+  return r;
+}
+/* For an integer cast or another result proven never to be NaN. */
+static inline tsv ts_num_nonnan(double d) {
+#if TSAOT_NUM_NONNAN
+  uint64_t b; memcpy(&b, &d, 8);
+#ifdef TS_VALUE_CHECK
+  if (TS_RT_UNLIKELY(d != d)) ts_value_check_failed("ts_num_nonnan of NaN", (tsv)b);
+#endif
+  tsv r = (tsv)(b ^ TS_NUM_XOR);
+  if (TS_TOP16(r) <= TS_SEL_SHORTSTR) __builtin_unreachable();
+  return r;
+#else
+  return ts_num(d);
+#endif
 }
 static inline int ts_is_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_is_num of an integer slot's word"); return TS_TOP16(v) > TS_SEL_SHORTSTR; }
 static inline double ts_to_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_to_num of an integer slot's word"); uint64_t b = v ^ TS_NUM_XOR; double d; memcpy(&d, &b, 8); return d; }
@@ -2572,6 +2593,8 @@ char* ts_string_utf8_copy(tsv s, uint32_t* out_len);
 uint32_t* ts_string_codepoints_copy(tsv v, uint32_t* out_len);
 tsv  ts_string_from_codepoints(const uint32_t* cps, uint32_t len);
 tsv  ts_add(tsv a, tsv b);            /* JS '+' (number add or string concat) */
+tsv ts_str_add_i64(tsv a, int64_t b);
+tsv ts_i64_add_str(int64_t a, tsv b);
 tsv  ts_str_concat_many(tsv* args, int n);
 tsv  ts_str_template(tsv* parts, int n);   /* a template's pieces: strings and deferred number substitutions */
 /* JS `===`. Identical bits are equal unless NaN; distinct bits can only be
@@ -2970,7 +2993,7 @@ TS_RT_ALWAYS_INLINE int ts_get_sized_pic_try(tsv obj, ts_key key, const ts_prop_
     if (!c) return 0;
     const char* at = (const char*)o + c->offset;
     if (c->numeric == 0){ memcpy(out, at, sizeof *out); return 1; }
-    if (c->numeric >= 2){ long long n; memcpy(&n, at, sizeof n); *out = ts_num((double)n); return 1; }
+    if (c->numeric >= 2){ long long n; memcpy(&n, at, sizeof n); *out = ts_num_nonnan((double)n); return 1; }
     double d; memcpy(&d, at, sizeof d); *out = ts_num(d); return 1;
   }
   const ts_prop_ic_entry* e = ts_prop_ic_probe_sized_inline(o, key, ic);
@@ -2980,7 +3003,7 @@ TS_RT_ALWAYS_INLINE int ts_get_sized_pic_try(tsv obj, ts_key key, const ts_prop_
   TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT();
   if (kind == 0){ memcpy(out, at, sizeof *out); return 1; }
   if (kind == 1){ double d; memcpy(&d, at, sizeof d); *out = ts_num(d); return 1; }
-  long long n; memcpy(&n, at, sizeof n); *out = ts_num((double)n); return 1;
+  long long n; memcpy(&n, at, sizeof n); *out = ts_num_nonnan((double)n); return 1;
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_sized_pic_inline(tsv obj, ts_key key, ts_prop_ic* ic){
   tsv v;
@@ -3035,7 +3058,7 @@ TS_RT_ALWAYS_INLINE void ts_set_sized_pic_inline_lazy(tsv obj, ts_key key, tsv v
    types as an integer matches it in one compare, a boxed read boxes it in line,
    and the generic paths box through the slot readers (ts_rt.c obj_val_read). */
 #define TS_PROBE_INT_TAG 0x80000000u
-static inline tsv ts_int_slot_box(tsv w){ return ts_num((double)(int32_t)(uint32_t)w); }
+static inline tsv ts_int_slot_box(tsv w){ return ts_num_nonnan((double)(int32_t)(uint32_t)w); }
 static inline int32_t ts_int_slot_value(tsv w){ return (int32_t)(uint32_t)w; }
 static inline tsv ts_int_slot_word(int32_t i){ return TS_BOX(TS_SEL_INT32, (uint32_t)i); }
 /* a store into an integer slot: its low half (a 4-byte store; the selector above it stays) */
@@ -3972,7 +3995,7 @@ TS_RT_ALWAYS_INLINE int ts_ta_try_length(tsv v, tsv* out){
   if (!ts_is_obj(v)) return 0;
   ts_typedarray* t = (ts_typedarray*)ts_obj_ptr(v);
   if (t->o.h.kind != TS_KIND_TYPEDARRAY || obj_map_plain(&t->o)->len != 0) return 0;
-  *out = ts_num((double)t->length);
+  *out = ts_num_nonnan((double)t->length);
   return 1;
 }
 /* Element read: the array path allocates nothing; a string receiver builds a
@@ -4190,6 +4213,7 @@ static inline void ts_array_set_inline_f64(tsv arr, double d, tsv v){
    string a local appends into; each function also accepts an ordinary string. */
 tsv ts_sb_new(tsv init);
 tsv ts_sb_append(tsv sb, tsv e);
+tsv ts_sb_append_i64(tsv sb, int64_t e);
 tsv ts_sb_append_range(tsv sb, tsv s, uint32_t start, uint32_t end);
 double ts_sb_len(tsv sb);
 tsv ts_sb_finish(tsv sb);
