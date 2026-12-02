@@ -3179,21 +3179,40 @@ TS_RT_ALWAYS_INLINE tsv ts_method_lookup_dyn_ic(tsv recv, ts_key fkey, ts_key mk
   if (!ts_is_callable(mv)) mv = ts_get_pic_checked_inline(recv, mkey, proto_ic);
   return mv;
 }
-TS_RT_ALWAYS_INLINE void ts_set_pic_inline(
-    tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
+#ifndef TSAOT_PIC_STORE_FAST
+#define TSAOT_PIC_STORE_FAST 1
+#endif
+TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
+#if TSAOT_PIC_STORE_FAST
+  if (TS_RT_LIKELY(p && (flags & (TS_PROP_WRITABLE | TS_PROP_ACCESSOR | TS_PROP_INT32)) == TS_PROP_WRITABLE)){
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
+    if (TS_RT_LIKELY(!(ts_obj_integrity(o) & 1u))){
+      TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
+      *p = value;
+      ts_write_barrier_ptr(obj, p, value);
+      return 1;
+    }
+  }
+#else
   if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
     ts_object* o = (ts_object*)ts_obj_ptr(obj);
     if (!(ts_obj_integrity(o) & 1u)){
       if (!(flags & TS_PROP_INT32)){
         TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
-        *p = value; ts_write_barrier_ptr(obj, p, value); return;
+        *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
       }
       int32_t _iv;
-      if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return; }
+      if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return 1; }
     }
   }
+#endif
+  return 0;
+}
+TS_RT_ALWAYS_INLINE void ts_set_pic_inline(
+    tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
+  if (ts_set_pic_try(obj, key, value, ic)) return;
   ts_set_pic(obj, key, value, ic);
 }
 /* The inline read and write of a site whose receiver's static type admits a class instance (an
@@ -3216,19 +3235,7 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_sized(
 }
 TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized(
     tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
-    ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (!(ts_obj_integrity(o) & 1u)){
-      if (!(flags & TS_PROP_INT32)){
-        TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
-        *p = value; ts_write_barrier_ptr(obj, p, value); return;
-      }
-      int32_t _iv;
-      if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return; }
-    }
-  }
+  if (ts_set_pic_try(obj, key, value, ic)) return;
   if (ts_set_sized_pic_try(obj, key, value, ic)) return;
   ts_set_pic(obj, key, value, ic);
 }
@@ -3248,19 +3255,7 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_sized_lazy(
 }
 TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized_lazy(
     tsv obj, ts_key key, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
-    ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (!(ts_obj_integrity(o) & 1u)){
-      if (!(flags & TS_PROP_INT32)){
-        TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
-        *p = value; ts_write_barrier_ptr(obj, p, value); return;
-      }
-      int32_t _iv;
-      if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return; }
-    }
-  }
+  if (ts_set_pic_try(obj, key, value, ic)) return;
   if (ts_set_sized_pic_try(obj, key, value, ic)) return;
   ts_frame_push(frame, nslots);
   ts_set_pic(obj, key, value, ic);
@@ -3314,23 +3309,12 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_lazy(
 }
 TS_RT_ALWAYS_INLINE void ts_set_pic_inline_lazy(
     tsv obj, ts_key key, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
-    ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (!(ts_obj_integrity(o) & 1u)){
-      if (!(flags & TS_PROP_INT32)){
-        TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
-        *p = value; ts_write_barrier_ptr(obj, p, value); return;
-      }
-      int32_t _iv;
-      if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return; }
-    }
-  }
+  if (ts_set_pic_try(obj, key, value, ic)) return;
   ts_frame_push(frame, nslots);
   ts_set_pic(obj, key, value, ic);
   ts_frame_pop(frame);
 }
+#if !TSAOT_PIC_STORE_FAST
 /* Static-slot probes (docs/static_slots_design.md): the exporter predicted
    that `key` sits at in-object slot `slot` (below TS_STATIC_SLOT_LIMIT) on
    this receiver's type; the shape's padded key vector confirms it and the
@@ -3396,6 +3380,99 @@ TS_RT_ALWAYS_INLINE tsv* ts_static_slot_probe3(tsv obj, ts_key key, uint32_t s1,
      vector when the object outgrew its in-object capacity (the cold branch). */
   return ts_obj_slot_ptr(o, slot);
 }
+#else
+/* Missing predictions are TS_STATIC_SLOT_LIMIT, a constant at every call site.
+   Test the ordinary keys before branching to the integer representation. */
+TS_RT_ALWAYS_INLINE int ts_static_read_slots(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3,
+                                             const ts_prop_ic* ic, tsv* out){
+  if (TS_RT_UNLIKELY(TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
+  ts_object* o = (ts_object*)ts_obj_ptr(obj);
+  if (TS_RT_UNLIKELY(o->h.kind > TS_KIND_ARRAY)) return 0;
+  const ts_key* keys = g_ts_probe_rkeys + (size_t)ts_obj_shape_id(o) * TS_STATIC_SLOT_LIMIT;
+  uint32_t slot;
+  ts_key int_key = key | TS_PROBE_INT_TAG;
+  int integer = 0;
+  if (TS_RT_LIKELY(keys[s1] == key)) slot = s1;
+  else if (TS_RT_LIKELY(keys[s2] == key)) slot = s2;
+  else if (s3 < TS_STATIC_SLOT_LIMIT && TS_RT_LIKELY(keys[s3] == key)) slot = s3;
+  else if (keys[s1] == int_key){ slot = s1; integer = 1; }
+  else if (keys[s2] == int_key){ slot = s2; integer = 1; }
+  else if (s3 < TS_STATIC_SLOT_LIMIT && keys[s3] == int_key){ slot = s3; integer = 1; }
+  else {
+    slot = ic->entries[0].slot & TS_PIC_SLOT_MASK;
+    if (slot >= TS_STATIC_SLOT_LIMIT) return 0;
+    integer = keys[slot] == int_key;
+    if (keys[slot] != key && !integer) return 0;
+    TS_RT_STAT_STATIC(learned);
+  }
+  tsv word = *ts_obj_slot_ptr(o, slot);
+  *out = TS_RT_UNLIKELY(integer) ? ts_int_slot_box(word) : word;
+  TS_RT_STAT_STATIC(get_hit);
+  return 1;
+}
+
+TS_RT_ALWAYS_INLINE int ts_static_write_slots(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3,
+                                              tsv value, const ts_prop_ic* ic){
+  if (TS_RT_UNLIKELY(TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
+  ts_object* o = (ts_object*)ts_obj_ptr(obj);
+  uint32_t shape = o->shape;
+  if (TS_RT_UNLIKELY(o->h.kind > TS_KIND_ARRAY || (shape & TS_OBJ_FROZEN_BIT))) return 0;
+  const ts_key* keys = g_ts_probe_wkeys + (size_t)(shape & TS_SHAPE_MAX) * TS_STATIC_SLOT_LIMIT;
+  uint32_t slot;
+  if (TS_RT_LIKELY(keys[s1] == key)) slot = s1;
+  else if (s2 < TS_STATIC_SLOT_LIMIT && TS_RT_LIKELY(keys[s2] == key)) slot = s2;
+  else if (s3 < TS_STATIC_SLOT_LIMIT && TS_RT_LIKELY(keys[s3] == key)) slot = s3;
+  else {
+    slot = ic->entries[0].slot & TS_PIC_SLOT_MASK;
+    if (slot >= TS_STATIC_SLOT_LIMIT || keys[slot] != key) return 0;
+    TS_RT_STAT_STATIC(learned);
+  }
+  tsv* p = ts_obj_slot_ptr(o, slot);
+  *p = value;
+  ts_write_barrier_ptr(obj, p, value);
+  TS_RT_STAT_STATIC(set_hit);
+  return 1;
+}
+#endif
+
+/* A proven integer can update either representation without a write barrier.
+   Out-of-range values generalize integer slots through the normal PIC store. */
+static inline int ts_static_store_integer_at(ts_object* o, uint32_t slot, ts_key entry, ts_key key, long long value){
+  if (TS_RT_LIKELY(entry == (key | TS_PROBE_INT_TAG) && value >= INT32_MIN && value <= INT32_MAX)){
+    ts_int_slot_store(ts_obj_slot_ptr(o, slot), (int32_t)value);
+  } else if (entry == key){
+    *ts_obj_slot_ptr(o, slot) = ts_num_nonnan((double)value);
+  } else return 0;
+  return 1;
+}
+TS_RT_ALWAYS_INLINE int ts_set_static_int_try(tsv obj, ts_key key, uint32_t slot, long long value, const ts_prop_ic* ic){
+  if (TS_RT_LIKELY(TS_TOP16(obj) == TS_SEL_OBJECT)){
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
+    uint32_t shape = o->shape;
+    if (TS_RT_LIKELY(o->h.kind <= TS_KIND_ARRAY && !(shape & TS_OBJ_FROZEN_BIT))){
+      const ts_key* keys = g_ts_probe_wkeys + (size_t)(shape & TS_SHAPE_MAX) * TS_STATIC_SLOT_LIMIT;
+      if (ts_static_store_integer_at(o, slot, keys[slot], key, value)){
+        TS_RT_STAT_STATIC(set_hit); return 1;
+      }
+      uint32_t learned = ic->entries[0].slot & TS_PIC_SLOT_MASK;
+      if (learned < TS_STATIC_SLOT_LIMIT && ts_static_store_integer_at(o, learned, keys[learned], key, value)){
+        TS_RT_STAT_STATIC(learned); TS_RT_STAT_STATIC(set_hit); return 1;
+      }
+    }
+  }
+  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  return 0;
+}
+TS_RT_ALWAYS_INLINE void ts_set_static_int_inline(tsv obj, ts_key key, uint32_t slot, long long value, ts_prop_ic* ic){
+  if (!ts_set_static_int_try(obj, key, slot, value, ic)) ts_set_pic(obj, key, ts_num_nonnan((double)value), ic);
+}
+TS_RT_ALWAYS_INLINE void ts_set_static_int_inline_lazy(tsv obj, ts_key key, uint32_t slot, long long value, ts_prop_ic* ic,
+                                                       ts_frame_hdr* frame, uint32_t nslots){
+  if (ts_set_static_int_try(obj, key, slot, value, ic)) return;
+  ts_frame_push(frame, nslots);
+  ts_set_pic(obj, key, ts_num_nonnan((double)value), ic);
+  ts_frame_pop(frame);
+}
 /* The single-slot static reads (docs/static_slots_design.md) with the integer slots of
    docs/record_int_fields_design.md: the boxed hit is the first test (a program without
    integer slots pays the old sequence), an integer slot's word is boxed in line. */
@@ -3418,53 +3495,95 @@ TS_RT_ALWAYS_INLINE tsv ts_get_static_inline(tsv obj, ts_key key, uint32_t slot,
   TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
   return ts_get_pic_checked(obj, key, ic);
 }
-TS_RT_ALWAYS_INLINE tsv ts_get_static2_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, ts_prop_ic* ic){
+TS_RT_ALWAYS_INLINE int ts_get_static2_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, ts_prop_ic* ic, tsv* out){
+#if TSAOT_PIC_STORE_FAST
+  if (ts_static_read_slots(obj, key, s1, s2, TS_STATIC_SLOT_LIMIT, ic, out)) return 1;
+#else
   tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR, 0, ic);
-  if (p){ TS_RT_STAT_STATIC(get_hit); return *p; }
+  if (p){ TS_RT_STAT_STATIC(get_hit); *out = *p; return 1; }
   { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR, 0, ic);
-    if (q){ TS_RT_STAT_STATIC(get_hit); return ts_int_slot_box(*q); } }
+    if (q){ TS_RT_STAT_STATIC(get_hit); *out = ts_int_slot_box(*q); return 1; } }
+#endif
   TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
+  return 0;
+}
+TS_RT_ALWAYS_INLINE tsv ts_get_static2_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, ts_prop_ic* ic){
+  tsv value;
+  if (ts_get_static2_try(obj, key, s1, s2, ic, &value)) return value;
   return ts_get_pic_checked(obj, key, ic);
+}
+TS_RT_ALWAYS_INLINE int ts_get_static3_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, ts_prop_ic* ic, tsv* out){
+#if TSAOT_PIC_STORE_FAST
+  if (ts_static_read_slots(obj, key, s1, s2, s3, ic, out)) return 1;
+#else
+  tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
+  if (p){ TS_RT_STAT_STATIC(get_hit); *out = *p; return 1; }
+  { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
+    if (q){ TS_RT_STAT_STATIC(get_hit); *out = ts_int_slot_box(*q); return 1; } }
+#endif
+  TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
+  return 0;
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_static3_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, ts_prop_ic* ic){
-  tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
-  if (p){ TS_RT_STAT_STATIC(get_hit); return *p; }
-  { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
-    if (q){ TS_RT_STAT_STATIC(get_hit); return ts_int_slot_box(*q); } }
-  TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
+  tsv value;
+  if (ts_get_static3_try(obj, key, s1, s2, s3, ic, &value)) return value;
   return ts_get_pic_checked(obj, key, ic);
 }
-TS_RT_ALWAYS_INLINE void ts_set_static_inline(tsv obj, ts_key key, uint32_t slot, tsv value, ts_prop_ic* ic){
+TS_RT_ALWAYS_INLINE int ts_set_static_try(tsv obj, ts_key key, uint32_t slot, tsv value, ts_prop_ic* ic){
+#if TSAOT_PIC_STORE_FAST
+  if (ts_static_write_slots(obj, key, slot, TS_STATIC_SLOT_LIMIT, TS_STATIC_SLOT_LIMIT, value, ic)) return 1;
+#else
   tsv* p = ts_static_slot_probe(obj, key, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
   if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
     TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return;
+    *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
   }
   { tsv* q = ts_static_slot_probe(obj, key | TS_PROBE_INT_TAG, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return; } }
+    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
+#endif
   TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  return 0;
+}
+TS_RT_ALWAYS_INLINE void ts_set_static_inline(tsv obj, ts_key key, uint32_t slot, tsv value, ts_prop_ic* ic){
+  if (ts_set_static_try(obj, key, slot, value, ic)) return;
   ts_set_pic(obj, key, value, ic);
 }
-TS_RT_ALWAYS_INLINE void ts_set_static2_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, tsv value, ts_prop_ic* ic){
+TS_RT_ALWAYS_INLINE int ts_set_static2_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, tsv value, ts_prop_ic* ic){
+#if TSAOT_PIC_STORE_FAST
+  if (ts_static_write_slots(obj, key, s1, s2, TS_STATIC_SLOT_LIMIT, value, ic)) return 1;
+#else
   tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
   if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
     TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return;
+    *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
   }
   { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return; } }
+    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
+#endif
   TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  return 0;
+}
+TS_RT_ALWAYS_INLINE void ts_set_static2_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, tsv value, ts_prop_ic* ic){
+  if (ts_set_static2_try(obj, key, s1, s2, value, ic)) return;
   ts_set_pic(obj, key, value, ic);
 }
-TS_RT_ALWAYS_INLINE void ts_set_static3_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, tsv value, ts_prop_ic* ic){
+TS_RT_ALWAYS_INLINE int ts_set_static3_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, tsv value, ts_prop_ic* ic){
+#if TSAOT_PIC_STORE_FAST
+  if (ts_static_write_slots(obj, key, s1, s2, s3, value, ic)) return 1;
+#else
   tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
   if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
     TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return;
+    *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
   }
   { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return; } }
+    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
+#endif
   TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  return 0;
+}
+TS_RT_ALWAYS_INLINE void ts_set_static3_inline(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, tsv value, ts_prop_ic* ic){
+  if (ts_set_static3_try(obj, key, s1, s2, s3, value, ic)) return;
   ts_set_pic(obj, key, value, ic);
 }
 /* Lazily linked frames: the slow path may allocate or throw. */
@@ -3491,22 +3610,16 @@ TS_RT_ALWAYS_INLINE tsv ts_get_static_inline_lazy(tsv obj, ts_key key, uint32_t 
   return r;
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_static2_inline_lazy(tsv obj, ts_key key, uint32_t s1, uint32_t s2, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR, 0, ic);
-  if (p){ TS_RT_STAT_STATIC(get_hit); return *p; }
-  { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR, 0, ic);
-    if (q){ TS_RT_STAT_STATIC(get_hit); return ts_int_slot_box(*q); } }
-  TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
+  tsv value;
+  if (ts_get_static2_try(obj, key, s1, s2, ic, &value)) return value;
   ts_frame_push(frame, nslots);
   tsv r = ts_get_pic_checked(obj, key, ic);
   ts_frame_pop(frame);
   return r;
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_static3_inline_lazy(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
-  if (p){ TS_RT_STAT_STATIC(get_hit); return *p; }
-  { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
-    if (q){ TS_RT_STAT_STATIC(get_hit); return ts_int_slot_box(*q); } }
-  TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
+  tsv value;
+  if (ts_get_static3_try(obj, key, s1, s2, s3, ic, &value)) return value;
   ts_frame_push(frame, nslots);
   tsv r = ts_get_pic_checked(obj, key, ic);
   ts_frame_pop(frame);
@@ -3598,40 +3711,19 @@ TS_RT_ALWAYS_INLINE long long ts_get_static_int64_inline_lazy(tsv obj, ts_key ke
   return (long long)ts_to_num(r);
 }
 TS_RT_ALWAYS_INLINE void ts_set_static_inline_lazy(tsv obj, ts_key key, uint32_t slot, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  tsv* p = ts_static_slot_probe(obj, key, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
-    TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return;
-  }
-  { tsv* q = ts_static_slot_probe(obj, key | TS_PROBE_INT_TAG, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return; } }
-  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  if (ts_set_static_try(obj, key, slot, value, ic)) return;
   ts_frame_push(frame, nslots);
   ts_set_pic(obj, key, value, ic);
   ts_frame_pop(frame);
 }
 TS_RT_ALWAYS_INLINE void ts_set_static2_inline_lazy(tsv obj, ts_key key, uint32_t s1, uint32_t s2, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
-    TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return;
-  }
-  { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return; } }
-  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  if (ts_set_static2_try(obj, key, s1, s2, value, ic)) return;
   ts_frame_push(frame, nslots);
   ts_set_pic(obj, key, value, ic);
   ts_frame_pop(frame);
 }
 TS_RT_ALWAYS_INLINE void ts_set_static3_inline_lazy(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
-    TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return;
-  }
-  { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return; } }
-  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
+  if (ts_set_static3_try(obj, key, s1, s2, s3, value, ic)) return;
   ts_frame_push(frame, nslots);
   ts_set_pic(obj, key, value, ic);
   ts_frame_pop(frame);
@@ -4079,22 +4171,7 @@ TS_RT_ALWAYS_INLINE int ts_get_static_try(tsv obj, ts_key key, uint32_t slot, ts
   TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
   return 0;
 }
-TS_RT_ALWAYS_INLINE int ts_get_static2_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, ts_prop_ic* ic, tsv* out){
-  tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR, 0, ic);
-  if (p){ TS_RT_STAT_STATIC(get_hit); *out = *p; return 1; }
-  { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR, 0, ic);
-    if (q){ TS_RT_STAT_STATIC(get_hit); *out = ts_int_slot_box(*q); return 1; } }
-  TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
-  return 0;
-}
-TS_RT_ALWAYS_INLINE int ts_get_static3_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, ts_prop_ic* ic, tsv* out){
-  tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
-  if (p){ TS_RT_STAT_STATIC(get_hit); *out = *p; return 1; }
-  { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR, 0, ic);
-    if (q){ TS_RT_STAT_STATIC(get_hit); *out = ts_int_slot_box(*q); return 1; } }
-  TS_RT_STAT_STATIC(get_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_get_miss, key); TS_RT_STAT_STATIC_MISS_SLOT(obj, key);
-  return 0;
-}
+
 TS_RT_ALWAYS_INLINE int ts_get_pic_try(tsv obj, ts_key key, ts_prop_ic* ic, tsv* out){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
@@ -4105,55 +4182,8 @@ TS_RT_ALWAYS_INLINE int ts_get_pic_try(tsv obj, ts_key key, ts_prop_ic* ic, tsv*
   return 0;
 }
 tsv ts_get_linked(tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots);
-TS_RT_ALWAYS_INLINE int ts_set_static_try(tsv obj, ts_key key, uint32_t slot, tsv value, ts_prop_ic* ic){
-  tsv* p = ts_static_slot_probe(obj, key, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
-    TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
-  }
-  { tsv* q = ts_static_slot_probe(obj, key | TS_PROBE_INT_TAG, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
-  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
-  return 0;
-}
-TS_RT_ALWAYS_INLINE int ts_set_static2_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, tsv value, ts_prop_ic* ic){
-  tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
-    TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
-  }
-  { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
-  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
-  return 0;
-}
-TS_RT_ALWAYS_INLINE int ts_set_static3_try(tsv obj, ts_key key, uint32_t s1, uint32_t s2, uint32_t s3, tsv value, ts_prop_ic* ic){
-  tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
-    TS_RT_STAT_STATIC(set_hit);
-    *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
-  }
-  { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
-  TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
-  return 0;
-}
-TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
-    ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (!(ts_obj_integrity(o) & 1u)){
-      if (!(flags & TS_PROP_INT32)){
-        TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
-        *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
-      }
-      int32_t _iv;
-      if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return 1; }
-    }
-  }
-  return 0;
-}
+
+
 void ts_set_linked(tsv obj, ts_key key, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots);
 /* The hole marker of a sparse array element (never a user-visible value). */
 #define TS_ARRAY_HOLE TS_BOX(TS_SEL_SHORTSTR, 0x4152484Fu)

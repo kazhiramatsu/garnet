@@ -9,3 +9,7 @@ if [[ "${TSAOT_COLD_PATHS:-1}" == 0 ]]; then
   CC="$CC -DTSAOT_COLD_PATHS=0"
   if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_COLD_PATHS=0"; fi
 fi
+if [[ "${TSAOT_PIC_STORE_FAST:-1}" == 0 ]]; then
+  CC="$CC -DTSAOT_PIC_STORE_FAST=0"
+  if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_PIC_STORE_FAST=0"; fi
+fi

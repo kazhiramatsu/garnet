@@ -5586,6 +5586,11 @@ fn barrier_fast_enabled() -> bool {
     })
 }
 
+fn pic_store_fast_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_PIC_STORE_FAST").as_deref() != Ok("0"))
+}
+
 fn cold_paths_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("TSAOT_COLD_PATHS").as_deref() != Ok("0"))
@@ -23107,6 +23112,15 @@ fn emit_store_field_cached(s: &mut String, ctx: &Ctx, obj: &LocalId, field: &Fie
         let s1 = (slots & 0xFF) - 1;
         let s2 = (slots >> 8) & 0xFF;
         let s3 = (slots >> 16) & 0xFF;
+        if pic_store_fast_enabled() && int_record_slots_enabled() && s2 == 0 && !ctx.lazy_homes
+            && int_record_key(field.0) && ctx.int_local.contains(&src.0) {
+            let (suffix, frame) = if ctx.lazy_frame {
+                ("_lazy", format!(", &F.h, {}", ctx.frame_nslots))
+            } else { ("", String::new()) };
+            let _ = writeln!(s, "  ts_set_static_int_inline{suffix}({}, {}, {s1}u, d{}, &_ts_pic_{pic}{frame}); }}",
+                ctx.val(obj.0), field.0, src.0);
+            return;
+        }
         let homes_set = |try_call: String| -> String {
             format!(
                 "  if (!{try_call}) {{ {sp}ts_set_linked({o}, {k}, {v}, &_ts_pic_{pic}, &F.h, {n});{rl} }}",
@@ -23530,7 +23544,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 0
             };
             let dst_name = ctx.vname(dst.0);
-            let set_meta = if lazy_fn_prototype_enabled() {
+            let mut set_meta = if lazy_fn_prototype_enabled() {
                 format!(
                     "  ts_set_fn_meta({0}, FN_ARITY[{1}], FN_NAME[{1}]);\n  if (FN_HAS_PROTOTYPE[{1}]) ts_set_fn_prototype_lazy({0});\n  if (FN_KIND[{1}]) {0} = ts_set_fn_kind({0}, FN_KIND[{1}], {1}u);\n",
                     dst_name, func.0)
@@ -23539,6 +23553,9 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     "  ts_set_fn_meta({0}, FN_ARITY[{1}], FN_NAME[{1}]);\n  if (FN_HAS_PROTOTYPE[{1}]) ts_set_fn_prototype({0}, {2}());\n  if (FN_KIND[{1}]) {0} = ts_set_fn_kind({0}, FN_KIND[{1}], {1}u);\n",
                     dst_name, func.0, make_proto)
             };
+            if pic_store_fast_enabled() {
+                let _ = writeln!(set_meta, "  if (!ts_is_func({dst_name})) __builtin_unreachable();");
+            }
             if st == AllocStrategy::Stack && stack_closures_enabled() && ctx.stack_cells && stack_check_enabled() {
                 let _ = writeln!(s, "  {{ ts_func* _scf = (ts_func*)ts_sc_alloc(sizeof(ts_func), {}u, __func__);", site.0);
                 let env = if captures.is_empty() {

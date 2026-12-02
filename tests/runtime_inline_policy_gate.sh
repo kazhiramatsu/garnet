@@ -65,6 +65,11 @@ while IFS= read -r name; do
     ts_set_static3_inline_lazy | \
     ts_get_static_inline | \
     ts_get_static2_inline | \
+    ts_static_read_slots | \
+    ts_static_write_slots | \
+    ts_set_static_int_try | \
+    ts_set_static_int_inline | \
+    ts_set_static_int_inline_lazy | \
     ts_set_static_inline | \
     ts_set_static2_inline | \
     ts_get_static_inline_lazy | \
