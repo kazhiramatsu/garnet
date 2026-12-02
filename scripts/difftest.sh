@@ -18,6 +18,7 @@ CC="${TSAOT_CC:-gcc -O2}"
 TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || return 1
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || return 1
+. "$ROOT/scripts/lib/generated_c_flags.sh" || return 1
 mkdir -p "$ROOT/build"
 # one object per compiler command: TSAOT_CC can carry build flags (the checking build's -DTS_VALUE_CHECK, the
 # stack check's -DTSAOT_STACK_CHECK), and the object of one must not stand in for another's
@@ -59,7 +60,9 @@ dt() {
   tsaot_prepare_regexp_objs "$ROOT/build/dt.c" "$ROOT/build" || return
   tsaot_prepare_unicode_objs "$ROOT/build/dt.c" "$ROOT/build" || return
   tsaot_prepare_fetch_runtime "$ROOT/build/dt.c" "$ROOT/build" "$RT_OBJ" || return
-  $CC "$ROOT/build/dt.c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -I"$ROOT/runtime" -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS -o "$ROOT/build/dt" 2>&1 | grep -i error
+  local gen_ssp
+  gen_ssp="$(tsaot_generated_stack_flags "$CC")"
+  $CC $gen_ssp "$ROOT/build/dt.c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -I"$ROOT/runtime" -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS -o "$ROOT/build/dt" 2>&1 | grep -i error
   local aot
   aot=$("$ROOT/build/dt" 2>&1 | tr '\n' '|')
   if [ "$aot" == "$nodeout" ]; then printf "%-38s OK\n" "$name"

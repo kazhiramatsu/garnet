@@ -23,6 +23,8 @@ CC="${TSAOT_CC:-gcc -O2}"
 TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || exit 1
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || exit 1
+. "$ROOT/scripts/lib/generated_c_flags.sh" || exit 1
+gen_ssp="$(tsaot_generated_stack_flags "$CC")"
 WORK="$(mktemp -d)"
 ANALYZER="$ROOT/analyzer/target/release/tsaot"
 EXPORTER="$ROOT/exporter/exporter.js"
@@ -97,7 +99,7 @@ while IFS=$'\t' read -r name srcpath expected budget; do
     printf "%-22s %-12s %-12s %-9s %-9s %s\n" "$name" "-" "$expected" "-" "$budget" "FETCH_LINK_PREP_FAIL"
     cat "$WORK/$name.fetch.err"; fail=1; continue
   fi
-  if ! $CC "$cfile" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -I"$RT" -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS -o "$bin" 2>"$WORK/$name.cc.err"; then
+  if ! $CC $gen_ssp "$cfile" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -I"$RT" -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS -o "$bin" 2>"$WORK/$name.cc.err"; then
     printf "%-22s %-12s %-12s %-9s %-9s %s\n" "$name" "-" "$expected" "-" "$budget" "COMPILE_FAIL"
     cat "$WORK/$name.cc.err"; fail=1; continue
   fi

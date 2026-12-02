@@ -21,6 +21,7 @@
 #ifndef TS_RT_H
 #define TS_RT_H
 #include <stdint.h>
+#include <limits.h>
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>

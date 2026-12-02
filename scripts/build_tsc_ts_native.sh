@@ -100,6 +100,7 @@ TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/mimalloc_flags.sh"
 . "$ROOT/scripts/lib/regexp_link_flags.sh"
 . "$ROOT/scripts/lib/pgo.sh"
+. "$ROOT/scripts/lib/generated_c_flags.sh"
 if [[ -n "${TSAOT_MIMALLOC_ACTIVE:-}" ]]; then
   GEN_CC="$GEN_CC -DTSAOT_USE_MIMALLOC -I$ROOT/third_party/mimalloc/include"
 fi
@@ -130,7 +131,9 @@ native_build() { # <extra cflags> <output executable> <pass directory>
       tsaot_units_build "$WORK/units" "$out" "$TSAOT_FETCH_RT_OBJ_ARG" \
         $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS
   else
-    $GEN_CC -c "$WORK/tsc-ts.c" -I"$ROOT/runtime" -o "$pw/tsc-ts.o"
+    local gen_ssp
+    gen_ssp="$(tsaot_generated_stack_flags "$GEN_CC")"
+    $GEN_CC $gen_ssp -c "$WORK/tsc-ts.c" -I"$ROOT/runtime" -o "$pw/tsc-ts.o"
     $GEN_CC "$pw/tsc-ts.o" "$TSAOT_FETCH_RT_OBJ_ARG" \
       $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS \
       -o "$out"

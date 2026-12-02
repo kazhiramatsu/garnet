@@ -26465,46 +26465,50 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     let _ = writeln!(s, "    _e[{}] = {};", i, ctx.val(*a));
                 }
             }
-            let _ = writeln!(s, "    int _n = {};", if recv.is_some() { 1 } else { 0 });
-            for spec in &arg_specs {
-                match spec {
-                    ArgSpec::Single { .. } => {
-                        let _ = writeln!(s, "    _n += 1;");
-                    }
-                    ArgSpec::Spread { local } => {
-                        let _ =
-                            writeln!(s, "    _n += (int)ts_array_len_fast({});", ctx.val(local.0));
-                    }
+            let fixed_count = usize::from(recv.is_some())
+                + arg_specs.iter().filter(|spec| matches!(spec, ArgSpec::Single { .. })).count();
+            let _ = writeln!(s, "    size_t _n = {}u;", fixed_count);
+            // Leave room for the receiver that a value call can insert.
+            s.push_str("    const size_t _limit = (SIZE_MAX / sizeof(tsv) < INT_MAX ? SIZE_MAX / sizeof(tsv) : INT_MAX) - 1u;\n");
+            s.push_str("    if (TS_RT_UNLIKELY(_n > _limit)) ts_abort_msg(\"too many spread arguments\");\n");
+            for (i, spec) in arg_specs.iter().enumerate() {
+                if let ArgSpec::Spread { local } = spec {
+                    let _ = writeln!(s, "    uint32_t _len{i} = ts_array_len_fast({});", ctx.val(local.0));
+                    let _ = writeln!(s, "    if (TS_RT_UNLIKELY(_len{i} > _limit - _n)) ts_abort_msg(\"too many spread arguments\");");
+                    let _ = writeln!(s, "    _n += _len{i};");
                 }
             }
-            if spread_stack_enabled() {
+            let stack = spread_stack_enabled();
+            if stack {
                 s.push_str("    tsv _abuf[16];\n");
-                s.push_str("    tsv* _a = _n <= 16 ? _abuf : (tsv*)malloc(sizeof(tsv) * (size_t)_n);\n");
+                s.push_str("    tsv* _a = _n <= 16u ? _abuf : (tsv*)malloc(sizeof(tsv) * _n);\n");
             } else {
-                s.push_str("    tsv* _a = (tsv*)malloc(sizeof(tsv) * (_n > 0 ? _n : 1));\n");
+                s.push_str("    tsv* _a = (tsv*)malloc(sizeof(tsv) * (_n ? _n : 1u));\n");
             }
-            s.push_str("    int _k = 0;\n");
+            s.push_str("    if (TS_RT_UNLIKELY(!_a)) ts_abort_msg(\"could not allocate spread arguments\");\n");
+            s.push_str("    size_t _k = 0;\n");
             if let Some(r) = recv {
                 let _ = writeln!(s, "    _a[_k++] = {};", ctx.val(r.0));
             }
-            for spec in &arg_specs {
+            for (i, spec) in arg_specs.iter().enumerate() {
                 match spec {
                     ArgSpec::Single { local } => {
                         let _ = writeln!(s, "    _a[_k++] = {};", ctx.val(local.0));
                     }
                     ArgSpec::Spread { local } => {
                         let v = ctx.val(local.0);
-                        let _ = writeln!(s, "    {{ int _m = (int)ts_array_len_fast({}); for (int _j=0;_j<_m;_j++) _a[_k++] = ts_array_get({}, _j); }}", v, v);
+                        let _ = writeln!(s, "    for (uint32_t _j = 0; _j < _len{i}; _j++) _a[_k++] = ts_array_get({v}, _j);");
                     }
                 }
             }
             if !cell_locals.is_empty() {
                 s.push_str("    g_ts_cur_env = _e;\n");
             }
+            s.push_str("    int _argc = (int)_n;\n");
             let call = match callee {
-                CalleeRef::Direct { func } => format!("{}(_a, _n)", ctx.fn_name_of(func.0)),
+                CalleeRef::Direct { func } => format!("{}(_a, _argc)", ctx.fn_name_of(func.0)),
                 CalleeRef::Set { funcs } => format!(
-                    "{}(_a, _n)",
+                    "{}(_a, _argc)",
                     ctx.fn_name_of(funcs.first().map(|f| f.0).unwrap_or(0))
                 ),
                 CalleeRef::Method {
@@ -26519,29 +26523,27 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         method_field.map(|f| f.0),
                         ctx.wksym,
                     );
-                    format!("ts_call_method(_mv, _a, _n)")
+                    format!("ts_call_method(_mv, _a, _argc)")
                 }
                 // A Value callee WITH a receiver (recv present) is a member call
                 // `o[k](...)`: _a[0] is the base, bind it as `this` via
                 // ts_call_method. Without a receiver it's a free call -> ts_call_value.
                 CalleeRef::Value { local } if recv.is_some() => {
-                    format!("ts_call_method({}, _a, _n)", ctx.val(local.0))
+                    format!("ts_call_method({}, _a, _argc)", ctx.val(local.0))
                 }
                 CalleeRef::Value { local } => {
-                    format!("ts_call_value({}, _a, _n)", ctx.val(local.0))
+                    format!("ts_call_value({}, _a, _argc)", ctx.val(local.0))
                 }
                 CalleeRef::Unknown => "ts_dynamic_method_unsupported()".to_string(),
             };
-            match dst {
-                Some(d) => {
-                    let _ = writeln!(s, "    tsv _r = {};", call);
-                    s.push_str(if spread_stack_enabled() { "    if (_a != _abuf) free(_a);\n" } else { "    free(_a);\n" });
-                    s.push_str(&ctx.set_val(d.0, "_r"));
-                }
-                None => {
-                    let _ = writeln!(s, "    {};", call);
-                    s.push_str(if spread_stack_enabled() { "    if (_a != _abuf) free(_a);\n" } else { "    free(_a);\n" });
-                }
+            if dst.is_some() {
+                let _ = writeln!(s, "    tsv _r = {call};");
+            } else {
+                let _ = writeln!(s, "    {call};");
+            }
+            s.push_str(if stack { "    if (_a != _abuf) free(_a);\n" } else { "    free(_a);\n" });
+            if let Some(d) = dst {
+                s.push_str(&ctx.set_val(d.0, "_r"));
             }
             s.push_str("  }\n");
         }

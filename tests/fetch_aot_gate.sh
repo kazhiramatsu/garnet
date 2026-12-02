@@ -37,7 +37,7 @@ if grep -q 'TSAOT_NEEDS_FETCH' "$tmp/nofetch.c"; then
   echo "[fetch-aot] FAIL: no-fetch program emitted fetch marker"
   exit 1
 fi
-if grep -q 'ts_fnval_global_fetch\|ts_global_set("fetch"\|ts_fetch(' "$tmp/nofetch.c"; then
+if grep -Eq 'ts_fnval_global_fetch|ts_global_set(_enumerable)?\("fetch"|ts_fetch\(' "$tmp/nofetch.c"; then
   echo "[fetch-aot] FAIL: no-fetch program emitted fetch adapter/setup"
   exit 1
 fi
@@ -61,7 +61,7 @@ grep -q 'TSAOT_NEEDS_FETCH' "$tmp/fetch.c" || {
   echo "[fetch-aot] FAIL: fetch call did not emit fetch marker"
   exit 1
 }
-grep -q 'ts_global_set("fetch"' "$tmp/fetch.c" || {
+grep -Fq 'ts_global_set_enumerable("fetch", ts_make_global_fn(ts_fnval_global_fetch,' "$tmp/fetch.c" || {
   echo "[fetch-aot] FAIL: fetch program did not register global fetch"
   exit 1
 }

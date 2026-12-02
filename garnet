@@ -24,6 +24,7 @@
 #
 # Env:
 #   TSAOT_CC               C compiler+flags (default "cc -O2"; e.g. "gcc -O2").
+#   TSAOT_STACK_PROTECTOR  1 keeps the compiler's default stack protection for generated C.
 #   TSAOT_PGO              auto (default: apply a default.pgo next to the entry
 #                          file or the tsconfig) | off | <profile file>.
 #   TSAOT_REGEXPS          auto (default: apply a default.regexps found as above)
@@ -434,6 +435,7 @@ export ROOT CC
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || die "failed to load mimalloc flags"
 . "$ROOT/scripts/lib/regexp_link_flags.sh" || die "failed to load regexp link flags"
 . "$ROOT/scripts/lib/pgo.sh" || die "failed to load the profile-guided build helpers"
+. "$ROOT/scripts/lib/generated_c_flags.sh" || die "failed to load generated C flags"
 if [[ "${TSAOT_MIMALLOC_ACTIVE:-0}" == "1" ]]; then
   rt_suffix="${rt_suffix}_mi"
 fi
@@ -483,8 +485,10 @@ native_build() { # <extra cflags> <output executable> <pass directory>
       tsaot_units_build "$units_dir" "$out" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS \
         -lm $TSAOT_FETCH_LDLIBS ${TSAOT_LDLIBS:-} || die "unit build failed"
   else
+    local gen_ssp
+    gen_ssp="$(tsaot_generated_stack_flags "$CC")"
     # shellcheck disable=SC2086  # object/lib arg vars are intentionally word-split
-    $CC "$out_c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS \
+    $CC $gen_ssp "$out_c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS \
       -I"$ROOT/runtime" -lm $TSAOT_FETCH_LDLIBS ${TSAOT_LDLIBS:-} -o "$out" \
       || die "C compilation failed"
   fi

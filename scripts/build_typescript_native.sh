@@ -81,6 +81,7 @@ TSAOT_USE_MIMALLOC="${TSAOT_USE_MIMALLOC:-1}"
 TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/mimalloc_flags.sh"
 . "$ROOT/scripts/lib/regexp_link_flags.sh"
+. "$ROOT/scripts/lib/generated_c_flags.sh"
 stats_flags=""
 if [[ "${TSAOT_NATIVE_STATS:-0}" == 1 ]]; then
   stats_flags='-DTSAOT_RT_STATS'
@@ -101,7 +102,8 @@ if [[ "$UNITS" == "1" ]]; then
     tsaot_units_build "$WORK/units" "$WORK/tsc-native" "$WORK/host.o" "$TSAOT_FETCH_RT_OBJ_ARG" \
       $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS
 else
-  $GEN_CC -c -include "$ROOT/benchmarks/typescript_native/host.h" \
+  gen_ssp="$(tsaot_generated_stack_flags "$GEN_CC")"
+  $GEN_CC $gen_ssp -c -include "$ROOT/benchmarks/typescript_native/host.h" \
     "$WORK/compiler.c" -I"$ROOT/runtime" -o "$WORK/compiler.o"
   $GEN_CC "$WORK/compiler.o" "$WORK/host.o" "$TSAOT_FETCH_RT_OBJ_ARG" \
     $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS \

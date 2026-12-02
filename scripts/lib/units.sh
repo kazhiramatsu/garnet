@@ -21,6 +21,7 @@
 #   TSAOT_UNITS_CACHE   object and LTO cache directory (default build/unit-cache)
 #   TSAOT_UNITS_CACHE_DAYS  cache entries unused this many days are removed (default 7)
 #   TSAOT_UNITS_INIT_OPT    the init units' optimization flags (default -O1, native)
+#   TSAOT_STACK_PROTECTOR   1 keeps the compiler's default stack protection
 # A `-fprofile-use=<file>` in the compile command keys the objects by the
 # profile's content too (docs/pgo_design.md).
 
@@ -29,6 +30,10 @@ tsaot_units_build() {
   local root; root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
   local cc="${TSAOT_UNITS_CC:-cc -O2}"
   local cflags="${TSAOT_UNITS_CFLAGS:-}"
+  . "$root/scripts/lib/generated_c_flags.sh" || return 1
+  local gen_ssp
+  gen_ssp="$(tsaot_generated_stack_flags "$cc" "$cflags")"
+  cflags="$cflags${gen_ssp:+ $gen_ssp}"
   local lto="${TSAOT_UNITS_LTO:-1}"
   local jobs="${TSAOT_UNITS_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
   local cache="${TSAOT_UNITS_CACHE:-$root/build/unit-cache}"
