@@ -5550,6 +5550,17 @@ fn barrier_fast_enabled() -> bool {
     })
 }
 
+fn cold_paths_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_COLD_PATHS").as_deref() != Ok("0"))
+}
+
+/// Keep the original condition for the frozen emitter's byte-parity mode.
+fn branch_hint(hint: &str, condition: impl Into<String>) -> String {
+    let condition = condition.into();
+    if cold_paths_enabled() { format!("{hint}({condition})") } else { condition }
+}
+
 /// TSAOT_NUM_NONNAN=0 retains general number boxing and boxed addition.
 fn num_nonnan_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11862,17 +11873,17 @@ fn foreign_this_test(obj: &str, c: u32, classes: &BTreeMap<u32, &ClassDef>) -> S
 /// says, so that test is the whole check; anything else, a relinked instance among them, asks the runtime.
 fn private_check_expr(obj: &str, spec: &str) -> String {
     let (key, class) = spec.split_once(':').unwrap_or((spec, ""));
-    let call = format!("ts_private_check({}, {}u)", obj, key);
     let interval = class.parse::<u32>().ok().filter(|_| class_index_enabled()).and_then(|c| {
         let dfs = class_dfs();
         Some((*dfs.index.get(&c)? + 1, *dfs.span.get(&c)?))
     });
     match interval {
         Some((lo, span)) => format!(
-            "(TS_RT_LIKELY(ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u) ? TS_UNDEFINED : ({call}, TS_UNDEFINED))",
-            o = obj
+            "(TS_RT_LIKELY(ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u) ? TS_UNDEFINED : ({check}({o}, {key}u), TS_UNDEFINED))",
+            o = obj,
+            check = if cold_paths_enabled() { "ts_private_check_cold" } else { "ts_private_check" }
         ),
-        None => format!("({}, TS_UNDEFINED)", call),
+        None => format!("(ts_private_check({obj}, {key}u), TS_UNDEFINED)"),
     }
 }
 
@@ -13099,11 +13110,12 @@ fn emit_method_value_lookup(
             }
         }
     }
-    let _ = writeln!(
-        s,
-        "    if (!ts_is_callable(_mv)) ts_dynamic_method_missing({}u);",
-        name_field
-    );
+    emit_missing_method_check(s, name_field);
+}
+
+fn emit_missing_method_check(s: &mut String, name_field: u32) {
+    let missing = branch_hint("TS_RT_UNLIKELY", "!ts_is_callable(_mv)");
+    let _ = writeln!(s, "    if ({missing}) ts_dynamic_method_missing({name_field}u);");
 }
 
 fn field_path(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> Option<String> {
@@ -24793,16 +24805,16 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "tdz.hole" => ("TS_TDZ_HOLE".to_string(), false),
                 b if b.starts_with("tdz.check:") => (
                     format!(
-                        "({v} == TS_TDZ_HOLE ? (ts_throw_uninitialized({n}), TS_UNDEFINED) : TS_UNDEFINED)",
-                        v = v(0),
+                        "({uninitialized} ? (ts_throw_uninitialized({n}), TS_UNDEFINED) : TS_UNDEFINED)",
+                        uninitialized = branch_hint("TS_RT_UNLIKELY", format!("{} == TS_TDZ_HOLE", v(0))),
                         n = c_string_lit(&b["tdz.check:".len()..])
                     ),
                     false,
                 ),
                 b if b.starts_with("binding.check:") => (
                     format!(
-                        "(ts_is_undef({v}) ? (ts_throw_uninitialized({n}), TS_UNDEFINED) : TS_UNDEFINED)",
-                        v = v(0),
+                        "({uninitialized} ? (ts_throw_uninitialized({n}), TS_UNDEFINED) : TS_UNDEFINED)",
+                        uninitialized = branch_hint("TS_RT_UNLIKELY", format!("ts_is_undef({})", v(0))),
                         n = c_string_lit(&b["binding.check:".len()..])
                     ),
                     false,
@@ -24812,8 +24824,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 // is V8's "X is not defined" ReferenceError.
                 b if b.starts_with("global.check:") => (
                     format!(
-                        "(ts_is_undef({v}) ? (ts_throw_not_defined({n}), TS_UNDEFINED) : TS_UNDEFINED)",
-                        v = v(0),
+                        "({uninitialized} ? (ts_throw_not_defined({n}), TS_UNDEFINED) : TS_UNDEFINED)",
+                        uninitialized = branch_hint("TS_RT_UNLIKELY", format!("ts_is_undef({})", v(0))),
                         n = c_string_lit(&b["global.check:".len()..])
                     ),
                     false,
@@ -24836,14 +24848,15 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         let span = dfs.span[&cid];
                         // (the chain walk may run a Proxy's trap: a lazy frame
                         // links around it)
-                        let walk = ctx.lazy_linked_int(&format!("ts_instanceof({}, CLASS_PROTO[{}])", o, c));
+                        let check = if cold_paths_enabled() { "ts_instanceof_cold" } else { "ts_instanceof" };
+                        let walk = ctx.lazy_linked_int(&format!("{check}({o}, CLASS_PROTO[{c}])"));
                         (
                             format!(
-                                "ts_bool(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; ((uint32_t)(_ci - 1u) < 0x7FFFFFFFu{relinked}) ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
+                                "ts_bool(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; {in_range} ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
                                 o = o,
                                 lo = lo,
                                 span = span,
-                                relinked = relink_guard(),
+                                in_range = branch_hint("TS_RT_LIKELY", format!("((uint32_t)(_ci - 1u) < 0x7FFFFFFFu{})", relink_guard())),
                                 walk = walk
                             ),
                             false,
@@ -25974,8 +25987,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 } else if is_int {
                     match open {
                         Some((id, _)) => format!(
-                            "if (_ts_lkok{}) ts_lit_store_int_direct({}, {}u, d{}); else ts_lit_store_int_slow({}, {}u, d{})",
-                            id, ctx.val(obj.0), slot, src.0, ctx.val(obj.0), slot, src.0
+                            "if ({}) ts_lit_store_int_direct({}, {}u, d{}); else ts_lit_store_int_slow({}, {}u, d{})",
+                            branch_hint("TS_RT_LIKELY", format!("_ts_lkok{id}")), ctx.val(obj.0), slot, src.0, ctx.val(obj.0), slot, src.0
                         ),
                         None => format!("ts_lit_store_int({}, {}u, d{})", ctx.val(obj.0), slot, src.0),
                     }
@@ -26728,8 +26741,9 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     s.push_str("    { ts_func* _f = ts_is_func(_fv) ? (ts_func*)ts_ptr(_fv) : NULL;\n");
                     let _ = writeln!(
                         s,
-                        "      if (_f && !_f->takes_this && (_f->env_abi || !_f->envlen)) {{ g_ts_cur_env = _f->env; _r = ((ts_code)_f->code)(_a, {0}); }} else _r = ts_call_value(_fv, _a, {0}); }}",
-                        argv.len()
+                        "      if ({fast}) {{ g_ts_cur_env = _f->env; _r = ((ts_code)_f->code)(_a, {0}); }} else _r = ts_call_value(_fv, _a, {0}); }}",
+                        argv.len(),
+                        fast = branch_hint("TS_RT_LIKELY", "_f && !_f->takes_this && (_f->env_abi || !_f->envlen)")
                     );
                     match dst {
                         Some(d) => s.push_str(&ctx.set_val(d.0, "_r")),
@@ -26796,7 +26810,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                                     method_key_str(method.0, ctx.wksym)
                                 );
                             }
-                            let _ = writeln!(s, "    if (!ts_is_callable(_mv)) ts_dynamic_method_missing({}u);", mf.0);
+                            emit_missing_method_check(s, mf.0);
                         }
                         (false, Some(mf))
                             if method_site_ic_enabled()
@@ -26818,7 +26832,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                                 mf.0,
                                 method_key_str(method.0, ctx.wksym)
                             );
-                            let _ = writeln!(s, "    if (!ts_is_callable(_mv)) ts_dynamic_method_missing({}u);", mf.0);
+                            emit_missing_method_check(s, mf.0);
                         }
                         _ => emit_method_value_lookup(
                             s,

@@ -5981,9 +5981,11 @@ static void sym_value_register(uint32_t sym_id, tsv sym){
   g_sym_value[sym_id] = sym;
 }
 static tsv sym_value_by_id(uint32_t sym_id){ return (sym_id < g_sym_value_len) ? g_sym_value[sym_id] : TS_UNDEFINED; }
+#if !TSAOT_COLD_PATHS
 int ts_is_symbol(tsv v){
   return ts_is_obj(v) && ((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_SYMBOL;
 }
+#endif
 /* Allocate a fresh symbol with the given description (string or undefined).
    wksym = 0xffffffff (not well-known). */
 tsv ts_symbol_new(tsv description){
@@ -15848,6 +15850,11 @@ int ts_instanceof(tsv obj, tsv target_proto){
   }
   return 0;
 }
+#if TSAOT_COLD_PATHS
+int ts_instanceof_cold(tsv obj, tsv target_proto){
+  return ts_instanceof(obj, target_proto);
+}
+#endif
 /* `x instanceof C` with a Symbol.hasInstance hook: call C[Symbol.hasInstance](x)
    (this = the class object / static container) and ToBoolean its result. The
    exporter emits this only when C statically defines or inherits a static
@@ -21355,6 +21362,11 @@ void ts_private_check(tsv obj, ts_key key){
   snprintf(buf, sizeof buf, "Cannot access private member %.*s on an object whose class did not declare it", (int)(n > 128 ? 128 : n), nm ? nm : "");
   ts_throw_type_error_msg(buf);
 }
+#if TSAOT_COLD_PATHS
+void ts_private_check_cold(tsv obj, ts_key key){
+  ts_private_check(obj, key);
+}
+#endif
 /* PrivateFieldAdd and PrivateMethodOrAccessorAdd on an object a base constructor gave: `cls` names the class of a
    brand, empty for a field. A class instance holds its fields from the allocation: only the property map tells. */
 void ts_private_add(tsv obj, ts_key key, const char* cls){

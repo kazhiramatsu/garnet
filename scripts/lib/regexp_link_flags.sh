@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Optional RegExp linker helper. Source this after ROOT/CC are set.
 
+# Persistent adapter and fetch objects must use the generated callers' ABI.
+TSAOT_RT_ABI_SUBDIR=""
+if [[ " ${CC:-} " == *" -DTSAOT_COLD_PATHS=0 "* ]]; then TSAOT_RT_ABI_SUBDIR="/cold-paths-off"; fi
+
 TSAOT_REGEXP_OBJS=()
 TSAOT_REGEXP_OBJ_ARGS=""
 TSAOT_REGEXP_QUICKJS_DIR=""
@@ -45,7 +49,7 @@ tsaot_prepare_regexp_objs() {
   # adapter (the RegExp objects and the String / RegExp methods), docs/regexp_vm_design.md. Both
   # objects are rebuilt when any file under runtime/regexp or the runtime header is newer.
   local cfile="$1"
-  local work="$2"
+  local work="$2$TSAOT_RT_ABI_SUBDIR"
   TSAOT_REGEXP_OBJS=()
   TSAOT_REGEXP_OBJ_ARGS=""
   TSAOT_REGEXP_QUICKJS_DIR=""
@@ -69,7 +73,7 @@ tsaot_prepare_regexp_objs() {
 
 tsaot_prepare_unicode_objs() {
   local cfile="$1"
-  local work="$2"
+  local work="$2$TSAOT_RT_ABI_SUBDIR"
   TSAOT_UNICODE_OBJS=()
   TSAOT_UNICODE_OBJ_ARGS=""
   TSAOT_UNICODE_QUICKJS_DIR=""
@@ -82,7 +86,7 @@ tsaot_prepare_unicode_objs() {
   if tsaot_quickjs_unicode_vendor_available; then
     TSAOT_UNICODE_QUICKJS_DIR="$ROOT/runtime/regexp/quickjs/upstream"
   fi
-  if [[ ! -f "$obj" ]]; then
+  if [[ ! -f "$obj" || "$ROOT/runtime/ts_rt.h" -nt "$obj" || "$ROOT/runtime/unicode/ts_unicode_adapter.c" -nt "$obj" ]]; then
     if [[ -n "$TSAOT_UNICODE_QUICKJS_DIR" ]]; then
       $CC -c "$ROOT/runtime/unicode/ts_unicode_adapter.c" \
         -DTSAOT_HAS_QUICKJS_UNICODE=1 \
@@ -110,7 +114,7 @@ tsaot_prepare_unicode_objs() {
 
 tsaot_prepare_fetch_runtime() {
   local cfile="$1"
-  local work="$2"
+  local work="$2$TSAOT_RT_ABI_SUBDIR"
   local default_rt_obj="${3:-}"
   TSAOT_FETCH_RT_OBJ_ARG="$default_rt_obj"
   TSAOT_FETCH_LDLIBS=""
@@ -120,7 +124,7 @@ tsaot_prepare_fetch_runtime() {
   local outdir="$work/fetch"
   mkdir -p "$outdir"
   local obj="$outdir/ts_rt_fetch.o"
-  if [[ ! -f "$obj" ]]; then
+  if [[ ! -f "$obj" || "$default_rt_obj" -nt "$obj" || "$ROOT/runtime/ts_rt.h" -nt "$obj" || "$ROOT/runtime/ts_rt.c" -nt "$obj" ]]; then
     $CC -c "$ROOT/runtime/ts_rt.c" -DTSAOT_ENABLE_FETCH=1 \
       -I"$ROOT/runtime" -o "$obj" || return 1
   fi

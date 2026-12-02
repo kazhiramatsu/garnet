@@ -42,13 +42,22 @@
 #define ts_longjmp(buf, value) longjmp(buf, value)
 #endif
 
+#ifdef __has_attribute
+#if __has_attribute(preserve_most)
+#define TS_RT_PRESERVE_MOST __attribute__((preserve_most))
+#endif
+#endif
+#ifndef TS_RT_PRESERVE_MOST
+#define TS_RT_PRESERVE_MOST
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define TS_RT_ALWAYS_INLINE static inline __attribute__((always_inline))
 #define TS_RT_LIKELY(x) __builtin_expect(!!(x), 1)
 #define TS_RT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define TS_RT_NORETURN __attribute__((noreturn, cold))
-#define TS_RT_SLOW_CALL __attribute__((noinline, preserve_most))
-#define TS_RT_COLD_CALL __attribute__((cold, noinline, preserve_most))
+#define TS_RT_SLOW_CALL __attribute__((noinline)) TS_RT_PRESERVE_MOST
+#define TS_RT_COLD_CALL __attribute__((cold, noinline)) TS_RT_PRESERVE_MOST
 #else
 #define TS_RT_ALWAYS_INLINE static inline
 #define TS_RT_LIKELY(x) (x)
@@ -69,6 +78,21 @@
    (all but the arguments' and the result's), so only the slow half pays for what it uses. TS_RT_COLD_CALL: the
    same for a half that is the failing side of a guard (a receiver that is not what its type says). Every
    declaration of such a function must carry the attribute: the convention is part of the call. */
+
+/* The same setting must reach both the runtime and its callers. The older
+   slow calls keep their calling convention in both configurations. */
+#ifndef TSAOT_COLD_PATHS
+#define TSAOT_COLD_PATHS 1
+#endif
+#if TSAOT_COLD_PATHS
+#define TS_RT_PATH_ATTR(attr) attr
+#define TS_RT_HOT_BRANCH TS_RT_LIKELY
+#define TS_RT_COLD_BRANCH TS_RT_UNLIKELY
+#else
+#define TS_RT_PATH_ATTR(attr)
+#define TS_RT_HOT_BRANCH(x) (x)
+#define TS_RT_COLD_BRANCH(x) (x)
+#endif
 
 /* A recursion with no way out keeps its calls: a loop has no stack to overflow (docs/exceptions_design.md). */
 #if defined(__clang__)
@@ -272,14 +296,15 @@ static inline double ts_to_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_to_num o
 /* ToInt32 / ToUint32 of a value outside the exact range: NaN and infinities
    are 0, the rest truncates toward zero modulo 2^32 (out of line so the
    inline fast path stays a compare and a conversion). */
-int32_t ts_to_int32_slow(double d);
-uint32_t ts_to_uint32_slow(double d);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int32_t ts_to_int32_slow(double d);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) uint32_t ts_to_uint32_slow(double d);
 #if defined(__ARM_FEATURE_JCVT)
+#include <arm_acle.h>
 /* ARMv8.3 FJCVTZS is ECMAScript ToInt32 in one instruction: truncation toward
    zero modulo 2^32, NaN and the infinities 0 (docs/TODO.md, Session 350 x56).
    ToUint32 is the same residue read unsigned. */
-TS_RT_ALWAYS_INLINE int32_t ts_to_int32(double d) { return __builtin_arm_jcvt(d); }
-TS_RT_ALWAYS_INLINE uint32_t ts_to_uint32(double d) { return (uint32_t)__builtin_arm_jcvt(d); }
+TS_RT_ALWAYS_INLINE int32_t ts_to_int32(double d) { return __jcvt(d); }
+TS_RT_ALWAYS_INLINE uint32_t ts_to_uint32(double d) { return (uint32_t)__jcvt(d); }
 #else
 TS_RT_ALWAYS_INLINE int32_t ts_to_int32(double d) {
   /* Flag words and indices are already int32 values: converting back and
@@ -454,8 +479,8 @@ extern int g_has_proxies;
 extern int g_has_callable_proxies;   /* a Proxy whose target is callable was made (ts_proxy_new): typeof and the callable tests look for one only then */
 #endif
 static inline int ts_is_proxy(tsv v){ return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_PROXY; }
-int ts_proxy_is_callable(tsv v);   /* a Proxy whose target is callable: typeof "function", callable (hono's client is a Proxy of a function at every path step) */
-static inline int ts_is_callable_proxy(tsv v){ return g_has_callable_proxies && ts_is_proxy(v) && ts_proxy_is_callable(v); }
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int ts_proxy_is_callable(tsv v);   /* a Proxy whose target is callable: typeof "function", callable (hono's client is a Proxy of a function at every path step) */
+static inline int ts_is_callable_proxy(tsv v){ return TS_RT_COLD_BRANCH(g_has_callable_proxies) && ts_is_proxy(v) && ts_proxy_is_callable(v); }
 static inline int ts_is_regexp(tsv v){ return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_REGEXP; }
 
 /* ---- property key space (property_model_redesign §3.6) ----
@@ -779,7 +804,7 @@ _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) 
    of a kind that never moves its map out (arrays, functions, collections,
    prototypes): obj_map_plain, which the checked builds verify. */
 extern const ts_propmap g_ts_empty_propmap;
-void ts_abort_msg(const char* m);
+TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_abort_msg(const char* m);
 static inline ts_propmap* obj_map(const ts_object* o){
   if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_SIDECAR)){
     ts_propmap* d = ((const ts_sized_head*)o)->dyn;
@@ -874,7 +899,7 @@ extern int g_typed_slow;
    method's entry tests, raising ANY when one arrives. */
 #define TS_TYPED_SLOW_ANY 1
 #define TS_TYPED_SLOW_THIS 2
-void ts_foreign_this_seen(void);
+TS_RT_PATH_ATTR(TS_RT_COLD_CALL) void ts_foreign_this_seen(void);
 /* Set by a program the exporter proved to have closed receivers
    (docs/closed_receivers_design.md): its typed accesses do not test
    g_typed_slow, so raising it there stops the program instead. */
@@ -904,7 +929,7 @@ static inline int ts_typed_outside(tsv v, uint32_t lo, uint32_t span){
 /* A borrowed method's `this` that is not an instance of the class its `this.m()` was resolved from
    (docs/foreign_receivers_design.md, "Direct calls on a borrowed `this`"): a class without struct fields has plain
    objects for instances, so its test is the prototype, then the chain (a subclass's instance). */
-int ts_this_outside_proto_slow(tsv v, tsv proto);
+TS_RT_PATH_ATTR(TS_RT_COLD_CALL) int ts_this_outside_proto_slow(tsv v, tsv proto);
 static inline int ts_this_outside_proto(tsv v, tsv proto){
   if (TS_RT_LIKELY(ts_is_obj(v) && ((const ts_object*)ts_obj_ptr(v))->proto == proto)) return 0;
   return ts_this_outside_proto_slow(v, proto);
@@ -912,7 +937,7 @@ static inline int ts_this_outside_proto(tsv v, tsv proto){
 /* A class method read as a value (not called): it may run with any `this`
    from here on (docs/closed_receivers_design.md, slice 2). In line: a site
    in a loop costs a load and a branch once the flag is up. */
-void ts_note_method_escape_slow(void);
+TS_RT_PATH_ATTR(TS_RT_COLD_CALL) void ts_note_method_escape_slow(void);
 static inline void ts_note_method_escape(void){
   if (TS_RT_UNLIKELY(!(g_typed_slow & TS_TYPED_SLOW_THIS))) ts_note_method_escape_slow();
 }
@@ -1542,7 +1567,7 @@ tsv    ts_bigint_to_string(tsv v, int radix);
 tsv    ts_bigint_proto(void);
 void   ts_bigint_ctor_link(tsv ctor);
 tsv    ts_bigint_negate(tsv v);
-int    ts_bigint_eq(tsv a, tsv b);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int    ts_bigint_eq(tsv a, tsv b);
 int    ts_bigint_relational(tsv a, tsv b);
 int    ts_bigint_loose_eq(tsv big, tsv other);
 uint32_t ts_bigint_hash(tsv v);
@@ -1573,7 +1598,11 @@ TS_RT_ALWAYS_INLINE int ts_truthy_fast(tsv v){
 static inline int ts_is_nullish_fast(tsv v){ return ts_is_null(v) || ts_is_undef(v); }
 /* `typeof x === "lit"` as a tag test (the emitter fuses the compare); each
    predicate mirrors ts_typeof's classification order exactly. */
+#if TSAOT_COLD_PATHS
+static inline int ts_is_symbol(tsv v){ return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_SYMBOL; }
+#else
 int ts_is_symbol(tsv v);
+#endif
 static inline int ts_typeof_is_number(tsv v){ return ts_is_num(v); }
 static inline int ts_typeof_is_string(tsv v){ return !ts_is_num(v) && ts_is_str(v); }
 static inline int ts_typeof_is_boolean(tsv v){ return !ts_is_num(v) && !ts_is_str(v) && ts_is_bool(v); }
@@ -2131,7 +2160,7 @@ typedef struct ts_lit_layout { uint32_t shape; uint32_t n; const ts_key* keys;
 } ts_lit_layout;
 /* a literal's integer field: the int32 into its integer slot in line; a larger integer, or an
    object the fallback path made with boxed slots, through the out-of-line store */
-void ts_lit_store_int_slow(tsv obj, uint32_t i, long long v);
+TS_RT_PATH_ATTR(TS_RT_COLD_CALL) void ts_lit_store_int_slow(tsv obj, uint32_t i, long long v);
 tsv ts_new_object_layout(ts_lit_layout* layout);
 tsv ts_new_object_layout_pretenured(ts_lit_layout* layout);
 /* The site forms of the generated object, literal and array allocations
@@ -2215,7 +2244,7 @@ tsv ts_array_tospliced(tsv arr, double start, double dc, int has_dc, tsv items);
 tsv ts_array_concat(tsv x, tsv y);
 tsv ts_array_join(tsv arr, tsv sep);
 tsv ts_array_pop(tsv arr);
-tsv ts_unsupported_builtin(const char* name);
+TS_RT_PATH_ATTR(TS_RT_NORETURN) tsv ts_unsupported_builtin(const char* name);
 
 /* Math (libm-backed; single-arg ones are emitted inline by codegen) */
 double ts_math_round(double x);
@@ -2412,6 +2441,11 @@ tsv ts_to_object(tsv v);
 tsv ts_property_key_value(tsv v);
 tsv ts_fn_key_name(tsv key);
 void ts_private_check(tsv obj, ts_key key);
+#if TSAOT_COLD_PATHS
+TS_RT_COLD_CALL void ts_private_check_cold(tsv obj, ts_key key);
+#else
+#define ts_private_check_cold ts_private_check
+#endif
 void ts_private_add(tsv obj, ts_key key, const char* cls);
 int ts_private_has(tsv obj, ts_key key);
 tsv ts_fn_name_from_key(tsv fn, tsv key, const char* prefix);
@@ -2559,7 +2593,6 @@ TS_RT_COLD_CALL tsv  ts_get_cold(tsv obj, ts_key key);
 TS_RT_COLD_CALL void ts_set_cold(tsv obj, ts_key key, tsv val);
 /* Symbol support (symbol_design.md). */
 tsv  ts_symbol_new(tsv description);          /* Symbol(desc): fresh unique symbol */
-int  ts_is_symbol(tsv v);
 tsv  ts_symbol_description(tsv sym);          /* sym.description (string or undefined) */
 ts_key ts_symbol_key(tsv sym);                /* property-key for obj[sym] */
 void ts_set_symkey(tsv obj, tsv sym, tsv val);/* obj[sym] = val (no stringify) */
@@ -2612,7 +2645,7 @@ TS_RT_ALWAYS_INLINE int ts_strict_eq(tsv a, tsv b){
   if (a == b) return !(ts_is_num(a) && ts_to_num(a) != ts_to_num(a));
   if (ts_is_num(a) || ts_is_num(b)) return ts_is_num(a) && ts_is_num(b) && ts_to_num(a) == ts_to_num(b);
 #ifdef TS_PROGRAM_BIGINT
-  if (ts_is_bigint(a)) return ts_is_bigint(b) && ts_bigint_eq(a, b);
+  if (TS_RT_COLD_BRANCH(ts_is_bigint(a))) return ts_is_bigint(b) && ts_bigint_eq(a, b);
 #endif
   if (ts_is_obj(a) || ts_is_func(a)) return ts_same_cell(a, b);
   if (ts_is_str(a) && ts_is_str(b)) return ts_strict_eq_str(a, b);
@@ -2635,7 +2668,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_strlit(tsv x, tsv lit, uint32_t len){
   if (ts_is_short_str(x)) return ts_short_str_len(x) == len && ts_strict_eq_str(x, lit);
   return 0;
 }
-int  ts_relational_slow(tsv a, tsv b, int op);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int  ts_relational_slow(tsv a, tsv b, int op);
 /* `<` `<=` `>` `>=` on boxed operands (op 0:< 1:<= 2:> 3:>=): two numbers in
    line (NaN compares false), anything else out of line. */
 static inline int ts_relational(tsv a, tsv b, int op){
@@ -2649,7 +2682,7 @@ int  ts_loose_eq(tsv a, tsv b);            /* == (returns 1/0) */
 int  ts_object_is(tsv a, tsv b);          /* Object.is SameValue */
 tsv  ts_to_string_v(tsv v);
 tsv  ts_typeof(tsv v);
-tsv  ts_dynamic_method_unsupported(void); /* traps: truly-unknown callee */
+TS_RT_PATH_ATTR(TS_RT_NORETURN) tsv  ts_dynamic_method_unsupported(void); /* traps: truly-unknown callee */
 TS_RT_NORETURN void ts_dynamic_method_missing(uint32_t name_field); /* throws TypeError: <name> is not a function */
 TS_RT_NORETURN void ts_check_method_recv_slow(tsv recv, uint32_t name_field);   /* the TypeError of a null/undefined receiver */
 /* Reading `recv.method` off null or undefined is a property-read TypeError, thrown before any call:
@@ -2667,6 +2700,11 @@ void ts_console_err(tsv* args, int n); /* console.warn/.error (stderr) */
 void ts_console_dir(tsv v);            /* console.dir: structural inspection */
 tsv ts_read_stdin(void);               /* host I/O: ALL of stdin as a string (self-hosting) */
 int ts_instanceof(tsv obj, tsv target_proto);
+#if TSAOT_COLD_PATHS
+TS_RT_COLD_CALL int ts_instanceof_cold(tsv obj, tsv target_proto);
+#else
+#define ts_instanceof_cold ts_instanceof
+#endif
 tsv ts_instanceof_hook(tsv klass, tsv obj);
 tsv ts_instanceof_dyn(tsv obj, tsv ctorv);  /* x instanceof <runtime constructor value> */
 
@@ -2674,7 +2712,7 @@ tsv ts_instanceof_dyn(tsv obj, tsv ctorv);  /* x instanceof <runtime constructor
 /* numeric: the slot's kind, 0 a boxed tsv, 1 an unboxed double, 2 an integer
    (`long long` holding an int32: an enum-typed field, docs/int32_fields_design.md) */
 typedef struct { uint32_t name_id; size_t offset; int numeric; } ts_class_field;
-void ts_throw_int32_field(double d);
+TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_throw_int32_field(double d);
 TS_RT_NORETURN void ts_throw_int_field_key(double d, uint32_t key);   /* names the field */
 /* The value stored into an integer slot: an exact int32, or a TypeError (the
    field's type says an enum member; a program storing 1.5 through a cast is
@@ -2868,10 +2906,10 @@ static inline void ts_write_barrier_ptr(tsv owner, tsv* p, tsv value){
    tables on the slot/key fallback). Dictionary receivers never hit inline. */
 TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
     tsv obj, ts_key key, ts_prop_ic* ic, uint8_t* flags){
-  if (!ic || ic->megamorphic || TS_TOP16(obj) != TS_SEL_OBJECT) return NULL;
+  if (TS_RT_COLD_BRANCH(!ic || ic->megamorphic || TS_TOP16(obj) != TS_SEL_OBJECT)) return NULL;
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   uint32_t sid = ts_obj_shape_id(o);
-  if (o->h.kind > TS_KIND_ARRAY || sid == TS_SHAPE_NONE) return NULL;   /* a plain object or an array */
+  if (TS_RT_COLD_BRANCH(o->h.kind > TS_KIND_ARRAY || sid == TS_SHAPE_NONE)) return NULL;   /* a plain object or an array */
   /* Entry 0 first: its shape (the monomorphic case), then its slot validated
      against this shape's key vector. The compiler's reads are mostly
      shape-polymorphic with the key at one slot (61% of hits measured in
@@ -3113,9 +3151,9 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline(
     tsv obj, ts_key key, ts_prop_ic* ic){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR)){
+  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
     TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return (flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
+    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
   }
   return ts_get_pic_checked(obj, key, ic);
 }
@@ -3169,9 +3207,9 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_sized(
     tsv obj, ts_key key, ts_prop_ic* ic){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR)){
+  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
     TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return (flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
+    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
   }
   { tsv _sv; if (ts_get_sized_pic_try(obj, key, ic, &_sv)) return _sv; }
   return ts_get_pic_checked(obj, key, ic);
@@ -3198,9 +3236,9 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_sized_lazy(
     tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR)){
+  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
     TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return (flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
+    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
   }
   { tsv _sv; if (ts_get_sized_pic_try(obj, key, ic, &_sv)) return _sv; }
   ts_frame_push(frame, nslots);
@@ -3233,7 +3271,7 @@ TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized_lazy(
    object that is not old (a literal just made in the young space, a stack
    cell), which needs no barrier; the rest out of line (ts_lit_store_slow). The
    call was 1% of vue's samples. */
-void ts_lit_store_slow(tsv obj, uint32_t i, tsv v);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_lit_store_slow(tsv obj, uint32_t i, tsv v);
 TS_RT_ALWAYS_INLINE void ts_lit_store(tsv obj, uint32_t i, tsv v){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   if (TS_RT_LIKELY(o->h.gen != TS_GEN_OLD && i < o->h.inline_cap && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
@@ -3251,7 +3289,7 @@ static inline void ts_lit_store_int_direct(tsv obj, uint32_t i, long long v){
 static inline void ts_lit_store_int(tsv obj, uint32_t i, long long v){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   uint32_t sid = ts_obj_shape_id(o);
-  if (sid != TS_SHAPE_NONE && (g_ts_shape_flags[sid][i] & TS_PROP_INT32) && v >= INT32_MIN && v <= INT32_MAX){
+  if (TS_RT_HOT_BRANCH(sid != TS_SHAPE_NONE && (g_ts_shape_flags[sid][i] & TS_PROP_INT32) && v >= INT32_MIN && v <= INT32_MAX)){
     ts_int_slot_store(ts_obj_slot_ptr(o, i), (int32_t)v);
     return;
   }
@@ -3265,9 +3303,9 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_lazy(
     tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR)){
+  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
     TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return (flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
+    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
   }
   ts_frame_push(frame, nslots);
   tsv r = ts_get_pic_checked(obj, key, ic);
@@ -3608,8 +3646,8 @@ static inline int ts_num_array_index(double d, uint32_t* out){
 }
 TS_RT_SLOW_CALL tsv ts_array_get_key_i64(tsv arr, int64_t i);
 TS_RT_SLOW_CALL tsv ts_array_get_key_f64(tsv arr, double d);
-void ts_array_set_key_i64(tsv arr, int64_t i, tsv v);
-void ts_array_set_key_f64(tsv arr, double d, tsv v);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_array_set_key_i64(tsv arr, int64_t i, tsv v);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_array_set_key_f64(tsv arr, double d, tsv v);
 /* Elements and length of a view in line (TA2, docs/typed_arrays_design.md),
    for a receiver whose static type is a view of element type `elem` (a
    constant at every site, so the switches fold). A view of that type with
@@ -4060,9 +4098,9 @@ TS_RT_ALWAYS_INLINE int ts_get_static3_try(tsv obj, ts_key key, uint32_t s1, uin
 TS_RT_ALWAYS_INLINE int ts_get_pic_try(tsv obj, ts_key key, ts_prop_ic* ic, tsv* out){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR)){
+  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
     TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    *out = (flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p; return 1;
+    *out = TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p; return 1;
   }
   return 0;
 }
@@ -4142,8 +4180,8 @@ static inline tsv ts_array_hole_value(tsv arr, int64_t i){ return TS_RT_UNLIKELY
 static inline tsv ts_array_get_inline(tsv arr, int64_t i){
   if (ts_is_indexed_array_fast(arr)){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
-    if ((uint64_t)i < a->cap){ tsv v = a->data[i]; return array_is_hole(v) ? ts_array_hole_value(arr, i) : v; }
-    if (!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT) return ts_array_hole_value(arr, i);
+    if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; return TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; }
+    if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
   }
   return ts_array_get_key_i64(arr, i);
 }
@@ -4169,7 +4207,7 @@ static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
   ts_array_remember(a, u, v);
 }
 static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){
-  if (ts_is_indexed_array_fast(arr)){
+  if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity(&a->o) == 0u)){
       uint32_t u = (uint32_t)i;
@@ -4187,7 +4225,7 @@ static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){
    the complete semantics (a typed array or a non-array receiver is ignored
    there as before). */
 static inline void ts_array_push_inline(tsv arr, tsv v){
-  if (ts_is_indexed_array_fast(arr)){
+  if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     uint32_t u = a->len;
     if (TS_RT_LIKELY(u < a->cap && ts_obj_integrity(&a->o) == 0u)){
@@ -4255,10 +4293,10 @@ static inline tsv ts_forof_close(tsv it, ts_key rmk){
   return ts_is_indexed_array_fast(it) ? TS_UNDEFINED : ts_iter_close(it, rmk);
 }
 static inline int ts_array_get_inline_try(tsv arr, int64_t i, tsv* out){
-  if (ts_is_indexed_array_fast(arr)){
+  if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
-    if ((uint64_t)i < a->cap){ tsv v = a->data[i]; *out = array_is_hole(v) ? ts_array_hole_value(arr, i) : v; return 1; }
-    if (!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT){ *out = ts_array_hole_value(arr, i); return 1; }
+    if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; *out = TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; return 1; }
+    if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)){ *out = ts_array_hole_value(arr, i); return 1; }
   }
   return 0;
 }
@@ -4277,10 +4315,10 @@ static inline int ts_array_get_try_f64(tsv arr, double d, tsv* out){
 tsv ts_array_get_linked(tsv arr, int64_t i, ts_frame_hdr* frame, uint32_t nslots);
 tsv ts_array_get_linked_f64(tsv arr, double d, ts_frame_hdr* frame, uint32_t nslots);
 static inline tsv ts_array_get_inline_lazy(tsv arr, int64_t i, ts_frame_hdr* frame, uint32_t nslots){
-  if (ts_is_indexed_array_fast(arr)){
+  if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
-    if ((uint64_t)i < a->cap){ tsv v = a->data[i]; if (TS_RT_LIKELY(!array_is_hole(v) || !g_proto_elements)) return array_is_hole(v) ? TS_UNDEFINED : v; }
-    else if (!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT && !g_proto_elements) return TS_UNDEFINED;
+    if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; if (TS_RT_LIKELY(!array_is_hole(v) || !g_proto_elements)) return TS_RT_COLD_BRANCH(array_is_hole(v)) ? TS_UNDEFINED : v; }
+    else if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT && !g_proto_elements)) return TS_UNDEFINED;
   }
   ts_frame_push(frame, nslots);
   tsv r = ts_array_get_key_i64(arr, i);
@@ -4565,4 +4603,3 @@ tsv ts_asyncgen_new_fn(tsv cv, uint32_t fnid);
 tsv ts_iter_result(tsv value, int done);
 int ts_is_gen_return_completion(tsv v);
 tsv ts_gen_return_completion_value(tsv v);
-void ts_abort_msg(const char* m);
