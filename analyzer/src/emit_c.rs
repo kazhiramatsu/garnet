@@ -3195,8 +3195,7 @@ fn frame_coalesce_enabled() -> bool {
     })
 }
 
-/// The numeric locals that must live in memory across a `try`. A function with a `try` keeps its
-/// reference locals in memory homes (docs/frame_elision_design.md), but a `dN` is a C local, and one
+/// The C locals that must live in memory across a `try`. A local
 /// written after the `setjmp` is indeterminate after the `longjmp`: `let n = 0; try { n = 1; f(); }
 /// catch { return n; }` answered 0 at -O2. So a local written in a protected body (a catch body too
 /// when a finally follows it) and read outside that body is `volatile`. A local read only inside
@@ -3240,7 +3239,12 @@ fn try_volatile_locals(body: &[Inst]) -> BTreeSet<u32> {
         let mut flat: Vec<&Inst> = Vec::new();
         flatten_inst(body, &mut flat);
         for inst in flat {
-            if let Some(d) = inst_def(inst) {
+            let written = match inst {
+                Inst::TryCatch { catch_var, .. } => catch_var.map(|v| v.0),
+                Inst::SetProto { dst, .. } => dst.map(|v| v.0),
+                _ => inst_def(inst),
+            };
+            if let Some(d) = written {
                 *out.entry(d).or_insert(0) += 1;
             }
         }
@@ -3754,22 +3758,73 @@ fn lazy_calls_enabled() -> bool {
     })
 }
 
-/// Does the body allocate a cell on the C stack (a closure or a class
-/// instance with the `Stack` strategy)? Under conservative roots such a
-/// function keeps its frame: the cell's off-stack buffers (a property map, an
-/// environment) hold references the stack scan cannot see, and a stale
-/// stack-tagged word must not be followed (docs/conservative_roots_design.md).
-fn body_has_stack_cells(body: &[Inst], strat: &BTreeMap<u32, AllocStrategy>) -> bool {
-    if !stack_closures_enabled() {
-        return false;
-    }
-    let mut flat: Vec<&Inst> = Vec::new();
+fn conservative_frame_elision() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_CONSERVATIVE_FRAME_ELISION").as_deref() != Ok("0"))
+}
+
+/// With conservative roots a closure and its capture array are already on
+/// the scanned C stack. A stack instance or a closure with an off-stack
+/// property map still needs a precise root so the collector visits its fields.
+fn use_root_frame(body: &[Inst], strat: &BTreeMap<u32, AllocStrategy>, roots: &mut Vec<u32>) -> bool {
+    if !frame_roots_enabled() { return false; }
+    if !conservative_roots_enabled() { return !roots.is_empty(); }
+    static LINK_TRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let link_try = *LINK_TRY.get_or_init(|| std::env::var("TSAOT_TRY_FRAME_LINK").as_deref() == Ok("1"));
+    let keep_try = (!conservative_frame_elision() || link_try) && body_has_try(body);
+    let mut flat = Vec::new();
     flatten_inst(body, &mut flat);
-    flat.iter().any(|inst| match inst {
-        Inst::AllocClosure { site, .. } | Inst::AllocObject { site, class_id: Some(_), .. } => {
-            strat.get(&site.0) == Some(&AllocStrategy::Stack)
+    let mut required = BTreeSet::new();
+    let mut closures = BTreeSet::new();
+    for inst in &flat {
+        match inst {
+            Inst::AllocObject { site, dst, class_id: Some(_), .. } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
+                required.insert(dst.0);
+            }
+            Inst::AllocClosure { site, dst, .. } if stack_closures_enabled() && strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
+                closures.insert(dst.0);
+            }
+            _ => {}
         }
-        _ => false,
+    }
+    // The stack checker allocates both the function and its environment in quarantine.
+    if !closures.is_empty() && (!conservative_frame_elision() || stack_check_enabled() || closures_need_roots(&flat, closures.clone())) {
+        required.extend(closures);
+    }
+    if required.is_empty() { return keep_try && !roots.is_empty(); }
+    // Retain the actual stack-cell roots even if ordinary frame-slot elision
+    // dropped all the other locals in this function.
+    required.retain(|id| !roots.contains(id));
+    roots.extend(required);
+    true
+}
+
+fn closures_need_roots(flat: &[&Inst], mut closures: BTreeSet<u32>) -> bool {
+    loop {
+        let count = closures.len();
+        for inst in flat {
+            if let Inst::Copy { dst, src } = inst {
+                if closures.contains(&src.0) { closures.insert(dst.0); }
+            }
+        }
+        if closures.len() == count { break; }
+    }
+    // Only a copy, an invocation or a builtin's callback argument is known
+    // not to expose the closure for a property write. Passing it to a user
+    // function as an argument can still write properties through that parameter.
+    flat.iter().any(|inst| match inst {
+        Inst::Copy { .. } => false,
+        Inst::Call { args, recv, .. } =>
+            recv.is_some_and(|r| closures.contains(&r.0)) || args.iter().any(|a| closures.contains(&a.0)),
+        Inst::CallBuiltin { builtin, recv, args, .. } =>
+            closures.contains(&recv.0) || args.iter().enumerate().any(|(i, a)|
+                closures.contains(&a.0) && crate::interproc::callback_argument(builtin) != Some(i)),
+        Inst::CallBuiltinStatic { builtin, args, .. } =>
+            args.iter().enumerate().any(|(i, a)| closures.contains(&a.0) && crate::interproc::callback_argument(builtin) != Some(i)),
+        // These instructions mutate the destination as well as reading the source.
+        Inst::ObjectCopyProps { dst, src } | Inst::StoreMethod { obj: dst, src, .. } | Inst::StoreElem { arr: dst, src } =>
+            closures.contains(&dst.0) || closures.contains(&src.0),
+        _ => any_used_local_shallow(inst, &mut |id| closures.contains(&id)),
     })
 }
 
@@ -9746,8 +9801,7 @@ fn emit_i64_function(
             let _ = elide_frame_locals(f, &mut reflike, &numeric_all, &typeof_fusion, direct_sigs, string_plans, false);
         }
     }
-    let use_frame_roots = frame_roots_enabled() && !reflike.is_empty()
-        && (!conservative_roots_enabled() || body_has_try(&f.body) || body_has_stack_cells(&f.body, strat));
+    let use_frame_roots = use_root_frame(&f.body, strat, &mut reflike);
     if use_frame_roots {
         reflike.sort_unstable();
     }
@@ -9783,7 +9837,8 @@ fn emit_i64_function(
         } else if unboxed.contains(&l.id.0) {
             let _ = writeln!(s, "  {}double d{} = 0;", vol(l.id.0), l.id.0);
         } else if !frame_locals.contains(&l.id.0) {
-            let _ = writeln!(s, "  tsv v{} = TS_UNDEFINED;", l.id.0);
+            let qualifier = if conservative_frame_elision() && conservative_roots_enabled() { vol(l.id.0) } else { "" };
+            let _ = writeln!(s, "  {qualifier}tsv v{} = TS_UNDEFINED;", l.id.0);
         }
     }
     let lazy_frame = use_frame_roots
@@ -9996,8 +10051,7 @@ fn emit_f64_function(
             let _ = elide_frame_locals(f, &mut reflike, &numeric_all, &typeof_fusion, direct_sigs, string_plans, false);
         }
     }
-    let use_frame_roots = frame_roots_enabled() && !reflike.is_empty()
-        && (!conservative_roots_enabled() || body_has_try(&f.body) || body_has_stack_cells(&f.body, strat));
+    let use_frame_roots = use_root_frame(&f.body, strat, &mut reflike);
     if use_frame_roots {
         reflike.sort_unstable();
     }
@@ -10033,7 +10087,8 @@ fn emit_f64_function(
         } else if unboxed.contains(&l.id.0) {
             let _ = writeln!(s, "  {}double d{} = 0;", vol(l.id.0), l.id.0);
         } else if !frame_locals.contains(&l.id.0) {
-            let _ = writeln!(s, "  tsv v{} = TS_UNDEFINED;", l.id.0);
+            let qualifier = if conservative_frame_elision() && conservative_roots_enabled() { vol(l.id.0) } else { "" };
+            let _ = writeln!(s, "  {qualifier}tsv v{} = TS_UNDEFINED;", l.id.0);
         }
     }
     let lazy_frame = use_frame_roots
@@ -10494,8 +10549,7 @@ fn emit_function(
             None
         }
     };
-    let use_frame_roots = frame_roots_enabled() && !reflike.is_empty()
-        && (!conservative_roots_enabled() || body_has_try(&f.body) || body_has_stack_cells(&f.body, strat));
+    let use_frame_roots = use_root_frame(&f.body, strat, &mut reflike);
     if use_frame_roots {
         reflike.sort_unstable();
     }
@@ -10556,7 +10610,8 @@ fn emit_function(
         } else if unboxed.contains(&l.id.0) {
             let _ = writeln!(s, "  {}double d{} = 0;", vol(l.id.0), l.id.0);
         } else if !frame_locals.contains(&l.id.0) {
-            let _ = writeln!(s, "  tsv v{} = TS_UNDEFINED;", l.id.0);
+            let qualifier = if conservative_frame_elision() && conservative_roots_enabled() { vol(l.id.0) } else { "" };
+            let _ = writeln!(s, "  {qualifier}tsv v{} = TS_UNDEFINED;", l.id.0);
         }
     }
     // a lazy frame with calls (round 2b): linked only around the inline-cache
@@ -14875,7 +14930,8 @@ fn emit_plain_finally(
     if ctx.fin_value_slots {
         let _ = writeln!(s, "  int {} = 0; {} = TS_UNDEFINED;", pend, pendv);
     } else {
-        let _ = writeln!(s, "  int {} = 0; tsv {} = TS_UNDEFINED;", pend, pendv);
+        let qualifier = if conservative_frame_elision() && conservative_roots_enabled() { "volatile " } else { "" };
+        let _ = writeln!(s, "  int {} = 0; {qualifier}tsv {} = TS_UNDEFINED;", pend, pendv);
     }
     ctx.pendv_depth.set(depth + 1);
     let has_catch = !catch_body.is_empty() || catch_var.is_some();

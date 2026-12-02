@@ -435,7 +435,7 @@ fn record_external_fields() -> usize {
 /// the global sink there, so the closure object itself need not escape. A
 /// builtin that keeps its argument (`then`, `bind`, the containers' `set` /
 /// `add` / `push`) is not listed and keeps the conservative rule.
-fn callback_argument(builtin: &str) -> Option<usize> {
+pub(crate) fn callback_argument(builtin: &str) -> Option<usize> {
     if !phantoms_enabled() {
         return None;
     }

@@ -23,6 +23,7 @@ env \
   -u TSAOT_UNTYPED \
   -u TSAOT_PROP_PIC \
   -u TSAOT_FAST_EXCEPTIONS \
+  -u TSAOT_CONSERVATIVE_ROOTS -u TSAOT_CONSERVATIVE_FRAME_ELISION -u TSAOT_TRY_FRAME_LINK \
   -u TSAOT_FRAME_ROOTS \
   -u TSAOT_PRETENURE \
   -u TSAOT_USE_MIMALLOC \
@@ -38,10 +39,6 @@ grep -q 'TS_PROP_IC_INIT' "$out_c" || {
 }
 grep -q 'ts_setjmp' "$out_c" || {
   echo "[default-opts] FAIL: exception save/restore helpers are not enabled by default"
-  exit 1
-}
-grep -q 'ts_frame_push' "$out_c" || {
-  echo "[default-opts] FAIL: batched GC root frames are not enabled by default"
   exit 1
 }
 grep -q '_pretenured' "$out_c" || {
@@ -76,10 +73,16 @@ fi
   echo "[default-opts] FAIL: generated program did not allocate a young cell"
   exit 1
 }
-[[ "${frames:-0}" -gt 0 ]] || {
-  echo "[default-opts] FAIL: generated program did not use GC root frames"
+[[ "${frames:-missing}" == 0 ]] || {
+  echo "[default-opts] FAIL: property fixture linked an unnecessary root frame"
   exit 1
 }
+# Precise root scanning still needs linked frames in this same program.
+env -u TSAOT_CC -u TSAOT_ANALYZER -u TSAOT_FRAME_ROOTS TSAOT_CONSERVATIVE_ROOTS=0 \
+  "$ROOT/garnet" --rt-stats -o "$work/precise.c" "$fixture" >>"$build_log" 2>&1
+grep -q 'ts_frame_push' "$work/precise.c"
+TSAOT_RT_STATS_FILE="$work/precise.stats" "$work/precise" >/dev/null
+grep -Eq 'root_frames: frame_push=[1-9][0-9]*' "$work/precise.stats"
 [[ "${pic_hits:-0}" -gt 0 ]] || {
   echo "[default-opts] FAIL: generated program did not hit a property PIC"
   exit 1
