@@ -392,6 +392,7 @@ fn emit_program_with_string_plans(
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     set_class_dfs(&program.classes);
     set_closed_receivers(program.closed_receivers.closed);
+    PRIVATE_DELETE_REACHABLE.set(private_delete_reachable(program));
     set_borrow_clones(program);
     set_method_classes(program);
 
@@ -2047,6 +2048,8 @@ struct Ctx<'a> {
     non_heap_locals: BTreeSet<u32>,
     /// Typed direct stores whose frozen test is omitted (`frozen_elision_for`).
     frozen_elide: BTreeSet<usize>,
+    /// Dominated private element checks, keyed by instruction address.
+    private_elide: BTreeSet<usize>,
     /// the root frame is linked only around slow paths (see lazy_frames_enabled)
     lazy_frame: bool,
     /// the lazy frame's locals live in C locals (lazy_homes_enabled); the
@@ -3158,6 +3161,118 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx) -> BTreeSet<usize> {
     walk(&f.body, ctx, &mut out);
     out
 }
+thread_local! {
+    static PRIVATE_DELETE_REACHABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+// Dynamic deletion can spell the runtime's internal private key. A callback or
+// getter can perform that deletion on behalf of an otherwise innocent caller.
+fn private_delete_reachable(program: &Program) -> bool {
+    program.functions.iter().any(|f| {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        flat.iter().any(|inst| match inst {
+            Inst::DeleteField { .. } => true,
+            Inst::CallBuiltinStatic { builtin, .. } | Inst::LoadBuiltinFn { builtin, .. }
+            | Inst::CallBuiltin { builtin, .. } => builtin.starts_with("object.deleteDynamic")
+                || matches!(builtin.as_str(), "reflect.deleteProperty" | "globalThis"
+                    | "globalobj.globalThis" | "globalref.globalThis" | "globalobj.Reflect" | "globalref.Reflect"),
+            _ => false,
+        })
+    })
+}
+
+fn private_check_fact(inst: &Inst) -> Option<(u32, u32)> {
+    let Inst::CallBuiltinStatic { builtin, args, .. } = inst else { return None };
+    let spec = builtin.strip_prefix("private.check:")?;
+    let key = spec.split(':').next()?.parse().ok()?;
+    Some((args.first()?.0, key))
+}
+
+fn private_check_elision_for(f: &Function) -> BTreeSet<usize> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    type Facts = BTreeSet<(u32, u32)>;
+
+    // A successful check proves only this element of this receiver. Class
+    // membership is neither required by the slow check nor implied by success.
+    fn kill(inst: &Inst, facts: &mut Facts) {
+        if facts.is_empty() { return; }
+        let def = match inst {
+            Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+            Inst::TryCatch { catch_var, .. } => catch_var.map(|l| l.0),
+            _ => inst_def(inst),
+        };
+        if let Some(d) = def { facts.retain(|&(local, _)| local != d); }
+        if !PRIVATE_DELETE_REACHABLE.get() { return; }
+        match inst {
+            Inst::Const { .. } | Inst::Copy { .. } | Inst::LoadGlobal { .. }
+            | Inst::StoreGlobal { .. } | Inst::LoadClassProto { .. }
+            | Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }
+            | Inst::Break { .. } | Inst::Continue { .. } | Inst::Return { .. } | Inst::Throw { .. } => {}
+            Inst::UnOp { op, .. } if matches!(op.as_str(), "!" | "typeof" | "void") => {}
+            Inst::BinOp { op, .. } if matches!(op.as_str(), "===" | "!==") => {}
+            Inst::CallBuiltinStatic { builtin, .. } if builtin.starts_with("private.") => {}
+            _ => facts.clear(),
+        }
+    }
+    fn kill_region(block: &[Inst], facts: &mut Facts) {
+        if facts.is_empty() { return; }
+        let mut flat = Vec::new();
+        flatten_inst(block, &mut flat);
+        for inst in flat { kill(inst, facts); }
+    }
+    // The return value says whether execution can reach the end of the block.
+    fn walk(block: &[Inst], facts: &mut Facts, elide: &mut BTreeSet<usize>) -> bool {
+        for inst in block {
+            match inst {
+                Inst::If { then_body, else_body, .. } => {
+                    let mut other = facts.clone();
+                    let then_live = walk(then_body, facts, elide);
+                    let else_live = walk(else_body, &mut other, elide);
+                    match (then_live, else_live) {
+                        (true, true) => facts.retain(|fact| other.contains(fact)),
+                        (false, true) => *facts = other,
+                        (false, false) => return false,
+                        (true, false) => {}
+                    }
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    // Only loop-invariant incoming facts also hold at every back edge.
+                    kill_region(cond_body, facts);
+                    kill_region(body, facts);
+                    let mut iteration = facts.clone();
+                    if walk(cond_body, &mut iteration, elide) {
+                        walk(body, &mut iteration, elide);
+                    }
+                }
+                Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                    walk(try_body, &mut facts.clone(), elide);
+                    // Any prefix of the try can have run when control enters the catch.
+                    kill_region(try_body, facts);
+                    if let Some(var) = catch_var { facts.retain(|&(l, _)| l != var.0); }
+                    walk(catch_body, &mut facts.clone(), elide);
+                    kill_region(catch_body, facts);
+                    if !walk(finally_body, facts, elide) { return false; }
+                }
+                Inst::Return { .. } | Inst::Throw { .. } | Inst::Continue { .. } | Inst::Break { .. } => return false,
+                _ => {
+                    if let Some(fact) = private_check_fact(inst) {
+                        if !facts.insert(fact) { elide.insert(inst as *const Inst as usize); }
+                    }
+                    // The call reads its arguments before writing its destination.
+                    kill(inst, facts);
+                }
+            }
+        }
+        true
+    }
+    let mut elide = BTreeSet::new();
+    if *ENABLED.get_or_init(|| std::env::var("TSAOT_PRIVATE_CHECK_ELIDE").as_deref() != Ok("0")) {
+        walk(&f.body, &mut BTreeSet::new(), &mut elide);
+    }
+    elide
+}
+
 /// The class names the runtime prints in messages (`#<C>`) and `console.log`
 /// prefixes for an instance whose class value the program never observed;
 /// `TSAOT_CLASS_NAMES=0` omits the table (parity oracle only).
@@ -10015,6 +10130,7 @@ fn emit_i64_function(
         layouts: layout_plan_for(f),
         non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
+        private_elide: private_check_elision_for(f),
         lazy_frame,
         lazy_homes,
         lazy_spill: lazy_spill.clone(),
@@ -10266,6 +10382,7 @@ fn emit_f64_function(
         layouts: layout_plan_for(f),
         non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
+        private_elide: private_check_elision_for(f),
         lazy_frame,
         lazy_homes,
         lazy_spill: lazy_spill.clone(),
@@ -10406,6 +10523,7 @@ fn emit_function(
             layouts: LayoutPlan::default(),
             non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
+            private_elide: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
             lazy_spill: String::new(),
@@ -10488,6 +10606,7 @@ fn emit_function(
             layouts: LayoutPlan::default(),
             non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
+            private_elide: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
             lazy_spill: String::new(),
@@ -10570,6 +10689,7 @@ fn emit_function(
             layouts: LayoutPlan::default(),
             non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
+            private_elide: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
             lazy_spill: String::new(),
@@ -10878,6 +10998,7 @@ fn emit_function(
 
         non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
+        private_elide: private_check_elision_for(f),
 
         lazy_frame,
         lazy_homes,
@@ -23953,6 +24074,12 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
             s.push_str(&ctx.set_val(dst.0, "ts_new_set()"));
         }
         Inst::CallBuiltinStatic { dst, builtin, args } => {
+            if builtin.starts_with("private.check:") && ctx.private_elide.contains(&(inst as *const Inst as usize)) {
+                if let Some(d) = dst {
+                    s.push_str(&ctx.set_val(d.0, "TS_UNDEFINED"));
+                }
+                return;
+            }
             // f.call(thisArg, ...args) / f.apply(thisArg, arr): the Function.prototype implementations over
             // the argument vector [f, thisArg, ...] (the exporter lowers the call without the `call` read)
             if builtin == "function.call" || builtin == "function.apply" {
