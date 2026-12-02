@@ -2084,9 +2084,7 @@ struct Ctx<'a> {
     /// the returned locals when every return of the body is a boolean (bool_return_locals):
     /// a boxed entry boxes them as booleans, not numbers
     bool_returns: BTreeSet<u32>,
-    /// locals whose static type is `string` / a reference type (typed_key_locals)
-    str_typed: BTreeSet<u32>,
-    ref_typed: BTreeSet<u32>,
+    typed_locals: TypedKeyLocals,
     f64_mode: bool,
     /// Boxed locals carried by a generated shadow-root frame. Empty for
     /// coroutine emitters and when frame roots are disabled.
@@ -2371,15 +2369,12 @@ impl<'a> Ctx<'a> {
     /// one reference and null and undefined one encoding each, so the bits
     /// answer; neither side can be a string or a number.
     fn ref_eq_operands(&self, a: u32, b: u32) -> bool {
-        ref_eq_enabled()
-            && self.ref_typed.contains(&a)
-            && self.ref_typed.contains(&b)
-            && !self.unboxed.contains(&a)
-            && !self.unboxed.contains(&b)
-            && !self.int_local.contains(&a)
-            && !self.int_local.contains(&b)
-            && !self.json_locals.contains(&a)
-            && !self.json_locals.contains(&b)
+        ref_eq_enabled() && self.boxed_pair_in(a, b, &self.typed_locals.decl_ref)
+    }
+
+    fn boxed_pair_in(&self, a: u32, b: u32, set: &BTreeSet<u32>) -> bool {
+        [a, b].iter().all(|id| set.contains(id) && !self.unboxed.contains(id)
+            && !self.int_local.contains(id) && !self.json_locals.contains(id))
     }
 
     fn str_eq_operands(&self, a: u32, b: u32) -> Option<(u32, String, u32)> {
@@ -2481,6 +2476,12 @@ impl<'a> Ctx<'a> {
             format!("(d{} != 0)", id)
         } else if self.unboxed.contains(&id) {
             format!("(d{0} != 0 && d{0} == d{0})", id)
+        } else if typed_truthy_enabled() && self.typed_locals.decl_ref.contains(&id) {
+            format!("ts_truthy_ref({})", self.vname(id))
+        } else if typed_truthy_enabled() && self.typed_locals.decl_str.contains(&id) {
+            format!("ts_truthy_str({})", self.vname(id))
+        } else if typed_truthy_enabled() && self.typed_locals.decl_bool.contains(&id) {
+            format!("ts_truthy_bool({})", self.vname(id))
         } else {
             format!("ts_truthy_fast({})", self.vname(id))
         }
@@ -2651,31 +2652,42 @@ fn map_key_inline_enabled() -> bool {
     })
 }
 
-/// A function's locals by the key kind the frontend's checker named for them
-/// (Local.ty_kind, set where a local is a collection key): strings, and
-/// references (object, array or function types). Anything else names neither.
+fn typed_truthy_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_TYPED_TRUTHY").as_deref() != Ok("0"))
+}
+
+/// Probes check their key's tag. Only declaration-wide facts can specialize
+/// other uses of a local, including strict equality.
 #[derive(Default, Clone)]
 struct TypedKeyLocals {
-    str_typed: BTreeSet<u32>,
-    ref_typed: BTreeSet<u32>,
+    str_keys: BTreeSet<u32>,
+    ref_keys: BTreeSet<u32>,
+    decl_ref: BTreeSet<u32>,
+    decl_str: BTreeSet<u32>,
+    decl_bool: BTreeSet<u32>,
 }
 
 fn typed_key_locals(program: &Program) -> BTreeMap<u32, TypedKeyLocals> {
-    let mut out: BTreeMap<u32, TypedKeyLocals> = BTreeMap::new();
+    let mut out = BTreeMap::new();
     for f in &program.functions {
         let mut sets = TypedKeyLocals::default();
         for l in &f.locals {
-            match l.ty_kind.as_deref() {
-                Some("string") => {
-                    sets.str_typed.insert(l.id.0);
-                }
-                Some("reference") => {
-                    sets.ref_typed.insert(l.id.0);
-                }
+            match l.key_kind.as_deref().or(l.ty_kind.as_deref()) {
+                Some("string") => { sets.str_keys.insert(l.id.0); }
+                Some("reference") => { sets.ref_keys.insert(l.id.0); }
                 _ => {}
             }
+            if program.version >= 2 && program.strict_type_optimizations.enabled {
+                match l.ty_kind.as_deref() {
+                    Some("reference") => { sets.decl_ref.insert(l.id.0); }
+                    Some("string") => { sets.decl_str.insert(l.id.0); }
+                    Some("boolean") => { sets.decl_bool.insert(l.id.0); }
+                    _ => {}
+                }
+            }
         }
-        if !sets.str_typed.is_empty() || !sets.ref_typed.is_empty() {
+        if !sets.str_keys.is_empty() || !sets.ref_keys.is_empty() || !sets.decl_bool.is_empty() {
             out.insert(f.id.0, sets);
         }
     }
@@ -6173,17 +6185,14 @@ fn unboxed_candidates(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSe
     // parameter kinds follow this set, and a boxed `true` read as a number is
     // garbage (Session 350: `function g(flag: boolean) { if (flag) ...;
     // flag = a < b; if (flag) ... }` broke the compiler's narrowing).
-    let outside_defined: BTreeSet<u32> = f
+    let excluded: BTreeSet<u32> = f
         .params
         .iter()
         .map(|p| p.0)
         .chain(collect_catch_vars(&f.body))
+        .chain(local_class.keys().copied())
         .collect();
-    for id in truthy_only_unbox(&f.body, &unboxed) {
-        if !local_class.contains_key(&id) && !outside_defined.contains(&id) {
-            unboxed.insert(id);
-        }
-    }
+    unboxed.extend(truthy_only_unbox(&f.body, &unboxed, &excluded));
     // The returned booleans of a function whose direct entry returns a raw
     // boolean (direct_return_kind): produced in place, used only by returns
     // and conditions.
@@ -9952,8 +9961,7 @@ fn emit_i64_function(
         stack_cells: true,
         prim_kind: prim_kind_locals(f),
         bool_returns: bool_return_locals(f),
-        str_typed: typed_keys.map(|t| t.str_typed.clone()).unwrap_or_default(),
-        ref_typed: typed_keys.map(|t| t.ref_typed.clone()).unwrap_or_default(),
+        typed_locals: typed_keys.cloned().unwrap_or_default(),
         f64_mode: false,
         frame_locals,
         frame_slot: frame_layout.as_ref().map(|l| l.slot_of.clone()),
@@ -10202,8 +10210,7 @@ fn emit_f64_function(
         stack_cells: true,
         prim_kind: prim_kind_locals(f),
         bool_returns: bool_return_locals(f),
-        str_typed: typed_keys.map(|t| t.str_typed.clone()).unwrap_or_default(),
-        ref_typed: typed_keys.map(|t| t.ref_typed.clone()).unwrap_or_default(),
+        typed_locals: typed_keys.cloned().unwrap_or_default(),
         f64_mode: true,
         frame_locals,
         frame_slot: frame_layout.as_ref().map(|l| l.slot_of.clone()),
@@ -10341,8 +10348,7 @@ fn emit_function(
             stack_cells: false,
             prim_kind: prim_kind_locals(f),
         bool_returns: bool_return_locals(f),
-        str_typed: typed_keys.map(|t| t.str_typed.clone()).unwrap_or_default(),
-        ref_typed: typed_keys.map(|t| t.ref_typed.clone()).unwrap_or_default(),
+        typed_locals: typed_keys.cloned().unwrap_or_default(),
             f64_mode: false,
             frame_locals: BTreeSet::new(),
             frame_slot: None,
@@ -10422,8 +10428,7 @@ fn emit_function(
             stack_cells: false,
             prim_kind: prim_kind_locals(f),
         bool_returns: bool_return_locals(f),
-        str_typed: typed_keys.map(|t| t.str_typed.clone()).unwrap_or_default(),
-        ref_typed: typed_keys.map(|t| t.ref_typed.clone()).unwrap_or_default(),
+        typed_locals: typed_keys.cloned().unwrap_or_default(),
             f64_mode: false,
             frame_locals: BTreeSet::new(),
             frame_slot: None,
@@ -10503,8 +10508,7 @@ fn emit_function(
             stack_cells: false,
             prim_kind: prim_kind_locals(f),
         bool_returns: bool_return_locals(f),
-        str_typed: typed_keys.map(|t| t.str_typed.clone()).unwrap_or_default(),
-        ref_typed: typed_keys.map(|t| t.ref_typed.clone()).unwrap_or_default(),
+        typed_locals: typed_keys.cloned().unwrap_or_default(),
             f64_mode: false,
             frame_locals: BTreeSet::new(),
             frame_slot: None,
@@ -10812,8 +10816,7 @@ fn emit_function(
         stack_cells: true,
         prim_kind: prim_kind_locals(f),
         bool_returns: bool_return_locals(f),
-        str_typed: typed_keys.map(|t| t.str_typed.clone()).unwrap_or_default(),
-        ref_typed: typed_keys.map(|t| t.ref_typed.clone()).unwrap_or_default(),
+        typed_locals: typed_keys.cloned().unwrap_or_default(),
         f64_mode: false,
         frame_locals,
         frame_slot: frame_layout.as_ref().map(|l| l.slot_of.clone()),
@@ -12270,7 +12273,11 @@ fn truthy_unbox_enabled() -> bool {
     })
 }
 
-fn truthy_only_unbox(body: &[Inst], numeric: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn truthy_only_unbox(
+    body: &[Inst],
+    numeric: &BTreeSet<u32>,
+    excluded: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
     let mut kept: BTreeSet<u32> = BTreeSet::new();
     if !truthy_unbox_enabled() {
         return kept;
@@ -12344,7 +12351,7 @@ fn truthy_only_unbox(body: &[Inst], numeric: &BTreeSet<u32>) -> BTreeSet<u32> {
         }
     }
     for (id, dl) in &defs {
-        if !other_def.contains(id) && !dl.is_empty() {
+        if !excluded.contains(id) && !other_def.contains(id) && !dl.is_empty() {
             kept.insert(*id);
         }
     }
@@ -25795,19 +25802,19 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 // a key the program types as a string or as a reference: the
                 // indexed collection's probe in line (ts_rt.h ts_map_get_str ...;
                 // TSAOT_MAP_KEY_INLINE=0 keeps the call)
-                "map.get" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.str_typed.contains(&a.0)) => (
+                "map.get" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
                     format!("ts_map_get_str({}, {})", r, v(0)),
                     false,
                 ),
-                "map.get" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.ref_typed.contains(&a.0)) => (
+                "map.get" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
                     format!("ts_map_get_ref({}, {})", r, v(0)),
                     false,
                 ),
-                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.str_typed.contains(&a.0)) => (
+                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
                     format!("ts_bool(ts_map_has_str({}, {}))", r, v(0)),
                     false,
                 ),
-                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.ref_typed.contains(&a.0)) => (
+                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
                     format!("ts_bool(ts_map_has_ref({}, {}))", r, v(0)),
                     false,
                 ),
@@ -25834,11 +25841,11 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "weakmap.delete" => (format!("ts_bool(ts_weakmap_delete({}, {}))", r, v(0)), false),
                 // ---- Set ----
                 "set.add" => (format!("ts_set_add({}, {})", r, v(0)), false),
-                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.str_typed.contains(&a.0)) => (
+                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
                     format!("ts_bool(ts_set_has_str({}, {}))", r, v(0)),
                     false,
                 ),
-                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.ref_typed.contains(&a.0)) => (
+                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
                     format!("ts_bool(ts_set_has_ref({}, {}))", r, v(0)),
                     false,
                 ),
@@ -27547,6 +27554,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     } else if ctx.ref_eq_operands(lhs.0, rhs.0) {
                         // two references (or null/undefined): one encoding each
                         format!("({} == {})", ctx.val(lhs.0), ctx.val(rhs.0))
+                    } else if typed_truthy_enabled() && ctx.boxed_pair_in(lhs.0, rhs.0, &ctx.typed_locals.decl_str) {
+                        format!("ts_eq_str({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else {
                         format!("ts_strict_eq({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     }
@@ -27577,6 +27586,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         format!("(!ts_eq_num({}, {}))", ctx.val(x), n)
                     } else if ctx.ref_eq_operands(lhs.0, rhs.0) {
                         format!("({} != {})", ctx.val(lhs.0), ctx.val(rhs.0))
+                    } else if typed_truthy_enabled() && ctx.boxed_pair_in(lhs.0, rhs.0, &ctx.typed_locals.decl_str) {
+                        format!("(!ts_eq_str({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else {
                         format!("(!ts_strict_eq({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))
                     }

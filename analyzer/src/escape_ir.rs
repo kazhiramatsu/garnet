@@ -553,6 +553,9 @@ pub struct Local {
     /// "reference" (object, array or function types, nullable or not). A hint
     /// for an inline probe that verifies the tag anyway; None elsewhere.
     #[serde(default)]
+    pub key_kind: Option<String>,
+    /// In IR version 2, a declaration-wide type fact, including nullish values.
+    #[serde(default)]
     pub ty_kind: Option<String>,
 }
 

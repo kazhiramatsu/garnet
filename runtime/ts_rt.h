@@ -1579,11 +1579,14 @@ tsv    ts_bigint_from_u64(uint64_t u);
 tsv    ts_numeric_op(int op, tsv a, tsv b);
 tsv    ts_numeric_unary(int op, tsv v);
 tsv    ts_number_of(tsv v);   /* Number(v) */
+#ifndef TSAOT_TYPED_TRUTHY
+#define TSAOT_TYPED_TRUTHY 1
+#endif
 TS_RT_ALWAYS_INLINE int ts_truthy_fast(tsv v){
   if (ts_is_num(v)){ double d=ts_to_num(v); return d!=0 && !(d!=d); }
   uint16_t t = TS_TOP16(v);
 #ifdef TS_PROGRAM_BIGINT
-  if (t == TS_SEL_OBJECT) return !(((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_BIGINT && ((ts_bigint*)ts_obj_ptr(v))->len == 0);
+  if (t == TS_SEL_OBJECT) return !((!TSAOT_TYPED_TRUTHY || TS_RT_UNLIKELY(g_has_bigint)) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_BIGINT && ((ts_bigint*)ts_obj_ptr(v))->len == 0);
   if (t == TS_SEL_FUNC) return 1;
 #else
   if (t == TS_SEL_OBJECT || t == TS_SEL_FUNC) return 1;
@@ -1596,6 +1599,27 @@ TS_RT_ALWAYS_INLINE int ts_truthy_fast(tsv v){
   return 1;   /* a symbol: every other value is one of the above (ts_truthy's order) */
 }
 static inline int ts_is_nullish_fast(tsv v){ return ts_is_null(v) || ts_is_undef(v); }
+static inline int ts_truthy_ref(tsv v){
+#ifdef TS_VALUE_CHECK
+  if (TS_RT_UNLIKELY(!ts_is_nullish_fast(v) && !ts_is_func(v) && (!ts_is_obj(v) || ts_is_prim_cell(v))))
+    ts_value_check_failed("ts_truthy_ref of primitive", v);
+#endif
+  return !ts_is_nullish_fast(v);
+}
+static inline int ts_truthy_str(tsv v){
+  if (ts_is_short_str(v)) return ts_short_str_len(v) != 0;
+  if (ts_is_heap_str(v)) return ts_str_ptr_typed(v)->len != 0;
+#ifdef TS_VALUE_CHECK
+  if (TS_RT_UNLIKELY(!ts_is_nullish_fast(v))) ts_value_check_failed("ts_truthy_str of non-string", v);
+#endif
+  return 0;
+}
+static inline int ts_truthy_bool(tsv v){
+#ifdef TS_VALUE_CHECK
+  if (TS_RT_UNLIKELY(!ts_is_bool(v) && !ts_is_nullish_fast(v))) ts_value_check_failed("ts_truthy_bool of non-boolean", v);
+#endif
+  return (int)(v & 1u);
+}
 /* `typeof x === "lit"` as a tag test (the emitter fuses the compare); each
    predicate mirrors ts_typeof's classification order exactly. */
 #if TSAOT_COLD_PATHS
@@ -2665,9 +2689,35 @@ TS_RT_ALWAYS_INLINE int ts_eq_num(tsv x, double n){
    value against dozens of labels). */
 TS_RT_ALWAYS_INLINE int ts_eq_strlit(tsv x, tsv lit, uint32_t len){
   if (x == lit) return 1;
+#if TSAOT_TYPED_TRUTHY
+  if (len == 0) {
+    if (ts_is_heap_str(x)) return ts_str_ptr_typed(x)->len == 0;
+    return !ts_is_short_str(lit) && ts_is_short_str(x) && ts_short_str_len(x) == 0;
+  }
+  if (ts_is_heap_str(x)) {
+    const ts_string* s = ts_str_ptr_typed(x);
+    if (s->len != len) return 0;
+    if (!ts_is_short_str(lit) && (s->flags & TS_STR_FLAG_HASHED) && s->hash != ts_str_ptr_typed(lit)->hash) return 0;
+    return ts_strict_eq_str(x, lit);
+  }
+  return len <= TS_SHORTSTR_MAX && !ts_is_short_str(lit) && ts_is_short_str(x) &&
+         ts_short_str_len(x) == len && ts_strict_eq_str(x, lit);
+#else
   if (ts_is_heap_str(x)) return ts_str_ptr_typed(x)->len == len && ts_strict_eq_str(x, lit);
   if (ts_is_short_str(x)) return ts_short_str_len(x) == len && ts_strict_eq_str(x, lit);
   return 0;
+#endif
+}
+TS_RT_ALWAYS_INLINE int ts_eq_str(tsv a, tsv b){
+  if (a == b) return 1;
+  if (ts_is_heap_str(a) && ts_is_heap_str(b)) {
+    const ts_string* x = ts_str_ptr_typed(a);
+    const ts_string* y = ts_str_ptr_typed(b);
+    if (x->len != y->len) return 0;
+    if ((x->flags & y->flags & TS_STR_FLAG_HASHED) && x->hash != y->hash) return 0;
+    return ts_strict_eq_str(a, b);
+  }
+  return ts_is_str(a) && ts_is_str(b) && ts_strict_eq_str(a, b);
 }
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int  ts_relational_slow(tsv a, tsv b, int op);
 /* `<` `<=` `>` `>=` on boxed operands (op 0:< 1:<= 2:> 3:>=): two numbers in

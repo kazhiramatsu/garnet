@@ -851,7 +851,9 @@ interface Local {
    *  key: "string" (string types, nullable or not) or "reference" (object,
    *  array or function types, nullable or not). A hint for the emitter's
    *  inline probe, which verifies the value's tag anyway. */
-  tyKind?: "string" | "reference";
+  keyKind?: "string" | "reference";
+  /** Declared type, allowing null and undefined. Shared locals retain their declaration at every use. */
+  tyKind?: "string" | "reference" | "boolean";
 }
 /** A scope record (capture context): the synthetic class holding one owner
  *  function's record-resident captured bindings. See docs/capture_contexts_design.md. */
@@ -1630,48 +1632,50 @@ class Exporter {
     return undefined;
   }
 
-  /** The key kind of a collection key expression by its checker type, null
-   *  and undefined members set aside: every member string-like -> "string",
-   *  every member an object type -> "reference", anything else (any, unknown,
-   *  a number, a mixed union, a type parameter) -> undefined. */
-  /** Is the declared type of `e` made of references only: object types (class
-   *  instances, arrays, functions, object literals) and null/undefined, with no
-   *  primitive, any, unknown, type parameter or intersection member? An
-   *  identifier answers for its declaration's type and a property access for
-   *  the property's, not the flow-narrowed type at this site, because the
-   *  local that holds a variable serves all its sites. */
-  declaredReferenceOnly(e: ts.Expression): boolean {
+  private typedTruthy = process.env.TSAOT_TYPED_TRUTHY !== "0";
+
+  /** At an identifier or property, only its declaration describes all uses of the local.
+   * Assertions and non-null markers erase to their operand during lowering. */
+  private declaredKind(e: ts.Expression): Local["tyKind"] {
+    if (!this.strictTypeOptimizationsEnabled()) return undefined;
+    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) ||
+           ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isSatisfiesExpression(e))
+      e = e.expression;
+    if (this.hasForeign && this.foreignValue(e)) return undefined;
     let t: ts.Type | undefined;
-    try {
-      let inner: ts.Expression = e;
-      while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
-      if (ts.isIdentifier(inner) || (ts.isPropertyAccessExpression(inner) && ts.isIdentifier(inner.name))) {
-        const sym = this.checker.getSymbolAtLocation(ts.isIdentifier(inner) ? inner : inner.name);
-        const target = sym && (sym.flags & ts.SymbolFlags.Alias) ? this.checker.getAliasedSymbol(sym) : sym;
-        if (!target) return false;
-        const anyChecker = this.checker as unknown as { getTypeOfSymbol?: (s: ts.Symbol) => ts.Type };
-        t = anyChecker.getTypeOfSymbol ? anyChecker.getTypeOfSymbol(target)
-          : (target.valueDeclaration ? this.checker.getTypeOfSymbolAtLocation(target, target.valueDeclaration) : undefined);
-      } else {
-        t = this.checker.getTypeAtLocation(inner);
-      }
-    } catch { return false; }
-    if (!t) return false;
-    const F = ts.TypeFlags;
-    if (this.typeHasAnyOrUnknown(t)) return false;
-    const members = (t.flags & F.Union) ? (t as ts.UnionType).types : [t];
-    let live = 0;
-    for (const m of members) {
-      if (m.flags & (F.Undefined | F.Null | F.Void)) continue;
-      if (!(m.flags & F.Object)) return false;
-      live++;
+    if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
+      const sym = this.checker.getSymbolAtLocation(ts.isIdentifier(e) ? e : e.name);
+      const target = sym && (sym.flags & ts.SymbolFlags.Alias) ? this.checker.getAliasedSymbol(sym) : sym;
+      if (target?.valueDeclaration) t = this.checker.getTypeOfSymbolAtLocation(target, target.valueDeclaration);
+    } else {
+      t = this.checker.getTypeAtLocation(e);
     }
-    return live > 0;
+    if (!t || this.typeHasAnyOrUnknown(t)) return undefined;
+    const F = ts.TypeFlags;
+    const live = (t.isUnion() ? t.types : [t]).filter(m => !(m.flags & (F.Undefined | F.Null | F.Void)));
+    if (live.length === 0) return undefined;
+    if (live.every(m => m.flags & F.StringLike)) return "string";
+    if (live.every(m => m.flags & F.BooleanLike)) return "boolean";
+    if (live.every(m => m.flags & F.Object)) {
+      // Structural types such as {} and {length: number} can admit primitives.
+      const c = this.checker;
+      if ([c.getStringType(), c.getNumberType(), c.getBooleanType(), c.getBigIntType(), c.getESSymbolType()]
+          .some(primitive => live.some(m => c.isTypeAssignableTo(primitive, m)))) return undefined;
+      return "reference";
+    }
+    return undefined;
   }
-  /** Mark a local as holding references only (docs/ref_eq_design.md). */
-  markReferenceLocal(ctx: FnCtx, local: number): void {
-    const l = ctx.locals[local] as { tyKind?: "string" | "reference" };
-    if (l && l.tyKind === undefined) l.tyKind = "reference";
+
+  private markTypedOperand(ctx: FnCtx, id: number, e: ts.Expression): void {
+    // Some expressions (comma, assignment, erased casts) return an existing
+    // variable slot. Its declaration is recorded when the slot is created.
+    if (this.typedTruthy && !this.isMutableStorageLocal(ctx, id))
+      ctx.locals[id].tyKind ??= this.declaredKind(e);
+  }
+  private lowerTruthyOperand(ctx: FnCtx, e: ts.Expression): number {
+    const id = this.lowerExpr(ctx, e);
+    this.markTypedOperand(ctx, id, e);
+    return id;
   }
   keyKindOfExpr(expr: ts.Expression): "string" | "reference" | undefined {
     let t: ts.Type;
@@ -1766,6 +1770,9 @@ class Exporter {
     const existing = ctx.localOfSymbol.get(sym);
     if (existing !== undefined) { (ctx.storageLocals ??= new Set()).add(existing); return existing; }
     const id = this.newLocal(ctx, refKind, name);
+    const decl = sym.valueDeclaration;
+    if (this.typedTruthy && decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) && ts.isIdentifier(decl.name))
+      ctx.locals[id].tyKind = this.declaredKind(decl.name);
     ctx.localOfSymbol.set(sym, id);
     (ctx.storageLocals ??= new Set()).add(id);
     return id;
@@ -7932,7 +7939,7 @@ class Exporter {
               if ((bname === "map.get" || bname === "map.has" || bname === "set.has") && argLs.length >= 1) {
                 const kk = this.keyKindOfExpr(node.arguments[0]);
                 const kl = ctx.locals[argLs[0]];
-                if (kk !== undefined && kl && kl.tyKind === undefined) kl.tyKind = kk;
+                if (kk !== undefined && kl && kl.keyKind === undefined) kl.keyKind = kk;
               }
               // Array.concat is variadic: fold each argument through the 2-arg
               // runtime (which spreads array args and appends non-array values).
@@ -8537,6 +8544,7 @@ class Exporter {
       const pre = ts.isElementAccessExpression(target) || (ts.isPropertyAccessExpression(target) && this.isPlainFieldStoreTarget(target))
         ? this.lowerAssignRefPre(ctx, target, this.mayHaveSideEffect(node.right)) : undefined;
       const cur = pre ? this.lowerReadFromRef(ctx, target, pre) : this.lowerExpr(ctx, node.left);
+      this.markTypedOperand(ctx, cur, target);
       const res = this.newLocal(ctx, this.refKindOf(node));
       ctx.body.push({ kind: "Copy", dst: res, src: cur });
       const assignBody = this.captureBody(ctx, () => {
@@ -8573,7 +8581,7 @@ class Exporter {
         }
       }
       const res = this.newLocal(ctx, this.refKindOf(node));
-      const lhs = this.lowerExpr(ctx, node.left);
+      const lhs = this.lowerTruthyOperand(ctx, node.left);
       ctx.body.push({ kind: "Copy", dst: res, src: lhs });
       const rhsBody = this.captureBody(ctx, () => {
         const rhs = this.lowerExpr(ctx, node.right);
@@ -8628,15 +8636,13 @@ class Exporter {
       // sequence-point eval: snapshot a bare-variable lhs if rhs may mutate it.
       const [lhs, rhs] = this.lowerSequenced(ctx, [node.left, node.right]);
       const dst = this.newLocal(ctx, this.refKindOf(node));
-      // `a === b` with both operands declared as references (object types,
-      // null, undefined; no primitive, any, unknown or type parameter): the
-      // operands' locals are marked reference-typed, and the emitter compares
-      // the bits (docs/ref_eq_design.md). The declared types, not the
-      // narrowed ones: a variable's local serves every site of the variable.
-      if ((op === "===" || op === "!==") && this.strictTypeOptimizationsEnabled() &&
-          this.declaredReferenceOnly(node.left) && this.declaredReferenceOnly(node.right)) {
-        this.markReferenceLocal(ctx, lhs);
-        this.markReferenceLocal(ctx, rhs);
+      if (op === "===" || op === "!==") {
+        if (this.typedTruthy) {
+          this.markTypedOperand(ctx, lhs, node.left);
+          this.markTypedOperand(ctx, rhs, node.right);
+        } else if (this.declaredKind(node.left) === "reference" && this.declaredKind(node.right) === "reference") {
+          ctx.locals[lhs].tyKind = ctx.locals[rhs].tyKind = "reference";
+        }
       }
       if (op) ctx.body.push({ kind: "BinOp", dst, op, lhs, rhs });
       else this.unsupported(node, `binary operator ${ts.SyntaxKind[node.operatorToken.kind]}`);
@@ -8827,6 +8833,7 @@ class Exporter {
         // `!x` is a boolean; classify via the node type so it boxes as a JS
         // boolean (printed true/false) unless later proven truthy-only & unboxed.
         const dst = this.newLocal(ctx, this.refKindOf(node));
+        this.markTypedOperand(ctx, operand, node.operand);
         ctx.body.push({ kind: "UnOp", dst, op: "!", operand });
         return dst;
       }
@@ -15860,7 +15867,7 @@ class Exporter {
       const decided = this.constCondValue(node);
       if (decided !== undefined) return this.constBool(ctx, decided);
     }
-    if (!this.condFlags) return this.lowerExpr(ctx, node);
+    if (!this.condFlags) return this.lowerTruthyOperand(ctx, node);
     let e: ts.Expression = node;
     while (ts.isParenthesizedExpression(e)) e = e.expression;
     if (ts.isBinaryExpression(e) &&
@@ -15884,7 +15891,7 @@ class Exporter {
       ctx.body.push({ kind: "UnOp", dst, op: "!", operand: inner });
       return dst;
     }
-    return this.lowerExpr(ctx, node);
+    return this.lowerTruthyOperand(ctx, node);
   }
   /** A condition operand's truthiness as a primitive: a logical expression or a
    *  `!` is one already; a value in a primitive local holds a number the test
@@ -15898,7 +15905,7 @@ class Exporter {
           e.operatorToken.kind === ts.SyntaxKind.BarBarToken)) ||
         (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken))
       return this.lowerCond(ctx, node);
-    const v = this.lowerExpr(ctx, node);
+    const v = this.lowerTruthyOperand(ctx, node);
     if (ctx.locals[v] !== undefined && ctx.locals[v].refKind === "primitive") return v;
     const neg = this.newLocal(ctx, "primitive");
     ctx.body.push({ kind: "UnOp", dst: neg, op: "!", operand: v });
@@ -19112,7 +19119,8 @@ class Exporter {
       for (const fn of this.functions) resolve(fn.body);
     }
     return {
-      version: 1,
+      // In version 1 tyKind also held flow-narrowed collection-key hints.
+      version: 2,
       strictTypeOptimizations: this.strictTypeOptimizationProfile(),
       closedReceivers: process.env.TSAOT_CLOSED_RECEIVERS === "0"
         ? { closed: false, reasons: ["TSAOT_CLOSED_RECEIVERS=0"], count: 0 }
