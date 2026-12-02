@@ -569,11 +569,7 @@ fn emit_program_with_string_plans(
     s.push_str("};\n");
     let _ = write!(s, "static const char* FN_NAME[{}] = {{", maxid + 1);
     for i in 0..=maxid {
-        let nm = functions_by_id[i as usize]
-            .and_then(|f| f.name.as_deref())
-            // a synthesized __module_init / anonymous fn has no JS name -> "".
-            .filter(|n| !(*n == "__module_init" || n.starts_with("__get_export_") || n.starts_with("__class_ctor_") || n.starts_with("__static_init_") || n.starts_with("__lazy_init_")))
-            .unwrap_or("");
+        let nm = functions_by_id[i as usize].map_or("", function_js_name);
         let _ = write!(s, "{}, ", c_string_lit(nm));
     }
     s.push_str("};\n\n");
@@ -592,12 +588,7 @@ fn emit_program_with_string_plans(
     // 1 generator, 2 async generator, 3 async function (ts_set_fn_kind): their values have prototypes of their own
     let _ = write!(s, "static const uint8_t FN_KIND[{}] = {{", maxid + 1);
     for i in 0..=maxid {
-        let k = functions_by_id[i as usize].map_or(0, |f| match (f.is_generator, f.is_async) {
-            (true, false) => 1,
-            (true, true) => 2,
-            (false, true) => 3,
-            (false, false) => 0,
-        });
+        let k = functions_by_id[i as usize].map_or(0, function_kind);
         let _ = write!(s, "{}, ", k);
     }
     s.push_str("};\n\n");
@@ -1107,7 +1098,7 @@ fn emit_program_with_string_plans(
                 &fclass,
                 &fn_names,
                 &wksym,
-                &fn_takes_this,
+                &functions_by_id,
                 &i64_fast,
                 &f64_fast,
                 &direct_sigs,
@@ -1128,7 +1119,7 @@ fn emit_program_with_string_plans(
                 &fclass,
                 &fn_names,
                 &wksym,
-                &fn_takes_this,
+                &functions_by_id,
                 &i64_fast,
                 &f64_fast,
                 &direct_sigs,
@@ -1147,7 +1138,7 @@ fn emit_program_with_string_plans(
             &fclass,
             &fn_names,
             &wksym,
-            &fn_takes_this,
+            &functions_by_id,
             pf,
             &i64_fast,
             &f64_fast,
@@ -1326,6 +1317,22 @@ fn emit_program_with_string_plans(
         s.insert_str(rx_native_at, &natives);
     }
     s
+}
+
+fn function_js_name(f: &Function) -> &str {
+    // Synthetic module and class initializers have no JavaScript name.
+    f.name.as_deref()
+        .filter(|n| !(*n == "__module_init" || n.starts_with("__get_export_") || n.starts_with("__class_ctor_") || n.starts_with("__static_init_") || n.starts_with("__lazy_init_")))
+        .unwrap_or("")
+}
+
+fn function_kind(f: &Function) -> u8 {
+    match (f.is_generator, f.is_async) {
+        (true, false) => 1,
+        (true, true) => 2,
+        (false, true) => 3,
+        (false, false) => 0,
+    }
 }
 
 /// The C symbol of a function: `fn_<id>_<name>` with the exporter's context-derived debug
@@ -2003,8 +2010,8 @@ struct Ctx<'a> {
     fn_names: &'a BTreeMap<u32, String>,
     /// method-name id -> well-known-symbol id (for TS_KEY_WKSYM keys). §3.6.
     wksym: &'a BTreeMap<u32, u32>,
-    /// fn id -> takes_this (reads args[0] as `this`); for call/apply/bind + closures.
-    fn_takes_this: &'a BTreeMap<u32, bool>,
+    /// Target definitions for call conventions and first-class function metadata.
+    functions_by_id: &'a [Option<&'a Function>],
     /// Leading cell params of the function being emitted that arrive through
     /// the environment register (0 under the legacy merged convention).
     cur_capture_count: usize,
@@ -2221,6 +2228,9 @@ impl<'a> Ctx<'a> {
             parts.push("ts_frame_pop(&F.h);".to_string());
         }
         parts.join(" ")
+    }
+    fn function_by_id(&self, id: u32) -> Option<&Function> {
+        self.functions_by_id.get(id as usize).copied().flatten()
     }
     fn fn_name_of(&self, id: u32) -> String {
         self.fn_names
@@ -3172,6 +3182,11 @@ fn eh_return_pop_enabled() -> bool {
         )
     })
 }
+fn closure_full_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_CLOSURE_FULL").as_deref() != Ok("0"))
+}
+
 fn closure_env_abi_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -9727,7 +9742,7 @@ fn emit_i64_function(
     fclass: &BTreeMap<u32, u32>,
     fn_names: &BTreeMap<u32, String>,
     wksym: &BTreeMap<u32, u32>,
-    fn_takes_this: &BTreeMap<u32, bool>,
+    functions_by_id: &[Option<&Function>],
     i64_fast: &BTreeMap<u32, I64FuncInfo>,
     f64_fast: &BTreeMap<u32, F64FuncInfo>,
     direct_sigs: &BTreeMap<u32, DirectSig>,
@@ -9910,7 +9925,7 @@ fn emit_i64_function(
         strat,
         fn_names,
         wksym,
-        fn_takes_this,
+        functions_by_id,
         cur_capture_count: own_capture_count(f),
         this_local: this_local_of(f, fclass),
         i64_fast,
@@ -9982,7 +9997,7 @@ fn emit_f64_function(
     fclass: &BTreeMap<u32, u32>,
     fn_names: &BTreeMap<u32, String>,
     wksym: &BTreeMap<u32, u32>,
-    fn_takes_this: &BTreeMap<u32, bool>,
+    functions_by_id: &[Option<&Function>],
     i64_fast: &BTreeMap<u32, I64FuncInfo>,
     f64_fast: &BTreeMap<u32, F64FuncInfo>,
     direct_sigs: &BTreeMap<u32, DirectSig>,
@@ -10160,7 +10175,7 @@ fn emit_f64_function(
         strat,
         fn_names,
         wksym,
-        fn_takes_this,
+        functions_by_id,
         cur_capture_count: own_capture_count(f),
         this_local: this_local_of(f, fclass),
         i64_fast,
@@ -10231,7 +10246,7 @@ fn emit_function(
     fclass: &BTreeMap<u32, u32>,
     fn_names: &BTreeMap<u32, String>,
     wksym: &BTreeMap<u32, u32>,
-    fn_takes_this: &BTreeMap<u32, bool>,
+    functions_by_id: &[Option<&Function>],
     param_facts: &BTreeMap<u32, NumFact>,
     i64_fast: &BTreeMap<u32, I64FuncInfo>,
     f64_fast: &BTreeMap<u32, F64FuncInfo>,
@@ -10299,7 +10314,7 @@ fn emit_function(
             strat,
             fn_names,
             wksym,
-            fn_takes_this,
+            functions_by_id,
             cur_capture_count: own_capture_count(f),
             this_local: this_local_of(f, fclass),
             i64_fast,
@@ -10380,7 +10395,7 @@ fn emit_function(
             strat,
             fn_names,
             wksym,
-            fn_takes_this,
+            functions_by_id,
             cur_capture_count: own_capture_count(f),
             this_local: this_local_of(f, fclass),
             i64_fast,
@@ -10461,7 +10476,7 @@ fn emit_function(
             strat,
             fn_names,
             wksym,
-            fn_takes_this,
+            functions_by_id,
             cur_capture_count: own_capture_count(f),
             this_local: this_local_of(f, fclass),
             i64_fast,
@@ -10770,7 +10785,7 @@ fn emit_function(
         strat,
         fn_names,
         wksym,
-        fn_takes_this,
+        functions_by_id,
         cur_capture_count: own_capture_count(f),
         this_local: this_local_of(f, fclass),
         i64_fast,
@@ -11545,7 +11560,7 @@ fn emit_known_callee_guards(
     let arm = |k: u32, cells: &str, this_expr: &str| -> Option<(String, String)> {
         let sig = ctx.direct_sigs.get(&k)?;
         let ncap = callee_capture_count(k);
-        let takes_this = *ctx.fn_takes_this.get(&k).unwrap_or(&false);
+        let takes_this = ctx.function_by_id(k).is_some_and(|f| f.takes_this);
         let lead = ncap + usize::from(takes_this);
         if sig.kinds.len() < lead || sig.kinds[..lead].iter().any(|kd| !matches!(kd, ParamKind::Boxed)) {
             return None;
@@ -23582,7 +23597,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 );
             }
             let env_abi = callee_ncap > 0;
-            let make_fn = match (st == AllocStrategy::PretenuredHeap, env_abi) {
+            let mut make_fn = match (st == AllocStrategy::PretenuredHeap, env_abi) {
                 (true, true) => "ts_make_closure_t_pretenured",
                 (true, false) => "ts_make_fn_t_pretenured",
                 (false, true) => "ts_make_closure_t",
@@ -23594,13 +23609,31 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 "ts_new_proto"
             };
             let fname = ctx.fn_name_of(func.0);
-            let tt = if *ctx.fn_takes_this.get(&func.0).unwrap_or(&false) {
-                1
-            } else {
-                0
-            };
+            let target = ctx.function_by_id(func.0).expect("missing closure target");
             let dst_name = ctx.vname(dst.0);
-            let mut set_meta = if lazy_fn_prototype_enabled() {
+            let mut stack_init = "ts_init_fn_stack";
+            let mut args = (target.takes_this as u8).to_string();
+            let mut set_meta = if closure_full_enabled() {
+                stack_init = "ts_init_fn_stack_full";
+                make_fn = "ts_make_closure_full";
+                let mut flags = Vec::new();
+                if target.takes_this { flags.push("TS_CLOSURE_TAKES_THIS"); }
+                if env_abi { flags.push("TS_CLOSURE_ENV_ABI"); }
+                if target.has_prototype && lazy_fn_prototype_enabled() { flags.push("TS_CLOSURE_LAZY_PROTO"); }
+                if st == AllocStrategy::PretenuredHeap { flags.push("TS_CLOSURE_PRETENURED"); }
+                let flags = if flags.is_empty() { "0".to_string() } else { flags.join(" | ") };
+                let arity = target.arity.min(u16::MAX as u32);
+                args = format!("{flags}, {arity}u, {}", c_string_lit(function_js_name(target)));
+                let mut post = String::new();
+                if target.has_prototype && !lazy_fn_prototype_enabled() {
+                    let _ = writeln!(post, "  ts_set_fn_prototype({dst_name}, {make_proto}());");
+                }
+                let kind = function_kind(target);
+                if kind != 0 {
+                    let _ = writeln!(post, "  {dst_name} = ts_set_fn_kind({dst_name}, {kind}, {}u);", func.0);
+                }
+                post
+            } else if lazy_fn_prototype_enabled() {
                 format!(
                     "  ts_set_fn_meta({0}, FN_ARITY[{1}], FN_NAME[{1}]);\n  if (FN_HAS_PROTOTYPE[{1}]) ts_set_fn_prototype_lazy({0});\n  if (FN_KIND[{1}]) {0} = ts_set_fn_kind({0}, FN_KIND[{1}], {1}u);\n",
                     dst_name, func.0)
@@ -23627,7 +23660,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     }
                     "_sce".to_string()
                 };
-                let _ = writeln!(s, "  ts_init_fn_stack(_scf, (ts_code){}, {}, {}, {});", fname, env, captures.len(), tt);
+                let _ = writeln!(s, "  {stack_init}(_scf, (ts_code){}, {}, {}, {});", fname, env, captures.len(), args);
                 let _ = writeln!(s, "  {} = ts_func_v(_scf); }} /* site {} Stack (checked) */", dst_name, site.0);
                 s.push_str(&set_meta);
                 return;
@@ -23643,12 +23676,12 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 }
                 let _ = writeln!(
                     s,
-                    "  ts_init_fn_stack(&sfn{0}, (ts_code){1}, {2}, {3}, {4});",
+                    "  {stack_init}(&sfn{0}, (ts_code){1}, {2}, {3}, {4});",
                     dst.0,
                     fname,
                     if captures.is_empty() { "NULL".to_string() } else { format!("senv{}", dst.0) },
                     captures.len(),
-                    tt
+                    args
                 );
                 let _ = writeln!(s, "  {} = ts_func_v(&sfn{}); /* site {} Stack */", dst_name, dst.0, site.0);
                 if site_stats_enabled() {
@@ -23664,7 +23697,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     dst_name,
                     make_fn,
                     fname,
-                    tt,
+                    args,
                     site.0,
                     st
                 );
@@ -23686,7 +23719,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     make_fn,
                     fname,
                     captures.len(),
-                    tt,
+                    args,
                     site.0,
                     st
                 );

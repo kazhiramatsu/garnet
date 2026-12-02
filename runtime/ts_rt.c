@@ -1994,7 +1994,7 @@ static tsv g_abort_signal_proto_v = TS_NULL;     /* simplified AbortSignal.proto
 /* Function.prototype is itself a callable no-op FUNCTION in JS (typeof "function",
    length 0, name ""), so it is a real ts_func (not a plain object). Every function's
    proto points at it. A GC-root holder keeps it alive even with zero live functions. */
-static tsv g_function_proto_v = TS_UNDEFINED; /* Function.prototype callable singleton */
+tsv g_function_proto_v = TS_NULL; /* Null until the callable singleton is installed. */
 static tsv g_string_proto_v = TS_NULL;  /* String.prototype (for any-typed string method dispatch) */
 static tsv g_regexp_proto_v = TS_NULL;  /* RegExp.prototype (method values for AOT RegExp objects) */
 static tsv g_number_proto_v = TS_NULL;  /* Number.prototype (for any-typed number method dispatch) */
@@ -2396,7 +2396,7 @@ static tsv ts_make_fn_impl(ts_code code, tsv* env, uint32_t envlen, int pretenur
   ts_func* f = pretenured
     ? gc_alloc_pretenured(sizeof(ts_func), TS_KIND_FUNC)
     : gc_alloc(sizeof(ts_func), TS_KIND_FUNC);
-  f->o.proto = ts_proto_ref(g_function_proto_v) ? g_function_proto_v : TS_NULL;
+  f->o.proto = g_function_proto_v;
   f->code = (void*)code;
   f->prototype_prop = TS_UNDEFINED;
   tsv fv = ts_func_v(f);
@@ -2442,17 +2442,15 @@ tsv ts_make_closure_t_pretenured(ts_code code, tsv* env, uint32_t envlen, int ta
   f->env_abi = (uint8_t)(envlen ? 1 : 0);
   return fv;
 }
+tsv ts_make_closure_full(ts_code code, tsv* env, uint32_t envlen,
+                         uint8_t flags, uint16_t arity, const char* name){
+  tsv fv = ts_make_fn_impl(code, env, envlen, !!(flags & TS_CLOSURE_PRETENURED));
+  ts_init_closure_meta((ts_func*)ts_ptr(fv), flags, arity, name);
+  return fv;
+}
 void ts_init_fn_stack(ts_func* f, ts_code code, tsv* env, uint32_t envlen, int takes_this){
-  memset(f, 0, sizeof(*f));
-  f->o.h.kind = TS_KIND_FUNC;
-  f->o.h.gen = TS_GEN_NONHEAP;
-  f->o.proto = ts_proto_ref(g_function_proto_v) ? g_function_proto_v : TS_NULL;
-  f->code = (void*)code;
-  f->prototype_prop = TS_UNDEFINED;
-  f->env = envlen ? env : NULL;
-  f->envlen = envlen;
-  f->env_abi = (uint8_t)(envlen ? 1 : 0);
-  f->takes_this = (uint8_t)(takes_this ? 1 : 0);
+  uint8_t flags = (takes_this ? TS_CLOSURE_TAKES_THIS : 0) | (envlen ? TS_CLOSURE_ENV_ABI : 0);
+  ts_init_fn_stack_full(f, code, env, envlen, flags, 0, NULL);
 }
 void ts_set_fn_meta(tsv fn, uint32_t arity, const char* name){
   if (!ts_is_func(fn)) return;

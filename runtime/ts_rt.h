@@ -2081,6 +2081,7 @@ enum { TS_SITE_YOUNG = 0, TS_SITE_TENURED = 1, TS_SITE_NEVER = 2 };
 extern ts_alloc_site g_alloc_sites[];
 extern tsv g_array_proto_v;    /* Array.prototype; null before the setup */
 extern tsv g_object_proto_v;   /* Object.prototype; null before the setup */
+extern tsv g_function_proto_v; /* Rooted Function.prototype, shared by runtime and generated code in every TS_ISO_MODE. */
 /* A class instance at a site: the unzeroed run's bump, the header word (the kind, the young
    generation, the sidecar and sized flags, the site, the extent) and the prefix; the generated
    code then writes the class index and every field. A tenured site, a class without struct
@@ -2792,6 +2793,32 @@ tsv  ts_make_closure_t_pretenured(ts_code code, tsv* env, uint32_t envlen, int t
    proved never leaves its frame): the fields ts_make_fn_impl/ts_make_closure_t
    set, on a non-heap cell whose environment is the caller's array. */
 void ts_init_fn_stack(ts_func* f, ts_code code, tsv* env, uint32_t envlen, int takes_this);
+enum {
+  TS_CLOSURE_TAKES_THIS = 1, TS_CLOSURE_ENV_ABI = 2,
+  TS_CLOSURE_LAZY_PROTO = 4, TS_CLOSURE_PRETENURED = 8
+};
+/* Both constructors start with a zeroed function cell. */
+static inline void ts_init_closure_meta(ts_func* f, uint8_t flags, uint16_t arity, const char* name){
+  f->takes_this = !!(flags & TS_CLOSURE_TAKES_THIS);
+  f->env_abi = !!(flags & TS_CLOSURE_ENV_ABI);
+  f->constructable = f->proto_lazy = !!(flags & TS_CLOSURE_LAZY_PROTO);
+  f->arity = arity;
+  f->name = name;
+}
+TS_RT_ALWAYS_INLINE void ts_init_fn_stack_full(ts_func* f, ts_code code, tsv* env, uint32_t envlen,
+                                               uint8_t flags, uint16_t arity, const char* name){
+  memset(f, 0, sizeof(*f));
+  f->o.h.kind = TS_KIND_FUNC;
+  f->o.h.gen = TS_GEN_NONHEAP;
+  f->o.proto = g_function_proto_v;
+  f->code = (void*)code;
+  f->prototype_prop = TS_UNDEFINED;
+  f->env = envlen ? env : NULL;
+  f->envlen = envlen;
+  ts_init_closure_meta(f, flags, arity, name);
+}
+tsv ts_make_closure_full(ts_code code, tsv* env, uint32_t envlen,
+                         uint8_t flags, uint16_t arity, const char* name);
 tsv  ts_make_class_value_cells(uint32_t class_id, ts_code ctor, tsv* env, uint32_t envlen);
 tsv  ts_make_class_value_cells_once(uint32_t class_id, ts_code ctor, tsv* env, uint32_t envlen);
 /* Give fn an own `.prototype` without allocating it: the fresh object (and its
