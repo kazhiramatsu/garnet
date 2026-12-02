@@ -204,6 +204,8 @@ pub struct ClassDef {
     pub own_methods: Vec<MethodDef>,
     pub own_fields: Vec<Name>,
     pub instantiated: bool,
+    #[serde(default)]
+    pub is_internal_ctx: bool,
     pub stable: bool,
     /// Monomorphization: concrete scalar type per field id, when a generic class
     /// is instantiated with a uniform concrete type argument (RTA-style). A field

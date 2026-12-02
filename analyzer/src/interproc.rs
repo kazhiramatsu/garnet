@@ -1431,7 +1431,7 @@ pub fn analyze_program(program: &Program) -> EscapeResult {
         big_classes: program
             .classes
             .iter()
-            .filter(|c| c.name.as_deref().is_some_and(|n| n.starts_with("__ctx_")) && c.own_fields.len() > limit)
+            .filter(|c| c.is_internal_ctx && c.own_fields.len() > limit)
             .map(|c| c.id.0)
             .collect(),
     };

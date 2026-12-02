@@ -154,6 +154,8 @@ export interface ClassInfo {
   name: string;
   /** A class expression without a name: `name` is an internal label, the value's `name` is inferred at its site. */
   anonymous?: boolean;
+  /** Only compiler-created capture records and cells carry this flag. */
+  isInternalCtx?: boolean;
   parentName?: string;
   /** The `extends` target's SYMBOL (lexical name resolution), captured for an
    *  identifier base. Resolving the parent via this symbol (not by name) is

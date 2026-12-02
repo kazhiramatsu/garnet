@@ -86,6 +86,7 @@ pub fn emit_program_with_string_metrics(
     result: &EscapeResult,
     string_metric_plan: &StringMetricPlan,
 ) -> String {
+    init_may_freeze_ctx(program);
     may_freeze_instances_init(program);
     let string_materialization_plan = crate::string_materialization::analyze_program(program);
     emit_program_with_string_plans(
@@ -930,7 +931,7 @@ fn emit_program_with_string_plans(
                     "  ts_set_proto(CLASS_PROTO[{}], ts_error_proto({}));",
                     c.id.0, kind
                 );
-            } else {
+            } else if !fast_internal_ctx(c) {
                 // root class (no parent): chain its prototype to Object.prototype so
                 // class instances inherit toString/valueOf/hasOwnProperty too.
                 let _ = writeln!(s, "  ts_set_proto(CLASS_PROTO[{}], OBJECT_PROTO);", c.id.0);
@@ -942,6 +943,7 @@ fn emit_program_with_string_plans(
         // JS method attributes, so Object.getOwnPropertyNames/descriptors observe
         // `constructor,m,x` while dynamic dispatch can continue using method keys.
         for c in &program.classes {
+            if fast_internal_ctx(c) { continue; }
             let ctor_key = field_key_str("constructor");
             let _ = writeln!(
                 s,
@@ -1424,8 +1426,8 @@ fn compute_class_dfs(classes: &[ClassDef]) -> ClassDfs {
         visit(r, &children, &mut dfs, &mut next);
     }
     // the exporter names a specialization `<class>$<type arguments>` (exporter.ts, specializedClassId)
-    let by_name: BTreeMap<&str, u32> = classes.iter().filter_map(|c| c.name.as_deref().map(|n| (n, c.id.0))).collect();
-    for c in classes {
+    let by_name: BTreeMap<&str, u32> = classes.iter().filter(|c| !fast_internal_ctx(c)).filter_map(|c| c.name.as_deref().map(|n| (n, c.id.0))).collect();
+    for c in classes.iter().filter(|c| !fast_internal_ctx(c)) {
         let Some((base, _)) = c.name.as_deref().and_then(|n| n.split_once('$')) else { continue };
         if !c.field_types.values().any(|t| t == "number") {
             continue;
@@ -1844,7 +1846,7 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
     // prototype by class id, so a runtime `new K()` (K a class value) can
     // allocate the right typed instance and wire its prototype.
     for c in &program.classes {
-        if c.instantiated {
+        if c.instantiated && !fast_internal_ctx(c) {
             if let Some((_, fields)) = typed.iter().find(|(cid, _)| *cid == c.id.0) {
                 let _ = writeln!(s, "  ts_register_class_meta({}u, sizeof(struct {}), CLASS_PROTO[{}], CLASS_FIELDS_{}, {});",
                     c.id.0, struct_name(c.id.0), c.id.0, c.id.0, fields.len());
@@ -2920,6 +2922,40 @@ fn frozen_stores_enabled() -> bool {
         )
     })
 }
+fn internal_ctx_fast_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !matches!(
+        std::env::var("TSAOT_INTERNAL_CTX_FAST").as_deref(),
+        Ok("0") | Ok("false") | Ok("no") | Ok("off")
+    ))
+}
+
+fn fast_internal_ctx(c: &ClassDef) -> bool {
+    c.is_internal_ctx && internal_ctx_fast_enabled()
+}
+
+// Publishing a closure can freeze its environment. Ordinary JS reflection
+// cannot reach it, even when Object.freeze is used on the closure itself.
+static MAY_FREEZE_CTX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn init_may_freeze_ctx(program: &Program) {
+    let may = program.functions.iter().any(|f| {
+        let mut body = Vec::new();
+        flatten_inst(&f.body, &mut body);
+        body.into_iter().any(|inst| match inst {
+            Inst::LoadBuiltinFn { builtin, .. } => matches!(builtin.as_str(),
+                "globalobj.__garnet" | "globalref.__garnet" | "globalThis" | "globalobj.globalThis" | "globalref.globalThis"),
+            Inst::Const { value: ConstVal::Str { value }, .. } => value == "__garnet",
+            Inst::LoadField { field, .. } => program.fields.get(field.0 as usize).and_then(|f| f.name.as_deref()) == Some("__garnet"),
+            _ => false,
+        })
+    });
+    let _ = MAY_FREEZE_CTX.set(may);
+}
+
+fn may_freeze_ctx() -> bool {
+    *MAY_FREEZE_CTX.get().unwrap_or(&true)
+}
+
 /// Whether a class instance of the program can ever become frozen: a call of
 /// `Object.freeze`, `seal` or `preventExtensions` or `Reflect.preventExtensions`
 /// whose argument is not an object or array literal of the same function, or
@@ -3024,7 +3060,7 @@ fn may_freeze_instances_init(program: &Program) {
         literal_defs(&f.body, &mut lits);
         scan(&f.body, &lits, program)
     });
-    let _ = MAY_FREEZE_INSTANCES.set(may);
+    let _ = MAY_FREEZE_INSTANCES.set(may || (internal_ctx_fast_enabled() && may_freeze_ctx()));
 }
 fn may_freeze_instances() -> bool {
     *MAY_FREEZE_INSTANCES.get().unwrap_or(&true)
@@ -7925,7 +7961,7 @@ fn int32_field_loads(body: &[Inst], local_class: &BTreeMap<u32, u32>, classes: &
     // prototypes: docs/closed_receivers_design.md) can read an integer field
     // through a `this` that lacks it: undefined, which no integer local holds.
     // Its loads keep double facts; the slow path then yields NaN as V8 does.
-    if !int_fields_enabled() || !closed_receivers() {
+    if !int_fields_enabled() {
         return out;
     }
     let mut flat: Vec<&Inst> = Vec::new();
@@ -7943,6 +7979,9 @@ fn int32_field_loads(body: &[Inst], local_class: &BTreeMap<u32, u32>, classes: &
                 (None, 0) => continue,
                 (None, h) => h - 1,
             };
+            if !closed_receivers() && !classes.get(&class).is_some_and(|c| fast_internal_ctx(c)) {
+                continue;
+            }
             // an unstable class's hinted load may take the generic path (a value of another
             // kind typed as the class): no integer fact
             if !classes.get(&class).map_or(false, |cd| cd.stable) {
@@ -11888,7 +11927,10 @@ fn private_check_expr(obj: &str, spec: &str) -> String {
 }
 
 /// `c`: the class whose struct offset the access uses.
-fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32) -> String {
+fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32, classes: &BTreeMap<u32, &ClassDef>) -> String {
+    if classes.get(&c).is_some_and(|cd| fast_internal_ctx(cd)) {
+        return "0".to_string();
+    }
     match hint {
         None => typed_slow_guard_for(obj, c),
         Some(HintGuard::Root) => format!("!ts_is_obj({}) || ({})", obj, typed_slow_guard_for(obj, c)),
@@ -25809,34 +25851,32 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     // method's this) routes `this.field` through ts_get. The
                     // g_typed_slow gate keeps the direct struct path for every
                     // program that never creates one.
-                    let guard = receiver_guard(&obj_name, &hinted, c);
+                    let guard = receiver_guard(&obj_name, &hinted, c, ctx.classes);
                     // a hinted receiver may be null or undefined, and so may a
                     // method's `this` once it can be called bare: the read throws
                     // (the frozen emitter's ts_get under TSAOT_TYPED_SLOW=0)
                     // the failing side is told to the C compiler as such: a branch it lays out of line, and a
                     // call that keeps the function's registers (TS_RT_COLD_CALL)
                     let getter = if hinted.is_some() || typed_slow_enabled() { "ts_get_checked_cold" } else { "ts_get_cold" };
-                    let guard = if guard == "0" { guard } else { format!("TS_RT_UNLIKELY({})", guard) };
-                    let slow = ctx.lazy_linked(&format!("{}({}, {})", getter, obj_name, field.0));
+                    let guarded = |direct: String, convert: &str| {
+                        if guard == "0" && internal_ctx_fast_enabled() {
+                            return direct;
+                        }
+                        let test = if guard == "0" { guard.clone() } else { format!("TS_RT_UNLIKELY({guard})") };
+                        let slow = ctx.lazy_linked(&format!("{getter}({obj_name}, {})", field.0));
+                        let value = if convert.is_empty() { slow } else { format!("{convert}({slow})") };
+                        format!("(({test}) ? {value} : {direct})")
+                    };
                     if int32_field(c, field.0, ctx.classes) {
                         if ctx.int_local.contains(&dst.0) {
-                            // an integer slot into an integer local; the slow path's
-                            // boxed number is integral too (every store of the field
-                            // checks), so it truncates
-                            let e = format!("(({2}) ? (long long)ts_to_num({0}) : {1})", slow, st, guard);
-                            s.push_str(&ctx.set_int_or_num(dst.0, &e));
+                            s.push_str(&ctx.set_int_or_num(dst.0, &guarded(st, "(long long)ts_to_num")));
                         } else {
-                            // into a double: the slow path's value as it is (a foreign
-                            // receiver's undefined reads NaN, as a double field's does)
-                            let e = format!("(({2}) ? ts_to_num({0}) : (double){1})", slow, st, guard);
-                            s.push_str(&ctx.set_num(dst.0, &e));
+                            s.push_str(&ctx.set_num(dst.0, &guarded(format!("(double){st}"), "ts_to_num")));
                         }
                     } else if numeric_field(c, field.0, ctx.classes) {
-                        let e = format!("(({2}) ? ts_to_num({0}) : {1})", slow, st, guard);
-                        s.push_str(&ctx.set_num(dst.0, &e));
+                        s.push_str(&ctx.set_num(dst.0, &guarded(st, "ts_to_num")));
                     } else {
-                        let e = format!("(({2}) ? {0} : {1})", slow, st, guard);
-                        s.push_str(&ctx.set_val(dst.0, &e));
+                        s.push_str(&ctx.set_val(dst.0, &guarded(st, "")));
                     }
                     return;
                 }
@@ -26032,7 +26072,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     // frozen instance throws as strict JS does (the dynamic
                     // paths test the same bit before they store).
                     let obj_name = ctx.val(obj.0);   // boxed: a lie can leave a number behind a class type
-                    let guard = receiver_guard(&obj_name, &hinted, c);
+                    let guard = receiver_guard(&obj_name, &hinted, c, ctx.classes);
                     // Two tests, in this order: a receiver that is not the struct takes the generic store
                     // (which answers for whatever it is, a frozen object and undefined among them: the frozen
                     // bit is read off a struct only, never off a value that may be no object), then a frozen
@@ -26043,7 +26083,8 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                         let slow = ctx.lazy_linked_stmt(&format!("ts_set_cold({}, {}, {})", obj_name, field.0, ctx.val(src.0)));
                         let _ = writeln!(s, "  if (TS_RT_UNLIKELY({})) {{ {} }} else", guard, slow);
                     }
-                    if frozen_tests_on() && !ctx.frozen_elide.contains(&addr) {
+                    let internal = ctx.classes.get(&c).is_some_and(|cd| fast_internal_ctx(cd));
+                    if frozen_tests_on() && (!internal || may_freeze_ctx()) && !ctx.frozen_elide.contains(&addr) {
                         let slow = ctx.lazy_linked_stmt(&format!("ts_throw_frozen_field({}, {})", obj_name, field.0));
                         let _ = writeln!(s, "  if (TS_RT_UNLIKELY(ts_store_frozen({}))) {{ {} }} else", obj_name, slow);
                     }

@@ -3958,7 +3958,7 @@ class Exporter {
       const fid = this.fnId.get(owner);
       const ownerName = (owner as { name?: { text?: string } }).name?.text ?? `fn${fid ?? classId}`;
       this.classInfos.push({
-        id: classId, name: `__ctx_${ownerName}`, ownMethods: [], ownFields,
+        id: classId, name: `__ctx_${ownerName}`, ownMethods: [], ownFields, isInternalCtx: true,
         instantiated: true, stable: true, reasons: [],
       });
       // Typed capture-context fields (docs/int32_fields_design.md): a captured
@@ -17835,7 +17835,7 @@ class Exporter {
     if (process.env.TSAOT_TYPED_CELLS !== "0") {
       this.cellClassId = this.classInfos.length;
       this.classInfos.push({
-        id: this.cellClassId, name: "__cell", ownMethods: [], ownFields: ["__value"],
+        id: this.cellClassId, name: "__cell", ownMethods: [], ownFields: ["__value"], isInternalCtx: true,
         instantiated: true, stable: true, reasons: [],
       });
     }
@@ -18314,6 +18314,7 @@ class Exporter {
         parent: c.parentId ?? null, // symbol-resolved parent id (scope-correct)
         ownMethods: methods,
         ownFields: c.ownFields.map((f) => this.internField(f)),
+        ...(c.isInternalCtx ? { isInternalCtx: true } : {}),
         instantiated: c.instantiated,
         stable: c.stable,
         reasons: c.reasons,

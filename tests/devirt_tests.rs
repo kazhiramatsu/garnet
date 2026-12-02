@@ -9,7 +9,7 @@ fn func(id:u32,params:Vec<u32>,nl:u32,exp:bool,body:Vec<Inst>)->Function{
 fn method(name:u32,func:u32,kind:MethodKind)->MethodDef{MethodDef{name:Name(name),prop_name:None,prop_name_units:Vec::new(),func:FunctionId(func),kind}}
 fn class(id:u32,parent:Option<u32>,methods:Vec<MethodDef>,fields:Vec<u32>,inst:bool,stable:bool)->ClassDef{
   ClassDef{id:ClassId(id),name:Some(format!("C{}", id)),parent:parent.map(ClassId),own_methods:methods,
-    own_fields:fields.into_iter().map(Name).collect(),instantiated:inst,stable,reasons:vec![],field_types:Default::default(),error_proto_kind:None}}
+    own_fields:fields.into_iter().map(Name).collect(),instantiated:inst,is_internal_ctx:false,stable,reasons:vec![],field_types:Default::default(),error_proto_kind:None}}
 
 const AREA:u32=10; const SCALE:u32=11;
 
