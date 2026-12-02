@@ -2944,7 +2944,13 @@ static inline void ts_write_barrier_hdr(ts_gc_header* oh, tsv value){
    instance's header bytes hold its extent, not slots: it is remembered
    whole (docs/cell_header_design.md). */
 TS_RT_SLOW_CALL void ts_gc_remember_slot(ts_gc_header* h, uint32_t slot);
-static inline void ts_write_barrier_at(tsv owner, ts_gc_header* oh, tsv* p, tsv value){
+#ifndef TSAOT_NONHEAP_BARRIER
+#define TSAOT_NONHEAP_BARRIER 1
+#endif
+TS_RT_SLOW_CALL void ts_write_barrier_at_slow(ts_gc_header* oh, tsv* p);
+/* Shared with the inline rollback path. The default calls this only after
+   the owner and value generation checks have established an old-to-young edge. */
+static inline void ts_write_barrier_at(ts_gc_header* oh, tsv* p){
   if (oh->kind == TS_KIND_OBJECT && !(oh->flags & (TS_HDR_SIZED | TS_HDR_SIDECAR))){
     ts_object* o = (ts_object*)oh;
     tsv* iv = ts_obj_inline_vals(o);
@@ -2960,7 +2966,6 @@ static inline void ts_write_barrier_at(tsv owner, ts_gc_header* oh, tsv* p, tsv 
     if ((oh->flags & (TS_HDR_REMEMBERED | TS_HDR_SIZED)) == (TS_HDR_REMEMBERED | TS_HDR_SIZED)) return;   /* scanned whole */
     ts_gc_remember(oh);
   }
-  (void)owner; (void)value;
 }
 static inline void ts_write_barrier_ptr(tsv owner, tsv* p, tsv value){
   /* the callers store into a slot of `owner`, an object they probed: its
@@ -2971,7 +2976,8 @@ static inline void ts_write_barrier_ptr(tsv owner, tsv* p, tsv value){
   uint64_t vp = ts_payload(value);
   if (!vp) return;
   if (((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
-  ts_write_barrier_at(owner, oh, p, value);
+  if (TSAOT_NONHEAP_BARRIER) ts_write_barrier_at_slow(oh, p);
+  else ts_write_barrier_at(oh, p);
 }
 /* Ordinary shape hits keep their compact cache and original guard sequence.
    Sized receivers use a separate bounded location table in ts_rt.c.
@@ -3133,6 +3139,10 @@ TS_RT_ALWAYS_INLINE tsv ts_get_sized_pic_inline_lazy(tsv obj, ts_key key, ts_pro
   ts_frame_pop(frame);
   return r;
 }
+static inline void ts_sized_field_barrier(ts_object* o, tsv obj, tsv value){
+  if (TSAOT_NONHEAP_BARRIER) ts_write_barrier_hdr(&o->h, value);
+  else ts_write_barrier(obj, value);
+}
 TS_RT_ALWAYS_INLINE int ts_set_sized_pic_try(tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
   if (!ic || TS_TOP16(obj) != TS_SEL_OBJECT) return 0;
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
@@ -3140,7 +3150,7 @@ TS_RT_ALWAYS_INLINE int ts_set_sized_pic_try(tsv obj, ts_key key, tsv value, ts_
     const ts_class_word_cache_entry* c = ts_class_word_cache_probe(o, key);
     if (!c || ts_obj_integrity(o) != 0u) return 0;
     char* at = (char*)o + c->offset;
-    if (c->numeric == 0){ memcpy(at, &value, sizeof value); ts_write_barrier(obj, value); return 1; }
+    if (c->numeric == 0){ memcpy(at, &value, sizeof value); ts_sized_field_barrier(o, obj, value); return 1; }
     if (c->numeric == 1 && ts_is_num(value)){ double d = ts_to_num(value); memcpy(at, &d, sizeof d); return 1; }
     return 0;
   }
@@ -3148,7 +3158,7 @@ TS_RT_ALWAYS_INLINE int ts_set_sized_pic_try(tsv obj, ts_key key, tsv value, ts_
   if (!e || ts_obj_integrity(o) != 0u) return 0;
   char* at = (char*)o + (e->slot & TS_PIC_SLOT_MASK);
   uint32_t kind = e->slot >> TS_PIC_FLAGS_SHIFT;
-  if (kind == 0){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); memcpy(at, &value, sizeof value); ts_write_barrier(obj, value); return 1; }
+  if (kind == 0){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); memcpy(at, &value, sizeof value); ts_sized_field_barrier(o, obj, value); return 1; }
   if (kind == 1 && ts_is_num(value)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); double d = ts_to_num(value); memcpy(at, &d, sizeof d); return 1; }
   return 0;
 }

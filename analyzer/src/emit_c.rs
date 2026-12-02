@@ -2043,6 +2043,8 @@ struct Ctx<'a> {
     array_lits: ArrayLits,
     switch_plan: SwitchPlan,
     layouts: LayoutPlan,
+    /// Locals whose definitions can never produce a young GC cell.
+    non_heap_locals: BTreeSet<u32>,
     /// Typed direct stores whose frozen test is omitted (`frozen_elision_for`).
     frozen_elide: BTreeSet<usize>,
     /// the root frame is linked only around slow paths (see lazy_frames_enabled)
@@ -5693,10 +5695,105 @@ fn nonnan_boxer() -> &'static str {
     if num_nonnan_enabled() { "ts_num_nonnan" } else { "ts_num" }
 }
 
-/// A rendered value that cannot be a heap reference: a boxed number or
-/// boolean, undefined, null.
+fn non_heap_barrier_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_NONHEAP_BARRIER").as_deref() != Ok("0"))
+}
+
+/// Immediate values and static literal cells cannot create old-to-young edges.
 fn non_heap_value_expr(e: &str) -> bool {
     e.starts_with("ts_num(") || e.starts_with("ts_num_nonnan(") || e.starts_with("ts_bool(") || e == "TS_UNDEFINED" || e == "TS_NULL"
+        || (non_heap_barrier_enabled() && (e.starts_with("((tsv)TS_BOX(TS_SEL_SHORTSTR,") || e.starts_with("ts_str_v(&TS_STRLIT_")))
+}
+
+/// The numeric addition paths used by the emitter. Other additions can allocate a string.
+fn numeric_add_inputs(ctx: &Ctx, lhs: u32, rhs: u32) -> bool {
+    (ctx.unboxed.contains(&lhs) && ctx.unboxed.contains(&rhs))
+        || (prim_add_enabled() && ctx.prim_kind.contains(&lhs) && ctx.prim_kind.contains(&rhs)
+            && !ctx.json_locals.contains(&lhs) && !ctx.json_locals.contains(&rhs))
+}
+
+/// Each listed builtin returns an immediate value on every successful path.
+fn non_heap_builtin(name: &str) -> bool {
+    matches!(name,
+        "number.isInteger" | "number.isFinite" | "number.isNaN" | "number.isSafeInteger" |
+        "number.parseInt" | "number.parseFloat" | "number.coerce" | "number.valueOf" |
+        "global.isNaN" | "global.isFinite" | "global.parseInt" | "global.parseFloat" |
+        "boolean.coerce" | "boolean.valueOf" | "date.now" | "date.value_ms" | "date.parse" |
+        "date.fromComponents" | "date.component" | "array.isArray" | "array.indexOf" |
+        "array.lastIndexOf" | "array.includes" | "array.some" | "array.every" | "array.push" |
+        "array.unshift" | "string.indexOf" | "string.lastIndexOf" | "string.charCodeAt" |
+        "string.localeCompare" | "string.includes" | "string.startsWith" | "string.endsWith" |
+        "string.isWellFormed" | "map.has" | "map.delete" | "map.size" | "map.clear" |
+        "map.forEach" | "set.has" | "set.delete" | "set.size" | "set.clear" | "set.forEach" |
+        "weakmap.has" | "weakmap.delete" | "weakset.has" | "weakset.delete" |
+        "object.hasOwn" | "object.is" | "arraybuffer.isView" | "instanceof" |
+        "instanceof.hook" | "instanceof.dyn" | "tdz.hole" | "json.stringify.len" |
+        "json.stringify.indent.len" | "json.num.len" | "json.string.len" | "json.dom.stringify.len" |
+        "regexp.objectTest" | "regexp.quickTest" | "regexp.objectSearch" | "regexp.quickSearch" |
+        "console.log" | "console.error" | "console.dir")
+        || name.starts_with("math.") || name.starts_with("date.utc:") || name.starts_with("instanceof.class:")
+        || name.starts_with("private.has:") || name.starts_with("private.check:") || name.starts_with("tdz.check:")
+        || name.starts_with("binding.check:") || name.starts_with("global.check:")
+}
+
+/// Greatest fixpoint over all definitions, including backedges. Start with undefined
+/// locals, remove every potentially young producer, then propagate removals through copies.
+fn non_heap_locals(f: &Function, ctx: &Ctx) -> BTreeSet<u32> {
+    if !non_heap_barrier_enabled() || !barrier_fast_enabled() {
+        return BTreeSet::new();
+    }
+    let mut safe: BTreeSet<_> = f.locals.iter().map(|l| l.id.0).collect();
+    // The rest parameter, if present, is one of f.params. A boxed parameter
+    // or catch binding can receive any value regardless of its declared type.
+    for param in &f.params {
+        if !ctx.unboxed.contains(&param.0) { safe.remove(&param.0); }
+    }
+    for id in collect_catch_vars(&f.body) { safe.remove(&id); }
+    // The accumulator's initial Copy actually allocates a string builder.
+    for id in ctx.accums.inits.keys().chain(&ctx.accums.locals).chain(ctx.accums.temps.keys())
+        .chain(&ctx.json_locals).chain(ctx.scalar_slices.keys()) {
+        safe.remove(id);
+    }
+    let mut flat = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut copies = Vec::new();
+    for inst in flat {
+        let dst = match inst {
+            Inst::SetProto { dst: Some(d), .. } => d.0,
+            _ => match inst_def(inst) { Some(d) => d, None => continue },
+        };
+        if !safe.contains(&dst) || ctx.unboxed.contains(&dst) { continue; }
+        let immediate = match inst {
+            Inst::Copy { src, .. } => { copies.push((dst, src.0)); continue; }
+            Inst::Const { .. } | Inst::ArrayLen { .. } | Inst::StringLen { .. } | Inst::GenericLen { .. } |
+                Inst::HasField { .. } | Inst::HasFieldDynamic { .. } | Inst::DeleteField { .. } => true,
+            Inst::BinOp { op, lhs, rhs, .. } => match op.as_str() {
+                "+" => numeric_add_inputs(ctx, lhs.0, rhs.0),
+                "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" |
+                    "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => true,
+                _ => false,
+            },
+            Inst::UnOp { op, .. } => matches!(op.as_str(), "!" | "-" | "~" | "nullish" | "isundef" | "typeof"),
+            Inst::LoadField { obj, field, cls, .. } if !ctx.json_locals.contains(&obj.0) => {
+                let (class, hint) = receiver_class(ctx, obj.0, *cls, field.0);
+                class.is_some_and(|c| numeric_field(c, field.0, ctx.classes)
+                    && struct_offset_for(ctx, obj.0, c, field.0, &hint).is_some())
+            }
+            Inst::Call { callee: CalleeRef::Direct { func }, .. } =>
+                ctx.direct_sigs.get(&func.0).is_some_and(|sig| sig.ret != RetKind::Boxed),
+            Inst::CallBuiltinStatic { builtin, .. } | Inst::CallBuiltin { builtin, .. } => non_heap_builtin(builtin),
+            _ => false,
+        };
+        if !immediate { safe.remove(&dst); }
+    }
+    loop {
+        let before = safe.len();
+        for &(dst, src) in &copies {
+            if !safe.contains(&src) { safe.remove(&dst); }
+        }
+        if safe.len() == before { return safe; }
+    }
 }
 
 /// Static-slot hints (docs/static_slots_design.md): `TSAOT_STATIC_SLOTS=0`
@@ -9916,6 +10013,7 @@ fn emit_i64_function(
     let mut ctx = Ctx {
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
+        non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
         lazy_frame,
         lazy_homes,
@@ -9986,6 +10084,7 @@ fn emit_i64_function(
         pendv_depth: std::cell::Cell::new(0),
         eh_depth: std::cell::Cell::new(0),
     };
+    ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
@@ -10165,6 +10264,7 @@ fn emit_f64_function(
     let mut ctx = Ctx {
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
+        non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
         lazy_frame,
         lazy_homes,
@@ -10235,6 +10335,7 @@ fn emit_f64_function(
         pendv_depth: std::cell::Cell::new(0),
         eh_depth: std::cell::Cell::new(0),
     };
+    ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
@@ -10300,9 +10401,10 @@ fn emit_function(
         let scalar_slices: BTreeMap<u32, ScalarStringSlice> = BTreeMap::new();
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
+            non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
@@ -10373,6 +10475,7 @@ fn emit_function(
             pendv_depth: std::cell::Cell::new(0),
             eh_depth: std::cell::Cell::new(0),
         };
+        ctx.non_heap_locals = non_heap_locals(f, &ctx);
         emit_asyncgen_function(s, f, &ctx);
         return;
     }
@@ -10380,9 +10483,10 @@ fn emit_function(
         let scalar_slices: BTreeMap<u32, ScalarStringSlice> = BTreeMap::new();
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
+            non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
@@ -10453,6 +10557,7 @@ fn emit_function(
             pendv_depth: std::cell::Cell::new(0),
             eh_depth: std::cell::Cell::new(0),
         };
+        ctx.non_heap_locals = non_heap_locals(f, &ctx);
         emit_async_function(s, f, &ctx);
         return;
     }
@@ -10460,9 +10565,10 @@ fn emit_function(
         let scalar_slices: BTreeMap<u32, ScalarStringSlice> = BTreeMap::new();
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
+            non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
@@ -10533,6 +10639,7 @@ fn emit_function(
             pendv_depth: std::cell::Cell::new(0),
             eh_depth: std::cell::Cell::new(0),
         };
+        ctx.non_heap_locals = non_heap_locals(f, &ctx);
         emit_generator_function(s, f, &ctx);
         return;
     }
@@ -10769,6 +10876,7 @@ fn emit_function(
 
         layouts: layout_plan_for(f),
 
+        non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
 
         lazy_frame,
@@ -10841,6 +10949,7 @@ fn emit_function(
         pendv_depth: std::cell::Cell::new(0),
         eh_depth: std::cell::Cell::new(0),
     };
+    ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
@@ -23017,7 +23126,7 @@ fn emit_cand_store_open(s: &mut String, ctx: &Ctx, obj: u32, field: u32, src: u3
         let _ = writeln!(s, "  {}if ({}{}{}) {{", if open { "else " } else { "" }, cand_test(&o, f), num_test, frozen);
         let _ = writeln!(s, "    (({}*)ts_obj_ptr({}))->f{} = {};", struct_name(f.decl), o, field, rhs);
         if !is_num {
-            emit_field_store_barrier(s, &o, &rhs);
+            emit_field_store_barrier(s, &o, &rhs, ctx.non_heap_locals.contains(&src));
         }
         s.push_str("  }\n");
         open = true;
@@ -23030,9 +23139,9 @@ fn emit_cand_store_open(s: &mut String, ctx: &Ctx, obj: u32, field: u32, src: u3
 
 /// The barrier of a boxed struct field's store. The owner is untagged by the store itself; a value
 /// the emitter knows is no heap reference needs none.
-fn emit_field_store_barrier(s: &mut String, obj_name: &str, rhs: &str) {
+fn emit_field_store_barrier(s: &mut String, obj_name: &str, rhs: &str, non_heap: bool) {
     if barrier_fast_enabled() {
-        if !non_heap_value_expr(rhs) {
+        if !non_heap && !non_heap_value_expr(rhs) {
             let _ = writeln!(s, "    ts_write_barrier_hdr((ts_gc_header*)ts_obj_ptr({}), {});", obj_name, rhs);
         }
     } else {
@@ -26204,7 +26313,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     let _ = writeln!(s, "  {{");
                     let _ = writeln!(s, "    (({}*)ts_obj_ptr({}))->{} = {};", cn, obj_name, off, rhs);
                     if !is_num {
-                        emit_field_store_barrier(s, &obj_name, &rhs);
+                        emit_field_store_barrier(s, &obj_name, &rhs, ctx.non_heap_locals.contains(&src.0));
                     }
                     let _ = writeln!(s, "  }}");
                     return;
@@ -27457,14 +27566,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
             let both_unboxed = ctx.unboxed.contains(&lhs.0) && ctx.unboxed.contains(&rhs.0);
             let expr = match op.as_str() {
                 "+" => {
-                    if ctx.unboxed.contains(&lhs.0) && ctx.unboxed.contains(&rhs.0) {
-                        format!("({} + {})", l, r)
-                    } else if prim_add_enabled()
-                        && ctx.prim_kind.contains(&lhs.0)
-                        && ctx.prim_kind.contains(&rhs.0)
-                        && !ctx.json_locals.contains(&lhs.0)
-                        && !ctx.json_locals.contains(&rhs.0)
-                    {
+                    if numeric_add_inputs(ctx, lhs.0, rhs.0) {
                         format!("({} + {})", l, r)
                     } else if ctx.json_locals.contains(&lhs.0) && ctx.json_locals.contains(&rhs.0) {
                         s.push_str(

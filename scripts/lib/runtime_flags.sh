@@ -17,3 +17,7 @@ if [[ "${TSAOT_TYPED_TRUTHY:-1}" == 0 ]]; then
   CC="$CC -DTSAOT_TYPED_TRUTHY=0"
   if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_TYPED_TRUTHY=0"; fi
 fi
+if [[ "${TSAOT_NONHEAP_BARRIER:-1}" == 0 ]]; then
+  CC="$CC -DTSAOT_NONHEAP_BARRIER=0"
+  if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_NONHEAP_BARRIER=0"; fi
+fi

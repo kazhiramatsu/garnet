@@ -1586,6 +1586,10 @@ void ts_gc_remember_slot(ts_gc_header* h, uint32_t slot){
   gc_remember(h);
 }
 
+void ts_write_barrier_at_slow(ts_gc_header* oh, tsv* p){
+  ts_write_barrier_at(oh, p);
+}
+
 /* ts_gc_root in line where the stack has room (the runtime's own hot paths: a string append roots
    two values per piece) */
 static inline void gc_root_push(tsv* slot){
@@ -6133,7 +6137,7 @@ tsv ts_symbol_tostring(tsv sym){
   return r;
 }
 
-/* The seven `typeof` results are static string cells (hashed once at
+/* The `typeof` results are static string cells (hashed once at
    startup by ts_typeof_strings_init), never fresh allocations: `typeof x ===
    "string"` is one of the most frequent dispatch forms in compiler code. */
 #define TS_TYPEOF_STATIC(name, text, n) \
@@ -6146,13 +6150,14 @@ TS_TYPEOF_STATIC(g_typeof_boolean, "boolean", 7)
 TS_TYPEOF_STATIC(g_typeof_undefined, "undefined", 9)
 TS_TYPEOF_STATIC(g_typeof_function, "function", 8)
 TS_TYPEOF_STATIC(g_typeof_symbol, "symbol", 6)
+TS_TYPEOF_STATIC(g_typeof_bigint, "bigint", 6)
 TS_TYPEOF_STATIC(g_typeof_object, "object", 6)
 #undef TS_TYPEOF_STATIC
 static void ts_typeof_strings_init(void){
-  ts_string* cells[7] = { (ts_string*)&g_typeof_number, (ts_string*)&g_typeof_string,
+  ts_string* cells[] = { (ts_string*)&g_typeof_number, (ts_string*)&g_typeof_string,
     (ts_string*)&g_typeof_boolean, (ts_string*)&g_typeof_undefined, (ts_string*)&g_typeof_function,
-    (ts_string*)&g_typeof_symbol, (ts_string*)&g_typeof_object };
-  for (int i = 0; i < 7; i++){
+    (ts_string*)&g_typeof_symbol, (ts_string*)&g_typeof_bigint, (ts_string*)&g_typeof_object };
+  for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++){
     cells[i]->hash = ts_str_hash_of(ts_str_v(cells[i]));
     cells[i]->flags |= TS_STR_FLAG_HASHED;
   }
@@ -6165,7 +6170,7 @@ tsv ts_typeof(tsv v){
   if (ts_is_undef(v))return ts_str_v(&g_typeof_undefined);
   if (ts_is_func(v)) return ts_str_v(&g_typeof_function);
   if (ts_is_symbol(v)) return ts_str_v(&g_typeof_symbol);
-  if (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(v)) return ts_new_string("bigint", 6);
+  if (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(v)) return ts_str_v(&g_typeof_bigint);
   if (ts_is_callable_proxy(v)) return ts_str_v(&g_typeof_function);   /* a Proxy of a function */
   return ts_str_v(&g_typeof_object); /* objects, arrays, null */
 }

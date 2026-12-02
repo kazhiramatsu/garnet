@@ -763,6 +763,9 @@ int main(){
   /* Static prototype roots must be installed below all temporary test roots,
      matching generated-program startup order. */
   ts_setup_error_protos();
+  tsv bigint_type = ts_typeof(ts_bigint_literal("1"));
+  CK("typeof bigint has a static string cell", ts_is_heap_str(bigint_type) &&
+      ((const ts_gc_header*)ts_ptr(bigint_type))->gen == TS_GEN_NONHEAP);
   int allocation_gc_ok = allocation_gc_regression();
   CK("closure storage and array/map dirty cards under automatic GC", allocation_gc_ok);
   tsv iterator_map = ts_new_map(); ts_gc_root(&iterator_map);
@@ -2318,7 +2321,7 @@ int main(){
           char b[32]; int len = snprintf(b, sizeof b, "cell_%d_%d_of_the_wide_graph", r, c);
           tsv text = ts_get(o, ktext);
           if (ts_to_num(ts_get(o, kdeep)) != (double)(r * SHARED_WIDE_COLS + c)) wrong++;
-          if (!ts_is_str(text) || !ts_truthy(ts_strict_eq(text, ts_new_string(b, (uint32_t)len)))) wrong++;
+          if (!ts_is_str(text) || !ts_strict_eq(text, ts_new_string(b, (uint32_t)len))) wrong++;
           if (!ts_is_published(o)) unpublished++;
           tsv link = ts_get(o, kpre);
           if (c % 5 == 0){ if (link == pre) pres++; } else if (link == prev) chain++;
