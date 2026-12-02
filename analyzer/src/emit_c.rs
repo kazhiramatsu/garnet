@@ -3481,6 +3481,127 @@ fn inst_def(inst: &Inst) -> Option<u32> {
     }
 }
 
+// Resolve accessor keys only from a dominating constant in the same block.
+// An unknown descriptor or a reflective API taken as a value can name any key.
+fn collect_accessor_keys(block: &[Inst], keys: &mut BTreeSet<Vec<u16>>) -> bool {
+    for (i, inst) in block.iter().enumerate() {
+        let known = match inst {
+            Inst::If { then_body, else_body, .. } =>
+                collect_accessor_keys(then_body, keys) && collect_accessor_keys(else_body, keys),
+            Inst::Loop { cond_body, body, .. } =>
+                collect_accessor_keys(cond_body, keys) && collect_accessor_keys(body, keys),
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } =>
+                collect_accessor_keys(try_body, keys) && collect_accessor_keys(catch_body, keys)
+                    && collect_accessor_keys(finally_body, keys),
+            Inst::CallBuiltinStatic { builtin, args, .. } if builtin.starts_with("object.defineAccessor:") => {
+                let Some(key) = args.get(1) else { return false };
+                let def = block[..i].iter().rev()
+                    .take_while(|j| !matches!(j, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+                    .find(|j| matches!(j, Inst::SetProto { dst: Some(d), .. } if d == key) || inst_def(j) == Some(key.0));
+                match def {
+                    Some(Inst::Const { value: ConstVal::Str { value }, .. }) => { keys.insert(str_units(value)); true }
+                    Some(Inst::Const { value: ConstVal::Str16 { units }, .. }) => { keys.insert(units.clone()); true }
+                    _ => false,
+                }
+            }
+            Inst::LoadBuiltinFn { builtin, .. } | Inst::CallBuiltinStatic { builtin, .. }
+            | Inst::CallBuiltin { builtin, .. } =>
+                !(global_value_can_freeze(builtin) || builtin == "globalThis" || builtin.starts_with("object.definePropert")
+                    || builtin.starts_with("object.createProperties") || builtin == "reflect.defineProperty"
+                    || builtin.contains("defineAccessor") || builtin.contains("__defineGetter__")
+                    || builtin.contains("__defineSetter__")
+                    || (builtin == "object.create" && !matches!(inst, Inst::CallBuiltinStatic { args, .. } if args.len() <= 1))),
+            // A computed lookup can obtain an accessor installer by its runtime name.
+            Inst::LoadFieldDynamic { .. } | Inst::LoadIndex { elem: 0, .. } => false,
+            _ => true,
+        };
+        if !known { return false; }
+    }
+    true
+}
+
+/// Rewrite the IR before escape and frame analysis, so the first result stays
+/// live until the Copy, including when the C frame coalesces its local slots.
+pub(crate) fn elide_repeated_data_reads(program: &mut Program) {
+    if !program.closed_receivers.closed || std::env::var("TSAOT_PIC_CSE").as_deref() == Ok("0") { return; }
+    let mut excluded = BTreeSet::from([str_units("__proto__")]);
+    for class in &program.classes {
+        for method in &class.own_methods {
+            if matches!(method.kind, MethodKind::Getter | MethodKind::Setter) {
+                let Some(name) = method_prop_name_units(method) else { return };
+                excluded.insert(name);
+            }
+        }
+    }
+    if !program.functions.iter().all(|f| collect_accessor_keys(&f.body, &mut excluded)) { return; }
+    let mut data_fields = BTreeSet::new();
+    for field in &program.fields {
+        let name = field_name_units(field);
+        if ["defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"].iter()
+            .any(|s| name.iter().copied().eq(s.encode_utf16())) { return; }
+        if !excluded.contains(&name) { data_fields.insert(field.id.0); }
+    }
+    for f in &mut program.functions { rewrite_data_reads(&mut f.body, &data_fields); }
+}
+
+fn rewrite_data_reads(block: &mut [Inst], data_fields: &BTreeSet<u32>) {
+    // A name alone cannot exclude an exotic receiver's native getter. Only a
+    // fresh ordinary object with a known own data property supplies this proof.
+    let mut own: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut reads: BTreeMap<(u32, u32, u32), LocalId> = BTreeMap::new();
+    for inst in block {
+        let def = inst_def(inst);
+        let mut copied_fields = None;
+        let mut fresh_read = None;
+        match inst {
+            Inst::LoadField { dst, obj, field, slots, cls: 0, elem: 0, sized: false, cands }
+                if cands.is_empty() && own.get(&obj.0).is_some_and(|fields| fields.contains(&field.0)) => {
+                let key = (obj.0, field.0, *slots);
+                let d = *dst;
+                if let Some(&src) = reads.get(&key) {
+                    *inst = Inst::Copy { dst: d, src };
+                }
+                if d.0 != key.0 { fresh_read = Some((key, d)); }
+            }
+            Inst::Const { .. } => {}
+            Inst::Copy { src, .. } => copied_fields = own.get(&src.0).cloned(),
+            Inst::AllocObject { class_id: None, .. } => {
+                reads.clear();
+                copied_fields = Some(BTreeSet::new());
+            }
+            Inst::StoreField { obj, field, cls: 0, .. } if data_fields.contains(&field.0) && own.contains_key(&obj.0) => {
+                reads.clear();
+                own.get_mut(&obj.0).unwrap().insert(field.0);
+            }
+            _ => {
+                reads.clear();
+                own.clear();
+                match inst {
+                    Inst::If { then_body, else_body, .. } => {
+                        rewrite_data_reads(then_body, data_fields);
+                        rewrite_data_reads(else_body, data_fields);
+                    }
+                    Inst::Loop { cond_body, body, .. } => {
+                        rewrite_data_reads(cond_body, data_fields);
+                        rewrite_data_reads(body, data_fields);
+                    }
+                    Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                        rewrite_data_reads(try_body, data_fields);
+                        rewrite_data_reads(catch_body, data_fields);
+                        rewrite_data_reads(finally_body, data_fields);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(d) = def {
+            reads.retain(|&(obj, _, _), src| obj != d && src.0 != d);
+            if let Some(fields) = copied_fields { own.insert(d, fields); } else { own.remove(&d); }
+        }
+        if let Some((key, d)) = fresh_read { reads.insert(key, d); }
+    }
+}
+
 /// Every local an instruction mentions (definition included), through the
 /// inliner's exhaustive operand remapper; not for the structured instructions.
 fn inst_refs(inst: &Inst) -> Vec<u32> {

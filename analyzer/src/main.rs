@@ -73,6 +73,9 @@ fn main() {
     report_phase(timings, &mut phase_started, "parse");
     let _ = run_devirt(&mut prog, true);
     report_phase(timings, &mut phase_started, "devirt");
+    if mode == "emit" {
+        emit_c::elide_repeated_data_reads(&mut prog);
+    }
     let res = analyze_program(&prog);
     report_phase(timings, &mut phase_started, "escape");
     // Scalar-replace NoEscape class instances + inline their methods/ctors before
