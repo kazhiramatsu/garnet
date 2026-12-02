@@ -5939,15 +5939,78 @@ fn emit_json_cleanup(s: &mut String, ctx: &Ctx) {
     }
 }
 
+fn direct_field_guard(inst: &Inst, ctx: &Ctx) -> Option<(u32, String)> {
+    let (obj, field, cls) = match inst {
+        Inst::LoadField { dst, obj, field, cls, .. } if dst != obj => (obj, field, cls),
+        Inst::StoreField { obj, field, cls, .. } => {
+            let addr = inst as *const Inst as usize;
+            if ctx.layouts.store.contains_key(&addr) || ctx.layouts.ctor_first.contains_key(&addr) {
+                return None;
+            }
+            (obj, field, cls)
+        }
+        _ => return None,
+    };
+    if ctx.json_locals.contains(&obj.0) || ctx.unboxed.contains(&obj.0) { return None; }
+    let (class, hint) = receiver_class(ctx, obj.0, *cls, field.0);
+    let c = class?;
+    struct_offset_for(ctx, obj.0, c, field.0, &hint)?;
+    let guard = receiver_guard(&ctx.val(obj.0), &hint, c, ctx.classes);
+    (guard != "0").then_some((obj.0, guard))
+}
+
+// Only the fast arm has proved the guard. The original slow operations can
+// return, run getters, relink the receiver, or otherwise change the next test.
+fn field_guard_region(body: &[Inst], ctx: &Ctx) -> Option<(usize, String)> {
+    if body.len() < 2 { return None; }
+    let (receiver, guard) = direct_field_guard(&body[0], ctx)?;
+    let mut end = 1;
+    for (i, inst) in body.iter().enumerate().take(8).skip(1) {
+        match inst {
+            Inst::Const { dst, .. } if dst.0 != receiver => continue,
+            Inst::Copy { dst, src } if dst.0 != receiver && !ctx.accums.inits.contains_key(&dst.0)
+                && !ctx.json_locals.contains(&src.0) => continue,
+            Inst::BinOp { dst, lhs, rhs, op } if dst.0 != receiver
+                && ctx.unboxed.contains(&lhs.0) && ctx.unboxed.contains(&rhs.0)
+                && matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>") =>
+                continue,
+            _ => {}
+        }
+        let Some((obj, next_guard)) = direct_field_guard(inst, ctx) else { break };
+        if obj != receiver || next_guard != guard { break; }
+        end = i + 1;
+    }
+    (end > 1).then_some((end, guard))
+}
+
 fn emit_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge) {
-    for (index, inst) in body.iter().enumerate() {
-        emit_inst_at(s, inst, ctx, edge, index);
+    static FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fuse = *FUSE.get_or_init(|| std::env::var("TSAOT_GUARD_FUSE").as_deref() != Ok("0"));
+    let mut index = 0;
+    while index < body.len() {
+        if fuse {
+            if let Some((len, guard)) = field_guard_region(&body[index..], ctx) {
+                let _ = writeln!(s, "  if (TS_RT_LIKELY(!({guard}))) {{");
+                for i in index..index + len {
+                    emit_inst_at(s, &body[i], ctx, edge, i, true);
+                }
+                s.push_str("  } else {\n");
+                for i in index..index + len {
+                    emit_inst_at(s, &body[i], ctx, edge, i, false);
+                }
+                s.push_str("  }\n");
+                index += len;
+                continue;
+            }
+        }
+        emit_inst_at(s, &body[index], ctx, edge, index, false);
+        index += 1;
     }
 }
 
-fn emit_inst_at(s: &mut String, inst: &Inst, ctx: &Ctx, edge: PathEdge, index: usize) {
+fn emit_inst_at(s: &mut String, inst: &Inst, ctx: &Ctx, edge: PathEdge, index: usize, field_guard_proven: bool) {
     ctx.emit_path.borrow_mut().push(PathSegment { edge, index });
-    emit_inst(s, inst, ctx);
+    emit_inst_with_field_guard(s, inst, ctx, field_guard_proven);
     ctx.emit_path.borrow_mut().pop();
 }
 
@@ -19624,7 +19687,7 @@ fn emit_metric_needle_expr(needle: &MetricNeedle, ctx: &Ctx) -> Option<String> {
 
 fn emit_metric_fallback_range(s: &mut String, body: &[Inst], start: usize, len: usize, ctx: &Ctx) {
     for (offset, inst) in body[start..start + len].iter().enumerate() {
-        emit_inst_at(s, inst, ctx, PathEdge::LoopBody, start + offset);
+        emit_inst_at(s, inst, ctx, PathEdge::LoopBody, start + offset, false);
     }
 }
 
@@ -22159,7 +22222,7 @@ fn try_emit_string_metric_loop_body(
                 continue;
             }
         }
-        emit_inst_at(&mut tmp, &body[i], ctx, PathEdge::LoopBody, i);
+        emit_inst_at(&mut tmp, &body[i], ctx, PathEdge::LoopBody, i, false);
         i += 1;
     }
     if used {
@@ -23457,6 +23520,10 @@ fn emit_store_field_cached(s: &mut String, ctx: &Ctx, obj: &LocalId, field: &Fie
 }
 
 fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
+    emit_inst_with_field_guard(s, inst, ctx, false);
+}
+
+fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven: bool) {
     ctx.cur_inst.set(inst as *const Inst as usize);
     // an array literal's element store, done by the allocation (array_lits_for)
     if !ctx.array_lits.skip.is_empty() && ctx.array_lits.skip.contains(&(inst as *const Inst as usize)) {
@@ -26200,7 +26267,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     // method's this) routes `this.field` through ts_get. The
                     // g_typed_slow gate keeps the direct struct path for every
                     // program that never creates one.
-                    let guard = receiver_guard(&obj_name, &hinted, c, ctx.classes);
+                    let guard = if field_guard_proven { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
                     // a hinted receiver may be null or undefined, and so may a
                     // method's `this` once it can be called bare: the read throws
                     // (the frozen emitter's ts_get under TSAOT_TYPED_SLOW=0)
@@ -26421,7 +26488,7 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                     // frozen instance throws as strict JS does (the dynamic
                     // paths test the same bit before they store).
                     let obj_name = ctx.val(obj.0);   // boxed: a lie can leave a number behind a class type
-                    let guard = receiver_guard(&obj_name, &hinted, c, ctx.classes);
+                    let guard = if field_guard_proven { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
                     // Two tests, in this order: a receiver that is not the struct takes the generic store
                     // (which answers for whatever it is, a frozen object and undefined among them: the frozen
                     // bit is read off a struct only, never off a value that may be no object), then a frozen
