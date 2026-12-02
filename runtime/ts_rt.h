@@ -423,6 +423,10 @@ static inline void* ts_ptr(tsv v) {
 static inline void* ts_obj_ptr(tsv v) {
 #ifdef TS_VALUE_CHECK
   if (TS_RT_UNLIKELY(TS_TOP16(v) != TS_SEL_OBJECT)) ts_value_check_failed("ts_obj_ptr of a word that is no object", v);
+#elif !defined(TSAOT_NO_OBJ_PTR_ASSUME) && defined(__clang__)
+  __builtin_assume(TS_TOP16(v) == TS_SEL_OBJECT);
+#elif !defined(TSAOT_NO_OBJ_PTR_ASSUME) && defined(__GNUC__)
+  if (TS_TOP16(v) != TS_SEL_OBJECT) __builtin_unreachable();
 #endif
   return (void*)(uintptr_t)v;
 }
