@@ -482,7 +482,10 @@ fn emit_program_with_string_plans(
     for f in &program.functions {
         let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), cname(f));
     }
-    let direct_sigs = direct_entry_sigs(program, &fclass, &param_facts_by_func, &i64_fast);
+    let mut direct_sigs = direct_entry_sigs(program, &fclass, &param_facts_by_func, &i64_fast);
+    if !direct_sigs.is_empty() && std::env::var("TSAOT_DEAD_CAPS").as_deref() != Ok("0") {
+        compute_dead_captures(program, &mut direct_sigs, &i64_fast, &f64_fast);
+    }
     let known_methods = known_method_candidates(program);
     for f in &program.functions {
         if let Some(sig) = direct_sigs.get(&f.id.0) {
@@ -5691,10 +5694,19 @@ enum RetKind {
 #[derive(Clone, Debug)]
 struct DirectSig {
     kinds: Vec<ParamKind>,
+    dead_caps: Vec<bool>,
     ret: RetKind,
 }
 
 impl DirectSig {
+    fn is_dead_cap(&self, i: usize) -> bool {
+        self.dead_caps.get(i).copied().unwrap_or(false)
+    }
+
+    fn live_params(&self) -> impl Iterator<Item = (usize, &ParamKind)> {
+        self.kinds.iter().enumerate().filter(|(i, _)| !self.is_dead_cap(*i))
+    }
+
     fn c_ret(&self) -> &'static str {
         match self.ret {
             RetKind::Boxed => "tsv",
@@ -5704,19 +5716,79 @@ impl DirectSig {
         }
     }
     fn c_params(&self) -> String {
-        if self.kinds.is_empty() {
-            return "void".to_string();
-        }
-        self.kinds
-            .iter()
-            .enumerate()
+        let params: Vec<_> = self.live_params()
             .map(|(i, k)| match k {
                 ParamKind::Boxed => format!("tsv _p{}", i),
                 ParamKind::F64 => format!("double _p{}", i),
                 ParamKind::I64 => format!("long long _p{}", i),
             })
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect();
+        if params.is_empty() { "void".to_string() } else { params.join(", ") }
+    }
+}
+
+/// A capture forwarded through direct entries is only needed if a reachable
+/// callee consumes it. Propagate uses backwards so a cycle of forwarding
+/// calls with no other use can drop the capture throughout.
+fn compute_dead_captures(
+    program: &Program,
+    direct_sigs: &mut BTreeMap<u32, DirectSig>,
+    i64_fast: &BTreeMap<u32, I64FuncInfo>,
+    f64_fast: &BTreeMap<u32, F64FuncInfo>,
+) {
+    type Capture = (u32, usize);
+    let mut needed = BTreeSet::<Capture>::new();
+    let mut callers = BTreeMap::<Capture, Vec<Capture>>::new();
+    for f in &program.functions {
+        let id = f.id.0;
+        let ncap = own_capture_count(f);
+        if ncap == 0 { continue; }
+        let sig = direct_sigs.get(&id);
+        if sig.is_none() || i64_fast.contains_key(&id) || f64_fast.contains_key(&id) {
+            needed.extend((0..ncap).map(|i| (id, i)));
+            continue;
+        }
+        // Keep conversions in the generic forwarder if a capture is unboxed.
+        let sig = &direct_sigs[&id];
+        let caps: BTreeMap<_, _> = f.params.iter().take(ncap).enumerate()
+            .map(|(i, p)| (p.0, (id, i))).collect();
+        for (i, kind) in sig.kinds.iter().take(ncap).enumerate() {
+            if *kind != ParamKind::Boxed { needed.insert((id, i)); }
+        }
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            let refs = match inst {
+                Inst::Call { callee: CalleeRef::Direct { func }, recv, args, dst, .. } => {
+                    let target_caps = callee_capture_count(func.0);
+                    for (i, arg) in recv.iter().chain(args).enumerate() {
+                        if let Some(&cap) = caps.get(&arg.0) {
+                            if i < target_caps {
+                                callers.entry((func.0, i)).or_default().push(cap);
+                            } else {
+                                needed.insert(cap);
+                            }
+                        }
+                    }
+                    dst.iter().map(|d| d.0).collect()
+                }
+                Inst::If { cond, .. } | Inst::Loop { cond, .. } => vec![cond.0],
+                Inst::TryCatch { catch_var, .. } => catch_var.iter().map(|d| d.0).collect(),
+                // The exhaustive remapper includes every read and write,
+                // including capture cells, spread operands and SetProto.dst.
+                leaf => inst_refs(leaf),
+            };
+            needed.extend(refs.iter().filter_map(|r| caps.get(r)).copied());
+        }
+    }
+    let mut work: Vec<_> = needed.iter().copied().collect();
+    while let Some(target) = work.pop() {
+        for &caller in callers.get(&target).into_iter().flatten() {
+            if needed.insert(caller) { work.push(caller); }
+        }
+    }
+    for (&id, sig) in direct_sigs.iter_mut() {
+        sig.dead_caps = (0..callee_capture_count(id)).map(|i| !needed.contains(&(id, i))).collect();
     }
 }
 
@@ -5795,7 +5867,7 @@ fn direct_entry_sigs(
             .collect();
         let ret = direct_return_kind(f, &unboxed, &numeric.int_local);
         assert_eq!(ret == RetKind::Bool, bool_callees.contains(&f.id.0), "raw boolean return of function {} outside its fixed point", f.id.0);
-        out.insert(f.id.0, DirectSig { kinds, ret });
+        out.insert(f.id.0, DirectSig { kinds, ret, dead_caps: Vec::new() });
     }
     if std::env::var("TSAOT_INT_STORE_FIELDS_LOG").is_ok() {
         eprintln!("[bool-returns] {} direct entries return a raw boolean", bool_callees.len());
@@ -5832,13 +5904,10 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
     s.push_str(&src_comment(f));
     s.push_str("  (void)args; (void)nargs;\n");
     s.push_str(&borrow_prologue(f, classes));
-    if ncap > 0 {
+    if (0..ncap).any(|i| !sig.is_dead_cap(i)) {
         s.push_str("  tsv* _env = g_ts_cur_env;\n");
     }
-    let parts: Vec<String> = sig
-        .kinds
-        .iter()
-        .enumerate()
+    let parts: Vec<String> = sig.live_params()
         .map(|(i, k)| {
             if i < ncap {
                 match k {
@@ -11098,7 +11167,8 @@ fn emit_function(
         if Some(p.0) == f.rest_param {
             continue;
         } // gathered separately below
-        if dsig.is_some() {
+        if let Some(sig) = dsig {
+            if sig.is_dead_cap(i) { continue; }
             if int_local.contains(&p.0) || unboxed.contains(&p.0) {
                 let _ = writeln!(s, "  d{} = _p{};", p.0, i);
             } else {
@@ -11980,7 +12050,8 @@ fn emit_known_callee_guards(
         if sig.kinds.len() < lead || sig.kinds[..lead].iter().any(|kd| !matches!(kd, ParamKind::Boxed)) {
             return None;
         }
-        let mut parts: Vec<String> = (0..ncap).map(|i| format!("{}[{}]", cells, i)).collect();
+        let mut parts: Vec<String> = (0..ncap).filter(|i| !sig.is_dead_cap(*i))
+            .map(|i| format!("{}[{}]", cells, i)).collect();
         if takes_this {
             parts.push(this_expr.to_string());
         }
@@ -27234,10 +27305,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // Direct entry: every parameter in the callee's own
                     // representation, cells first; a missing argument gets the
                     // value the generic prologue would have left in place.
-                    let parts: Vec<String> = sig
-                        .kinds
-                        .iter()
-                        .enumerate()
+                    let parts: Vec<String> = sig.live_params()
                         .map(|(i, kind)| match argv.get(i) {
                             Some(a) => match kind {
                                 ParamKind::Boxed => ctx.val(*a),
