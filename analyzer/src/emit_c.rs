@@ -474,6 +474,12 @@ fn emit_program_with_string_plans(
     }
     s.push_str("\n");
 
+    let leaf_attributes = std::env::var("TSAOT_LEAF_ATTRIBUTES").as_deref() != Ok("0");
+    if leaf_attributes {
+        s.push_str("#if (defined(__GNUC__) || defined(__clang__)) && !defined(TS_VALUE_CHECK) && !defined(TSAOT_RT_STATS)\n");
+        s.push_str("#define TS_AOT_PURE __attribute__((pure))\n#define TS_AOT_CONST __attribute__((const))\n");
+        s.push_str("#else\n#define TS_AOT_PURE\n#define TS_AOT_CONST\n#endif\n");
+    }
     emit_static_string_literals(&mut s, &static_strings);
     emit_class_layout(&mut s, &classes);
 
@@ -512,12 +518,10 @@ fn emit_program_with_string_plans(
         }
     }
     let known_methods = known_method_candidates(program);
-    for f in &program.functions {
-        if let Some(sig) = direct_sigs.get(&f.id.0) {
-            let storage = direct_entry_storage(f);
-            let _ = writeln!(s, "{}{} {} {}_d({});", keeps_calls(f), storage, sig.c_ret(), cname(f), sig.c_params());
-        }
-    }
+    // The lowered body determines the direct entry's attribute. Put its declaration
+    // here once all bodies have been emitted, before the tables that reference it.
+    let direct_prototypes_at = s.len();
+    let mut direct_prototypes = String::new();
     if needs_regexp {
         s.push_str("static tsv ts_regexpproto_test(tsv* args, int nargs);\n");
         s.push_str("static tsv ts_regexpproto_exec(tsv* args, int nargs);\n");
@@ -1046,8 +1050,9 @@ fn emit_program_with_string_plans(
                 typed_keys_by_func.get(&f.id.0),
             );
         }
-        emit_function(
+        let attr = emit_function(
             &mut s,
+            leaf_attributes,
             f,
             &strat,
             &classes,
@@ -1065,7 +1070,12 @@ fn emit_program_with_string_plans(
             f_string_materializations,
             typed_keys_by_func.get(&f.id.0),
         );
+        if let Some(sig) = direct_sigs.get(&f.id.0) {
+            let storage = direct_entry_storage(f);
+            let _ = writeln!(direct_prototypes, "{}{} {}{} {}_d({});", keeps_calls(f), storage, attr, sig.c_ret(), cname(f), sig.c_params());
+        }
     }
+    s.insert_str(direct_prototypes_at, &direct_prototypes);
 
     // Field-id -> name table, so JSON.stringify / Object.keys can recover string
     // property names at runtime, and JSON.parse can intern names to the same ids
@@ -10747,8 +10757,59 @@ fn emit_f64_function(
     s.push_str("  return 0.0;\n}\n\n");
 }
 
+/// Only acyclic leaves with statically known lowering qualify. In particular a
+/// field read must use an unconditional struct offset: a PIC miss writes its
+/// cache, and a slow property read can invoke user code.
+fn leaf_attribute(body: &[Inst], ctx: &Ctx) -> Option<&'static str> {
+    if !ctx.json_locals.is_empty() || !ctx.scalar_slices.is_empty() || !ctx.accums.is_empty()
+        || !ctx.int32_use.is_empty() || !ctx.switch_plan.heads.is_empty() {
+        return None;
+    }
+    let raw = |id: u32| ctx.unboxed.contains(&id) || ctx.int_local.contains(&id);
+    let mut reads = false;
+    let mut flat = Vec::new();
+    flatten_inst(body, &mut flat);
+    for inst in flat {
+        match inst {
+            Inst::Const { dst, value } if !ctx.int_local.contains(&dst.0)
+                || matches!(value, ConstVal::Num { .. }) => {}
+            Inst::Copy { dst, src } if !ctx.int_local.contains(&dst.0)
+                || ctx.int_local.contains(&src.0) => {}
+            Inst::LoadGlobal { dst, .. } if !raw(dst.0) => reads = true,
+            Inst::LoadField { dst, obj, field, cls, .. } if !raw(obj.0) && internal_ctx_fast_enabled() => {
+                let (class, hint) = receiver_class(ctx, obj.0, *cls, field.0);
+                let c = class?;
+                struct_offset_for(ctx, obj.0, c, field.0, &hint)?;
+                if receiver_guard(&ctx.val(obj.0), &hint, c, ctx.classes) != "0"
+                    || (ctx.int_local.contains(&dst.0) && !field_kind(c, field.0, ctx.classes).integer()) {
+                    return None;
+                }
+                reads = true;
+            }
+            Inst::If { cond, .. } => reads |= !raw(cond.0),
+            Inst::UnOp { op, .. } if matches!(op.as_str(), "isundef" | "nullish") => {}
+            Inst::UnOp { op, operand, .. } if op == "!" => reads |= !raw(operand.0),
+            Inst::BinOp { op, lhs, rhs, .. } if (ctx.unboxed.contains(&lhs.0) && ctx.unboxed.contains(&rhs.0)
+                || ctx.int_local.contains(&lhs.0) && ctx.int_local.contains(&rhs.0))
+                && matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==") => {}
+            Inst::BinOp { dst, op, lhs, rhs } if ctx.unboxed.contains(&lhs.0) && ctx.unboxed.contains(&rhs.0)
+                && !ctx.int_local.contains(&dst.0) && matches!(op.as_str(), "+" | "-" | "*") => {}
+            Inst::Return { src: Some(v) } => match ctx.ret_kind {
+                RetKind::I64 if !ctx.int_local.contains(&v.0) => return None,
+                RetKind::F64 if !raw(v.0) => return None,
+                RetKind::Bool => reads |= !ctx.unboxed.contains(&v.0) && !ctx.bool_returns.contains(&v.0),
+                _ => {}
+            },
+            Inst::Return { src: None } => {}
+            _ => return None,
+        }
+    }
+    Some(if reads { "TS_AOT_PURE " } else { "TS_AOT_CONST " })
+}
+
 fn emit_function(
     s: &mut String,
+    leaf_attributes: bool,
     f: &Function,
     strat: &BTreeMap<u32, AllocStrategy>,
     classes: &BTreeMap<u32, &ClassDef>,
@@ -10765,7 +10826,7 @@ fn emit_function(
     string_metric_plan: Option<&FunctionMetricPlan>,
     string_materialization_plan: Option<&FunctionMaterializationPlan>,
     typed_keys: Option<&TypedKeyLocals>,
-) {
+) -> &'static str {
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
         if let Some(p0) = f.params.first() {
@@ -10881,7 +10942,7 @@ fn emit_function(
         };
         ctx.non_heap_locals = non_heap_locals(f, &ctx);
         emit_asyncgen_function(s, f, &ctx);
-        return;
+        return "";
     }
     if f.is_async {
         let scalar_slices: BTreeMap<u32, ScalarStringSlice> = BTreeMap::new();
@@ -10966,7 +11027,7 @@ fn emit_function(
         };
         ctx.non_heap_locals = non_heap_locals(f, &ctx);
         emit_async_function(s, f, &ctx);
-        return;
+        return "";
     }
     if f.is_generator {
         let scalar_slices: BTreeMap<u32, ScalarStringSlice> = BTreeMap::new();
@@ -11051,7 +11112,7 @@ fn emit_function(
         };
         ctx.non_heap_locals = non_heap_locals(f, &ctx);
         emit_generator_function(s, f, &ctx);
-        return;
+        return "";
     }
 
     let mut reflike: Vec<u32> = f
@@ -11100,6 +11161,7 @@ fn emit_function(
         None
     };
     let dsig = direct_sigs.get(&f.id.0);
+    let definition_at = s.len();
     let ret_kind = dsig.map(|sg| sg.ret).unwrap_or(RetKind::Boxed);
     if let Some(sig) = dsig {
         // The body entry: parameters arrive as C parameters, cells first, in
@@ -11365,6 +11427,13 @@ fn emit_function(
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
+    let attr = if leaf_attributes && dsig.is_some() && direct_entry_storage(f) == "static"
+        && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() {
+        leaf_attribute(&f.body, &ctx).unwrap_or("")
+    } else { "" };
+    if !attr.is_empty() {
+        s.insert_str(definition_at + "static ".len(), attr);
+    }
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -11383,6 +11452,7 @@ fn emit_function(
     if let Some(sig) = dsig.filter(|sig| sig.needs_generic) {
         emit_direct_forwarder(s, f, sig, ncap, classes);
     }
+    attr
 }
 
 /// A local is integer-typed if every definition is an integer constant, an

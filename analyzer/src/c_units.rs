@@ -1678,8 +1678,12 @@ pub fn split(
         for name in &order {
             if need.contains(name.as_str()) {
                 let isig = sig_of[name.as_str()].replacen(&format!("{}(", name), &format!("{}__i(", name), 1);
-                let _ = writeln!(protos, "static inline {};", isig);
-                let _ = writeln!(defs, "static inline {}{}", isig, copy_text[name.as_str()].trim_end());
+                let inline_sig = match isig.split_once(' ') {
+                    Some((attr @ ("TS_AOT_PURE" | "TS_AOT_CONST"), rest)) => format!("static {attr} inline {rest}"),
+                    _ => format!("static inline {isig}"),
+                };
+                let _ = writeln!(protos, "{};", inline_sig);
+                let _ = writeln!(defs, "{}{}", inline_sig, copy_text[name.as_str()].trim_end());
             }
         }
         protos + &defs

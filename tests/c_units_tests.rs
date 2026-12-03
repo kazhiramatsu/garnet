@@ -166,6 +166,16 @@ fn main() {
     ck("a copy that takes its original's address keeps the original extern", u1.contains("static inline tsv fn_10_self__i(") && u1.contains("v = fn_10_self__i(&v, 1);") && h.contains("\ntsv fn_10_self(tsv* args, int nargs);") && ub.contains("\ntsv fn_10_self(tsv* args, int nargs) {"));
     ck("chunk 1: a function referenced only in its unit is static", u1.contains("static tsv fn_9_private(tsv* args, int nargs);") && u1.contains("static tsv fn_9_private(tsv* args, int nargs) {"));
     ck("cold: calls the originals, no copies", cold.contains("  fn_4_helper(args, nargs);") && !cold.contains("__i"));
+    let leaf_dir = dir("leaf_attributes");
+    let attributed = program("(void)args; return nargs;", base_fn1)
+        .replace("static tsv fn_1_small(", "static TS_AOT_PURE tsv fn_1_small(")
+        .replace("static tsv fn_9_private(", "static TS_AOT_CONST tsv fn_9_private(");
+    split(&attributed, &m, &fm, &leaf_dir, &opts()).expect("split attributed leaves");
+    ck("leaf attribute reaches the shared prototype", read(&leaf_dir, "prog.h").contains("TS_AOT_PURE tsv fn_1_small("));
+    let attributed_chunk = read(&leaf_dir, &m1);
+    ck("inlined copies preserve the leaf attribute immediately after static", attributed_chunk.contains("static TS_AOT_PURE inline tsv fn_1_small__i("));
+    ck("unit-local declarations and definitions retain const", attributed_chunk.matches("static TS_AOT_CONST tsv fn_9_private(").count() == 2);
+    std::fs::remove_dir_all(leaf_dir).unwrap();
     // stability: an edit recompiles the units that contain the edited text
     let base = files(&d);
     let d2 = dir("edit9");
