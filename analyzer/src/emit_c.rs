@@ -1762,8 +1762,7 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
 
 /// Emit a class field-descriptor table + a registrar so the runtime inspector
 /// can render typed class instances structurally. For each class we list its
-/// fields in struct order (parent fields first) with: field-name id, byte offset
-/// (via offsetof), and whether the slot is an unboxed double or a boxed tsv.
+/// fields in declaration order (parent fields first), with their offsets and storage kinds.
 fn emit_class_descriptors(s: &mut String, program: &Program) {
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     // the struct's members (emit_field_chain): a redeclared field keeps the
@@ -1777,14 +1776,7 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
                 if out.iter().any(|(id, _)| *id == f.0) {
                     continue;
                 }
-                // the slot's kind: 0 a boxed tsv, 1 a double, 2 an integer (int32)
-                let kind = match c.field_types.get(&f.0.to_string()).map(|t| t.as_str()) {
-                    Some("int32") if int_fields_enabled() => 2u8,
-                    Some("number") if int_fields_enabled() && int_store_field(c.id.0, f.0) => 3u8,
-                    Some("number") | Some("int32") => 1u8,
-                    _ => 0u8,
-                };
-                out.push((f.0, kind));
+                out.push((f.0, declared_field_kind(c, f.0) as u8));
             }
         }
     }
@@ -1912,30 +1904,16 @@ fn emit_field_chain(
         if let Some(p) = c.parent {
             emit_field_chain(s, p.0, classes, seen);
         }
-        for f in &c.own_fields {
-            // A field already declared by an ancestor reuses that slot (prefix
-            // inheritance / a subclass redeclaring an inherited field) — don't
-            // emit a duplicate struct member.
-            if !seen.insert(f.0) {
-                continue;
-            }
-            // Monomorphized numeric fields are stored unboxed as a raw double;
-            // everything else stays a boxed tsv. (Layout is shared across the
-            // prefix-inheritance chain, so a subclass inherits the parent's
-            // unboxed field at the same offset.)
-            let numeric = c
-                .field_types
-                .get(&f.0.to_string())
-                .map(|t| t == "number" || t == "int32")
-                .unwrap_or(false);
-            if numeric {
-                // an integer slot: an enum-typed field or a store-proven one (the
-                // accesses, the descriptor and this layout must agree: field_int_kind)
-                let int32 = field_int_kind(c.id.0, f.0, classes) != 0;
-                let _ = writeln!(s, "  {} f{};", if int32 { "long long" } else { "double" }, f.0);
-            } else {
-                let _ = writeln!(s, "  tsv f{};", f.0);
-            }
+        let mut own: Vec<_> = c.own_fields.iter()
+            .filter(|f| seen.insert(f.0))
+            .map(|f| (f.0, declared_field_kind(c, f.0)))
+            .collect();
+        if pack_structs_enabled() {
+            // Keep the inherited prefix intact and preserve declaration order within each width.
+            own.sort_by_key(|(_, kind)| std::cmp::Reverse(kind.width()));
+        }
+        for (field, kind) in own {
+            let _ = writeln!(s, "  {} f{};", kind.c_type(), field);
         }
     }
 }
@@ -2005,6 +1983,8 @@ struct Ctx<'a> {
     int32_use: BTreeSet<u32>,
     /// the integer locals stored as int32_t (int32_narrow_locals)
     narrow: BTreeSet<u32>,
+    numeric_facts: BTreeMap<u32, NumFact>,
+    signed_int32_defs: BTreeSet<u32>,
     local_class: BTreeMap<u32, u32>,
     classes: &'a BTreeMap<u32, &'a ClassDef>,
     strat: &'a BTreeMap<u32, AllocStrategy>,
@@ -2877,30 +2857,27 @@ fn lazy_fn_prototype_enabled() -> bool {
 /// `ts_eh_pop()` per live handler). TSAOT_EH_RETURN_POP=0 restores the frozen
 /// emitter's output, which leaves the handlers dangling on the EH stack (a later
 /// throw longjmps into the dead frame) and exists only for the parity oracle.
-/// Boxed (non-numeric) fields of a sized class instance, parents first, in
-/// struct order. These must start as `undefined`: the instance memory is zeroed
-/// and a zero word is the number 0 under NaN-boxing.
-/// Numeric (unboxed) fields of a sized class instance, parents first, in
-/// struct order: a double or an integer slot, which starts at zero.
-fn class_numeric_fields(cid: u32, classes: &BTreeMap<u32, &ClassDef>, out: &mut Vec<u32>) {
+/// Numeric slots start at zero on fast allocation.
+fn class_scalar_fields(cid: u32, classes: &BTreeMap<u32, &ClassDef>, out: &mut Vec<u32>) {
     if let Some(c) = classes.get(&cid) {
         if let Some(p) = c.parent {
-            class_numeric_fields(p.0, classes, out);
+            class_scalar_fields(p.0, classes, out);
         }
         for f in &c.own_fields {
-            if numeric_field(cid, f.0, classes) {
+            if field_kind(cid, f.0, classes) != FieldKind::Boxed {
                 out.push(f.0);
             }
         }
     }
 }
+/// Reference slots require a tagged undefined, including on fast allocations.
 fn class_boxed_fields(cid: u32, classes: &BTreeMap<u32, &ClassDef>, out: &mut Vec<u32>) {
     if let Some(c) = classes.get(&cid) {
         if let Some(p) = c.parent {
             class_boxed_fields(p.0, classes, out);
         }
         for f in &c.own_fields {
-            if !numeric_field(cid, f.0, classes) {
+            if field_kind(cid, f.0, classes) == FieldKind::Boxed {
                 out.push(f.0);
             }
         }
@@ -6013,7 +5990,7 @@ fn non_heap_locals(f: &Function, ctx: &Ctx) -> BTreeSet<u32> {
             Inst::UnOp { op, .. } => matches!(op.as_str(), "!" | "-" | "~" | "nullish" | "isundef" | "typeof"),
             Inst::LoadField { obj, field, cls, .. } if !ctx.json_locals.contains(&obj.0) => {
                 let (class, hint) = receiver_class(ctx, obj.0, *cls, field.0);
-                class.is_some_and(|c| numeric_field(c, field.0, ctx.classes)
+                class.is_some_and(|c| field_kind(c, field.0, ctx.classes) != FieldKind::Boxed
                     && struct_offset_for(ctx, obj.0, c, field.0, &hint).is_some())
             }
             Inst::Call { callee: CalleeRef::Direct { func }, .. } =>
@@ -8259,7 +8236,7 @@ fn int32_narrow_enabled() -> bool {
 /// homomorphism) gives every consumer the value it would have seen. Parameters keep the
 /// long long of the direct entries. The C compiler vectorizes an int32 chain with 32-bit
 /// lanes where the long long chain ran at half the speed or less.
-fn int32_narrow_locals(f: &Function, facts: &BTreeMap<u32, NumFact>, int_local: &BTreeSet<u32>, int32_use: &BTreeSet<u32>, int32_by_definition: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn int32_narrow_locals(f: &Function, facts: &BTreeMap<u32, NumFact>, int_local: &BTreeSet<u32>, int32_use: &BTreeSet<u32>, signed_int32_defs: &BTreeSet<u32>) -> BTreeSet<u32> {
     if !int32_narrow_enabled() {
         return BTreeSet::new();
     }
@@ -8287,25 +8264,7 @@ fn int32_narrow_locals(f: &Function, facts: &BTreeMap<u32, NumFact>, int_local: 
     let defs_of = |x: u32| defs_at.get(&x).into_iter().flatten().map(|&index| flat[index]);
     let uses_of = |x: u32| uses_at.get(&x).into_iter().flatten().map(|&index| flat[index]);
     let mut exact: BTreeSet<u32> = int32_use.iter().filter(|id| !params.contains(id)).copied().collect();
-    // an int local defined only by bitwise operators, int32 constants and copies of such locals
-    // is an int32 whatever the loop joins did to its range (a `| 0` accumulator). The
-    // analysis's set admits the unsigned shift (its negative-zero rule needs an integer only);
-    // `v >>> 0` is a uint32, so the `>>>` results and their copies leave the seed here.
-    let mut by_def: BTreeSet<u32> = int32_by_definition.iter().filter(|id| int_local.contains(id) && !params.contains(id)).copied().collect();
-    loop {
-        let snapshot = by_def.clone();
-        by_def.retain(|&x| {
-            defs_of(x).all(|inst| match inst {
-                Inst::BinOp { dst, op, .. } if dst.0 == x => op != ">>>",
-                Inst::Copy { dst, src } if dst.0 == x => snapshot.contains(&src.0),
-                _ => true,
-            })
-        });
-        if by_def.len() == snapshot.len() {
-            break;
-        }
-    }
-    exact.extend(by_def);
+    exact.extend(signed_int32_defs);
     // an int32 constant is a narrow seed (its storage is folded anyway; it keeps `i + 1` and
     // `x * 4` narrow); a local merely proven to lie within int32 (a loop counter, a char code)
     // is not: outside the bitwise chains int32 storage only costs the widenings at its index
@@ -8467,13 +8426,48 @@ fn int32_field_loads(body: &[Inst], local_class: &BTreeMap<u32, u32>, classes: &
             if !classes.get(&class).map_or(false, |cd| cd.stable) {
                 continue;
             }
-            let kind = field_int_kind(class, field.0, classes);
-            if kind != 0 {
-                out.insert(*inst as *const Inst as usize, kind);
+            let kind = field_kind(class, field.0, classes);
+            if kind.integer() {
+                out.insert(*inst as *const Inst as usize, if kind == FieldKind::Integer { 3 } else { 2 });
             }
         }
     }
     out
+}
+
+fn retain_proven_copies(candidates: &mut BTreeSet<u32>, copy_users: &BTreeMap<u32, Vec<u32>>) {
+    // a copy whose source is not int32 by definition disqualifies its destination, and so on
+    let mut removed: Vec<u32> = copy_users.keys().copied().filter(|src| !candidates.contains(src)).collect();
+    while let Some(src) = removed.pop() {
+        for &x in copy_users.get(&src).map(|v| v.as_slice()).unwrap_or(&[]) {
+            if candidates.remove(&x) {
+                removed.push(x);
+            }
+        }
+    }
+}
+
+// The negative-zero analysis accepts unsigned shifts. Signed narrowing and
+// signed field stores both need to exclude those values, including their copies.
+fn signed_int32_definitions(f: &Function, int_local: &BTreeSet<u32>, mut candidates: BTreeSet<u32>) -> BTreeSet<u32> {
+    candidates.retain(|id| int_local.contains(id));
+    for p in &f.params {
+        candidates.remove(&p.0);
+    }
+    let mut flat = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut copy_users: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for inst in flat {
+        match inst {
+            Inst::BinOp { dst, op, .. } if op == ">>>" => { candidates.remove(&dst.0); }
+            Inst::Copy { dst, src } if candidates.contains(&dst.0) => {
+                copy_users.entry(src.0).or_default().push(dst.0);
+            }
+            _ => {}
+        }
+    }
+    retain_proven_copies(&mut candidates, &copy_users);
+    candidates
 }
 
 fn infer_numeric_analysis(
@@ -8515,15 +8509,7 @@ fn infer_numeric_analysis(
         *def_ok.entry(x).or_insert(true) &= ok;
     }
     let mut int32_by_definition: BTreeSet<u32> = def_ok.iter().filter(|(_, ok)| **ok).map(|(x, _)| *x).collect();
-    // a copy whose source is not int32 by definition disqualifies its destination, and so on
-    let mut removed: Vec<u32> = copy_users.keys().copied().filter(|src| !int32_by_definition.contains(src)).collect();
-    while let Some(src) = removed.pop() {
-        for &x in copy_users.get(&src).map(|v| v.as_slice()).unwrap_or(&[]) {
-            if int32_by_definition.remove(&x) {
-                removed.push(x);
-            }
-        }
-    }
+    retain_proven_copies(&mut int32_by_definition, &copy_users);
     // Whether every use of `x` absorbs a negative zero: `+`/`-` with an int32-by-definition
     // local or an integer constant as the other operand (x + 0 and 0 + x are +0 when x is -0 and
     // the other side is an integer value, never -0), a bitwise operand (ToInt32(-0) is 0), or a
@@ -10181,7 +10167,7 @@ fn emit_i64_function(
     let int_const = numeric.int_const;
     let shl_const_def = numeric.shl_const_def;
     let numeric_facts = numeric.facts;
-    let numeric_int32_by_definition = numeric.int32_by_definition;
+    let signed_int32_defs = signed_int32_definitions(f, &int_local, numeric.int32_by_definition);
     let nonnegative_int = numeric.nonnegative_int;
     let numeric_targets = numeric_fast_targets(i64_fast, f64_fast);
     let numeric_value_local = numeric_value_locs(&f.body, &info.params, &numeric_targets);
@@ -10243,7 +10229,7 @@ fn emit_i64_function(
         BTreeSet::new()
     };
     let narrow = if int32_codegen_enabled() && !f.is_async && !f.is_generator {
-        int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &numeric_int32_by_definition)
+        int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &signed_int32_defs)
     } else {
         BTreeSet::new()
     };
@@ -10325,6 +10311,8 @@ fn emit_i64_function(
         frame_nslots,
         int32_use: int32_use_locals(f, &unboxed, &int_local),
         narrow: narrow.clone(),
+        numeric_facts,
+        signed_int32_defs,
         unboxed,
         int_local,
         local_class,
@@ -10433,7 +10421,7 @@ fn emit_f64_function(
     let int_const = numeric.int_const;
     let shl_const_def = numeric.shl_const_def;
     let numeric_facts = numeric.facts;
-    let numeric_int32_by_definition = numeric.int32_by_definition;
+    let signed_int32_defs = signed_int32_definitions(f, &int_local, numeric.int32_by_definition);
     let nonnegative_int = numeric.nonnegative_int;
     let numeric_targets = numeric_fast_targets(i64_fast, f64_fast);
     let numeric_value_local = numeric_value_locs(&f.body, &info.params, &numeric_targets);
@@ -10495,7 +10483,7 @@ fn emit_f64_function(
         BTreeSet::new()
     };
     let narrow = if int32_codegen_enabled() && !f.is_async && !f.is_generator {
-        int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &numeric_int32_by_definition)
+        int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &signed_int32_defs)
     } else {
         BTreeSet::new()
     };
@@ -10577,6 +10565,8 @@ fn emit_f64_function(
         frame_nslots,
         int32_use: int32_use_locals(f, &unboxed, &int_local),
         narrow: narrow.clone(),
+        numeric_facts,
+        signed_int32_defs,
         unboxed,
         int_local,
         local_class,
@@ -10685,7 +10675,7 @@ fn emit_function(
     let int_const = numeric.int_const;
     let shl_const_def = numeric.shl_const_def;
     let numeric_facts = numeric.facts;
-    let numeric_int32_by_definition = numeric.int32_by_definition;
+    let signed_int32_defs = signed_int32_definitions(f, &int_local, numeric.int32_by_definition);
     let nonnegative_int = numeric.nonnegative_int;
     let numeric_targets = numeric_fast_targets(i64_fast, f64_fast);
     let numeric_params: Vec<u32> = f.params.iter().map(|p| p.0).collect();
@@ -10718,6 +10708,8 @@ fn emit_function(
             frame_nslots: 0,
             int32_use: int32_use_locals(f, &unboxed, &int_local),
             narrow: BTreeSet::new(),
+            numeric_facts,
+            signed_int32_defs,
             unboxed,
             int_local,
             local_class,
@@ -10801,6 +10793,8 @@ fn emit_function(
             frame_nslots: 0,
             int32_use: int32_use_locals(f, &unboxed, &int_local),
             narrow: BTreeSet::new(),
+            numeric_facts,
+            signed_int32_defs,
             unboxed,
             int_local,
             local_class,
@@ -10884,6 +10878,8 @@ fn emit_function(
             frame_nslots: 0,
             int32_use: int32_use_locals(f, &unboxed, &int_local),
             narrow: BTreeSet::new(),
+            numeric_facts,
+            signed_int32_defs,
             unboxed,
             int_local,
             local_class,
@@ -11024,7 +11020,7 @@ fn emit_function(
         BTreeSet::new()
     };
     let narrow = if int32_codegen_enabled() && !f.is_async && !f.is_generator {
-        int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &numeric_int32_by_definition)
+        int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &signed_int32_defs)
     } else {
         BTreeSet::new()
     };
@@ -11195,6 +11191,8 @@ fn emit_function(
         frame_nslots,
         int32_use: int32_use_locals(f, &unboxed, &int_local),
         narrow: narrow.clone(),
+        numeric_facts,
+        signed_int32_defs,
         unboxed,
         int_local,
         local_class,
@@ -12998,25 +12996,47 @@ fn declaring_class(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> Op
 fn field_struct(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> String {
     struct_name(declaring_class(c, field, classes).unwrap_or(c))
 }
-/// The integer kind of (class `c`, field `field`): 0 not an integer slot, 2 an
-/// int32 slot (an enum-typed field), 3 a store-proven integer slot. The
-/// declaring ancestor's tag decides, as for `numeric_field`.
-fn field_int_kind(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> u8 {
-    if !int_fields_enabled() {
-        return 0;
+// Values recorded in ts_class_field.numeric. A descriptor tells the runtime the
+// width even when generated units use the unpacked layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind { Boxed = 0, Double = 1, Int32 = 2, Integer = 3, WideInt32 = 5 }
+
+impl FieldKind {
+    fn c_type(self) -> &'static str {
+        match self {
+            Self::Boxed => "tsv",
+            Self::Double => "double",
+            Self::Int32 => "int32_t",
+            Self::Integer | Self::WideInt32 => "long long",
+        }
     }
-    let Some(d) = declaring_class(c, field, classes) else { return 0 };
-    let Some(cd) = classes.get(&d) else { return 0 };
-    match cd.field_types.get(&field.to_string()).map(|t| t.as_str()) {
-        Some("int32") => 2,
-        Some("number") if int_store_field(d, field) => 3,
-        _ => 0,
+    fn width(self) -> usize {
+        match self { Self::Int32 => 4, _ => 8 }
+    }
+    fn integer(self) -> bool {
+        matches!(self, Self::Int32 | Self::Integer | Self::WideInt32)
     }
 }
-/// Is (class `c`, field `field`) an integer slot (`long long`: an enum-typed
-/// field or a store-proven one, docs/int32_fields_design.md)?
-fn int32_field(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
-    field_int_kind(c, field, classes) != 0
+
+fn pack_structs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_PACK_STRUCTS").as_deref() != Ok("0"))
+}
+fn declared_field_kind(c: &ClassDef, field: u32) -> FieldKind {
+    match c.field_types.get(&field.to_string()).map(String::as_str) {
+        Some("int32") if int_fields_enabled() => {
+            if pack_structs_enabled() { FieldKind::Int32 } else { FieldKind::WideInt32 }
+        }
+        Some("number") if int_fields_enabled() && int_store_field(c.id.0, field) => FieldKind::Integer,
+        Some("number" | "int32") => FieldKind::Double,
+        _ => FieldKind::Boxed,
+    }
+}
+
+fn field_kind(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> FieldKind {
+    declaring_class(c, field, classes)
+        .and_then(|id| classes.get(&id))
+        .map_or(FieldKind::Boxed, |cd| declared_field_kind(cd, field))
 }
 
 /// Store-proven integer fields: a `number`-tagged class field (a monomorphized
@@ -13348,23 +13368,6 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
         }
     }
     cands
-}
-
-fn numeric_field(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
-    let mut decision = false;
-    let mut cur = Some(c);
-    while let Some(id) = cur {
-        let Some(cd) = classes.get(&id) else { break };
-        if cd.own_fields.iter().any(|f| f.0 == field) {
-            decision = cd
-                .field_types
-                .get(&field.to_string())
-                .map(|t| t == "number" || t == "int32")
-                .unwrap_or(false);
-        }
-        cur = cd.parent.map(|p| p.0);
-    }
-    decision
 }
 
 /// The runtime property key (as a C expression) for a method-name id: a
@@ -23385,13 +23388,14 @@ fn emit_cand_load_open(s: &mut String, ctx: &Ctx, dst: u32, obj: u32, field: u32
     for (i, f) in cand.iter().enumerate() {
         let st = format!("(({}*)ts_obj_ptr({}))->f{}", struct_name(f.decl), o, field);
         let _ = writeln!(s, "  {}if ({}) {{", if i == 0 { "" } else { "else " }, cand_test(&o, f));
-        if int32_field(f.decl, field, ctx.classes) {
+        let kind = declared_field_kind(ctx.classes[&f.decl], field);
+        if kind.integer() {
             if ctx.int_local.contains(&dst) {
                 s.push_str(&ctx.set_int_or_num(dst, &st));
             } else {
                 s.push_str(&ctx.set_num_nonnan(dst, &format!("(double){}", st)));
             }
-        } else if numeric_field(f.decl, field, ctx.classes) {
+        } else if kind == FieldKind::Double {
             s.push_str(&ctx.set_num(dst, &st));
         } else {
             s.push_str(&ctx.set_val(dst, &st));
@@ -23399,6 +23403,22 @@ fn emit_cand_load_open(s: &mut String, ctx: &Ctx, dst: u32, obj: u32, field: u32
         s.push_str("  }\n");
     }
     s.push_str("  else {\n");
+}
+
+fn field_store_value(ctx: &Ctx, kind: FieldKind, field: u32, src: u32) -> String {
+    match kind {
+        FieldKind::Boxed => ctx.val(src),
+        FieldKind::Double => ctx.num(src),
+        FieldKind::Integer if ctx.int_local.contains(&src) => format!("d{src}"),
+        FieldKind::Integer => format!("ts_int_field_value_k({}, {field}u)", ctx.num(src)),
+        FieldKind::Int32 | FieldKind::WideInt32 if ctx.narrow.contains(&src) || ctx.signed_int32_defs.contains(&src)
+            || (ctx.int_local.contains(&src) && ctx.numeric_facts.get(&src).and_then(range_of)
+                .is_some_and(|(min, max)| min >= i32::MIN as i64 && max <= i32::MAX as i64)) =>
+            format!("(int32_t)d{src}"),
+        FieldKind::Int32 | FieldKind::WideInt32 if ctx.int_local.contains(&src) =>
+            format!("ts_int32_i64_field_value_k(d{src}, {field}u)"),
+        FieldKind::Int32 | FieldKind::WideInt32 => format!("ts_int32_field_value_k({}, {field}u)", ctx.num(src)),
+    }
 }
 
 /// Opens a write's candidates as `emit_cand_load_open` does a read's; false when none takes it. A
@@ -23413,24 +23433,14 @@ fn emit_cand_store_open(s: &mut String, ctx: &Ctx, obj: u32, field: u32, src: u3
     let src_boxed = !ctx.unboxed.contains(&src) && !ctx.int_local.contains(&src);
     let mut open = false;
     for f in cand {
-        let is_num = numeric_field(f.decl, field, ctx.classes);
-        let num_test = if is_num && src_boxed { format!(" && ts_is_num({})", ctx.vname(src)) } else { String::new() };
-        let rhs = if int32_field(f.decl, field, ctx.classes) {
-            if ctx.int_local.contains(&src) {
-                format!("d{}", src)
-            } else if field_int_kind(f.decl, field, ctx.classes) == 3 {
-                format!("ts_int_field_value_k({}, {}u)", ctx.num(src), field)
-            } else {
-                format!("ts_int32_field_value_k({}, {}u)", ctx.num(src), field)
-            }
-        } else if is_num {
-            ctx.num(src)
-        } else {
-            ctx.val(src)
-        };
+        let kind = declared_field_kind(ctx.classes[&f.decl], field);
+        let num_test = if kind != FieldKind::Boxed && src_boxed {
+            format!(" && ts_is_num({})", ctx.vname(src))
+        } else { String::new() };
+        let rhs = field_store_value(ctx, kind, field, src);
         let _ = writeln!(s, "  {}if ({}{}{}) {{", if open { "else " } else { "" }, cand_test(&o, f), num_test, frozen);
         let _ = writeln!(s, "    (({}*)ts_obj_ptr({}))->f{} = {};", struct_name(f.decl), o, field, rhs);
-        if !is_num {
+        if kind == FieldKind::Boxed {
             emit_field_store_barrier(s, &o, &rhs, ctx.non_heap_locals.contains(&src));
         }
         s.push_str("  }\n");
@@ -23761,15 +23771,15 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             let _ = writeln!(s, "  {}", inits.join(" "));
                         }
                         // a young heap instance comes from a run the allocator
-                        // did not zero (docs/alloc_inline_design.md): its numeric
+                        // did not zero (docs/alloc_inline_design.md): its scalar
                         // fields start at zero by these stores
-                        let mut numeric = Vec::new();
+                        let mut scalars = Vec::new();
                         if undef_fields_enabled() {
-                            class_numeric_fields(c.0, ctx.classes, &mut numeric);
+                            class_scalar_fields(c.0, ctx.classes, &mut scalars);
                         }
-                        if !numeric.is_empty() {
+                        if !scalars.is_empty() {
                             let inits: Vec<String> =
-                                numeric.iter().map(|f| format!("(({}*)hobj{})->f{} = 0;", field_struct(c.0, *f, ctx.classes), dst.0, f)).collect();
+                                scalars.iter().map(|f| format!("(({}*)hobj{})->f{} = 0;", field_struct(c.0, *f, ctx.classes), dst.0, f)).collect();
                             let _ = writeln!(s, "  {}", inits.join(" "));
                         }
                         let _ = writeln!(s, "  }}");
@@ -26404,13 +26414,14 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         let value = if convert.is_empty() { slow } else { format!("{convert}({slow})") };
                         format!("(({test}) ? {value} : {direct})")
                     };
-                    if int32_field(c, field.0, ctx.classes) {
+                    let kind = field_kind(c, field.0, ctx.classes);
+                    if kind.integer() {
                         if ctx.int_local.contains(&dst.0) {
                             s.push_str(&ctx.set_int_or_num(dst.0, &guarded(st, "(long long)ts_to_num")));
                         } else {
                             s.push_str(&ctx.set_num(dst.0, &guarded(format!("(double){st}"), "ts_to_num")));
                         }
-                    } else if numeric_field(c, field.0, ctx.classes) {
+                    } else if kind == FieldKind::Double {
                         s.push_str(&ctx.set_num(dst.0, &guarded(st, "ts_to_num")));
                     } else {
                         s.push_str(&ctx.set_val(dst.0, &guarded(st, "")));
@@ -26588,22 +26599,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             if let Some(c) = class {
                 if let Some(off) = struct_offset_for(ctx, obj.0, c, field.0, &hinted) {
                     let cn = field_struct(c, field.0, ctx.classes);
-                    let is_num = numeric_field(c, field.0, ctx.classes);
-                    // numeric field stores a raw double (an integer slot an integer, a
-                    // non-integer value refused loudly); otherwise a boxed tsv
-                    let rhs = if int32_field(c, field.0, ctx.classes) {
-                        if ctx.int_local.contains(&src.0) {
-                            format!("d{}", src.0)
-                        } else if field_int_kind(c, field.0, ctx.classes) == 3 {
-                            format!("ts_int_field_value_k({}, {}u)", ctx.num(src.0), field.0)
-                        } else {
-                            format!("ts_int32_field_value_k({}, {}u)", ctx.num(src.0), field.0)
-                        }
-                    } else if is_num {
-                        ctx.num(src.0)
-                    } else {
-                        ctx.val(src.0)
-                    };
+                    let kind = field_kind(c, field.0, ctx.classes);
+                    let rhs = field_store_value(ctx, kind, field.0, src.0);
                     // A receiver that is not a struct of class `c` routes
                     // `this.field = v` through ts_set (see the read above); a
                     // frozen instance throws as strict JS does (the dynamic
@@ -26627,7 +26624,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     }
                     let _ = writeln!(s, "  {{");
                     let _ = writeln!(s, "    (({}*)ts_obj_ptr({}))->{} = {};", cn, obj_name, off, rhs);
-                    if !is_num {
+                    if kind == FieldKind::Boxed {
                         emit_field_store_barrier(s, &obj_name, &rhs, ctx.non_heap_locals.contains(&src.0));
                     }
                     let _ = writeln!(s, "  }}");

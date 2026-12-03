@@ -3172,9 +3172,9 @@ typedef struct ts_class_reg ts_class_reg;
 static ts_class_reg* class_reg_for(ts_object* o);
 static int g_has_class_regs = 0;
 /* If key names a struct field of o, return its byte offset (>=0) via *off and
-   whether it is an unboxed double via *numeric, and return 1. Else return 0. */
+   its TS_FIELD_* kind via *numeric, and return 1. Else return 0. */
 static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeric);
-static tsv  struct_field_get(ts_object* o, size_t off, int numeric);
+TS_RT_ALWAYS_INLINE tsv struct_field_get(ts_object* o, size_t off, int numeric);
 static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_key key);
 
 /* Find (or create) the ts_prop slot for key. Returns the whole ts_prop* so
@@ -14893,7 +14893,7 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
   reg->nfields = nfields;
   reg->min_size = sizeof(ts_sized_head);
   for (int i = 0; i < nfields; i++){
-    size_t width = fields[i].numeric ? sizeof(double) : sizeof(tsv);
+    size_t width = ts_class_field_width(fields[i].numeric);
     size_t end = fields[i].offset + width;
     if (end > reg->min_size) reg->min_size = end;
   }
@@ -15215,7 +15215,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     char* base = (char*)ts_ptr(inst);
     for (int i = 0; i < g_class_nfields[cid]; i++){
       if (!cf[i].numeric) *(tsv*)(base + cf[i].offset) = TS_UNDEFINED;
-      else memset(base + cf[i].offset, 0, sizeof(tsv));
+      else memset(base + cf[i].offset, 0, ts_class_field_width(cf[i].numeric));
     }
   }
   ts_gc_root(&inst);
@@ -15458,18 +15458,18 @@ void ts_throw_int_field_key(double d, uint32_t key){
   else snprintf(msg, sizeof msg, "an integer-typed field (id %u) receives %s", (unsigned)key, buf);
   ts_throw_type_error_msg(msg);
 }
-static tsv struct_field_get(ts_object* o, size_t off, int numeric){
-  char* base=(char*)o;
-  if (numeric >= 2){ long long i; memcpy(&i, base+off, sizeof(long long)); return ts_num_nonnan((double)i); }
-  if (numeric){ double d; memcpy(&d, base+off, sizeof(double)); return ts_num(d); }
-  tsv v; memcpy(&v, base+off, sizeof(tsv)); return v;
+TS_RT_ALWAYS_INLINE tsv struct_field_get(ts_object* o, size_t off, int numeric){
+  return ts_class_field_read((char*)o + off, numeric);
 }
 static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_key key){
-  char* base=(char*)o;
-  if (numeric == 2){ long long i = ts_int32_field_value_k(ts_to_num(v), (uint32_t)key); memcpy(base+off, &i, sizeof(long long)); }
-  else if (numeric == 3){ long long i = ts_int_field_value_k(ts_to_num(v), (uint32_t)key); memcpy(base+off, &i, sizeof(long long)); }
-  else if (numeric){ double d=ts_to_num(v); memcpy(base+off, &d, sizeof(double)); }
-  else { memcpy(base+off, &v, sizeof(tsv)); ts_write_barrier(ts_obj(o), v); }
+  char* at = (char*)o + off;
+  switch (numeric){
+    case TS_FIELD_INT32: { int32_t i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
+    case TS_FIELD_INTEGER: { long long i = ts_int_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
+    case TS_FIELD_WIDE_INT32: { long long i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
+    case TS_FIELD_DOUBLE: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
+    default: memcpy(at, &v, sizeof v); ts_write_barrier(ts_obj(o), v); break;
+  }
 }
 /* does object o (a typed class instance) have a struct field named `key`? The
    descriptor lists the full inherited field chain, so this covers fields declared
@@ -15517,17 +15517,7 @@ static void sized_field_attr_set(ts_object* o, ts_key key, int e, int c){
 static int class_reg_nfields(ts_class_reg* r){ return r ? r->nfields : 0; }
 static uint32_t class_reg_field_key(ts_class_reg* r, int i){ return r->fields[i].name_id; }
 static tsv class_reg_field_value(ts_class_reg* r, ts_object* o, int i){
-  char* base=(char*)o;
-  if (r->fields[i].numeric >= 2){
-    long long n; memcpy(&n, base+r->fields[i].offset, sizeof(long long));
-    return ts_num_nonnan((double)n);
-  }
-  if (r->fields[i].numeric){
-    double d; memcpy(&d, base+r->fields[i].offset, sizeof(double));
-    return ts_num(d);
-  }
-  tsv fv; memcpy(&fv, base+r->fields[i].offset, sizeof(tsv));
-  return fv;
+  return ts_class_field_read((char*)o + r->fields[i].offset, r->fields[i].numeric);
 }
 /* The registered layout of a sized instance's class, by the instance's class
    word: a word names one class, one prototype, one layout, so the registry's
@@ -21983,17 +21973,13 @@ static void prop_ic_fill_sized_site(ts_prop_ic* ic, ts_object* o, ts_key key, si
   ic->absent_depth |= TS_PIC_SIZED_FLAG;
 }
 static void prop_ic_fill_struct(ts_prop_ic* ic, ts_object* o, ts_key key, size_t offset, int numeric){
-  if (offset <= UINT32_MAX && offset + sizeof(tsv) <= ts_obj_sized_bytes(o)){
+  if (offset <= UINT32_MAX && offset + ts_class_field_width(numeric) <= ts_obj_sized_bytes(o)){
     prop_ic_fill_entry(ic, o, key, (uint32_t)offset, TS_PROP_IC_STRUCT, (uint8_t)numeric);
     prop_ic_fill_sized_site(ic, o, key, offset, numeric);
   }
 }
 static tsv ts_prop_ic_struct_read(ts_object* o, const ts_prop_location* e){
-  /* the slot's kind as the class registered it: 2 an integer slot (a long
-     long holding an int32), 1 a double, 0 a boxed value */
-  if (e->numeric >= 2){ long long n; memcpy(&n, (char*)o + e->slot, sizeof n); return ts_num_nonnan((double)n); }
-  if (e->numeric){ double value; memcpy(&value, (char*)o + e->slot, sizeof value); return ts_num(value); }
-  tsv value; memcpy(&value, (char*)o + e->slot, sizeof value); return value;
+  return ts_class_field_read((char*)o + e->slot, e->numeric);
 }
 static tsv prop_ic_read(tsv receiver, ts_pref p){
   tsv value = pref_val(p);
@@ -22121,9 +22107,7 @@ __attribute__((noinline)) static tsv ts_get_pic_sized(tsv obj, ts_key key, ts_pr
       const char* at = (const char*)o + (e->slot & TS_PIC_SLOT_MASK);
       uint32_t kind = e->slot >> TS_PIC_FLAGS_SHIFT;
       TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT();
-      if (kind == 0){ memcpy(&v, at, sizeof v); return v; }
-      if (kind == 1){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
-      long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
+      return ts_class_field_read(at, kind);
     }
   }
   return ts_get_pic_checked_slow(obj, key, ic);
@@ -22143,12 +22127,9 @@ __attribute__((noinline)) static tsv ts_get_pic_other(tsv obj, ts_key key, ts_pr
   }
   return ts_get_pic_checked_slow(obj, key, ic);
 }
-/* a sized instance's field read by its kind, in line (struct_field_get is a call) */
-static inline tsv sized_field_read(const ts_object* o, uint32_t off, uint32_t kind){
-  const char* at = (const char*)o + off;
-  if (kind == 0){ tsv v; memcpy(&v, at, sizeof v); return v; }
-  if (kind == 1){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
-  long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
+/* The cached offset and kind of a sized instance's field. */
+TS_RT_ALWAYS_INLINE tsv sized_field_read(const ts_object* o, uint32_t off, uint32_t kind){
+  return ts_class_field_read((const char*)o + off, kind);
 }
 tsv ts_get_pic_checked(tsv obj, ts_key key, ts_prop_ic* ic){
   if (prop_absent_site_hit(obj, key, ic)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }

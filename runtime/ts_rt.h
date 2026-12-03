@@ -632,7 +632,7 @@ extern ts_key* g_ts_probe_wkeys;
    has it: shape ids stay under 2^29, and the top three bits of an object's
    shape word are its integrity flags, which the probe masks off), `slot`
    the struct offset under TS_PIC_SLOT_MASK and the slot's kind above it
-   (0 a boxed value, 1 a double, 2 an int32 in a long long). A class word
+   (the TS_FIELD_* kind from the class descriptor). A class word
    names one layout for the program's run (layouts are registered before
    main), and an instance relinked by the program carries TS_CLS_RELINKED,
    which never matches a stored word. */
@@ -2788,9 +2788,23 @@ tsv ts_instanceof_hook(tsv klass, tsv obj);
 tsv ts_instanceof_dyn(tsv obj, tsv ctorv);  /* x instanceof <runtime constructor value> */
 
 /* class field descriptor: lets the inspector render typed class instances. */
-/* numeric: the slot's kind, 0 a boxed tsv, 1 an unboxed double, 2 an integer
-   (`long long` holding an int32: an enum-typed field, docs/int32_fields_design.md) */
+/* The descriptor carries the physical layout, including the unpacked int32
+   representation used by TSAOT_PACK_STRUCTS=0. */
+enum {
+  TS_FIELD_BOXED, TS_FIELD_DOUBLE, TS_FIELD_INT32, TS_FIELD_INTEGER,
+  TS_FIELD_WIDE_INT32 = 5
+};
 typedef struct { uint32_t name_id; size_t offset; int numeric; } ts_class_field;
+static inline size_t ts_class_field_width(int kind){
+  if (kind == TS_FIELD_INT32) return sizeof(int32_t);
+  return sizeof(tsv);
+}
+TS_RT_ALWAYS_INLINE tsv ts_class_field_read(const void* at, int kind){
+  if (TS_RT_LIKELY(kind == TS_FIELD_BOXED)){ tsv v; memcpy(&v, at, sizeof v); return v; }
+  if (kind == TS_FIELD_INT32){ int32_t i; memcpy(&i, at, sizeof i); return ts_num_nonnan((double)i); }
+  if (kind == TS_FIELD_DOUBLE){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
+  long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
+}
 TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_throw_int32_field(double d);
 TS_RT_NORETURN void ts_throw_int_field_key(double d, uint32_t key);   /* names the field */
 /* The value stored into an integer slot: an exact int32, or a TypeError (the
@@ -2801,9 +2815,14 @@ static inline long long ts_int32_field_value(double d){
   if (TS_RT_UNLIKELY((double)i != d || i != (long long)(int32_t)i)) ts_throw_int32_field(d);
   return i;
 }
-static inline long long ts_int32_field_value_k(double d, uint32_t key){
-  long long i = (long long)d;
-  if (TS_RT_UNLIKELY((double)i != d || i != (long long)(int32_t)i)) ts_throw_int_field_key(d, key);
+static inline int32_t ts_int32_i64_field_value_k(long long x, uint32_t key){
+  if (TS_RT_UNLIKELY(x != (long long)(int32_t)x)) ts_throw_int_field_key((double)x, key);
+  return (int32_t)x;
+}
+static inline int32_t ts_int32_field_value_k(double d, uint32_t key){
+  if (TS_RT_UNLIKELY(!(d >= INT32_MIN && d <= INT32_MAX))) ts_throw_int_field_key(d, key);
+  int32_t i = (int32_t)d;
+  if (TS_RT_UNLIKELY((double)i != d)) ts_throw_int_field_key(d, key);
   return i;
 }
 /* The value stored into a store-proven integer slot (kind 3): an integer in
@@ -3141,18 +3160,16 @@ TS_RT_ALWAYS_INLINE int ts_get_sized_pic_try(tsv obj, ts_key key, const ts_prop_
     const ts_class_word_cache_entry* c = ts_class_word_cache_probe(o, key);
     if (!c) return 0;
     const char* at = (const char*)o + c->offset;
-    if (c->numeric == 0){ memcpy(out, at, sizeof *out); return 1; }
-    if (c->numeric >= 2){ long long n; memcpy(&n, at, sizeof n); *out = ts_num_nonnan((double)n); return 1; }
-    double d; memcpy(&d, at, sizeof d); *out = ts_num(d); return 1;
+    *out = ts_class_field_read(at, c->numeric);
+    return 1;
   }
   const ts_prop_ic_entry* e = ts_prop_ic_probe_sized_inline(o, key, ic);
   if (!e) return 0;
   const char* at = (const char*)o + (e->slot & TS_PIC_SLOT_MASK);
   uint32_t kind = e->slot >> TS_PIC_FLAGS_SHIFT;
   TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT();
-  if (kind == 0){ memcpy(out, at, sizeof *out); return 1; }
-  if (kind == 1){ double d; memcpy(&d, at, sizeof d); *out = ts_num(d); return 1; }
-  long long n; memcpy(&n, at, sizeof n); *out = ts_num_nonnan((double)n); return 1;
+  *out = ts_class_field_read(at, kind);
+  return 1;
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_sized_pic_inline(tsv obj, ts_key key, ts_prop_ic* ic){
   tsv v;

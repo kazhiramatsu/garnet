@@ -12,7 +12,33 @@ double, converts it to int32 with an exactness test (`fjcvtzs`, `scvtf`,
 `fcmp`, `csel`) and dispatches; `flags & NodeFlags.X` converts twice.
 scriptc stores an enum as an `int` and dispatches on a load.
 
-## The design
+## Packed class fields
+
+The strict exporter tags fields when every observed instantiation agrees and the
+store-safety check succeeds. Each class keeps its ancestor's field prefix. Its
+own fields are grouped by width, preserving declaration order within each group.
+Reflection uses the declaration-ordered descriptors and their actual offsets.
+
+| Descriptor kind | C storage | Value |
+|---|---|---|
+| 0 | `tsv` | Boxed JavaScript value |
+| 1 | `double` | Number |
+| 2 | `int32_t` | Enum or int32 literal |
+| 3 | `long long` | Store-proven integer, including values beyond int32 |
+| 5 | `long long` | Enum or int32 literal in the unpacked layout |
+
+An enum slot occupies four bytes. A store checks that the value fits a signed
+int32 before narrowing. The emitter skips this check when its numeric facts
+prove the integer fits. A store-proven integer slot occupies eight bytes and can
+hold exact JavaScript integers beyond the int32 range, such as 2^40 + 1.
+Boolean fields use ordinary boxed slots. The GC scans only kind 0.
+
+Dynamic construction uses the descriptor width to initialize each slot. Cached
+property reads inline the load for the recorded kind, including a signed
+four-byte load for an enum. `TSAOT_PACK_STRUCTS=0` restores declaration order
+and eight-byte slots. An unpacked enum retains the signed int32 store check.
+
+## Original design (Session 352)
 
 - **The tag.** The exporter records a class field's representation from
   the instance types at its `new` sites (`recordInstantiationFieldTypes`,
@@ -124,11 +150,9 @@ before emission (after `infer_indirect_funcs`):
   value (`indirect`), a method, an export or a module initializer; the
   inliner keeps the body of an inlined callee, whose stores never run (the
   fixture's `shift` refuted `pos` from a body no one called).
-- **Representation**: the slot is `long long` like an enum field, kind 3 in
-  the class descriptor (`field_int_kind`: 0 boxed or double, 2 an int32
-  slot, 3 a store-proven slot). The layout (`emit_field_chain`), the
-  descriptor and every access decide through `field_int_kind`, so they
-  agree; the first version decided the layout by the tag alone and the
+- **Representation**: the slot is an eight-byte `long long`, kind 3 in
+  the class descriptor. The layout (`emit_field_chain`), the descriptor
+  and field accesses use the declaring class’s `FieldKind`, so they agree; the first version decided the layout by the tag alone and the
   descriptor by the proof, and a dynamic store then wrote integer bits into
   a double member (`nextAutoGenerateId` read as 4607182418800017400).
 - **Stores**: from an integer local one store; from a double or a boxed

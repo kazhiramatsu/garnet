@@ -125,6 +125,7 @@ while IFS= read -r name; do
     ts_class_word_cache_entry_for | \
     ts_class_word_cache_probe | \
     ts_prop_ic_probe_sized_inline | \
+    ts_class_field_read | \
     ts_get_sized_pic_try | \
     ts_get_sized_pic_inline | \
     ts_get_sized_pic_inline_lazy | \
