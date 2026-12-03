@@ -769,7 +769,7 @@ static void nh_immediates_run(void){
   }
 }
 static int nh_io_alive(void);
-static void nh_mark_io_roots(int young);
+static void nh_mark_io_roots(gc_mark_mode mode);
 static int nh_loop_alive(void){ return g_nh_refed_timers > 0 || g_nh_refed_immediates > 0 || g_nh_tick_head != NULL || nh_io_alive(); }
 static int nh_immediates_pending(void){ return g_nh_imm_head != NULL; }
 /* milliseconds until the earliest referenced timer, at most `limit` */
@@ -784,11 +784,11 @@ static int nh_next_timer_timeout_ms(int limit){
   return limit;
 }
 static void nh_sleep_ms(int ms){ if (ms > 0) poll(NULL, 0, ms); }
-static void nh_mark_loop_roots(int young){
-  nh_mark_io_roots(young);
-  for (nh_timer* t = g_nh_timers; t; t = t->next){ gc_visit_slot(&t->cb, young, 0, 1); gc_visit_slot(&t->args, young, 0, 1); gc_visit_slot(&t->ctx, young, 0, 1); }
-  for (nh_immediate* im = g_nh_imm_head; im; im = im->next){ gc_visit_slot(&im->cb, young, 0, 1); gc_visit_slot(&im->args, young, 0, 1); gc_visit_slot(&im->ctx, young, 0, 1); }
-  for (nh_tick* t = g_nh_tick_head; t; t = t->next){ gc_visit_slot(&t->cb, young, 0, 1); gc_visit_slot(&t->args, young, 0, 1); gc_visit_slot(&t->ctx, young, 0, 1); }
+static void nh_mark_loop_roots(gc_mark_mode mode){
+  nh_mark_io_roots(mode);
+  for (nh_timer* t = g_nh_timers; t; t = t->next){ gc_visit_slot(&t->cb, mode, 0, 1); gc_visit_slot(&t->args, mode, 0, 1); gc_visit_slot(&t->ctx, mode, 0, 1); }
+  for (nh_immediate* im = g_nh_imm_head; im; im = im->next){ gc_visit_slot(&im->cb, mode, 0, 1); gc_visit_slot(&im->args, mode, 0, 1); gc_visit_slot(&im->ctx, mode, 0, 1); }
+  for (nh_tick* t = g_nh_tick_head; t; t = t->next){ gc_visit_slot(&t->cb, mode, 0, 1); gc_visit_slot(&t->args, mode, 0, 1); gc_visit_slot(&t->ctx, mode, 0, 1); }
 }
 /* timerAdd(cb, args, delayMs, repeatMs) -> id */
 static tsv nh_timer_add(tsv* a, int n){
@@ -1352,9 +1352,9 @@ static void nh_fork_child_reset(void){
   if (g_nh_sigchld_pipe[0] >= 0){ close(g_nh_sigchld_pipe[0]); close(g_nh_sigchld_pipe[1]); g_nh_sigchld_pipe[0] = g_nh_sigchld_pipe[1] = -1; }
 }
 static int nh_io_alive(void){ return g_nh_active_fdwatches > 0 || g_nh_pending_children > 0; }
-static void nh_mark_io_roots(int young){
-  for (nh_fdwatch* w = g_nh_fdwatches; w; w = w->next){ gc_visit_slot(&w->on_data, young, 0, 1); gc_visit_slot(&w->on_end, young, 0, 1); }
-  for (nh_child* c = g_nh_children; c; c = c->next) gc_visit_slot(&c->on_exit, young, 0, 1);
+static void nh_mark_io_roots(gc_mark_mode mode){
+  for (nh_fdwatch* w = g_nh_fdwatches; w; w = w->next){ gc_visit_slot(&w->on_data, mode, 0, 1); gc_visit_slot(&w->on_end, mode, 0, 1); }
+  for (nh_child* c = g_nh_children; c; c = c->next) gc_visit_slot(&c->on_exit, mode, 0, 1);
 }
 /* createObject(proto) and relink(obj, proto): Object.create and Object.setPrototypeOf for
    the library's own objects (Buffer's prototype over Uint8Array's, util.inherits). A chain
