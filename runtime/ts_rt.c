@@ -38,6 +38,7 @@ static inline int gc_marking_young(gc_mark_mode mode){
   return mode == GC_MARK_YOUNG || mode == GC_MARK_GENERIC_YOUNG;
 }
 static int g_gc_mark_fast = 1;
+static int g_arena_word_mark = 1;
 static size_t g_young_threshold=65536;
 /* Full-GC trigger is LIVE CELL BYTES (gc_moving_plan B-3), not cell count: a
    count misjudges pressure for variable-sized cells (one 500MB inline string
@@ -632,6 +633,25 @@ static inline void gc_payload_mark_small(uint32_t bi, uintptr_t off_in_block){
     return;
   }
   if (!(*w & m)){ *w |= m; g_blocks[bi].live += g_pclass_size[g_blocks[bi].cls]; }
+}
+/* Mark the cell starts in [g0, g1) of one block while the mutator owns the bitmap.
+   Payloads allocated old and cells promoted by publish can already be marked. */
+static void gc_mark_bits_fill_run(uint32_t bi, unsigned cls, uint32_t g0, uint32_t g1){
+  if (g0 >= g1) return;
+  uint64_t* bm = gc_block_bitmap(bi);
+  const uint64_t* starts = g_pclass_starts[cls];
+  uint32_t first = g0 >> 6, last = (g1 - 1u) >> 6;
+  uint64_t mask = ~(uint64_t)0 << (g0 & 63u);
+  uint32_t count = 0;
+  for (uint32_t w = first; w <= last; w++){
+    if (w == last) mask &= ~(uint64_t)0 >> (63u - ((g1 - 1u) & 63u));
+    uint64_t bits = starts[w] & mask;
+    uint64_t added = bits & ~bm[w];
+    bm[w] |= bits;
+    count += (uint32_t)__builtin_popcountll(added);
+    mask = ~(uint64_t)0;
+  }
+  g_blocks[bi].live += count * g_pclass_size[cls];
 }
 /* ---- the runs the classes hand out (docs/arena_design.md) ----
    An arena keeps what was allocated without tracing it, so it must know where the young cells and
@@ -1509,6 +1529,8 @@ static void gc_config_init(void){
   if (sparse && sparse[0] && strcmp(sparse, "0") == 0) g_sparse_elements = 0;
   const char* mark_fast = getenv("TSAOT_GC_MARK_FAST");
   if (mark_fast && strcmp(mark_fast, "0") == 0) g_gc_mark_fast = 0;
+  const char* word_mark = getenv("TSAOT_ARENA_WORD_MARK");
+  if (word_mark && strcmp(word_mark, "0") == 0) g_arena_word_mark = 0;
   const char* lazy_async = getenv("TSAOT_LAZY_ASYNC_FINALIZE");
   if (lazy_async && strcmp(lazy_async, "0") == 0)
     g_young_log_kinds |= (1u << TS_KIND_PROMISE) | (1u << TS_KIND_CORO);
@@ -26307,19 +26329,52 @@ void ts_arena_end(void){
     uintptr_t off = (uintptr_t)(e->lo - g_cage_base);
     uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
     uintptr_t in = off & (GC_BLOCK_BYTES - 1u);
-    if (e->fam == GC_RUN_PAYLOAD){
-      for (char* p = e->lo; p < hi; p += size, in += size) gc_payload_mark_small(bi, in);
-      continue;
-    }
     int in_arena = stamp && i >= g_arena_runs_from;
-    for (char* p = e->lo; p < hi; p += size, in += size){
-      ts_gc_header* h = (ts_gc_header*)p;
-      if (h->gen == TS_GEN_YOUNG){
-        gc_payload_mark_small(bi, in);
-        h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
-        if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
+    if (!g_arena_word_mark){
+      if (e->fam == GC_RUN_PAYLOAD){
+        for (char* p = e->lo; p < hi; p += size, in += size) gc_payload_mark_small(bi, in);
+        continue;
       }
-      if (in_arena) gc_arena_stamp(h);
+      for (char* p = e->lo; p < hi; p += size, in += size){
+        ts_gc_header* h = (ts_gc_header*)p;
+        if (h->gen == TS_GEN_YOUNG){
+          gc_payload_mark_small(bi, in);
+          h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
+          if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
+        }
+        if (in_arena) gc_arena_stamp(h);
+      }
+    } else if (e->fam == GC_RUN_OLD){
+      if (in_arena)
+        for (char* p = e->lo; p < hi; p += size) gc_arena_stamp((ts_gc_header*)p);
+    } else {
+      uint32_t g0 = (uint32_t)(in >> 4);
+      gc_mark_bits_fill_run(bi, e->cls, g0, g0 + (uint32_t)((hi - e->lo) >> 4));
+      if (e->fam == GC_RUN_PAYLOAD) continue;
+      if (e->fam == GC_RUN_SIZED){
+        /* Only sized class instances use the unzeroed runs. */
+        for (char* p = e->lo; p < hi; p += size){
+          ts_sized_head* o = (ts_sized_head*)p;
+#ifdef TS_VALUE_CHECK
+          if (o->h.kind != TS_KIND_OBJECT) ts_abort_msg("non-object in a sized arena run");
+#endif
+          o->h.gen = TS_GEN_OLD;
+          o->h.flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
+          if (in_arena){
+            o->h.flags |= TS_HDR_PUBLISHED;
+            o->h.mark = 1;
+            o->shape |= TS_OBJ_FROZEN_BIT;
+          }
+        }
+      } else {
+        for (char* p = e->lo; p < hi; p += size){
+          ts_gc_header* h = (ts_gc_header*)p;
+          h->gen = TS_GEN_OLD;
+          h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
+          if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
+          if (in_arena) gc_arena_stamp(h);
+        }
+      }
     }
     if (i >= g_arena_runs_from){ cells += (unsigned long long)((size_t)(hi - e->lo) / size); bytes += (size_t)(hi - e->lo); }
   }
