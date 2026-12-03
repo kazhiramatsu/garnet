@@ -3724,6 +3724,9 @@ class Exporter {
   /** Variables of a union that took a cast of what is known to be no number (`unbackedHandleCast`). */
   handleSyms = new Set<ts.Symbol>();
   tdzBindings = new Set<ts.Symbol>();
+  private readonly elideClassTdz = process.env.TSAOT_CLASS_TDZ_ELIDE !== "0" && process.env.TSAOT_TDZ !== "0";
+  private analyzedClassBindings = new Set<ts.Symbol>();
+  private classTdzBindings = new Set<ts.Symbol>();
   private computeTdzBindings(): void {
     if (process.env.TSAOT_TDZ === "0") return;
     const scopes = (n: ts.Node): void => {
@@ -3733,9 +3736,13 @@ class Exporter {
     };
     for (const m of this.modules) scopes(m);
   }
-  /** The bindings a `let`, `const` or `using` statement declares. */
+  /** Lexical variables, and named classes when analyzing direct calls and construction. */
   private lexicalNames(stmt: ts.Statement): ts.Symbol[] {
     const out: ts.Symbol[] = [];
+    if (this.elideClassTdz && ts.isClassDeclaration(stmt) && stmt.name) {
+      const sym = this.symbolOf(stmt.name);
+      return sym ? [sym] : [];
+    }
     if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.BlockScoped)) return out;
     const names = (n: ts.BindingName): void => {
       if (ts.isIdentifier(n)) { const s = this.symbolOf(n); if (s) out.push(s); return; }
@@ -3759,7 +3766,12 @@ class Exporter {
         n.forEachChild(visit);
       };
       for (const other of block.clauses) if (other !== c) visit(other);
-      for (const s of here) if (seen.has(s)) { this.tdzBindings.add(s); this.cellBindings.add(s); this.cellOnlySyms.add(s); }
+      for (const s of here) if (seen.has(s)) {
+        if (this.elideClassTdz) this.classTdzBindings.add(s);
+        if (!ts.isClassDeclaration(s.valueDeclaration ?? block)) {
+          this.tdzBindings.add(s); this.cellBindings.add(s); this.cellOnlySyms.add(s);
+        }
+      }
     }
     this.tdzScope(items);
   }
@@ -3769,7 +3781,13 @@ class Exporter {
   private tdzScope(items: readonly (ts.Statement | ts.Expression)[]): void {
     const K = ts.SyntaxKind;
     const lexical = new Set<ts.Symbol>();
-    for (const it of items) for (const s of this.lexicalNames(it as ts.Statement)) if (this.cellBindings.has(s)) lexical.add(s);
+    for (const it of items) for (const s of this.lexicalNames(it as ts.Statement)) {
+      if (this.elideClassTdz && (this.classSymToId.has(s) || this.constFnSymbols.has(s)
+          || this.constBuiltinAliases.has(s) || this.constProtoMethodAliases.has(s))) {
+        this.analyzedClassBindings.add(s);
+        lexical.add(s);
+      } else if (this.cellBindings.has(s)) lexical.add(s);
+    }
     if (lexical.size === 0) return;
     const unwrap = (e: ts.Expression): ts.Expression => {
       while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
@@ -3806,6 +3824,7 @@ class Exporter {
     for (const s of lexical) interest.add((s as { name?: string }).name ?? "");
     for (const s of bodies.keys()) interest.add((s as { name?: string }).name ?? "");
     const reached = new Set<ts.Symbol>();
+    const directClassReads = new Set<ts.Symbol>();
     const walk = (n: ts.Node): void => {
       if (ts.isIdentifier(n)) {
         if (!interest.has(n.text)) return;
@@ -3822,6 +3841,15 @@ class Exporter {
       if (ts.isExportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
       n.forEachChild(walk);
     };
+    // Destructuring evaluates keys and defaults here, and can expose methods from the initializer
+    // under different bindings. Only a single identifier can track a deferred body in `bodies`.
+    const walkBinding = (name: ts.BindingPattern): void => {
+      for (const el of name.elements) if (ts.isBindingElement(el)) {
+        if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) walk(el.propertyName.expression);
+        if (el.initializer) walk(el.initializer);
+        if (!ts.isIdentifier(el.name)) walkBinding(el.name);
+      }
+    };
     const runClass = (c: ts.ClassLikeDeclaration): void => {
       for (const h of c.heritageClauses ?? []) if (h.token === K.ExtendsKeyword) for (const t of h.types) {
         // `extends Base` reads the binding and Base.prototype, and runs none of Base's code: Base's methods run when
@@ -3830,7 +3858,10 @@ class Exporter {
         const e = unwrap(t.expression);
         const s = ts.isIdentifier(e) ? this.symbolOf(e) : undefined;
         const b = s ? bodies.get(s) : undefined;
-        if (s && b && ts.isClassDeclaration(b)) continue;   // (not `reached`: a later mention that constructs must still walk it)
+        if (s && b && ts.isClassDeclaration(b)) {
+          directClassReads.add(s);
+          continue;
+        }
         walk(t.expression);
       }
       for (const m of c.members) {
@@ -3841,12 +3872,23 @@ class Exporter {
     };
     for (const it of items) {
       if (ts.isFunctionDeclaration(it)) continue;
-      if (ts.isClassDeclaration(it)) { runClass(it); continue; }
+      if (ts.isClassDeclaration(it)) {
+        runClass(it);
+        const s = this.elideClassTdz && it.name ? this.symbolOf(it.name) : undefined;
+        if (s && (reached.has(s) || directClassReads.has(s))) this.classTdzBindings.add(s);
+        continue;
+      }
       if (ts.isVariableStatement(it)) {
         for (const d of it.declarationList.declarations) {
-          if (d.initializer && !holder(d.initializer)) walk(d.initializer);
+          if (this.elideClassTdz && !ts.isIdentifier(d.name)) {
+            if (d.initializer) walk(d.initializer);
+            walkBinding(d.name);
+          } else if (d.initializer && !holder(d.initializer)) walk(d.initializer);
         }
-        for (const s of this.lexicalNames(it)) if (reached.has(s) && lexical.has(s)) { this.tdzBindings.add(s); this.cellOnlySyms.add(s); }
+        for (const s of this.lexicalNames(it)) if (reached.has(s) && lexical.has(s)) {
+          if (this.analyzedClassBindings.has(s)) this.classTdzBindings.add(s);
+          if (this.cellBindings.has(s)) { this.tdzBindings.add(s); this.cellOnlySyms.add(s); }
+        }
         continue;
       }
       walk(it);
@@ -7470,8 +7512,7 @@ class Exporter {
           // a module-level `const f = NS.member` naming a builtin (vue's `isArray = Array.isArray`): the
           // builtin's static call, as `NS.member(args)` lowers; the binding is read first (a
           // ReferenceError in the TDZ, as V8 throws)
-          const fv = this.lowerExpr(ctx, fn);
-          this.checkClassBindingInitialized(ctx, fn, fv);
+          this.checkClassBindingInitialized(ctx, fn);
           const argLs = this.lowerSequenced(ctx, node.arguments);
           const numericResult = aliasBuiltin.startsWith("math.") || aliasBuiltin.endsWith("parseInt")
             || aliasBuiltin.endsWith("parseFloat") || aliasBuiltin === "number.coerce" || aliasBuiltin === "date.now";
@@ -7482,8 +7523,7 @@ class Exporter {
           // a module-level `const f = (...) => ...` without `this`, `arguments` or captures: its
           // function, called directly; the binding is read first where the call may precede the
           // declaration (a ReferenceError then, as V8 throws in the TDZ)
-          const fv = this.lowerExpr(ctx, fn);
-          this.checkClassBindingInitialized(ctx, fn, fv);
+          this.checkClassBindingInitialized(ctx, fn);
           callee = { kind: "Direct", func: this.constFnSymbols.get(sym)! };
         } else {
           // An identifier that is NOT a known top-level function: it may be a
@@ -8101,6 +8141,22 @@ class Exporter {
             callee = { kind: "Direct", func: pm.method };
           } else callee = { kind: "Value", local: this.lowerPrivateRead(ctx, fn, recv) };
         } else {
+          // `m.call(x, ...)` through a module-level `const m = Object.prototype.hasOwnProperty / toString`
+          // (vue's `hasOwn` and `toTypeString`, lodash's `objectToString`): the runtime's implementation,
+          // without the function value and its argument vector
+          if (fn.name.text === "call" && ts.isIdentifier(fn.expression) && !node.arguments.some((a) => ts.isSpreadElement(a))) {
+            const aliasSym = this.symbolOf(fn.expression);
+            const alias = aliasSym ? this.constProtoMethodAliases.get(aliasSym) : undefined;
+            const builtin = alias === "hasOwnProperty" && node.arguments.length === 2 ? "object.hasOwn"
+              : alias === "toString" && node.arguments.length === 1 ? "objproto.toStringCall" : undefined;
+            if (builtin !== undefined) {
+              this.checkClassBindingInitialized(ctx, fn.expression);
+              const argLs = this.lowerSequenced(ctx, node.arguments);
+              const dst = this.newLocal(ctx, "reference");
+              ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin, args: argLs });
+              return dst;
+            }
+          }
           recv = this.lowerExpr(ctx, fn.expression);
           // sequence-point eval: if an argument may mutate the receiver variable,
           // snapshot the receiver (a bare-var read aliases its slot) before the
@@ -8110,22 +8166,6 @@ class Exporter {
             const s = this.newLocal(ctx, this.refKindOf(fn.expression));
             ctx.body.push({ kind: "Copy", dst: s, src: recv });
             recv = s;
-          }
-          // `m.call(x, ...)` through a module-level `const m = Object.prototype.hasOwnProperty / toString`
-          // (vue's `hasOwn` and `toTypeString`, lodash's `objectToString`): the runtime's implementation,
-          // without the function value and its argument vector
-          if (fn.name.text === "call" && ts.isIdentifier(fn.expression) && !node.arguments.some((a) => ts.isSpreadElement(a))) {
-            const aliasSym = this.symbolOf(fn.expression);
-            const alias = aliasSym ? this.constProtoMethodAliases.get(aliasSym) : undefined;
-            const builtin = alias === "hasOwnProperty" && node.arguments.length === 2 ? "object.hasOwn"
-              : alias === "toString" && node.arguments.length === 1 ? "objproto.toStringCall" : undefined;
-            if (builtin !== undefined && recv !== undefined) {
-              this.checkClassBindingInitialized(ctx, fn.expression, recv);
-              const argLs = this.lowerSequenced(ctx, node.arguments);
-              const dst = this.newLocal(ctx, "reference");
-              ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin, args: argLs });
-              return dst;
-            }
           }
           // `f.call(thisArg, ...args)` / `f.apply(thisArg, arr)` where the receiver's type names
           // Function.prototype's member (a function-typed value: rxjs's `project.call(thisArg, value, index)`
@@ -9374,17 +9414,30 @@ class Exporter {
     const sname = this.namespaceBuiltin(a.ns, a.member, argc);
     return sname === undefined || sname === "__UNSUPPORTED__" ? undefined : sname;
   }
-  /** A class binding read where its declaration may not have run yet (from
-   *  another function: the same function's earlier reads are rejected at
-   *  compile time) holds undefined until then: reading it is a ReferenceError
-   *  in JS, which the shared-prototype `new` and `instanceof` (they need no
-   *  value from it) must still raise. */
-  checkClassBindingInitialized(ctx: FnCtx, ref: ts.Expression, value: number): void {
-    if (!ts.isIdentifier(ref)) return;
-    const sym = this.unwrapImportAlias(this.checker.getSymbolAtLocation(ref)) ?? this.checker.getSymbolAtLocation(ref);
-    const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
-    if (decl && decl.getSourceFile() === ref.getSourceFile() && this.enclosingFunction(decl) === this.enclosingFunction(ref) &&
-        decl.getStart() < ref.getStart()) return;
+  /** A cyclic dependency can invoke a module's functions before its lexical bindings initialize. */
+  private bindingCheckNeeded(ref: ts.Identifier, sym: ts.Symbol): boolean {
+    const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+    if (!decl) return true;
+    if (this.classInKeys !== undefined && this.classSymToId.get(sym) === this.classInKeys) return true;
+    const cyclic = this.moduleScopeSyms.has(sym) && this.cyclicModules.has(decl.getSourceFile());
+    return (cyclic || this.classTdzBindings.has(sym) || this.tdzBindings.has(sym)) && !this.tdzProvenAfter(ref, sym);
+  }
+
+  /** Only load a direct callee or shared class value when execution can reach it early.
+   *  Callers that also need the value (such as instanceof) supply their existing local. */
+  checkClassBindingInitialized(ctx: FnCtx, ref: ts.Expression, value?: number): void {
+    const sym = ts.isIdentifier(ref) ? this.symbolOf(ref) : undefined;
+    if (sym && ts.isIdentifier(ref) && this.analyzedClassBindings.has(sym)) {
+      if (!this.bindingCheckNeeded(ref, sym)) return;
+      value ??= this.lowerExpr(ctx, ref);
+    } else {
+      // Preserve evaluation and the original position check for unanalyzed bindings and rollback.
+      value ??= this.lowerExpr(ctx, ref);
+      if (!ts.isIdentifier(ref)) return;
+      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+      if (decl && decl.getSourceFile() === ref.getSourceFile() && this.enclosingFunction(decl) === this.enclosingFunction(ref) &&
+          decl.getStart() < ref.getStart()) return;
+    }
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `binding.check:${ref.text}`, args: [value] });
   }
   /** A class whose declaration runs once: its class value takes the
@@ -11756,11 +11809,10 @@ class Exporter {
     this.recordSite(site, "object", this.inLoop(node) ? "many" : "once", classId !== undefined, node);
     const inst: any = { kind: "AllocObject", dst, typeId: 0, site };
     if (classId !== undefined) {
-      const klass = this.lowerExpr(ctx, node.expression);
       inst.classId = classId;
-      // a shared prototype is the registered one: the emitter sets CLASS_PROTO
-      if (!this.sharedClassProto(classId)) inst.proto = this.loadClassValuePrototype(ctx, klass);
-      else this.checkClassBindingInitialized(ctx, node.expression, klass);
+      // A shared prototype is the registered one: only a possible TDZ check reads the binding.
+      if (this.sharedClassProto(classId)) this.checkClassBindingInitialized(ctx, node.expression);
+      else inst.proto = this.loadClassValuePrototype(ctx, this.lowerExpr(ctx, node.expression));
     }
     ctx.body.push(inst);
     // constructor call: Direct to C's ctor, recv = the new object. Field
