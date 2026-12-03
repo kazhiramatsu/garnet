@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Shared by native drivers so runtime and generated units use the same settings.
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || return 1
+if [[ "${TSAOT_RT_OBJ_PTR:-1}" == 0 ]]; then
+  CC="$CC -DTSAOT_RT_OBJ_PTR=0"
+fi
 if [[ "${TSAOT_SELECTOR_PAIRS:-1}" == 0 ]]; then
   CC="$CC -DTSAOT_SELECTOR_PAIRS=0"
   if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_SELECTOR_PAIRS=0"; fi

@@ -5,6 +5,12 @@
 #include "json_core.c"
 #include "ts_ieee754.c"   /* Math's transcendental functions, V8's implementations */
 
+/* Compile the runtime's object-only unboxes with the generic payload mask for comparison.
+   Header inlines keep their own selector contracts. */
+#if defined(TSAOT_RT_OBJ_PTR) && !TSAOT_RT_OBJ_PTR
+#define ts_obj_ptr(v) ts_ptr(v)
+#endif
+
 #if defined(TSAOT_ENABLE_FETCH)
 #include <curl/curl.h>
 #endif
@@ -2686,7 +2692,7 @@ tsv ts_new_sized_pretenured(size_t size){ return ts_new_sized_impl(size, 1); }
 tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
   int old = gc_site_tenured(site);
   tsv v = gc_site_note(ts_new_sized_impl(size, old), site);
-  ((ts_object*)ts_ptr(v))->proto = proto;
+  ((ts_object*)ts_obj_ptr(v))->proto = proto;
   if (old) ts_write_barrier(v, proto);
   return v;
 }
@@ -2866,7 +2872,7 @@ int g_proto_elements = 0;
 static int g_proto_tracking = 0;
 static int lookup_prop_chain(tsv receiver, ts_object* o, ts_key key, tsv* out);
 tsv ts_array_hole_read(tsv arr, int64_t i){
-  ts_object* o = ts_next_proto((ts_object*)ts_ptr(arr));
+  ts_object* o = ts_next_proto((ts_object*)ts_obj_ptr(arr));
   tsv found;
   if (o && (uint64_t)i < TS_ARRAY_INDEX_LIMIT){
     char b[16]; int n = snprintf(b, sizeof b, "%u", (uint32_t)i);
@@ -2949,13 +2955,13 @@ static void array_ensure_cap(ts_array* a, uint32_t need){
 /* `arr.length = n`: truncate (drop the tail) or extend (new slots are holes,
    read as undefined). The caller validates n as a non-negative integer < 2^32. */
 static void ts_array_set_length(tsv arr, uint32_t newlen){
-  ts_array* a = (ts_array*)ts_ptr(arr);
+  ts_array* a = (ts_array*)ts_obj_ptr(arr);
   uint32_t old = a->len;
   if (__builtin_expect(a->sparse, 0)){
     if (a->sparse == TS_ARRAY_DICT){
       if (!array_dict_truncate(arr, newlen)){
         char buf[96];
-        snprintf(buf, sizeof buf, "Cannot delete property '%u' of [object Array]", ((ts_array*)ts_ptr(arr))->len - 1u);
+        snprintf(buf, sizeof buf, "Cannot delete property '%u' of [object Array]", ((ts_array*)ts_obj_ptr(arr))->len - 1u);
         ts_throw_type_error_msg(buf);
       }
       return;
@@ -3065,7 +3071,7 @@ tsv ts_new_array_site(uint32_t len, uint32_t site){
   return gc_site_note(ts_new_array_impl(len, gc_site_tenured(site)), site);
 }
 int ts_is_array(tsv v){ return ts_is_array_fast(v); }
-uint32_t ts_array_len(tsv arr){ return ts_is_indexed_array_fast(arr) ? ((ts_array*)ts_ptr(arr))->len : 0; }
+uint32_t ts_array_len(tsv arr){ return ts_is_indexed_array_fast(arr) ? ((ts_array*)ts_obj_ptr(arr))->len : 0; }
 tsv ts_array_get(tsv arr, uint32_t i){
   if (!ts_is_indexed_array_fast(arr)){
     /* str[i]: character access (no negative wraparound, unlike .at()). */
@@ -3073,7 +3079,7 @@ tsv ts_array_get(tsv arr, uint32_t i){
     if (ts_is_typed_array(arr)) return ts_ta_get(arr, i);
     return TS_UNDEFINED;
   }
-  ts_array* a = ts_ptr(arr);
+  ts_array* a = ts_obj_ptr(arr);
   if (i < a->cap){ tsv v = a->data[i]; return array_is_hole(v) ? ts_array_hole_value(arr, i) : v; }
   if (a->sparse){
     if (a->sparse == TS_ARRAY_DICT) return ts_get(arr, array_index_key(i));
@@ -3085,7 +3091,7 @@ tsv ts_array_get(tsv arr, uint32_t i){
 }
 int ts_array_has_index(tsv arr, uint32_t i){
   if (!ts_is_indexed_array_fast(arr)) return 0;
-  ts_array* a = ts_ptr(arr);
+  ts_array* a = ts_obj_ptr(arr);
   if (i < a->cap) return !array_is_hole(a->data[i]);
   if (a->sparse){
     if (a->sparse == TS_ARRAY_DICT) return find_slot((ts_object*)a, array_index_key(i), 0) != NULL;
@@ -3102,7 +3108,7 @@ void ts_array_set(tsv arr, uint32_t i, tsv v){
     else ts_set_dyn(arr, ts_num((double)i), v);   /* typed as an array, and none: a store like any other */
     return;
   }
-  ts_array* a = ts_ptr(arr);
+  ts_array* a = ts_obj_ptr(arr);
   uint32_t integ = ts_obj_integrity(&a->o);
   if (TS_RT_UNLIKELY(integ)){
     /* strict: a frozen array's element writes throw; a sealed or
@@ -3141,16 +3147,16 @@ static void ts_array_set_grow(ts_array* a, uint32_t i, tsv v){
   a->len = i + 1u;
   array_write_barrier(a, i, v);
 }
-void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_set(arr, ((ts_array*)ts_ptr(arr))->len, v); else if (TS_ARRAY_PROXY(arr)) ts_method_dynamic(arr, "push", &v, 1); }
+void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_set(arr, ((ts_array*)ts_obj_ptr(arr))->len, v); else if (TS_ARRAY_PROXY(arr)) ts_method_dynamic(arr, "push", &v, 1); }
 void ts_array_push_hole(tsv arr){
   if (!ts_is_indexed_array_fast(arr)) return;
-  ts_array* a = ts_ptr(arr);
+  ts_array* a = ts_obj_ptr(arr);
   if (a->sparse){ if (a->len != UINT32_MAX) a->len++; return; }   /* a hole past the end is only a length */
   array_ensure_cap(a, a->len + 1);
   a->data[a->len++] = TS_ARRAY_HOLE;
 }
 static inline void ts_array_store_existing(tsv arr, uint32_t i, tsv v){
-  ts_array* a = ts_is_indexed_array_fast(arr) ? (ts_array*)ts_ptr(arr) : NULL;
+  ts_array* a = ts_is_indexed_array_fast(arr) ? (ts_array*)ts_obj_ptr(arr) : NULL;
   if (!a || i >= a->len || i >= a->cap) return;   /* never a sparse array's table */
   a->data[i] = v;
   array_write_barrier(a, i, v);
@@ -4085,9 +4091,9 @@ tsv ts_object_create(tsv proto){
   tsv o = ts_new_proto();
   if (ts_is_propbag(proto)){
     obj_mark_proto(proto);
-    ((ts_object*)ts_ptr(o))->proto = proto;
+    ((ts_object*)ts_obj_ptr(o))->proto = proto;
     if (!(g_typed_slow & TS_TYPED_SLOW_ANY)) typed_slow_check_relink(o, proto);
-  } else ((ts_object*)ts_ptr(o))->proto = TS_NULL;   /* Object.create(null) */
+  } else ((ts_object*)ts_obj_ptr(o))->proto = TS_NULL;   /* Object.create(null) */
   return o;
 }
 /* Object.create as a program calls it: anything but an object or null is a TypeError (it made an object with no prototype). */
@@ -4121,7 +4127,7 @@ tsv ts_get(tsv obj, ts_key key){
      primitive/function/promise ladder for an ordinary object while preserving
      the proxy gate above and the canonical lookup semantics below. */
   if (TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* fast = (ts_object*)ts_ptr(obj);
+    ts_object* fast = (ts_object*)ts_obj_ptr(obj);
     if (fast->h.kind == TS_KIND_OBJECT){
       size_t off; int numeric;
       if (g_has_class_regs && class_field_lookup(fast, key, &off, &numeric))
@@ -4468,7 +4474,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
      static/function dispatch below. ts_set_named_prop owns the unchanged write
      ordering (struct field, own slot, inherited accessor, create). */
   if (TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* fast = (ts_object*)ts_ptr(obj);
+    ts_object* fast = (ts_object*)ts_obj_ptr(obj);
     if (fast->h.kind == TS_KIND_OBJECT){
       (void)ts_set_named_prop(obj, fast, key, val, 1);
       return;
@@ -4476,7 +4482,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
     if (TS_RT_UNLIKELY(ts_kind_is_buffer_or_view(fast->h.kind))){
       if (fast->h.kind == TS_KIND_TYPEDARRAY){ ta_set_key(obj, key, val); return; }
       if (key == ts_intern_field("byteLength", 10) && !find_slot(fast, key, 0)){
-        ts_throw_type_error_msg(((ts_arraybuffer*)ts_ptr(obj))->shared
+        ts_throw_type_error_msg(((ts_arraybuffer*)ts_obj_ptr(obj))->shared
           ? "Cannot set property byteLength of #<SharedArrayBuffer> which has only a getter"
           : "Cannot set property byteLength of #<ArrayBuffer> which has only a getter");
         return;
@@ -8932,7 +8938,7 @@ tsv ts_str_split(tsv s, tsv sep, tsv limit){
 tsv ts_new_uint16_array(tsv input){ return ts_new_typed_array(TS_TA_UINT16, &input, 1); }
 static ts_array* as_arr(tsv v){
   if (!ts_is_indexed_array_fast(v)) return NULL;
-  ts_array* a = (ts_array*)ts_ptr(v);
+  ts_array* a = (ts_array*)ts_obj_ptr(v);
   if (__builtin_expect(a->sparse, 0)){
     if (a->sparse == TS_ARRAY_DICT) return NULL;
     array_densify(a, 0);   /* generic operations work on dense storage */
@@ -9439,9 +9445,9 @@ static tsv arrproto_elements(tsv recv, const char* name);
 static tsv array_copy_ranges(tsv x, long xs, long xn, tsv y, long yn){
   ts_gc_root(&x); ts_gc_root(&y);
   tsv out = ts_new_array((uint32_t)(xn + yn));
-  ts_array* o = (ts_array*)ts_ptr(out);
-  if (xn) memcpy(o->data, ((ts_array*)ts_ptr(x))->data + xs, sizeof(tsv) * (size_t)xn);
-  if (yn) memcpy(o->data + xn, ((ts_array*)ts_ptr(y))->data, sizeof(tsv) * (size_t)yn);
+  ts_array* o = (ts_array*)ts_obj_ptr(out);
+  if (xn) memcpy(o->data, ((ts_array*)ts_obj_ptr(x))->data + xs, sizeof(tsv) * (size_t)xn);
+  if (yn) memcpy(o->data + xn, ((ts_array*)ts_obj_ptr(y))->data, sizeof(tsv) * (size_t)yn);
   if (o->o.h.gen == TS_GEN_OLD){ o->gc_dirty_all = 1; gc_remember(&o->o.h); }
   ts_gc_unroot(2);
   return out;
@@ -9792,7 +9798,7 @@ tsv ts_array_join(tsv arr, tsv sep){
 }
 tsv ts_array_pop(tsv arr){
   ARRAY_HOLES(arr, "pop", NULL, 0);
-  ts_array* a = ts_is_plain_array(arr) ? (ts_array*)ts_ptr(arr) : NULL;
+  ts_array* a = ts_is_plain_array(arr) ? (ts_array*)ts_obj_ptr(arr) : NULL;
   if(!a) return TS_ARRAY_PROXY(arr) ? ts_method_dynamic(arr, "pop", NULL, 0) : TS_UNDEFINED;
   if (TS_RT_UNLIKELY(ts_arr_sealed(arr)) && (a->len || ts_arr_frozen(arr))) array_refused();
   if(a->len==0) return TS_UNDEFINED;
@@ -9828,20 +9834,20 @@ static int same_value_zero(tsv a, tsv b){
 }
 
 int ts_is_map(tsv v){
-  return ts_is_obj(v) && ((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_MAP &&
-         !((ts_map*)ts_ptr(v))->weak;
+  return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_MAP &&
+         !((ts_map*)ts_obj_ptr(v))->weak;
 }
 int ts_is_set(tsv v){
-  return ts_is_obj(v) && ((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_SET &&
-         !((ts_set_t*)ts_ptr(v))->weak;
+  return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_SET &&
+         !((ts_set_t*)ts_obj_ptr(v))->weak;
 }
 int ts_is_weakmap(tsv v){
-  return ts_is_obj(v) && ((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_MAP &&
-         ((ts_map*)ts_ptr(v))->weak;
+  return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_MAP &&
+         ((ts_map*)ts_obj_ptr(v))->weak;
 }
 int ts_is_weakset(tsv v){
-  return ts_is_obj(v) && ((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_SET &&
-         ((ts_set_t*)ts_ptr(v))->weak;
+  return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_SET &&
+         ((ts_set_t*)ts_obj_ptr(v))->weak;
 }
 
 static tsv ts_new_map_impl(int weak){
@@ -10184,7 +10190,7 @@ static tsv map_set_hashed(ts_map* m, tsv mv, tsv k, tsv v){
   return mv;
 }
 static tsv map_set_unchecked(tsv mv, tsv k, tsv v){
-  ts_map* m = ts_ptr(mv);
+  ts_map* m = ts_obj_ptr(mv);
   if (k == TS_MAPSET_NEG_ZERO) k = ts_num(0);   /* a -0 key is stored as +0 */
   if (m->direct){
     uint32_t u;
@@ -10262,7 +10268,7 @@ static void map_stat_key(tsv k, long fast){
 #endif
 tsv ts_map_get(tsv mv, tsv k){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))) return ts_collection_method_dynamic(mv, "get", &k, 1);
-  ts_map* m = ts_ptr(mv);
+  ts_map* m = ts_obj_ptr(mv);
   long i = map_find_num_fast(m, k);
   MAP_STAT_KEY(k, i);
   if (TS_RT_UNLIKELY(i == -2)) i = map_find(m, k);
@@ -10270,14 +10276,14 @@ tsv ts_map_get(tsv mv, tsv k){
 }
 int ts_map_has(tsv mv, tsv k){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))) return ts_truthy(ts_collection_method_dynamic(mv, "has", &k, 1));
-  ts_map* m = ts_ptr(mv);
+  ts_map* m = ts_obj_ptr(mv);
   long i = map_find_num_fast(m, k);
   MAP_STAT_KEY(k, i);
   if (TS_RT_UNLIKELY(i == -2)) i = map_find(m, k);
   return i >= 0;
 }
 static int map_delete_unchecked(tsv mv, tsv k){
-  ts_map* m = ts_ptr(mv);
+  ts_map* m = ts_obj_ptr(mv);
   uint32_t slot = 0;
   long i;
   if (m->direct){
@@ -10318,7 +10324,7 @@ void ts_map_clear(tsv mv){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))){ ts_collection_method_dynamic(mv, "clear", NULL, 0); return; }
   TS_PUBLISHED_CHECK(mv, "Map");
   if (ts_is_map(mv)){
-    ts_map* m=ts_ptr(mv); m->len=0; m->tombs=0;
+    ts_map* m=ts_obj_ptr(mv); m->len=0; m->tombs=0;
     if (m->index) memset(m->index, 0, sizeof(uint32_t)*m->index_cap);
     if (m->direct) memset(m->direct, 0, sizeof(uint32_t)*m->direct_cap);
   }
@@ -10328,7 +10334,7 @@ double ts_map_size(tsv mv){
     if (ts_object_like(mv)) return ts_number_coerce(ts_get(mv, ts_intern_field("size", 4)));   /* a Proxy: its get trap */
     ts_throw_type_error_msg("Method get Map.prototype.size called on incompatible receiver"); return 0;
   }
-  ts_map* m = ts_ptr(mv);
+  ts_map* m = ts_obj_ptr(mv);
   return (double)(m->len - m->tombs);
 }
 static tsv g_map_iterator_proto = TS_NULL;
@@ -10718,12 +10724,12 @@ tsv ts_map_cursor_pair(tsv coll, double idx){
 }
 void ts_map_foreach(tsv mv, tsv cb){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))){ ts_collection_method_dynamic(mv, "forEach", &cb, 1); return; }
-  ts_map* m=ts_ptr(mv);
+  ts_map* m=ts_obj_ptr(mv);
   uint32_t len=m->len;
   ts_gc_root(&mv); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
   for (uint32_t i=0;i<len;i++){
-    m=ts_ptr(mv);
+    m=ts_obj_ptr(mv);
     if (i >= m->len) break; /* shrunk during iteration (linear-mode delete shifts) */
     tsv val=m->vals[i];
     tsv key=m->keys[i];
@@ -10765,7 +10771,7 @@ static void set_compact(ts_set_t* s){
   }
 }
 static tsv set_add_unchecked(tsv sv, tsv v){
-  ts_set_t* s = ts_ptr(sv);
+  ts_set_t* s = ts_obj_ptr(sv);
   uint32_t slot = 0;
   if (v == TS_MAPSET_NEG_ZERO) v = ts_num(0);   /* a -0 element is stored as +0 */
   uint32_t h = sv0_hash(v);
@@ -10787,10 +10793,10 @@ tsv ts_set_add(tsv sv, tsv v){
 }
 int ts_set_has(tsv sv, tsv v){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))) return ts_truthy(ts_collection_method_dynamic(sv, "has", &v, 1));
-  return set_find(ts_ptr(sv), v) >= 0;
+  return set_find(ts_obj_ptr(sv), v) >= 0;
 }
 static int set_delete_unchecked(tsv sv, tsv v){
-  ts_set_t* s = ts_ptr(sv);
+  ts_set_t* s = ts_obj_ptr(sv);
   uint32_t slot = 0;
   long i;
   if (s->index){
@@ -10821,7 +10827,7 @@ void ts_set_clear(tsv sv){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))){ ts_collection_method_dynamic(sv, "clear", NULL, 0); return; }
   TS_PUBLISHED_CHECK(sv, "Set");
   if (ts_is_set(sv)){
-    ts_set_t* s=ts_ptr(sv); s->len=0; s->tombs=0;
+    ts_set_t* s=ts_obj_ptr(sv); s->len=0; s->tombs=0;
     if (s->index) memset(s->index, 0, sizeof(uint32_t)*s->index_cap);
   }
 }
@@ -10830,7 +10836,7 @@ double ts_set_size(tsv sv){
     if (ts_object_like(sv)) return ts_number_coerce(ts_get(sv, ts_intern_field("size", 4)));   /* a Proxy: its get trap */
     ts_throw_type_error_msg("Method get Set.prototype.size called on incompatible receiver"); return 0;
   }
-  ts_set_t* s = ts_ptr(sv);
+  ts_set_t* s = ts_obj_ptr(sv);
   return (double)(s->len - s->tombs);
 }
 tsv ts_set_keys(tsv sv){
@@ -10844,12 +10850,12 @@ tsv ts_set_entries(tsv sv){
 }
 void ts_set_foreach(tsv sv, tsv cb){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))){ ts_collection_method_dynamic(sv, "forEach", &cb, 1); return; }
-  ts_set_t* s=ts_ptr(sv);
+  ts_set_t* s=ts_obj_ptr(sv);
   uint32_t len=s->len;
   ts_gc_root(&sv); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
   for (uint32_t i=0;i<len;i++){
-    s=ts_ptr(sv);
+    s=ts_obj_ptr(sv);
     if (i >= s->len) break; /* shrunk during iteration (linear-mode delete shifts) */
     tsv elem=s->elems[i];
     if (elem == TS_MAPSET_HOLE) continue; /* deleted during/before iteration */
@@ -10894,13 +10900,13 @@ tsv ts_weakmap_set(tsv mv, tsv key, tsv value){
 tsv ts_weakmap_get(tsv mv, tsv key){
   weak_receiver_require(mv, 1);
   if (!weak_key_valid(key)) return TS_UNDEFINED;
-  ts_map* m = (ts_map*)ts_ptr(mv);
+  ts_map* m = (ts_map*)ts_obj_ptr(mv);
   long i = map_find(m, key);
   return i >= 0 ? m->vals[i] : TS_UNDEFINED;
 }
 int ts_weakmap_has(tsv mv, tsv key){
   weak_receiver_require(mv, 1);
-  return weak_key_valid(key) && map_find((ts_map*)ts_ptr(mv), key) >= 0;
+  return weak_key_valid(key) && map_find((ts_map*)ts_obj_ptr(mv), key) >= 0;
 }
 int ts_weakmap_delete(tsv mv, tsv key){
   weak_receiver_require(mv, 1);
@@ -10913,7 +10919,7 @@ tsv ts_weakset_add(tsv sv, tsv key){
 }
 int ts_weakset_has(tsv sv, tsv key){
   weak_receiver_require(sv, 0);
-  return weak_key_valid(key) && set_find((ts_set_t*)ts_ptr(sv), key) >= 0;
+  return weak_key_valid(key) && set_find((ts_set_t*)ts_obj_ptr(sv), key) >= 0;
 }
 int ts_weakset_delete(tsv sv, tsv key){
   weak_receiver_require(sv, 0);
@@ -14142,7 +14148,7 @@ tsv ts_object_assign(tsv* args, int n){
   for (int si=1; si<n; si++){
     tsv src = args[si];
     /* into a fresh object, an Object.prototype nothing was added to: no setter is in the way */
-    if (TS_TOP16(target) == TS_SEL_OBJECT && ((ts_object*)ts_ptr(target))->proto == g_object_proto_v &&
+    if (TS_TOP16(target) == TS_SEL_OBJECT && ((ts_object*)ts_obj_ptr(target))->proto == g_object_proto_v &&
         object_proto_takes_stores() && object_copy_whole(target, src)) continue;
     /* a function's own enumerable properties are copied as any object's (they were skipped, silent), a Map's or a Set's
        too (its named properties; its entries are not properties); a primitive cell has none */
@@ -14616,8 +14622,8 @@ static int json_stringify_val(jbuf* b, tsv v, int depth, const char* indent){
   if (ts_is_array(v)){
     ts_gc_root(&v);
     json_path node; json_enter(b, &node, &v, depth);
-    ts_array* a=ts_ptr(v); uint32_t len=a->len; jb_putc(b,'[');
-    for (uint32_t i=0;i<len;i++){ a=ts_ptr(v); if(i) jb_putc(b,',');
+    ts_array* a=ts_obj_ptr(v); uint32_t len=a->len; jb_putc(b,'[');
+    for (uint32_t i=0;i<len;i++){ a=ts_obj_ptr(v); if(i) jb_putc(b,',');
       jb_indent(b, indent, depth+1);
       tsv elem = ts_array_get(v, i);
       if (ts_is_obj(elem) || b->rep){
@@ -14692,20 +14698,20 @@ static int json_stringify_val(jbuf* b, tsv v, int depth, const char* indent){
     int first=1;
     if (json_map_direct_ok(v)){
       if (ts_is_typed_array(v)) {
-        for (uint32_t i = 0; i < ((ts_typedarray*)ts_ptr(v))->length; i++) {
+        for (uint32_t i = 0; i < ((ts_typedarray*)ts_obj_ptr(v))->length; i++) {
           char name[16]; int size = snprintf(name, sizeof name, "%u", i);
           ts_key key = ts_intern_field(name, (uint32_t)size);
           json_emit_obj_prop(b, v, key, ts_ta_get(v, i), depth, indent, &first);
         }
       }
-      ts_object* o=ts_ptr(v);
+      ts_object* o=ts_obj_ptr(v);
       ts_class_reg* reg=class_reg_for(o);
       int nf=class_reg_nfields(reg);
       for (int i=0;i<nf;i++){
-        reg=class_reg_for((ts_object*)ts_ptr(v));
+        reg=class_reg_for((ts_object*)ts_obj_ptr(v));
         uint32_t k=class_reg_field_key(reg, i);
-        if (!sized_field_enumerable((ts_object*)ts_ptr(v), k)) continue;   /* hidden on this instance */
-        tsv val=class_reg_field_value(reg, (ts_object*)ts_ptr(v), i);
+        if (!sized_field_enumerable((ts_object*)ts_obj_ptr(v), k)) continue;   /* hidden on this instance */
+        tsv val=class_reg_field_value(reg, (ts_object*)ts_obj_ptr(v), i);
         json_emit_obj_prop(b, v, k, val, depth, indent, &first);
       }
       json_emit_prop_map_direct(b, v, depth, indent, &first);
@@ -15211,7 +15217,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     uint8_t est = ((ts_func*)ts_ptr(ctorv))->inst_slots;
     tsv inst = ts_new_object_n(est ? est : 12u);
     ts_gc_root(&inst);
-    ((ts_object*)ts_ptr(inst))->proto = ts_proto_ref(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
+    ((ts_object*)ts_obj_ptr(inst))->proto = ts_proto_ref(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
     g_new_target = ts_is_undef(target) ? ctorv : target;
     g_new_target_code = ((ts_func*)ts_ptr(ctorv))->code;
     int pm = n + 1;
@@ -15226,7 +15232,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     tsv pr = ((ts_func*)ts_ptr(ctorv))->takes_this ? ts_call(ctorv, pcallargs, pm) : ts_call(ctorv, args, n);
     if (pcallargs != pstack) free(pcallargs);
     {
-      uint32_t used = obj_map_plain(((ts_object*)ts_ptr(inst)))->len + 4u;
+      uint32_t used = obj_map_plain(((ts_object*)ts_obj_ptr(inst)))->len + 4u;
       if (used > TS_INLINE_SLOTS_MAX) used = TS_INLINE_SLOTS_MAX;
       ts_func* cf = (ts_func*)ts_ptr(ctorv);
       if (used > cf->inst_slots) cf->inst_slots = (uint8_t)used;
@@ -15261,18 +15267,18 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     ts_gc_unroot(1);
     if ((ts_is_obj(tp) || ts_is_func(tp)) && tp != proto){ proto = tp; retargeted = 1; }
   }
-  ((ts_object*)ts_ptr(inst))->proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
+  ((ts_object*)ts_obj_ptr(inst))->proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
   if (cid < g_class_index_n){
-    ((ts_object*)ts_ptr(inst))->cls = g_class_index_tab[cid];
+    ((ts_object*)ts_obj_ptr(inst))->cls = g_class_index_tab[cid];
     ts_instance_of_evaluation(inst);
-    if (retargeted && ts_obj_is_sized((ts_object*)ts_ptr(inst))) ((ts_object*)ts_ptr(inst))->cls |= TS_CLS_RELINKED;
+    if (retargeted && ts_obj_is_sized((ts_object*)ts_obj_ptr(inst))) ((ts_object*)ts_obj_ptr(inst))->cls |= TS_CLS_RELINKED;
   }
   /* Boxed fields start as undefined and numeric ones at zero (a young
      instance's run is not zeroed, docs/alloc_inline_design.md); generated
      allocation sites do the same inline. */
   if (g_class_fields[cid]){
     ts_class_field* cf = g_class_fields[cid];
-    char* base = (char*)ts_ptr(inst);
+    char* base = (char*)ts_obj_ptr(inst);
     for (int i = 0; i < g_class_nfields[cid]; i++){
       if (!cf[i].numeric) *(tsv*)(base + cf[i].offset) = TS_UNDEFINED;
       else memset(base + cf[i].offset, 0, ts_class_field_width(cf[i].numeric));
@@ -15293,7 +15299,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     : ts_call(ctorv, callargs, m);
   if (callargs != stackargs) free(callargs);
   if (plain_inst){
-    uint32_t used = obj_map_plain(((ts_object*)ts_ptr(inst)))->len + 4u;
+    uint32_t used = obj_map_plain(((ts_object*)ts_obj_ptr(inst)))->len + 4u;
     if (used > TS_INLINE_SLOTS_MAX) used = TS_INLINE_SLOTS_MAX;
     ts_func* cf = (ts_func*)ts_ptr(ctorv);
     if (used > cf->inst_slots) cf->inst_slots = (uint8_t)used;
@@ -16622,7 +16628,7 @@ void ts_array_push_all(tsv dst, tsv src){
   if (s && !array_own_iterator(src)){
     uint32_t len = s->len, i = 0;
     /* the elements at once, up to a hole (which reads through the chain) */
-    if (ts_is_plain_array(dst) && !ts_obj_integrity(&((ts_array*)ts_ptr(dst))->o)){
+    if (ts_is_plain_array(dst) && !ts_obj_integrity(&((ts_array*)ts_obj_ptr(dst))->o)){
       ts_array* d = as_arr(dst);
       uint32_t at = d->len;
       if (len < 0x40000000u && at < 0x40000000u){
@@ -16647,10 +16653,10 @@ void ts_array_push_all(tsv dst, tsv src){
   /* spread of a non-array iterable: Set (elements), Map ([k,v] pairs), or a
      generator (driven via .next() until done). Strings spread to chars. */
   if (ts_is_set(src)){
-    ts_set_t* st=ts_ptr(src);
+    ts_set_t* st=ts_obj_ptr(src);
     uint32_t len = st->len;
     for(uint32_t i=0;i<len;i++){
-      st=ts_ptr(src);
+      st=ts_obj_ptr(src);
       tsv elem = (i<st->len) ? st->elems[i] : TS_UNDEFINED;
       if (elem == TS_MAPSET_HOLE) continue;
       ts_array_push(dst, elem);
@@ -16659,10 +16665,10 @@ void ts_array_push_all(tsv dst, tsv src){
     return;
   }
   if (ts_is_map(src)){
-    ts_map* m=ts_ptr(src);
+    ts_map* m=ts_obj_ptr(src);
     uint32_t len = m->len;
     for(uint32_t i=0;i<len;i++){
-      m=ts_ptr(src);
+      m=ts_obj_ptr(src);
       tsv k = (i<m->len) ? m->keys[i] : TS_UNDEFINED;
       tsv v = (i<m->len) ? m->vals[i] : TS_UNDEFINED;
       if (k == TS_MAPSET_HOLE) continue;
@@ -18536,11 +18542,11 @@ static void ta_protos_init(void);
 static void ta_ctors_init(void);
 static void ta_value_text(tsv v, int typed, char* out, size_t cap);
 static tsv g_ta_ctor[TS_TA_COUNT], g_ab_ctor = TS_UNDEFINED, g_sab_ctor = TS_UNDEFINED;
-static inline ts_typedarray* ta_ptr(tsv v){ return (ts_typedarray*)ts_ptr(v); }
+static inline ts_typedarray* ta_ptr(tsv v){ return (ts_typedarray*)ts_obj_ptr(v); }
 static tsv ta_require(tsv v, const char* method){
   (void)method;
   if (!ts_is_typed_array(v)) ts_throw_type_error_msg("this is not a typed array.");
-  if (TS_RT_UNLIKELY(((ts_typedarray*)ts_ptr(v))->out_of_bounds)) ts_throw_type_error_msg("Cannot perform the operation on a detached or out-of-bounds typed array");
+  if (TS_RT_UNLIKELY(((ts_typedarray*)ts_obj_ptr(v))->out_of_bounds)) ts_throw_type_error_msg("Cannot perform the operation on a detached or out-of-bounds typed array");
   return v;
 }
 /* Element load and store (the header's in-line forms with the view's element
@@ -18550,7 +18556,7 @@ static inline void ta_store(ts_typedarray* t, uint32_t i, double d){ ts_ta_elem_
 /* The element as a value, and back: a BigInt array's elements are 64 bits, not doubles. ta_coerce is
    ToNumber or ToBigInt, by the array's content type. */
 static inline int ta_is_big(const ts_typedarray* t){ return t->elem == TS_TA_BIGINT64 || t->elem == TS_TA_BIGUINT64; }
-static inline int ta_detached(const ts_typedarray* t){ return ts_is_array_buffer(t->buffer) && ((ts_arraybuffer*)ts_ptr(t->buffer))->detached; }
+static inline int ta_detached(const ts_typedarray* t){ return ts_is_array_buffer(t->buffer) && ((ts_arraybuffer*)ts_obj_ptr(t->buffer))->detached; }
 static tsv species_constructor(tsv o, tsv dflt);
 static tsv ta_species_create(tsv exemplar, tsv* args, int n);
 static tsv ta_species_length(tsv exemplar, uint32_t len);
@@ -22079,7 +22085,7 @@ static inline ts_proto_read_entry* proto_read_entry(uint32_t shape, ts_key key){
 static inline int proto_read_hit(const ts_object* o, ts_key key, tsv* out){
   const ts_proto_read_entry* e = proto_read_entry(o->shape, key);
   if (e->shape != o->shape || e->key != key || e->epoch != g_prop_add_epoch || e->holder != o->proto) return 0;
-  ts_object* h = (ts_object*)ts_ptr(e->holder);
+  ts_object* h = (ts_object*)ts_obj_ptr(e->holder);
   if (h->shape != e->holder_shape) return 0;
   *out = *ts_obj_slot_ptr(h, e->slot);
   return 1;
@@ -22090,7 +22096,7 @@ static inline int prop_epoch_live(void);
 static int proto_read_fill(const ts_object* o, ts_key key){
   if (!g_proto_reads || o->h.kind != TS_KIND_OBJECT || ts_obj_is_sized(o) || ts_obj_shape_id(o) == TS_SHAPE_NONE) return 0;
   if (TS_TOP16(o->proto) != TS_SEL_OBJECT || !prop_epoch_live()) return 0;
-  ts_object* h = (ts_object*)ts_ptr(o->proto);
+  ts_object* h = (ts_object*)ts_obj_ptr(o->proto);
   if (h->h.kind != TS_KIND_OBJECT || ts_obj_is_sized(h) || ts_obj_shape_id(h) == TS_SHAPE_NONE) return 0;
   ts_pref p = prop_find(h, key);
   if (!pref_ok(p) || (pref_flags(p) & (TS_PROP_ACCESSOR | TS_PROP_INT32)) || is_accessor(pref_val(p))) return 0;
@@ -22109,12 +22115,12 @@ static int proto_read_fill(const ts_object* o, ts_key key){
 static inline int prop_absent_site_hit(tsv obj, ts_key key, const ts_prop_ic* ic){
   if (!ic || ic->rec_epoch != g_prop_absent_epoch || ic->absent_key != key) return 0;
   if (TS_TOP16(obj) != TS_SEL_OBJECT) return 0;
-  const ts_object* o = (const ts_object*)ts_ptr(obj);
+  const ts_object* o = (const ts_object*)ts_obj_ptr(obj);
   if ((o->shape != ic->absent_shape && o->shape != ic->absent_shape2) || o->h.kind != TS_KIND_OBJECT) return 0;
   for (uint32_t i = 0; i < (ic->absent_depth & TS_PIC_ABSENT_DEPTH_MASK); i++){
     tsv link = o->proto;
     if (TS_TOP16(link) != TS_SEL_OBJECT) return 0;
-    o = (const ts_object*)ts_ptr(link);
+    o = (const ts_object*)ts_obj_ptr(link);
     if ((o->h.kind != TS_KIND_OBJECT && o->h.kind != TS_KIND_ARRAY) || o->shape != ic->absent_proto_shape[i]) return 0;
   }
   return !ts_proto_ref(o->proto);
@@ -22148,7 +22154,7 @@ __attribute__((noinline)) static tsv ts_get_pic_primitive(tsv obj, ts_key key, t
 /* a sized class instance: the inherited and absent caches, a megamorphic site's registry probe,
    the site's sized entries, then the slow read */
 __attribute__((noinline)) static tsv ts_get_pic_sized(tsv obj, ts_key key, ts_prop_ic* ic){
-  ts_object* o = (ts_object*)ts_ptr(obj);
+  ts_object* o = (ts_object*)ts_obj_ptr(obj);
   tsv v;
   if (sized_inherited_cached(o, key, &v) && (!((ts_sized_head*)o)->dyn || !pref_ok(prop_find(o, key)))) return v;
   if (sized_absent_cached(o, key)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }
@@ -22175,7 +22181,7 @@ __attribute__((noinline)) static tsv ts_get_pic_sized(tsv obj, ts_key key, ts_pr
 /* an array (a named absent read at a site with an absent record: the absent table's entry, the
    arrays `reactive()` wraps read `__v_raw`), a function or another kind: the slow read */
 __attribute__((noinline)) static tsv ts_get_pic_other(tsv obj, ts_key key, ts_prop_ic* ic){
-  ts_object* o = (ts_object*)ts_ptr(obj);
+  ts_object* o = (ts_object*)ts_obj_ptr(obj);
   /* a RegExp's lastIndex (a tokenizer reads it after every sticky test): its map's first slot */
   if (o->h.kind == TS_KIND_REGEXP && key == g_regexp_last_index_key){
     tsv* slot = regexp_last_index_slot(o, key, 0);
@@ -22194,7 +22200,7 @@ TS_RT_ALWAYS_INLINE tsv sized_field_read(const ts_object* o, uint32_t off, uint3
 tsv ts_get_pic_checked(tsv obj, ts_key key, ts_prop_ic* ic){
   if (prop_absent_site_hit(obj, key, ic)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }
   if (TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* o = (ts_object*)ts_ptr(obj);
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
     if (o->h.kind == TS_KIND_OBJECT){
       if (ts_obj_is_sized(o)){
         /* a class instance's call-free answers (rxjs's `destination.next`, an inherited read on
@@ -22251,7 +22257,7 @@ __attribute__((noinline)) static tsv ts_get_pic_checked_slow(tsv obj, ts_key key
     if (prop_key_is_array_index(key, &i) && ts_is_str(wrapper_value(obj))) return ts_get(obj, key);
   }
   if (ic && g_negative_pic && TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* o = (ts_object*)ts_ptr(obj);
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
     const ts_prop_absent_entry* e;
     if (prop_cache_receiver(o, key) && (e = prop_absent_lookup(ic, o, key))){
       RT_STAT_INC(pic_absent_hits);
@@ -22262,7 +22268,7 @@ __attribute__((noinline)) static tsv ts_get_pic_checked_slow(tsv obj, ts_key key
   }
   if (ic && ic->megamorphic) return ts_get(obj, key);
   if (TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* o = (ts_object*)ts_ptr(obj);
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
     if (prop_cache_receiver(o, key)){
       ts_pref own = prop_ic_probe_own(ic, o, key);
       if (pref_ok(own)){ TS_RT_STAT_PIC_GET_HIT(); return prop_ic_read(obj, own); }
@@ -22713,13 +22719,13 @@ void ts_array_set_key_f64(tsv arr, double d, tsv v){
 void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
   TS_RT_STAT_PIC_SET_CALL();
   /* a Proxy receiver: its [[Set]] at once (as ts_set performs it) */
-  if (g_has_proxies && TS_TOP16(obj) == TS_SEL_OBJECT && ((ts_gc_header*)ts_ptr(obj))->kind == TS_KIND_PROXY){
+  if (g_has_proxies && TS_TOP16(obj) == TS_SEL_OBJECT && ((ts_gc_header*)ts_obj_ptr(obj))->kind == TS_KIND_PROXY){
     ts_proxy_set_v(obj, ts_key_to_value(key), val, obj); return;
   }
   /* a megamorphic site: a sized receiver's slot through the registry's cache
      (the frozen bit refused as the struct path refuses it) */
   if (ic && ic->megamorphic && TS_TOP16(obj) == TS_SEL_OBJECT && g_has_class_regs){
-    ts_object* o = (ts_object*)ts_ptr(obj);
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
     size_t off; int numeric;
     const ts_class_word_cache_entry* fe = ts_class_word_cache_entry_for(o, key);
     if (fe ? fe->found : (ts_obj_is_sized(o) && class_field_lookup(o, key, &off, &numeric))){
@@ -22732,7 +22738,7 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
      class word, on an instance with no integrity bit (an int32 slot's
      exactness check and everything else take the paths below) */
   if (ic && (ic->absent_depth & TS_PIC_SIZED_FLAG) && !ic->megamorphic && TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* o = (ts_object*)ts_ptr(obj);
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
     const ts_prop_ic_entry* e = ts_prop_ic_probe_sized_inline(o, key, ic);
     if (e && ts_obj_integrity(o) == 0u){
       char* at = (char*)o + (e->slot & TS_PIC_SLOT_MASK);
@@ -22743,7 +22749,7 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
   }
   if (ic && ic->megamorphic){ ts_set(obj, key, val); return; }
   if (TS_TOP16(obj) == TS_SEL_OBJECT){
-    ts_object* o = (ts_object*)ts_ptr(obj);
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
     /* a RegExp's lastIndex (`re.lastIndex = pos` before every sticky test): its map's first slot */
     if (o->h.kind == TS_KIND_REGEXP && key == g_regexp_last_index_key){
       tsv* slot = regexp_last_index_slot(o, key, 1);
@@ -23204,7 +23210,7 @@ tsv ts_construct_begin_n(tsv ctorv, uint32_t min_slots){
      through the nursery is wasted. A full collection that finds the old
      generation mostly dead turns this off for the rest of the run. */
   tsv inst = g_pretenure_ctors ? ts_new_object_n_pretenured(est) : ts_new_object_n(est);
-  ts_object* io = (ts_object*)ts_ptr(inst);
+  ts_object* io = (ts_object*)ts_obj_ptr(inst);
   obj_mark_proto(proto);
   io->proto = ts_proto_ref(proto) ? proto : ts_object_proto();
   if (g_pretenure_ctors) ts_write_barrier(inst, io->proto);
@@ -23212,7 +23218,7 @@ tsv ts_construct_begin_n(tsv ctorv, uint32_t min_slots){
   return inst;
 }
 tsv ts_construct_end(tsv ctorv, tsv inst, tsv result){
-  uint32_t used = obj_map_plain(((ts_object*)ts_ptr(inst)))->len + 4u;
+  uint32_t used = obj_map_plain(((ts_object*)ts_obj_ptr(inst)))->len + 4u;
   if (used > TS_INLINE_SLOTS_MAX) used = TS_INLINE_SLOTS_MAX;
   ts_func* cf = (ts_func*)ts_ptr(ctorv);
   if (used > cf->inst_slots) cf->inst_slots = (uint8_t)used;
@@ -23347,7 +23353,7 @@ static void proxy_trap_fill(tsv handler, int ti, ts_key key){
    (a static per site; the names are literals), so the lookup is the cache probe alone. */
 #define ts_proxy_trap(pv, handler, name) ({ static int _ti = -1; if (TS_RT_UNLIKELY(_ti < 0)) _ti = proxy_trap_index(name); ts_proxy_trap_at((pv), (handler), _ti, (name)); })
 static tsv ts_proxy_trap_at(tsv pv, tsv handler, int ti, const char* name){
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   if (px->revoked) ts_throw_type_error("Cannot perform operation on a proxy that has been revoked");
   tsv trap = proxy_trap_cached(handler, ti);
   if (!ts_is_undef(trap)) return trap;
@@ -23460,7 +23466,7 @@ static tsv proxy_key_canonical(tsv keyv){
 enum { PX_PV = 0, PX_KEY = 1, PX_RECV = 2, PX_TARGET = 3, PX_HANDLER = 4, PX_TRAP = 5, PX_VALUE = 6, PX_RESULT = 7 };
 typedef struct { ts_frame_hdr h; tsv s[8]; } ts_proxy_frame;
 static inline void proxy_frame_open(ts_proxy_frame* F, tsv pv, tsv keyv, tsv receiver, tsv value){
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   F->s[PX_PV] = pv; F->s[PX_KEY] = keyv; F->s[PX_RECV] = receiver; F->s[PX_TARGET] = px->target;
   F->s[PX_HANDLER] = px->handler; F->s[PX_TRAP] = TS_UNDEFINED; F->s[PX_VALUE] = value; F->s[PX_RESULT] = TS_UNDEFINED;
   ts_frame_push(&F->h, 8);
@@ -23545,7 +23551,7 @@ static int ts_proxy_has_v(tsv pv, tsv keyv){
 static int ts_proxy_delete_v(tsv pv, tsv keyv){
   keyv = proxy_key_canonical(keyv);
   ts_gc_root(&pv); ts_gc_root(&keyv);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   tsv trap = ts_proxy_trap(pv, handler, "deleteProperty");
@@ -23574,7 +23580,7 @@ static int ts_proxy_delete_v(tsv pv, tsv keyv){
 /* === getPrototypeOf / setPrototypeOf === */
 static tsv ts_proxy_get_proto(tsv pv){
   ts_gc_root(&pv);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   tsv trap = ts_proxy_trap(pv, handler, "getPrototypeOf");
@@ -23707,7 +23713,7 @@ static tsv ts_proxy_set_proto(tsv pv, tsv proto){
 /* === isExtensible / preventExtensions === */
 static int ts_proxy_is_extensible(tsv pv){
   ts_gc_root(&pv);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   tsv trap = ts_proxy_trap(pv, handler, "isExtensible");
@@ -23752,7 +23758,7 @@ static tsv build_data_descriptor(tsv value, int w, int e, int c);
 static tsv build_accessor_descriptor(tsv getter, tsv setter, int e, int c);
 static tsv ts_proxy_get_own_desc(tsv pv, tsv keyv){
   ts_gc_root(&pv); ts_gc_root(&keyv);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   tsv trap = ts_proxy_trap(pv, handler, "getOwnPropertyDescriptor");
@@ -23938,13 +23944,13 @@ static tsv proxy_test_integrity(tsv pv, int frozen){
 /* [[Call]] of a Proxy exists when its target's does (ECMA-262 10.5.12): a method read through a
    get trap that answers another Proxy of a function (hono's client) is callable. */
 int ts_proxy_is_callable(tsv v){
-  ts_proxy* px = ts_ptr(v);
+  ts_proxy* px = ts_obj_ptr(v);
   tsv t = px->target;
   return ts_is_func(t) || (ts_is_proxy(t) && ts_proxy_is_callable(t));
 }
 static tsv ts_proxy_apply(tsv pv, tsv thisArg, tsv* args, int nargs){
   ts_gc_root(&pv); ts_gc_root(&thisArg);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   tsv trap = ts_proxy_trap(pv, handler, "apply");
@@ -23960,7 +23966,7 @@ static tsv ts_proxy_apply(tsv pv, tsv thisArg, tsv* args, int nargs){
 }
 static tsv ts_proxy_construct(tsv pv, tsv* args, int nargs){
   ts_gc_root(&pv);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   /* newTarget: what Reflect.construct gave, or the proxy `new` was applied to */
@@ -23989,7 +23995,7 @@ static tsv ts_proxy_construct(tsv pv, tsv* args, int nargs){
 /* === ownKeys (array) and enumeration === */
 static tsv ts_proxy_own_keys_arr(tsv pv){
   ts_gc_root(&pv);
-  ts_proxy* px = ts_ptr(pv);
+  ts_proxy* px = ts_obj_ptr(pv);
   tsv target = px->target, handler = px->handler;
   ts_gc_root(&target); ts_gc_root(&handler);
   tsv trap = ts_proxy_trap(pv, handler, "ownKeys");
@@ -28324,8 +28330,8 @@ tsv ts_headers_delete(tsv headers, tsv namev){
 /* generic `.length`: string length for strings, element count for arrays. */
 double ts_length_slow(tsv v){
   if (ts_is_str(v)) return (double)ts_str_len_typed(v);
-  if (ts_is_indexed_array_fast(v)) return (double)((ts_array*)ts_ptr(v))->len;
-  if (ts_is_typed_array(v)) return (double)((ts_typedarray*)ts_ptr(v))->length;
+  if (ts_is_indexed_array_fast(v)) return (double)((ts_array*)ts_obj_ptr(v))->len;
+  if (ts_is_typed_array(v)) return (double)((ts_typedarray*)ts_obj_ptr(v))->length;
   if (ts_is_func(v)) return (double)((ts_func*)ts_ptr(v))->arity; /* fn.length */
   /* the rest: a Proxy's trap, a String object (`class S extends String` is typed as a string), an object behind a union
      that says string or array, null and undefined (a TypeError: this answered 0 for all of them) */
