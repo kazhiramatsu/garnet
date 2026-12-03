@@ -699,13 +699,10 @@ static void* gc_payload_alloc(size_t bytes, int old){
    cell's side buffers and the heap accounting need the visit). */
 static ts_gc_header** g_young_log = NULL;
 static size_t g_young_log_len = 0, g_young_log_cap = 0;
-/* The kinds whose death releases memory outside the heap: an ArrayBuffer's
-   bytes, a promise's waiters, a coroutine's side arrays. Only they (and
-   large cells, whose blocks go back) are logged, so the collector visits
-   the young cells that die only for those; every other dead young cell is
-   free because no bit covers it. The debug modes (zap, protect, ASan, the
-   statistics build, the unit tests) log every young cell. */
-#define GC_FINALIZABLE_KINDS ((1u << TS_KIND_ARRAYBUFFER) | (1u << TS_KIND_PROMISE) | (1u << TS_KIND_CORO))
+/* ArrayBuffers and large cells always need a visit at death. Promises and
+   coroutines enroll when they first acquire storage outside the cage.
+   The debug modes log every young cell. */
+#define GC_FINALIZABLE_KINDS (1u << TS_KIND_ARRAYBUFFER)
 #if defined(TS_ASAN_ENABLED) || defined(TSAOT_RT_STATS)
 static uint32_t g_young_log_kinds = ~0u;
 #else
@@ -729,7 +726,9 @@ static inline void gc_survivor_push(ts_gc_header* h){
   }
   g_survivors[g_survivors_len++] = h;
 }
-static inline void gc_young_log_push(ts_gc_header* h){
+static inline void gc_young_log_once(ts_gc_header* h){
+  if (h->gen != TS_GEN_YOUNG || (h->flags & TS_HDR_YOUNG_LOGGED)) return;
+  h->flags |= TS_HDR_YOUNG_LOGGED;
   if (TS_RT_UNLIKELY(g_young_log_len == g_young_log_cap)){
     size_t next = g_young_log_cap ? g_young_log_cap * 2 : 65536;
     ts_gc_header** grown = (ts_gc_header**)realloc(g_young_log, sizeof(ts_gc_header*) * next);
@@ -894,7 +893,7 @@ static inline void gc_owned_release_dead(void* p){
   if (p && !gc_payload_in_cage(p)){
     /* A heap owner's buffers are payloads; a dead cell is visited only in
        the debug modes, which check that production loses nothing here. */
-    if (g_young_log_kinds != GC_FINALIZABLE_KINDS)
+    if (g_young_log_kinds == ~0u)
       ts_abort_msg("a dead heap cell owned a malloc'd buffer (a young death would leak it)");
     free(p);
   }
@@ -1499,6 +1498,9 @@ static void gc_config_init(void){
   if (preads && preads[0] && strcmp(preads, "0") == 0) g_proto_reads = 0;
   const char* sparse = getenv("TSAOT_SPARSE_ELEMENTS");
   if (sparse && sparse[0] && strcmp(sparse, "0") == 0) g_sparse_elements = 0;
+  const char* lazy_async = getenv("TSAOT_LAZY_ASYNC_FINALIZE");
+  if (lazy_async && strcmp(lazy_async, "0") == 0)
+    g_young_log_kinds |= (1u << TS_KIND_PROMISE) | (1u << TS_KIND_CORO);
   const char* protect = getenv("TSAOT_GC_PROTECT");
   if (protect && protect[0] && strcmp(protect, "0") != 0){
     unsigned long v = strtoul(protect, NULL, 10);
@@ -1869,7 +1871,7 @@ TS_RT_ALWAYS_INLINE void* gc_alloc(size_t sz, uint8_t kind){
   int large = sz > GC_PAYLOAD_SMALL_MAX;
   ts_gc_header* h = (ts_gc_header*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(sz) : gc_young_cell(g_cclass, sz));
   h->kind=kind; h->gen=TS_GEN_YOUNG;
-  if (TS_RT_UNLIKELY(((g_young_log_kinds >> kind) & 1u) || large)) gc_young_log_push(h);
+  if (TS_RT_UNLIKELY(((g_young_log_kinds >> kind) & 1u) || large)) gc_young_log_once(h);
   RT_STAT_INC(young_alloc);
   return h;
 }
@@ -2662,7 +2664,7 @@ static tsv ts_new_sized_impl(size_t size, int pretenured){
     sh->h.pin_word = 0;
     ts_hdr_init_sized(&sh->h, size);   /* the flag and the extent, through the helper */
     sh->proto = TS_UNDEFINED; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
-    if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_push(&sh->h);
+    if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_once(&sh->h);
     RT_STAT_INC(young_alloc);
     return ts_obj((ts_object*)sh);
   }
@@ -7633,7 +7635,7 @@ static void gc_cell_die(ts_gc_header* h){
 }
 TS_RT_ALWAYS_INLINE size_t gc_cell_promote(ts_gc_header* h){
   size_t cap = gc_cell_set_old_bit(h);
-  h->mark = 0; h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
+  h->mark = 0; h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
   return cap;
 }
 /* After marking (both collections): the young cells the marker reached are
@@ -7678,7 +7680,7 @@ static void gc_cells_sweep_old(void){
           bits &= bits - 1u;
           ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << 4));
           if (h->mark){
-            h->mark = 0; h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
+            h->mark = 0; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
             if (h->kind == TS_KIND_CORO) ts_gc_remember(h);
             continue;
           }
@@ -7698,7 +7700,7 @@ static void gc_cells_sweep_old(void){
     if (b->mark){
       ts_gc_header* h = (ts_gc_header*)gc_block_base(l - 1u);
       if (h->mark){
-        h->mark = 0; h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
+        h->mark = 0; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
         if (h->kind == TS_KIND_CORO) ts_gc_remember(h);
       } else if (h->gen != GC_GEN_FREED){
         gc_old_bytes_sub(gc_cell_heap_bytes(h, gc_block_cell_capacity(b)));
@@ -24603,6 +24605,7 @@ static void promise_add_waiter_v(tsv pv, tsv cv){
     p = ts_promise_ptr(pv);
     if (!p || p->state != 0){ free(waiters); ts_gc_unroot(2); return; }
     p->waiters = waiters;
+    gc_young_log_once(&p->o.h);
     p->capwait = newcap;
   }
   p->waiters[p->nwait - 1] = cv;
@@ -25476,6 +25479,7 @@ int ts_coro_eh_push_slot(ts_coro* c){
     if (c->eh_catch_state!=c->eh_catch_inline) free(c->eh_catch_state);
     if (c->eh_gc_depth!=c->eh_gc_inline) free(c->eh_gc_depth);
     c->eh_catch_state=states;
+    gc_young_log_once(&c->h);
     c->eh_gc_depth=depths;
     c->eh_capacity=cap;
   }
@@ -25498,6 +25502,7 @@ int ts_coro_fin_push_slot(ts_coro* c){
     if (c->fin_exc!=c->fin_exc_inline) free(c->fin_exc);
     if (c->fin_tgt!=c->fin_tgt_inline) free(c->fin_tgt);
     c->fin_pending=pending;
+    gc_young_log_once(&c->h);
     c->fin_exc=exc;
     c->fin_tgt=targets;
     c->fin_capacity=cap;
@@ -25880,7 +25885,7 @@ static const char* publish_visit(publish_walk* w, ts_gc_header* h){
       /* the mark stays set from the claim on: another walker reads it */
       if (h->gen == TS_GEN_YOUNG){
         w->old_bytes += gc_cell_heap_bytes(h, gc_cell_set_old_bit(h));
-        h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
+        h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
       }
     } else if (h->gen == TS_GEN_YOUNG) g_old_bytes += gc_cell_heap_bytes(h, gc_cell_promote(h));
     publish_mark_payloads(h);
@@ -26221,7 +26226,7 @@ void ts_arena_end(void){
       ts_gc_header* h = (ts_gc_header*)p;
       if (h->gen == TS_GEN_YOUNG){
         gc_payload_mark_small(bi, in);
-        h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
+        h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
         if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
       }
       if (in_arena) gc_arena_stamp(h);
@@ -26234,7 +26239,7 @@ void ts_arena_end(void){
     if (h->gen != TS_GEN_YOUNG) continue;
     gc_block* b = gc_cell_block(h);
     if (b->state != GC_BLK_LARGE_CELL) continue;
-    b->mark = 1; h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
+    b->mark = 1; h->gen = TS_GEN_OLD; h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
     if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
   }
   g_young_log_len = 0;
@@ -29114,6 +29119,7 @@ static tsv asyncgen_enqueue(tsv genobj, tsv value, int kind){
   ts_coro* c=(ts_coro*)ts_ptr(cv);
   if (c->ag_tail) c->ag_tail->next=r; else c->ag_head=r;
   c->ag_tail=r;
+  gc_young_log_once(&c->h);
   ts_write_barrier(cv,pv); ts_write_barrier(cv,value);
   int kick=!c->ag_running;
   if (kick) asyncgen_start_next_v(cv);

@@ -379,7 +379,7 @@ typedef struct ts_gc_header {
   };
 } ts_gc_header;
 /* The flags byte: in the remembered set (for exactly one cycle; every
-   enrollment, reset, promotion and sweep masks this bit alone); a sized
+   remembered-set reset masks this bit alone); a sized
    class instance whose extent the two bytes above hold; an object whose
    property map lives in its sidecar (a class instance, sized or header-only,
    and one `delete` converted; docs/cell_header_design.md, H2). */
@@ -399,6 +399,8 @@ typedef struct ts_gc_header {
    evaluation. The caches keyed by the word hold the first evaluation's chain, so an instance of a
    later one carries TS_CLS_RELINKED (ts_instance_of_evaluation) and takes the full lookup. */
 #define TS_HDR_LATER_EVAL 32u
+/* This young cell is already in the finalization log for this cycle. */
+#define TS_HDR_YOUNG_LOGGED 64u
 /* 8 bytes (docs/cell_header_design.md; docs/gc_v2_design.md §4.4): a heap
    reference is the address, so the cell carries no handle and no list link,
    and its size is its size class's (or its large run's), so it carries no
