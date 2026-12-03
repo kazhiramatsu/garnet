@@ -1833,6 +1833,25 @@ void ts_error_init(tsv e, int kind, tsv* args, int n);
 void ts_error_init_array(tsv e, int kind, tsv arr);
 /* first-class callable function values (methods and closures alike) */
 typedef tsv (*ts_code)(tsv*, int);
+/* Negative parent IDs encode Object.prototype (-1), Error prototypes (-2 - kind),
+   and compiler-internal prototypes that need no setup (INT32_MIN). */
+typedef struct {
+  uint32_t class_id;
+  int32_t parent;
+} ts_proto_class_desc;
+enum { TS_PROTO_THIS = 1, TS_PROTO_GETTER = 4, TS_PROTO_SETTER = 8 };
+typedef struct {
+  uint32_t class_id, func_id;
+  ts_code code;
+  ts_key method_key, prop_key;
+  const char* prop_name;
+  uint32_t prop_len;
+  uint8_t flags;
+} ts_proto_method_desc;
+void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_proto,
+                               const ts_proto_class_desc* classes, uint32_t nclasses,
+                               const ts_proto_method_desc* methods, uint32_t nmethods,
+                               const uint32_t* fn_arity, const char* const* fn_name, const uint8_t* fn_kind);
 void ts_object_proto_register(ts_key method_key, const char* name, ts_code fn);
 /* unified object model: Array.prototype setup (populated by emitted setup which
    knows the per-program method-name ids). */

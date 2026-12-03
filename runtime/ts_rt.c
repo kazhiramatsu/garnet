@@ -4846,6 +4846,66 @@ void ts_define_accessor_attr(tsv obj, ts_key key, tsv getter, tsv setter, int g_
   ts_write_barrier(obj, pref_val(p));
   ts_gc_unroot(3);
 }
+void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_proto,
+                               const ts_proto_class_desc* classes, uint32_t nclasses,
+                               const ts_proto_method_desc* methods, uint32_t nmethods,
+                               const uint32_t* fn_arity, const char* const* fn_name, const uint8_t* fn_kind){
+  for (uint32_t i = 0; i < nclasses; i++){
+    tsv* slot = &class_proto[classes[i].class_id];
+    *slot = ts_new_proto();
+    ts_gc_root(slot);
+    if (set_cls_proto) ((ts_object*)ts_obj_ptr(*slot))->cls = TS_CLS_PROTO;
+  }
+  ts_key constructor = TS_KEY_NONE;
+  for (uint32_t i = 0; i < nclasses; i++){
+    int32_t parent = classes[i].parent;
+    if (parent == INT32_MIN) continue;
+    tsv proto = parent >= 0 ? class_proto[parent] :
+                parent == -1 ? object_proto : ts_error_proto(-2 - parent);
+    uint32_t cid = classes[i].class_id;
+    ts_set_proto(class_proto[cid], proto);
+    if (constructor == TS_KEY_NONE) constructor = ts_intern_field("constructor", 11);
+    ts_define_data(class_proto[cid], constructor, TS_UNDEFINED, 0, 1, 1);
+  }
+
+  /* Class slots stay rooted for the program lifetime. Root the temporary above
+     those slots while function metadata and prototype descriptors allocate. */
+  tsv fn = TS_UNDEFINED;
+  ts_gc_root(&fn);
+  for (uint32_t i = 0; i < nmethods; i++){
+    const ts_proto_method_desc* m = &methods[i];
+    tsv* slot = &class_proto[m->class_id];
+    fn = ts_make_fn_t(m->code, 0, 0, (m->flags & TS_PROTO_THIS) != 0);
+    uint32_t id = m->func_id;
+    if (id != UINT32_MAX){
+      ts_set_fn_meta(fn, fn_arity[id], fn_name[id]);
+      if (fn_kind[id]) fn = ts_set_fn_kind(fn, fn_kind[id], id);
+    }
+    ts_define_data(*slot, m->method_key, fn, 0, 1, 1);
+    ts_key key = m->prop_key;
+    if (key == TS_KEY_NONE){
+      if (!m->prop_name) continue;
+      key = ts_intern_field(m->prop_name, m->prop_len);
+    }
+    if (!(m->flags & (TS_PROTO_GETTER | TS_PROTO_SETTER))){
+      ts_define_data(*slot, key, fn, 0, 1, 1);
+      continue;
+    }
+    int setter = (m->flags & TS_PROTO_SETTER) != 0;
+    ts_pref p = prop_find((ts_object*)ts_obj_ptr(*slot), key);
+    if (pref_ok(p) && pref_is_accessor(p)){
+      tsv cell = pref_val(p);
+      ts_accessor* acc = (ts_accessor*)ts_obj_ptr(cell);
+      if (setter) acc->setter = fn;
+      else acc->getter = fn;
+      ts_write_barrier(cell, fn);
+    } else {
+      ts_define_accessor_attr(*slot, key, setter ? TS_UNDEFINED : fn, setter ? fn : TS_UNDEFINED, 1, 1, 0, 1);
+    }
+  }
+  ts_gc_unroot(1);
+}
+
 /* back-compat: defineProperty accessor with default attributes (non-enumerable,
    non-configurable). Used where attributes aren't specified. */
 void ts_define_accessor(tsv obj, ts_key key, tsv getter, tsv setter, int g_this, int s_this){

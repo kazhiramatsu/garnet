@@ -917,124 +917,11 @@ fn emit_program_with_string_plans(
         } else {
             let _ = writeln!(s, "static tsv CLASS_PROTO[{}];", maxc + 1);
         }
-        s.push_str("static void ts_setup_prototypes(void){\n");
-        for c in &program.classes {
-            let _ = writeln!(
-                s,
-                "  CLASS_PROTO[{}] = ts_new_proto(); ts_gc_root(&CLASS_PROTO[{}]);",
-                c.id.0, c.id.0
-            );
-            if class_index_enabled() {
-                // a class prototype's mark (TS_CLS_PROTO, ts_rt.h)
-                let _ = writeln!(s, "  ((ts_object*)ts_obj_ptr(CLASS_PROTO[{}]))->cls = TS_CLS_PROTO;", c.id.0);
-            }
+        if std::env::var("TSAOT_PROTO_TABLE").as_deref() == Ok("0") {
+            emit_unrolled_prototypes(&mut s, program, &wksym);
+        } else {
+            emit_prototype_tables(&mut s, program, &wksym, &functions_by_id);
         }
-        // Link each prototype to its parent's prototype, forming a real JS
-        // prototype chain (Sub.prototype.__proto__ = Base.prototype). Method
-        // lookup walks this chain at runtime via ts_get, so inherited methods are
-        // found on the parent prototype rather than being flattened/copied into
-        // the child. This makes runtime parent-prototype mutation propagate to
-        // subclasses, matching JS semantics.
-        for c in &program.classes {
-            if let Some(p) = c.parent {
-                let _ = writeln!(
-                    s,
-                    "  ts_set_proto(CLASS_PROTO[{}], CLASS_PROTO[{}]);",
-                    c.id.0, p.0
-                );
-            } else if let Some(kind) = c.error_proto_kind {
-                // `class X extends Error`: chain X.prototype to the shared runtime
-                // Error.prototype so instances are `instanceof Error` and inherit
-                // `name`/`message` from it.
-                let _ = writeln!(
-                    s,
-                    "  ts_set_proto(CLASS_PROTO[{}], ts_error_proto({}));",
-                    c.id.0, kind
-                );
-            } else if !fast_internal_ctx(c) {
-                // root class (no parent): chain its prototype to Object.prototype so
-                // class instances inherit toString/valueOf/hasOwnProperty too.
-                let _ = writeln!(s, "  ts_set_proto(CLASS_PROTO[{}], OBJECT_PROTO);", c.id.0);
-            }
-        }
-        // Register ONLY each class's own methods on its own prototype; inherited
-        // methods are resolved through the proto chain above (no flattening). Each
-        // string-named method/accessor is also installed under its field key with
-        // JS method attributes, so Object.getOwnPropertyNames/descriptors observe
-        // `constructor,m,x` while dynamic dispatch can continue using method keys.
-        for c in &program.classes {
-            if fast_internal_ctx(c) { continue; }
-            let ctor_key = field_key_str("constructor");
-            let _ = writeln!(
-                s,
-                "  ts_define_data(CLASS_PROTO[{}], {}, TS_UNDEFINED, 0, 1, 1);",
-                c.id.0, ctor_key
-            );
-            let mut accessors: Vec<(Vec<u16>, Option<String>, Option<String>)> = Vec::new();
-            for (idx, m) in c.own_methods.iter().enumerate() {
-                let mfn = program.functions.iter().find(|f| f.id.0 == m.func.0);
-                let fname = mfn.map(cname).unwrap_or_else(|| format!("fn_{}", m.func.0));
-                // Methods read args[0] as `this`; preserve takes_this so the dynamic
-                // dispatch path (ts_call_method) keeps the receiver in slot 0 rather
-                // than dropping it as it does for arrow/plain function values.
-                let tt = if mfn.map(|f| f.takes_this).unwrap_or(true) {
-                    1
-                } else {
-                    0
-                };
-                let var = format!("_c{}_m{}", c.id.0, idx);
-                let _ = writeln!(s, "  tsv {} = ts_make_fn_t({}, 0, 0, {});", var, fname, tt);
-                // `fn.name` / `fn.length` of the member (V8: the key, "get x" / "set x")
-                if mfn.is_some() {
-                    let _ = writeln!(s, "  ts_set_fn_meta({0}, FN_ARITY[{1}], FN_NAME[{1}]);", var, m.func.0);
-                    let _ = writeln!(s, "  if (FN_KIND[{1}]) {0} = ts_set_fn_kind({0}, FN_KIND[{1}], {1}u);", var, m.func.0);
-                }
-                let _ = writeln!(
-                    s,
-                    "  ts_define_data(CLASS_PROTO[{}], {}, {}, 0, 1, 1);",
-                    c.id.0,
-                    method_key_str(m.name.0, &wksym),
-                    var
-                );
-                if let Some(prop_units) = method_prop_name_units(m) {
-                    let prop_key = field_key_units(&prop_units);
-                    match m.kind {
-                        MethodKind::Method => {
-                            let _ = writeln!(
-                                s,
-                                "  ts_define_data(CLASS_PROTO[{}], {}, {}, 0, 1, 1);",
-                                c.id.0, prop_key, var
-                            );
-                        }
-                        MethodKind::Getter | MethodKind::Setter => {
-                            let pos = match accessors
-                                .iter()
-                                .position(|(name, _, _)| name == &prop_units)
-                            {
-                                Some(pos) => pos,
-                                None => {
-                                    accessors.push((prop_units.clone(), None, None));
-                                    accessors.len() - 1
-                                }
-                            };
-                            if matches!(m.kind, MethodKind::Getter) {
-                                accessors[pos].1 = Some(var.clone());
-                            } else {
-                                accessors[pos].2 = Some(var.clone());
-                            }
-                            let getter = accessors[pos].1.as_deref().unwrap_or("TS_UNDEFINED");
-                            let setter = accessors[pos].2.as_deref().unwrap_or("TS_UNDEFINED");
-                            let _ = writeln!(
-                                s,
-                                "  ts_define_accessor_attr(CLASS_PROTO[{}], {}, {}, {}, 1, 1, 0, 1);",
-                                c.id.0, prop_key, getter, setter
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        s.push_str("}\n\n");
     }
 
     // Class field descriptors: let the runtime inspector (console.dir / console.log
@@ -13593,6 +13480,192 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
         }
     }
     cands
+}
+
+fn emit_prototype_tables(
+    s: &mut String,
+    program: &Program,
+    wksym: &BTreeMap<u32, u32>,
+    functions: &[Option<&Function>],
+) {
+    s.push_str("static const ts_proto_class_desc TS_PROTO_CLASSES[] = {\n");
+    for c in &program.classes {
+        let parent = if let Some(p) = c.parent {
+            p.0.to_string()
+        } else if let Some(kind) = c.error_proto_kind {
+            format!("-{}", 2 + u64::from(kind))
+        } else if fast_internal_ctx(c) {
+            "INT32_MIN".to_string()
+        } else {
+            "-1".to_string()
+        };
+        let _ = writeln!(s, "  {{{}, {}}},", c.id.0, parent);
+    }
+    s.push_str("};\n");
+
+    let field_ids: BTreeMap<_, _> = program.fields.iter()
+        .map(|f| (field_name_units(f), f.id.0))
+        .collect();
+    let mut nmethods = 0;
+    for c in &program.classes {
+        if fast_internal_ctx(c) { continue; }
+        for m in &c.own_methods {
+            if nmethods == 0 {
+                s.push_str("static const ts_proto_method_desc TS_PROTO_METHODS[] = {\n");
+            }
+            let f = functions.get(m.func.0 as usize).copied().flatten();
+            let code = f.map(cname).unwrap_or_else(|| format!("fn_{}", m.func.0));
+            let func_id = f.map_or_else(|| "UINT32_MAX".to_string(), |_| m.func.0.to_string());
+            let key = method_key_str(m.name.0, wksym);
+            let (prop_key, name, len) = match method_prop_name_units(m) {
+                Some(units) => match field_ids.get(&units) {
+                    Some(id) => (id.to_string(), "NULL".to_string(), 0),
+                    None => {
+                        let bytes = field_key_bytes_from_units(&units);
+                        ("TS_KEY_NONE".to_string(), c_bytes_lit(&bytes), bytes.len())
+                    }
+                },
+                None => ("TS_KEY_NONE".to_string(), "NULL".to_string(), 0),
+            };
+            let kind = match m.kind {
+                MethodKind::Method => "0",
+                MethodKind::Getter => "TS_PROTO_GETTER",
+                MethodKind::Setter => "TS_PROTO_SETTER",
+            };
+            let receiver = if f.map_or(true, |f| f.takes_this) { " | TS_PROTO_THIS" } else { "" };
+            let _ = writeln!(s, "  {{{}, {func_id}, {code}, {key}, {prop_key}, {name}, {len}u, {kind}{receiver}}},", c.id.0);
+            nmethods += 1;
+        }
+    }
+    let methods = if nmethods == 0 { "NULL" } else {
+        s.push_str("};\n");
+        "TS_PROTO_METHODS"
+    };
+    s.push_str("static void ts_setup_prototypes(void){\n");
+    let _ = writeln!(s, "  ts_setup_prototypes_table(CLASS_PROTO, OBJECT_PROTO, {}, TS_PROTO_CLASSES, {}, {methods}, {nmethods}, FN_ARITY, FN_NAME, FN_KIND);",
+        u8::from(class_index_enabled()), program.classes.len());
+    s.push_str("}\n\n");
+}
+
+fn emit_unrolled_prototypes(s: &mut String, program: &Program, wksym: &BTreeMap<u32, u32>) {
+    s.push_str("static void ts_setup_prototypes(void){\n");
+    for c in &program.classes {
+        let _ = writeln!(
+            s,
+            "  CLASS_PROTO[{}] = ts_new_proto(); ts_gc_root(&CLASS_PROTO[{}]);",
+            c.id.0, c.id.0
+        );
+        if class_index_enabled() {
+            // a class prototype's mark (TS_CLS_PROTO, ts_rt.h)
+            let _ = writeln!(s, "  ((ts_object*)ts_obj_ptr(CLASS_PROTO[{}]))->cls = TS_CLS_PROTO;", c.id.0);
+        }
+    }
+    // Link each prototype to its parent's prototype, forming a real JS
+    // prototype chain (Sub.prototype.__proto__ = Base.prototype). Method
+    // lookup walks this chain at runtime via ts_get, so inherited methods are
+    // found on the parent prototype rather than being flattened/copied into
+    // the child. This makes runtime parent-prototype mutation propagate to
+    // subclasses, matching JS semantics.
+    for c in &program.classes {
+        if let Some(p) = c.parent {
+            let _ = writeln!(
+                s,
+                "  ts_set_proto(CLASS_PROTO[{}], CLASS_PROTO[{}]);",
+                c.id.0, p.0
+            );
+        } else if let Some(kind) = c.error_proto_kind {
+            // `class X extends Error`: chain X.prototype to the shared runtime
+            // Error.prototype so instances are `instanceof Error` and inherit
+            // `name`/`message` from it.
+            let _ = writeln!(
+                s,
+                "  ts_set_proto(CLASS_PROTO[{}], ts_error_proto({}));",
+                c.id.0, kind
+            );
+        } else if !fast_internal_ctx(c) {
+            // root class (no parent): chain its prototype to Object.prototype so
+            // class instances inherit toString/valueOf/hasOwnProperty too.
+            let _ = writeln!(s, "  ts_set_proto(CLASS_PROTO[{}], OBJECT_PROTO);", c.id.0);
+        }
+    }
+    // Register ONLY each class's own methods on its own prototype; inherited
+    // methods are resolved through the proto chain above (no flattening). Each
+    // string-named method/accessor is also installed under its field key with
+    // JS method attributes, so Object.getOwnPropertyNames/descriptors observe
+    // `constructor,m,x` while dynamic dispatch can continue using method keys.
+    for c in &program.classes {
+        if fast_internal_ctx(c) { continue; }
+        let ctor_key = field_key_str("constructor");
+        let _ = writeln!(
+            s,
+            "  ts_define_data(CLASS_PROTO[{}], {}, TS_UNDEFINED, 0, 1, 1);",
+            c.id.0, ctor_key
+        );
+        let mut accessors: Vec<(Vec<u16>, Option<String>, Option<String>)> = Vec::new();
+        for (idx, m) in c.own_methods.iter().enumerate() {
+            let mfn = program.functions.iter().find(|f| f.id.0 == m.func.0);
+            let fname = mfn.map(cname).unwrap_or_else(|| format!("fn_{}", m.func.0));
+            // Methods read args[0] as `this`; preserve takes_this so the dynamic
+            // dispatch path (ts_call_method) keeps the receiver in slot 0 rather
+            // than dropping it as it does for arrow/plain function values.
+            let tt = if mfn.map(|f| f.takes_this).unwrap_or(true) {
+                1
+            } else {
+                0
+            };
+            let var = format!("_c{}_m{}", c.id.0, idx);
+            let _ = writeln!(s, "  tsv {} = ts_make_fn_t({}, 0, 0, {});", var, fname, tt);
+            // `fn.name` / `fn.length` of the member (V8: the key, "get x" / "set x")
+            if mfn.is_some() {
+                let _ = writeln!(s, "  ts_set_fn_meta({0}, FN_ARITY[{1}], FN_NAME[{1}]);", var, m.func.0);
+                let _ = writeln!(s, "  if (FN_KIND[{1}]) {0} = ts_set_fn_kind({0}, FN_KIND[{1}], {1}u);", var, m.func.0);
+            }
+            let _ = writeln!(
+                s,
+                "  ts_define_data(CLASS_PROTO[{}], {}, {}, 0, 1, 1);",
+                c.id.0,
+                method_key_str(m.name.0, wksym),
+                var
+            );
+            if let Some(prop_units) = method_prop_name_units(m) {
+                let prop_key = field_key_units(&prop_units);
+                match m.kind {
+                    MethodKind::Method => {
+                        let _ = writeln!(
+                            s,
+                            "  ts_define_data(CLASS_PROTO[{}], {}, {}, 0, 1, 1);",
+                            c.id.0, prop_key, var
+                        );
+                    }
+                    MethodKind::Getter | MethodKind::Setter => {
+                        let pos = match accessors
+                            .iter()
+                            .position(|(name, _, _)| name == &prop_units)
+                        {
+                            Some(pos) => pos,
+                            None => {
+                                accessors.push((prop_units.clone(), None, None));
+                                accessors.len() - 1
+                            }
+                        };
+                        if matches!(m.kind, MethodKind::Getter) {
+                            accessors[pos].1 = Some(var.clone());
+                        } else {
+                            accessors[pos].2 = Some(var.clone());
+                        }
+                        let getter = accessors[pos].1.as_deref().unwrap_or("TS_UNDEFINED");
+                        let setter = accessors[pos].2.as_deref().unwrap_or("TS_UNDEFINED");
+                        let _ = writeln!(
+                            s,
+                            "  ts_define_accessor_attr(CLASS_PROTO[{}], {}, {}, {}, 1, 1, 0, 1);",
+                            c.id.0, prop_key, getter, setter
+                        );
+                    }
+                }
+            }
+        }
+    }
+    s.push_str("}\n\n");
 }
 
 /// The runtime property key (as a C expression) for a method-name id: a
