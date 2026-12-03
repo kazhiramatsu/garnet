@@ -479,12 +479,37 @@ fn emit_program_with_string_plans(
 
     let no_exit = crate::call_graph::recursion_without_exit(program);
     let keeps_calls = |f: &Function| if no_exit.contains(&f.id.0) { "TS_NO_TAIL_CALLS " } else { "" };
-    for f in &program.functions {
-        let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), cname(f));
-    }
     let mut direct_sigs = direct_entry_sigs(program, &fclass, &param_facts_by_func, &i64_fast);
     if !direct_sigs.is_empty() && std::env::var("TSAOT_DEAD_CAPS").as_deref() != Ok("0") {
         compute_dead_captures(program, &mut direct_sigs, &i64_fast, &f64_fast);
+    }
+    // Step C entry policy: if a `__module_init` exists, it holds the top-level
+    // statements (including any top-level `main();`), owns module-binding cells,
+    // and threads them into the functions it calls — so running it executes the
+    // program. If there's no __module_init (no top-level non-decl statements),
+    // fall back to calling `main`, else the first function (legacy).
+    let mut entry_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name.as_deref() == Some("__module_init"));
+    if entry_fn.is_none() {
+        entry_fn = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("main") && !f.takes_this)
+            .or_else(|| program.functions.first());
+    }
+    if prune_unused_closures_enabled() {
+        let needed = generic_entry_uses(program, entry_fn);
+        for (&id, sig) in &mut direct_sigs {
+            sig.needs_generic = needed.contains(&id);
+        }
+    }
+    let needs_generic = |id| direct_sigs.get(&id).map_or(true, |sig| sig.needs_generic);
+    for f in &program.functions {
+        if needs_generic(f.id.0) {
+            let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), cname(f));
+        }
     }
     let known_methods = known_method_candidates(program);
     for f in &program.functions {
@@ -548,7 +573,7 @@ fn emit_program_with_string_plans(
     s.push_str("typedef tsv (*ts_fn)(tsv*, int);\n");
     let _ = write!(s, "static ts_fn FN_TABLE[{}] = {{", maxid + 1);
     for i in 0..=maxid {
-        match functions_by_id[i as usize] {
+        match functions_by_id[i as usize].filter(|_| needs_generic(i)) {
             Some(f) => {
                 let _ = write!(s, "{}, ", cname(f));
             }
@@ -866,7 +891,7 @@ fn emit_program_with_string_plans(
     // StoreGlobal compile to direct slot reads/writes. Default value is
     // TS_UNDEFINED (matching JS hoisted-var semantics — the binding exists
     // before the initializer runs).
-    let nglobals = program.globals.len();
+    let nglobals = program.globals.iter().map(|g| g.id.0 as usize + 1).max().unwrap_or(0);
     if nglobals > 0 {
         if iso_mode() {
             let _ = writeln!(s, "static tsv GLOBALS_ISO0[{}];\n#define GLOBALS (TS_ISO()->globals)", nglobals);
@@ -1194,22 +1219,6 @@ fn emit_program_with_string_plans(
         }
     }
 
-    // Step C entry policy: if a `__module_init` exists, it holds the top-level
-    // statements (including any top-level `main();`), owns module-binding cells,
-    // and threads them into the functions it calls — so running it executes the
-    // program. If there's no __module_init (no top-level non-decl statements),
-    // fall back to calling `main`, else the first function (legacy).
-    let mut entry_fn = program
-        .functions
-        .iter()
-        .find(|f| f.name.as_deref() == Some("__module_init"));
-    if entry_fn.is_none() {
-        entry_fn = program
-            .functions
-            .iter()
-            .find(|f| f.name.as_deref() == Some("main") && !f.takes_this)
-            .or_else(|| program.functions.first());
-    }
     if iso_mode() {
         // the site caches' table, sized once every cache is numbered
         s.push_str("static ts_prop_ic TS_ICS_ISO0[@@TS_ISO_NICS@@];\n");
@@ -3582,6 +3591,150 @@ fn rewrite_data_reads(block: &mut [Inst], data_fields: &BTreeSet<u32>) {
     }
 }
 
+fn prune_unused_closures_enabled() -> bool {
+    std::env::var("TSAOT_PRUNE_UNUSED_CLOSURES").as_deref() != Ok("0")
+}
+
+/// Remove stores to globals no IR instruction can observe. Keep the IDs of
+/// the remaining globals so module imports and re-exports share their slots.
+pub(crate) fn prune_unused_closures(program: &mut Program) {
+    if !prune_unused_closures_enabled() { return; }
+    let mut read_globals = BTreeSet::new();
+    for f in &program.functions {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::LoadGlobal { gref, .. } = inst { read_globals.insert(gref.0); }
+        }
+    }
+    program.globals.retain(|g| read_globals.contains(&g.id.0));
+    for f in &mut program.functions {
+        prune_closure_stores(f, &read_globals);
+    }
+}
+
+fn prune_closure_stores(f: &mut Function, read_globals: &BTreeSet<u32>) {
+    let mut flat = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    if !flat.iter().any(|i| matches!(i, Inst::AllocClosure { .. })
+        || matches!(i, Inst::StoreGlobal { gref, .. } if !read_globals.contains(&gref.0))) {
+        return;
+    }
+
+    let mut closures = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut copies = BTreeMap::<u32, Vec<u32>>::new();
+    let mut inputs = BTreeMap::<u32, Vec<u32>>::new();
+    let boxed: BTreeSet<_> = f.locals.iter().filter(|l| l.ref_kind == RefKind::Reference)
+        .map(|l| l.id.0).collect();
+    for inst in flat {
+        match inst {
+            Inst::AllocClosure { dst, captures, .. } => {
+                closures.insert(dst.0);
+                inputs.entry(dst.0).or_default().extend(captures.iter().map(|c| c.cell.0));
+            }
+            Inst::Copy { dst, src } if boxed.contains(&dst.0) => {
+                copies.entry(src.0).or_default().push(dst.0);
+                inputs.entry(dst.0).or_default().push(src.0);
+            }
+            Inst::StoreGlobal { gref, .. } if !read_globals.contains(&gref.0) => {}
+            Inst::If { cond, .. } | Inst::Loop { cond, .. } => { live.insert(cond.0); }
+            Inst::TryCatch { .. } => {}
+            leaf => {
+                // Include reads of a destination such as ObjectCopyProps.dst.
+                // For true definitions, consume only the destination occurrence.
+                let mut def = match leaf {
+                    Inst::SetProto { dst, .. } => dst.map(|d| d.0),
+                    _ => inst_def(leaf),
+                };
+                for id in inst_refs(leaf) {
+                    if def == Some(id) { def = None; } else { live.insert(id); }
+                }
+            }
+        }
+    }
+
+    fn propagate(set: &mut BTreeSet<u32>, edges: &BTreeMap<u32, Vec<u32>>) {
+        let mut work: Vec<_> = set.iter().copied().collect();
+        while let Some(id) = work.pop() {
+            for &next in edges.get(&id).into_iter().flatten() {
+                if set.insert(next) { work.push(next); }
+            }
+        }
+    }
+    // Only prune copies in closure chains. A real use of a closure or alias
+    // keeps every input it might read, including across loops and branches.
+    propagate(&mut closures, &copies);
+    live.extend(copies.keys().filter(|id| !closures.contains(id)).copied());
+    propagate(&mut live, &inputs);
+
+    fn retain_body(body: &mut Vec<Inst>, keep: &impl Fn(&Inst) -> bool) {
+        body.retain_mut(|inst| {
+            match inst {
+                Inst::If { then_body, else_body, .. } => {
+                    retain_body(then_body, keep);
+                    retain_body(else_body, keep);
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    retain_body(cond_body, keep);
+                    retain_body(body, keep);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    retain_body(try_body, keep);
+                    retain_body(catch_body, keep);
+                    retain_body(finally_body, keep);
+                }
+                _ => {}
+            }
+            keep(inst)
+        });
+    }
+    retain_body(&mut f.body, &|inst| match inst {
+        Inst::StoreGlobal { gref, .. } => read_globals.contains(&gref.0),
+        Inst::AllocClosure { dst, .. } => live.contains(&dst.0),
+        Inst::Copy { src, dst } if closures.contains(&src.0) && boxed.contains(&dst.0) => live.contains(&dst.0),
+        _ => true,
+    });
+}
+
+/// A generic entry is used as code in a boxed function, a prototype or its
+/// vtable, by a generic call site, or by the generated startup code.
+fn generic_entry_uses(program: &Program, entry: Option<&Function>) -> BTreeSet<u32> {
+    let mut used = BTreeSet::new();
+    used.extend(entry.map(|f| f.id.0));
+    for c in &program.classes {
+        used.extend(c.own_methods.iter().map(|m| m.func.0));
+    }
+    for (_, clone, _) in crate::devirt::borrow_clones() {
+        if let Some(f) = program.functions.get(clone as usize) { used.insert(f.id.0); }
+    }
+    for f in &program.functions {
+        if f.name.as_deref().is_some_and(|n| n == "__function_values_init" || n.starts_with("__static_init_")) {
+            used.insert(f.id.0);
+        }
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            match inst {
+                Inst::AllocClosure { func, .. } | Inst::AllocClassValue { ctor: func, .. }
+                | Inst::CallSpread { callee: CalleeRef::Direct { func }, .. } => { used.insert(func.0); }
+                Inst::Call { callee: CalleeRef::Set { funcs }, .. }
+                | Inst::CallSpread { callee: CalleeRef::Set { funcs }, .. } => {
+                    if funcs.is_empty() { used.insert(0); }
+                    used.extend(funcs.iter().map(|f| f.0));
+                }
+                Inst::CallBuiltinStatic { builtin, .. } => {
+                    if let Some(id) = builtin.strip_prefix("newtarget.take:").and_then(|s| s.parse::<u32>().ok()) {
+                        used.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    used
+}
+
 /// Every local an instruction mentions (definition included), through the
 /// inliner's exhaustive operand remapper; not for the structured instructions.
 fn inst_refs(inst: &Inst) -> Vec<u32> {
@@ -5695,6 +5848,7 @@ enum RetKind {
 struct DirectSig {
     kinds: Vec<ParamKind>,
     dead_caps: Vec<bool>,
+    needs_generic: bool,
     ret: RetKind,
 }
 
@@ -5867,7 +6021,7 @@ fn direct_entry_sigs(
             .collect();
         let ret = direct_return_kind(f, &unboxed, &numeric.int_local);
         assert_eq!(ret == RetKind::Bool, bool_callees.contains(&f.id.0), "raw boolean return of function {} outside its fixed point", f.id.0);
-        out.insert(f.id.0, DirectSig { kinds, ret, dead_caps: Vec::new() });
+        out.insert(f.id.0, DirectSig { kinds, ret, dead_caps: Vec::new(), needs_generic: true });
     }
     if std::env::var("TSAOT_INT_STORE_FIELDS_LOG").is_ok() {
         eprintln!("[bool-returns] {} direct entries return a raw boolean", bool_callees.len());
@@ -11339,7 +11493,7 @@ fn emit_function(
             _ => "0",
         }
     );
-    if let Some(sig) = dsig {
+    if let Some(sig) = dsig.filter(|sig| sig.needs_generic) {
         emit_direct_forwarder(s, f, sig, ncap, classes);
     }
 }

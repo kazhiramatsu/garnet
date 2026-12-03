@@ -82,6 +82,7 @@ fn main() {
     // codegen, so the object is eliminated and emit_c keeps everything in scalars.
     if mode == "emit" {
         sroa::run_sroa(&mut prog, &res);
+        emit_c::prune_unused_closures(&mut prog);
         report_phase(timings, &mut phase_started, "sroa");
     }
     match mode {
@@ -121,6 +122,7 @@ fn main() {
         // devirt + escape + run_sroa, as JSON.
         "sroa" => {
             sroa::run_sroa(&mut prog, &res);
+        emit_c::prune_unused_closures(&mut prog);
             print!("{}", serde_json::to_string(&prog).unwrap());
         }
         "escape" => println!("{}", serde_json::to_string(&res).unwrap()),
