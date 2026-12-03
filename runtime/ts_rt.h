@@ -222,23 +222,25 @@ static inline __attribute__((always_inline)) ts_iso* ts_iso_get(void){
 #define TS_PAYLOAD_MASK 0x0000FFFFFFFFFFFFULL
 #define TS_NUM_XOR 0xFFF8000000000000ULL
 #define TS_TOP16(v) ((uint16_t)((v) >> TS_SEL_SHIFT))
+/* A short string is immediate, including the internal markers. Selector 7 is
+   reserved for integer slots and must be boxed on the way out of a slot. */
+#ifndef TSAOT_SELECTOR_PAIRS
+#define TSAOT_SELECTOR_PAIRS 1
+#endif
+#if TSAOT_SELECTOR_PAIRS
 enum {
-  TS_SEL_OBJECT = 0,
-  TS_SEL_STRING,
-  TS_SEL_FUNC,
-  TS_SEL_BOOL,
-  TS_SEL_UNDEF,
-  TS_SEL_NULL,
-  /* Up to five ASCII bytes plus a three-bit length fit in the 48-bit payload.
-     This selector is a string primitive, but not a heap reference. The runtime's
-     internal markers (TS_ARRAY_HOLE and the others) are words under it too. */
-  TS_SEL_SHORTSTR,
-  /* The small integer of an integer slot (docs/unmasked_pointers_design.md, section 5): the int32 under
-     the one selector ts_num never makes. Only integer slots hold such a word; it reads as a number (a
-     NaN) and is no value anywhere else: a read of the slot boxes it. */
-  TS_SEL_INT32
+  TS_SEL_OBJECT = 0, TS_SEL_FUNC = 1, TS_SEL_STRING = 2, TS_SEL_SHORTSTR = 3,
+  TS_SEL_UNDEF = 4, TS_SEL_NULL = 5, TS_SEL_BOOL = 6, TS_SEL_INT32 = 7
 };
-_Static_assert(TS_SEL_SHORTSTR == TS_SEL_OBJECT + 6 && TS_SEL_INT32 == TS_SEL_OBJECT + 7, "the selectors are eight consecutive values");
+_Static_assert(TS_SEL_OBJECT == 0 && TS_SEL_FUNC == 1 && TS_SEL_STRING == 2 && TS_SEL_SHORTSTR == 3 &&
+               TS_SEL_UNDEF == 4 && TS_SEL_NULL == 5 && TS_SEL_BOOL == 6 && TS_SEL_INT32 == 7,
+               "selectors form aligned pairs");
+#else
+enum {
+  TS_SEL_OBJECT = 0, TS_SEL_STRING = 1, TS_SEL_FUNC = 2, TS_SEL_BOOL = 3,
+  TS_SEL_UNDEF = 4, TS_SEL_NULL = 5, TS_SEL_SHORTSTR = 6, TS_SEL_INT32 = 7
+};
+#endif
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "an integer slot's store writes the low half of the word at its address");
 #ifdef TS_VALUE_CHECK
 /* the checking build (docs/unmasked_pointers_design.md): a word that broke an assumption of these definitions */
@@ -255,6 +257,14 @@ TS_RT_NORETURN void ts_value_check_failed(const char* what, tsv v);
 #ifndef TSAOT_NUM_NONNAN
 #define TSAOT_NUM_NONNAN 1
 #endif
+/* Both numeric boxing and the number predicate use the same boundary. */
+static inline int ts_has_number_selector(tsv v) {
+#if TSAOT_SELECTOR_PAIRS
+  return TS_TOP16(v) > TS_SEL_BOOL;
+#else
+  return TS_TOP16(v) > TS_SEL_SHORTSTR;
+#endif
+}
 static inline tsv ts_num(double d) {
   uint64_t b; memcpy(&b, &d, 8);
   /* a NaN whose word would read as a selector (its top 16 bits are 0xFFF8 to 0xFFFF): the canonical NaN */
@@ -262,7 +272,7 @@ static inline tsv ts_num(double d) {
     b = 0x7FF8000000000000ULL;
   tsv r = (tsv)(b ^ TS_NUM_XOR);
 #if TSAOT_NUM_NONNAN
-  if (TS_TOP16(r) <= TS_SEL_SHORTSTR) __builtin_unreachable();
+  if (!ts_has_number_selector(r)) __builtin_unreachable();
 #endif
   return r;
 }
@@ -274,13 +284,13 @@ static inline tsv ts_num_nonnan(double d) {
   if (TS_RT_UNLIKELY(d != d)) ts_value_check_failed("ts_num_nonnan of NaN", (tsv)b);
 #endif
   tsv r = (tsv)(b ^ TS_NUM_XOR);
-  if (TS_TOP16(r) <= TS_SEL_SHORTSTR) __builtin_unreachable();
+  if (!ts_has_number_selector(r)) __builtin_unreachable();
   return r;
 #else
   return ts_num(d);
 #endif
 }
-static inline int ts_is_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_is_num of an integer slot's word"); return TS_TOP16(v) > TS_SEL_SHORTSTR; }
+static inline int ts_is_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_is_num of an integer slot's word"); return ts_has_number_selector(v); }
 static inline double ts_to_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_to_num of an integer slot's word"); uint64_t b = v ^ TS_NUM_XOR; double d; memcpy(&d, &b, 8); return d; }
 /* the sign bit of a number's word: -0 told from +0 without a conversion */
 #define ts_num_sign(v) ((uint64_t)((v) ^ TS_NUM_XOR) >> 63)
@@ -430,11 +440,15 @@ static inline void* ts_obj_ptr(tsv v) {
 #endif
   return (void*)(uintptr_t)v;
 }
-/* The runtime and every unit compiled against this header agree on the representation: each unit refers to
-   a symbol the runtime defines under the representation's name, so a runtime or a unit compiled for
-   representation 0 (ts_value_rep_0, before Session 370's removal) does not link with these. */
+/* Every compiled unit refers to the symbol for its selector layout. A mixed
+   runtime and generated unit must fail to link, including rollback builds. */
+#if TSAOT_SELECTOR_PAIRS
+extern const char ts_value_rep_2;
+static const char* const ts_value_rep_guard __attribute__((used)) = &ts_value_rep_2;
+#else
 extern const char ts_value_rep_1;
 static const char* const ts_value_rep_guard __attribute__((used)) = &ts_value_rep_1;
+#endif
 /* value representation definitions: end */
 static inline tsv ts_obj(void* p) { return ts_heap_ref_fast(TS_SEL_OBJECT, p); }
 static inline tsv ts_str_v(void* p){ return ts_heap_ref_fast(TS_SEL_STRING, p); }
@@ -453,14 +467,24 @@ static inline int ts_is_str(tsv v) {
   return t == TS_SEL_STRING || t == TS_SEL_SHORTSTR;
 }
 static inline int ts_is_func(tsv v){ return TS_TOP16(v) == TS_SEL_FUNC; }
-/* a reference to a cell: an object, a heap string or a function */
+static inline int ts_object_like(tsv v){
+#if TSAOT_SELECTOR_PAIRS
 #ifdef TS_VALUE_CHECK
-/* (by the selector alone: the barriers meet the zero word of unused slots, which the checking build's
-   ts_is_obj refuses) */
-static inline int ts_is_heap_ref(tsv v){ uint16_t t = TS_TOP16(v); return t == TS_SEL_OBJECT || t == TS_SEL_FUNC || t == TS_SEL_STRING; }
-#else
-static inline int ts_is_heap_ref(tsv v){ return ts_is_obj(v) || ts_is_func(v) || ts_is_heap_str(v); }
+  if (TS_RT_UNLIKELY(v == 0)) ts_value_check_failed("ts_object_like of the zero word", v);
 #endif
+  return TS_TOP16(v) <= TS_SEL_FUNC;
+#else
+  return ts_is_obj(v) || ts_is_func(v);
+#endif
+}
+/* The marker and barriers also see zeroed slots. Test only the selector here. */
+static inline int ts_is_heap_ref(tsv v){
+#if TSAOT_SELECTOR_PAIRS
+  return TS_TOP16(v) <= TS_SEL_STRING;
+#else
+  return TS_TOP16(v) <= TS_SEL_FUNC;
+#endif
+}
 #define TS_SHORTSTR_MAX 5u
 /* The longest string (V8's): past it the string builtins are a RangeError, not a truncated length. */
 #define TS_STR_MAX_LENGTH 536870888u

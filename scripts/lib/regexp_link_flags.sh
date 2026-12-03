@@ -4,6 +4,7 @@
 # Persistent adapter and fetch objects must use the generated callers' ABI.
 TSAOT_RT_ABI_SUBDIR=""
 if [[ " ${CC:-} " == *" -DTSAOT_COLD_PATHS=0 "* ]]; then TSAOT_RT_ABI_SUBDIR="/cold-paths-off"; fi
+if [[ " ${CC:-} " == *" -DTSAOT_SELECTOR_PAIRS=0 "* ]]; then TSAOT_RT_ABI_SUBDIR+="/selector-pairs-off"; fi
 
 TSAOT_REGEXP_OBJS=()
 TSAOT_REGEXP_OBJ_ARGS=""

@@ -1233,13 +1233,7 @@ __attribute__((destructor)) static void ts_rt_stats_dump(void){
    each full collection retarget the next trigger from the live byte size. */
 #define TS_GC_MIN_FULL_BYTES ((size_t)4u * 1024u * 1024u)
 
-#ifdef TS_VALUE_CHECK
-/* by the selector alone: the marker and the barriers meet the zero word of unused slots, which the checking
-   build's ts_is_obj refuses */
-static inline int ts_heap_ref(tsv v){ uint16_t t = TS_TOP16(v); return t == TS_SEL_OBJECT || t == TS_SEL_FUNC || t == TS_SEL_STRING; }
-#else
-static inline int ts_heap_ref(tsv v){ return ts_is_obj(v)||ts_is_func(v)||ts_is_heap_str(v); }
-#endif
+static inline int ts_heap_ref(tsv v){ return ts_is_heap_ref(v); }
 /* Every cell kind, the last one included: an old Proxy referenced only in
    the old-pointer form was skipped by a full collection's marking and freed
    while live. */
@@ -1509,7 +1503,11 @@ static void gc_config_init(void){
   if (g_gc_zap || g_gc_protect){ g_young_log_kinds = ~0u; g_alloc_every_slow = 1; }   /* dead cells are zapped or quarantined */
 }
 /* the representation this runtime was compiled for (ts_rt.h: every unit refers to it) */
+#if TSAOT_SELECTOR_PAIRS
+const char ts_value_rep_2 = 2;
+#else
 const char ts_value_rep_1 = 1;
+#endif
 #ifdef TS_VALUE_CHECK
 /* The checking build (docs/unmasked_pointers_design.md): a word that broke an assumption of the
    representation's helpers. Not a JavaScript error: a bug of the runtime or of the generated code. */
@@ -2006,7 +2004,7 @@ static tsv g_boolean_proto_v = TS_NULL; /* Boolean.prototype (for any-typed bool
 static tsv g_promise_proto_v = TS_NULL; /* Promise.prototype first-class method values */
 static tsv g_global_this_v = TS_UNDEFINED; /* rooted global object singleton */
 static int ts_is_promise(tsv v); /* defined below; used by ts_get's promise method-value dispatch */
-static inline int ts_proto_ref(tsv v){ return ts_is_obj(v) || ts_is_func(v); }
+static inline int ts_proto_ref(tsv v){ return ts_object_like(v); }
 static inline ts_object* ts_proto_ptr(tsv v){ return ts_proto_ref(v) ? (ts_object*)ts_ptr(v) : NULL; }
 static inline ts_object* ts_next_proto(ts_object* o){ return o ? ts_proto_ptr(o->proto) : NULL; }
 void ts_gc_root_static(tsv* slot, int* rooted);
@@ -4003,10 +4001,9 @@ static inline int kind_has_common_header(uint8_t k){
    set use the OBJECT NaN-box selector; functions use the FUNC selector. Both are
    valid ts_get/ts_set receivers in the unified model. */
 static inline int ts_is_propbag(tsv v){
-  if (ts_is_func(v)) return 1;
-  if (!ts_is_obj(v)) return 0;
+  if (!ts_object_like(v)) return 0;
   /* a BigInt's cell holds limbs where an object has its map */
-  return TS_RT_LIKELY(!g_has_bigint) || ((ts_gc_header*)ts_ptr(v))->kind != TS_KIND_BIGINT;
+  return TS_RT_LIKELY(!g_has_bigint) || ts_is_func(v) || ((ts_gc_header*)ts_ptr(v))->kind != TS_KIND_BIGINT;
 }
 /* A receiver the property caches serve for `key`: a plain object, or an array
    for any named key but `length` (an array's length is virtual, not a slot;
@@ -4037,12 +4034,6 @@ static inline ts_object* ts_class_static_container(tsv v){
   if (!p || p->h.kind != TS_KIND_OBJECT) return NULL;
   return p;
 }
-/* "Object-like" for ToPrimitive / iteration: an ordinary object OR a class value
-   (but NOT an ordinary function, class_id==0). Single source of truth for the
-   coercion/iteration gates below — keeping the "is a class value object-like?"
-   decision in one place so a future coercion path can't silently forget it.
-   Outside these gates, ts_is_class_value is used only by instanceof. */
-static inline int ts_object_like(tsv v){ return ts_is_obj(v) || ts_is_func(v); }
 /* An Object for the iteration protocol's checks: a function too, a Symbol's cell not. */
 static inline int ts_iter_object(tsv v){ return ts_is_callable(v) || (ts_object_like(v) && !ts_is_prim_cell(v)); }
 
@@ -9878,7 +9869,7 @@ TS_RT_ALWAYS_INLINE uint32_t sv0_hash(tsv k){
    two flat strings of one width compare by memcmp; everything else (a view,
    an immediate against a heap string, two numbers, objects) takes
    SameValueZero. Out of line so the probe loop keeps no spills for it. */
-int ts_mapset_key_eq_slow(tsv key, tsv k){
+__attribute__((noinline)) int ts_mapset_key_eq_slow(tsv key, tsv k){
   if (ts_is_heap_str(key) && ts_is_heap_str(k)){
     const ts_string* a = ts_str_ptr_typed(key); const ts_string* b = ts_str_ptr_typed(k);
     if (a->len != b->len) return 0;
@@ -9927,7 +9918,7 @@ static inline long mapset_scan(const tsv* keys, const uint32_t* hashes, uint32_t
   for (uint32_t i = 0; i < len; i++){
     tsv key = keys[i];
     if (key == k ||
-        (hashes[i] == h && key != TS_MAPSET_HOLE && same_value_zero(key, k))){
+        (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_slow(key, k))){
       RT_STAT_ADD(map_find_probes, i+1); RT_STAT_HIST(map_find_hist, i+1);
       return (long)i;
     }
@@ -14059,9 +14050,8 @@ static void ts_prop_own_enum_symbols(tsv owner, ts_prop_enum_cb cb, void* ud){
    "Object" = anything that is not a primitive value (number/string/boolean/
    undefined/null). Only emitted for classes flagged constructor-returns-value. */
 tsv ts_construct_result(tsv inst, tsv ret){
-  if (ts_is_num(ret) || ts_is_str(ret) || ts_is_bool(ret) || ts_is_undef(ret) || ts_is_null(ret))
-    return inst;
-  return ret;   /* object-like (plain object / array / func / map / set) */
+  TS_VALUE_CHECK_NOT_INT32(ret, "ts_construct_result of an integer slot's word");
+  return ts_object_like(ret) ? ret : inst;
 }
 
 static int object_copy_whole(tsv dst, tsv src);
