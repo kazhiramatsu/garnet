@@ -1433,6 +1433,11 @@ long long ts_str_split_join_metric3(tsv s, tsv sep, tsv join_sep,
 /* A JS array uses contiguous storage plus an internal hole sentinel.  The
    sentinel keeps sparse-array presence distinct from an explicit `undefined`
    without adding a side allocation/bitmap to the common dense case. */
+#if defined(TSAOT_COMPACT_ARRAYS) && !TSAOT_COMPACT_ARRAYS
+#define TS_ARRAY_INLINE_CAP 4u
+#else
+#define TS_ARRAY_INLINE_CAP 3u
+#endif
 typedef struct ts_array {
   ts_obj_common o;   /* proto + lazily-allocated named-property map (unified model) */
   tsv* data; uint32_t len, cap;   /* element fast path */
@@ -1448,8 +1453,19 @@ typedef struct ts_array {
   /* Elements shift() consumed before data: the buffer's base is data - front and cap counts the
      slots from data (an O(1) shift; the prefix is folded back at 255 or when the buffer grows). */
   uint8_t front;
-  tsv inline_data[4];             /* avoids a second malloc for small arrays */
+  tsv inline_data[TS_ARRAY_INLINE_CAP];             /* avoids a second malloc for small arrays */
 } ts_array;
+#if TS_ARRAY_INLINE_CAP == 3u
+_Static_assert(sizeof(ts_array) == 96, "small arrays fit the 96-byte cell class");
+#endif
+
+/* Compact literals extend the trailing element storage inside the same cell. */
+static inline size_t ts_array_cell_bytes(uint32_t n){
+  return sizeof(ts_array) + (n > TS_ARRAY_INLINE_CAP ? (size_t)(n - TS_ARRAY_INLINE_CAP) * sizeof(tsv) : 0u);
+}
+static inline tsv* ts_array_cell_elements(ts_array* a){
+  return (tsv*)((char*)a + offsetof(ts_array, inline_data));
+}
 
 static inline int ts_is_indexed_array_fast(tsv v){
   return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_ARRAY;
@@ -2180,10 +2196,11 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
   return r;
 }
 /* An array literal of up to four elements at a site: the zeroed run's bump (the fields not
-   written here are zero), the header, the prototype and the four inline slots. */
+   written here are zero), the header, the prototype and the literal's inline elements. */
 TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site){
-  size_t csz = (sizeof(ts_array) + 15u) & ~(size_t)15u;
-  ts_gc_pclass* cl = &g_cclass[(sizeof(ts_array) + 15u) / 16u - 1u];
+  uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+  size_t csz = (ts_array_cell_bytes(cap) + 15u) & ~(size_t)15u;
+  ts_gc_pclass* cl = &g_cclass[csz / 16u - 1u];
   char* p = cl->ptr;
   ts_alloc_site* s = &g_alloc_sites[site];
   if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)cl->limit && s->state != TS_SITE_TENURED)){
@@ -2191,8 +2208,10 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
     ts_array* arr = (ts_array*)p;
     arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.spare = (uint16_t)site;
     arr->o.proto = g_array_proto_v; arr->o.shape = TS_SHAPE_EMPTY;
-    arr->len = n; arr->cap = 4u; arr->data = arr->inline_data;
-    arr->inline_data[0] = a; arr->inline_data[1] = b; arr->inline_data[2] = c; arr->inline_data[3] = d;
+    arr->len = n; arr->cap = cap;
+    arr->data = ts_array_cell_elements(arr);
+    arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
+    if (cap == 4u) arr->data[3] = d;
     s->allocs++; TS_SITE_STAT_TOTAL(s);
     return ts_obj(arr);
   }
@@ -2203,8 +2222,8 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
 /* The same for more than four elements, the cell holding them (n a constant of the site; a cell
    over 256 bytes is the runtime's call). */
 TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, uint32_t site){
-  size_t size = sizeof(ts_array) + sizeof(tsv) * (size_t)(n > 4u ? n - 4u : 0u);
-  if (n > 4u && size <= 256u){
+  size_t size = ts_array_cell_bytes(n);
+  if (n > TS_ARRAY_INLINE_CAP && size <= 256u){
     size_t csz = (size + 15u) & ~(size_t)15u;
     ts_gc_pclass* cl = &g_cclass[(size + 15u) / 16u - 1u];
     char* p = cl->ptr;
@@ -2214,8 +2233,8 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, ui
       ts_array* arr = (ts_array*)p;
       arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.spare = (uint16_t)site;
       arr->o.proto = g_array_proto_v; arr->o.shape = TS_SHAPE_EMPTY;
-      arr->len = n; arr->cap = n; arr->data = arr->inline_data;
-      for (uint32_t i = 0; i < n; i++) arr->inline_data[i] = vals[i];
+      arr->len = n; arr->cap = n; arr->data = ts_array_cell_elements(arr);
+      for (uint32_t i = 0; i < n; i++) arr->data[i] = vals[i];
       s->allocs++; TS_SITE_STAT_TOTAL(s);
       return ts_obj(arr);
     }

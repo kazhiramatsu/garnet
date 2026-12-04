@@ -2942,8 +2942,8 @@ static void array_densify(ts_array* a, uint32_t need){
   ts_sparse_elems* s = array_sparse_table(a);
   uint32_t n = a->len > need ? a->len : need;
   if (n > ARRAY_DENSE_LIMIT) ts_throw_range_error_msg("Invalid array length");
-  uint32_t nc = n < 4u ? 4u : n;
-  tsv* nd = nc <= 4u ? a->inline_data : (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * nc);
+  uint32_t nc = n < TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : n;
+  tsv* nd = nc <= TS_ARRAY_INLINE_CAP ? a->inline_data : (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * nc);
   for (uint32_t i = 0; i < nc; i++) nd[i] = TS_ARRAY_HOLE;
   tsv* vals = sparse_vals(s);
   for (uint32_t h = 0; h <= s->mask; h++){
@@ -3032,17 +3032,22 @@ static void array_put_hole(ts_array* a, uint32_t i){
 }
 static void array_init_storage(ts_array* a, uint32_t len){
   a->len = len;
-  a->cap = len < 4 ? 4 : len;
-  a->data = (a->cap <= 4) ? a->inline_data : (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * a->cap);
-  if (a->cap <= 4u){ tsv* d = a->data; d[0] = TS_ARRAY_HOLE; d[1] = TS_ARRAY_HOLE; d[2] = TS_ARRAY_HOLE; d[3] = TS_ARRAY_HOLE; }   /* the inline slots: four stores, not a fill call */
-  else for (uint32_t i=0;i<a->cap;i++) a->data[i] = TS_ARRAY_HOLE;   /* [len, cap) holes too (invariant) */
+  if (len <= TS_ARRAY_INLINE_CAP){
+    a->cap = TS_ARRAY_INLINE_CAP; a->data = a->inline_data;
+    tsv* d = a->data;   /* explicit stores keep a three-slot fill out of memset_pattern16 */
+    d[0] = TS_ARRAY_HOLE; d[1] = TS_ARRAY_HOLE; d[2] = TS_ARRAY_HOLE;
+    if (TS_ARRAY_INLINE_CAP == 4u) d[3] = TS_ARRAY_HOLE;
+  } else {
+    a->cap = len; a->data = (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * len);
+    for (uint32_t i = 0; i < len; i++) a->data[i] = TS_ARRAY_HOLE;
+  }
 }
 static void array_ensure_cap(ts_array* a, uint32_t need){
   if (need <= a->cap) return;
   if (__builtin_expect(a->sparse, 0)){ array_densify(a, need); return; }
   if (a->front) array_compact_front(a);   /* the buffer grows from its base */
   uint32_t old = a->cap;
-  uint32_t nc = old ? old * 2 : 4;
+  uint32_t nc = old <= TS_ARRAY_INLINE_CAP ? 8u : old * 2u;   /* keep the first external buffer at eight slots */
   while (nc < need) nc *= 2;
   if (array_uses_inline(a)){
     tsv* nd = (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * nc);
@@ -3097,39 +3102,39 @@ static tsv ts_new_array_impl(uint32_t len, int pretenured){
 }
 tsv ts_new_array(uint32_t len){ return ts_new_array_impl(len, 0); }
 /* An array whose elements live in the cell: one allocation for the cell and `len` slots (the regexp
-   result arrays, otherwise a cell plus an element payload each), for lengths above the four inline
-   slots and within the small cells. array_uses_inline holds for it, so growth copies the elements
-   out and the collector marks no payload, as for a four-slot array (shift moves the elements of an
+   result arrays, otherwise a cell plus an element payload each), for lengths above the base inline
+   capacity and within the small cells. array_uses_inline holds for it, so growth copies the elements
+   out and the collector marks no payload, as for a smaller inline array (shift moves the elements of an
    inline array); the cell's size is its allocation's, which nothing recomputes from the kind. */
 #define TS_ARRAY_COMPACT_MAX 64u
 tsv ts_new_array_compact(uint32_t len){
-  if (len <= 4u || len > TS_ARRAY_COMPACT_MAX) return ts_new_array(len);
-  ts_array* a = gc_alloc(sizeof(ts_array) + sizeof(tsv) * (size_t)(len - 4u), TS_KIND_ARRAY);
+  if (len <= TS_ARRAY_INLINE_CAP || len > TS_ARRAY_COMPACT_MAX) return ts_new_array(len);
+  ts_array* a = gc_alloc(ts_array_cell_bytes(len), TS_KIND_ARRAY);
   a->o.proto = ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL;
   a->o.shape = TS_SHAPE_EMPTY;
-  a->len = len; a->cap = len; a->data = a->inline_data;
-  for (uint32_t i = 0; i < len; i++) a->inline_data[i] = TS_ARRAY_HOLE;
+  a->len = len; a->cap = len; a->data = ts_array_cell_elements(a);
+  for (uint32_t i = 0; i < len; i++) a->data[i] = TS_ARRAY_HOLE;
   return ts_obj(a);
 }
 tsv ts_new_array_pretenured(uint32_t len){ return ts_new_array_impl(len, 1); }
 /* An array literal's array (ts_rt.h): the elements stored by the allocation, one call where a
-   literal paid an allocation and a checked store per element. Up to four elements in the cell's
-   inline slots (the capacity four, as an empty array's), up to TS_ARRAY_COMPACT_MAX in the cell as
+   literal paid an allocation and a checked store per element. Up to TS_ARRAY_INLINE_CAP elements in the base
+   cell, up to TS_ARRAY_COMPACT_MAX in the cell as
    ts_new_array_compact lays them out, beyond that an element payload. A pretenured (old) array
    remembers its young elements; a young one stores them plainly. */
 static tsv new_array_lit_impl(uint32_t n, const tsv* vals, int pretenured){
   ts_array* a;
-  if (n <= 4u){
+  if (n <= TS_ARRAY_INLINE_CAP){
     a = pretenured ? gc_alloc_pretenured(sizeof(ts_array), TS_KIND_ARRAY) : gc_alloc(sizeof(ts_array), TS_KIND_ARRAY);
-    a->data = a->inline_data; a->cap = 4u;
+    a->data = a->inline_data; a->cap = TS_ARRAY_INLINE_CAP;
     uint32_t i = 0;
     for (; i < n; i++) a->inline_data[i] = vals[i];
-    for (; i < 4u; i++) a->inline_data[i] = TS_ARRAY_HOLE;
+    for (; i < TS_ARRAY_INLINE_CAP; i++) a->inline_data[i] = TS_ARRAY_HOLE;
   } else if (n <= TS_ARRAY_COMPACT_MAX){
-    size_t sz = sizeof(ts_array) + sizeof(tsv) * (size_t)(n - 4u);
+    size_t sz = ts_array_cell_bytes(n);
     a = pretenured ? gc_alloc_pretenured(sz, TS_KIND_ARRAY) : gc_alloc(sz, TS_KIND_ARRAY);
-    a->data = a->inline_data; a->cap = n;
-    for (uint32_t i = 0; i < n; i++) a->inline_data[i] = vals[i];
+    a->data = ts_array_cell_elements(a); a->cap = n;
+    for (uint32_t i = 0; i < n; i++) a->data[i] = vals[i];
   } else {
     a = pretenured ? gc_alloc_pretenured(sizeof(ts_array), TS_KIND_ARRAY) : gc_alloc(sizeof(ts_array), TS_KIND_ARRAY);
     array_init_storage(a, n);
@@ -3145,19 +3150,24 @@ static tsv new_array_lit_impl(uint32_t n, const tsv* vals, int pretenured){
   }
   return arr;
 }
-/* Up to four elements in registers, the holes passed for the slots past n: four plain stores into
+/* Up to four elements in registers, the holes passed for the slots past n: plain stores into
    the inline slots (the first cut's loops over n and its stack array ran more instructions than the
    allocation and the checked stores it replaced). */
 static inline tsv new_array_lit4_impl(uint32_t n, tsv a, tsv b, tsv c, tsv d, int pretenured){
-  ts_array* arr = pretenured ? gc_alloc_pretenured(sizeof(ts_array), TS_KIND_ARRAY) : gc_alloc(sizeof(ts_array), TS_KIND_ARRAY);
+  uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+  size_t size = ts_array_cell_bytes(cap);
+  ts_array* arr = pretenured ? gc_alloc_pretenured(size, TS_KIND_ARRAY) : gc_alloc(size, TS_KIND_ARRAY);
   arr->o.proto = ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL;
   arr->o.shape = TS_SHAPE_EMPTY;
-  arr->len = n; arr->cap = 4u; arr->data = arr->inline_data;
-  arr->inline_data[0] = a; arr->inline_data[1] = b; arr->inline_data[2] = c; arr->inline_data[3] = d;
+  arr->len = n; arr->cap = cap;
+  arr->data = ts_array_cell_elements(arr);
+  arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
+  if (cap == 4u) arr->data[3] = d;
   tsv v = ts_obj(arr);
   if (TS_RT_UNLIKELY(pretenured)){
     ts_write_barrier(v, arr->o.proto);
-    ts_array_remember(arr, 0, a); ts_array_remember(arr, 1, b); ts_array_remember(arr, 2, c); ts_array_remember(arr, 3, d);
+    ts_array_remember(arr, 0, a); ts_array_remember(arr, 1, b); ts_array_remember(arr, 2, c);
+    if (cap == 4u) ts_array_remember(arr, 3, d);
   }
   return v;
 }

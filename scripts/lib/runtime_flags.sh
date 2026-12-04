@@ -28,3 +28,8 @@ if [[ "${TSAOT_NONHEAP_BARRIER:-1}" == 0 ]]; then
   CC="$CC -DTSAOT_NONHEAP_BARRIER=0"
   if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_NONHEAP_BARRIER=0"; fi
 fi
+# The array layout is shared by the runtime and generated allocation sites.
+if [[ "${TSAOT_COMPACT_ARRAYS:-1}" == 0 ]]; then
+  CC="$CC -DTSAOT_COMPACT_ARRAYS=0"
+  if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_COMPACT_ARRAYS=0"; fi
+fi
