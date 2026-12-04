@@ -100,13 +100,13 @@ static size_t g_payload_budget_bytes = 0;
 /* Set while a collection runs: a payload allocated then (the weak-table
    pruning compacts a WeakMap after scanning it) is allocated marked. */
 static int g_gc_collecting = 0;
-static void gc_young_limits_force(void);
+static void gc_alloc_limits_force(void);
 static inline void gc_note_payload(size_t bytes){
   size_t before = g_payload_fresh_bytes;
   g_payload_fresh_bytes += bytes;
   /* crossing the budget: the young cells' next allocation runs the collection triggers
      (docs/alloc_fast_path_design.md) */
-  if (TS_RT_UNLIKELY(before < g_payload_budget_bytes && g_payload_fresh_bytes >= g_payload_budget_bytes)) gc_young_limits_force();
+  if (TS_RT_UNLIKELY(before < g_payload_budget_bytes && g_payload_fresh_bytes >= g_payload_budget_bytes)) gc_alloc_limits_force();
 }
 
 /* ---------------- payload heap (docs/gc_v2_design.md §6.1, slice G2) ----------------
@@ -356,6 +356,12 @@ static gc_pclass g_cclass_old[GC_PAYLOAD_NCLASS];
    for a numeric one) and the allocator writes the whole 32-byte prefix, so
    no byte of such a cell is read before it is written. */
 gc_pclass g_cclass_sized[GC_PAYLOAD_NCLASS];   /* (ts_rt.h: the generated code's class instances) */
+static gc_pclass g_cclass_old_sized[GC_PAYLOAD_NCLASS];
+enum { GC_RUN_YOUNG, GC_RUN_SIZED, GC_RUN_OLD, GC_RUN_OLD_SIZED, GC_RUN_PAYLOAD, GC_RUN_FAMILIES };
+static gc_pclass* const g_run_classes[GC_RUN_FAMILIES] = {
+  g_cclass, g_cclass_sized, g_cclass_old, g_cclass_old_sized, g_pclass
+};
+static int g_tenured_inline;
 static uint32_t g_large_cell_head = 0;   /* large cell runs (index + 1) */
 static uint32_t g_pclass_size[GC_PAYLOAD_NCLASS];
 /* ceil(2^32 / size): a run's cell count as a multiply (exact for a whole number of cells below 4 GB) */
@@ -506,12 +512,10 @@ static void gc_alloc_bits_settle(void){
   }
   g_alloc_dirty_len = 0;
   for (int cls = 0; cls < g_pclass_n; cls++){
-    gc_pclass* c = &g_cclass[cls];
-    if (c->ptr && c->ptr < c->end) gc_alloc_block_dirty((uint32_t)(((uintptr_t)c->ptr - (uintptr_t)g_cage_base) >> GC_BLOCK_SHIFT));
-    c = &g_cclass_old[cls];
-    if (c->ptr && c->ptr < c->end) gc_alloc_block_dirty((uint32_t)(((uintptr_t)c->ptr - (uintptr_t)g_cage_base) >> GC_BLOCK_SHIFT));
-    c = &g_cclass_sized[cls];
-    if (c->ptr && c->ptr < c->end) gc_alloc_block_dirty((uint32_t)(((uintptr_t)c->ptr - (uintptr_t)g_cage_base) >> GC_BLOCK_SHIFT));
+    for (unsigned fam = 0; fam < GC_RUN_PAYLOAD; fam++){
+      gc_pclass* c = &g_run_classes[fam][cls];
+      if (c->ptr && c->ptr < c->end) gc_alloc_block_dirty((uint32_t)(((uintptr_t)c->ptr - (uintptr_t)g_cage_base) >> GC_BLOCK_SHIFT));
+    }
   }
 }
 /* A run of `n` never-used blocks at the frontier, committed on the way. */
@@ -659,10 +663,9 @@ static void gc_mark_bits_fill_run(uint32_t bi, unsigned cls, uint32_t g0, uint32
    cursor as the end of the one it is in. Nothing is logged until the process has its first arena
    (g_runs_on); a refill is the only place that writes the log. */
 typedef struct { char* lo; char* hi; uint8_t cls; uint8_t fam; } gc_run;
-enum { GC_RUN_YOUNG = 0, GC_RUN_SIZED = 1, GC_RUN_OLD = 2, GC_RUN_PAYLOAD = 3 };
 static gc_run* g_runs = NULL;
 static size_t g_runs_len = 0, g_runs_cap = 0;
-static uint32_t g_run_cur[4][GC_PAYLOAD_NCLASS];   /* a class's latest run in the log, + 1 */
+static uint32_t g_run_cur[GC_RUN_FAMILIES][GC_PAYLOAD_NCLASS];   /* a class's latest run in the log, + 1 */
 static int g_runs_on = 0;
 static int g_arena_depth = 0;
 static void gc_run_log(char* lo, char* hi, unsigned cls, unsigned fam){
@@ -781,32 +784,6 @@ static void* gc_cell_alloc_large(size_t bytes, int old){
   GC_PAYLOAD_UNPOISON(p, bytes);
   memset(p, 0, bytes);
   if (g_conservative_roots) gc_alloc_bit_set(p);
-  return p;
-}
-/* A zeroed cell (the calloc contract of the previous allocator): its run
-   was zeroed when the allocator took it (GC_CELL_RUNS_ZEROED). *cap is the
-   cell's capacity, what the heap counts for it (gc_cell_capacity). */
-static inline void* gc_cell_alloc(size_t bytes, int old, size_t* cap){
-  if (TS_RT_UNLIKELY(bytes > GC_PAYLOAD_SMALL_MAX)){ *cap = bytes; return gc_cell_alloc_large(bytes, old); }
-  if (TS_RT_UNLIKELY(!g_cage_base)) gc_cage_init();
-  unsigned cls = g_pclass_of[(bytes + 15u) >> 4];
-  gc_pclass* classes = old ? g_cclass_old : g_cclass;
-  gc_pclass* c = &classes[cls];
-  size_t size = g_pclass_size[cls];
-  *cap = size;
-  char* p = c->ptr;
-  if (TS_RT_UNLIKELY(!p || p + size > c->end)){
-    p = gc_space_refill(classes, GC_BLK_CELL, cls, 0);
-    if (TS_RT_UNLIKELY(g_runs_on)) gc_run_log(p, c->end, cls, old ? GC_RUN_OLD : GC_RUN_YOUNG);
-  }
-  c->ptr = p + size;
-  if (g_conservative_roots) gc_alloc_bit_set(p);
-  GC_PAYLOAD_UNPOISON(p, size);
-  if (!GC_CELL_RUNS_ZEROED) memset(p, 0, bytes);
-  if (old){
-    uintptr_t off = (uintptr_t)(p - g_cage_base);
-    gc_payload_mark_small((uint32_t)(off >> GC_BLOCK_SHIFT), off & (GC_BLOCK_BYTES - 1u));
-  }
   return p;
 }
 static inline gc_block* gc_cell_block(const ts_gc_header* h){
@@ -972,12 +949,11 @@ static void gc_payload_after_collection(int full){
   for (int cls = 0; cls < g_pclass_n; cls++){
     gc_pclass* c = &g_pclass[cls];
     c->ptr = c->end = NULL; c->scan = c->head;
-    gc_pclass* cc = &g_cclass[cls];
-    cc->ptr = cc->end = cc->limit = cc->acc = NULL; cc->scan = cc->head; cc->pend = cc->allow = 0;
-    cc = &g_cclass_old[cls];
-    cc->ptr = cc->end = NULL; cc->scan = cc->head;
-    cc = &g_cclass_sized[cls];
-    cc->ptr = cc->end = cc->limit = cc->acc = NULL; cc->scan = cc->head; cc->pend = cc->allow = 0;
+    for (unsigned fam = 0; fam < GC_RUN_PAYLOAD; fam++){
+      gc_pclass* cc = &g_run_classes[fam][cls];
+      cc->ptr = cc->end = cc->limit = cc->acc = NULL;
+      cc->scan = cc->head; cc->pend = cc->allow = 0;
+    }
   }
   uint32_t l = g_large_head;
   while (l){
@@ -1529,6 +1505,8 @@ static void gc_config_init(void){
   if (sparse && sparse[0] && strcmp(sparse, "0") == 0) g_sparse_elements = 0;
   const char* mark_fast = getenv("TSAOT_GC_MARK_FAST");
   if (mark_fast && strcmp(mark_fast, "0") == 0) g_gc_mark_fast = 0;
+  const char* tenured = getenv("TSAOT_TENURED_INLINE");
+  g_tenured_inline = !tenured || strcmp(tenured, "0") != 0;
   const char* word_mark = getenv("TSAOT_ARENA_WORD_MARK");
   if (word_mark && strcmp(word_mark, "0") == 0) g_arena_word_mark = 0;
   const char* lazy_async = getenv("TSAOT_LAZY_ASYNC_FINALIZE");
@@ -1662,11 +1640,31 @@ void ts_gc_set_root_depth(int n){
 }
 void ts_frame_restore(ts_frame_hdr* frame){ g_ts_frame_top = frame; }
 
+/* Publish the occupied prefix before the class can take another run or a collector can
+   inspect its block. Mutator ownership ends before any parallel publish walk begins. */
+static void gc_old_class_close(gc_pclass* c, unsigned cls){
+  if (c->acc == c->ptr) return;
+  size_t bytes = (size_t)(c->ptr - c->acc);
+  uintptr_t off = (uintptr_t)(c->acc - g_cage_base);
+  uint32_t g0 = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
+  gc_mark_bits_fill_run((uint32_t)(off >> GC_BLOCK_SHIFT), cls, g0, g0 + (uint32_t)(bytes >> 4));
+  if (g_conservative_roots) gc_alloc_bits_fill(c->acc, c->ptr);
+  g_old_bytes += bytes;
+  g_heap_bytes += bytes;
+  c->acc = c->ptr;
+}
+static void gc_old_count_all(void){
+  for (int cls = 0; cls < g_pclass_n; cls++){
+    gc_old_class_close(&g_cclass_old[cls], (unsigned)cls);
+    gc_old_class_close(&g_cclass_old_sized[cls], (unsigned)cls);
+  }
+}
 /* The pre-allocation checks' slow path: the young collection when the nursery is full, the full
    collection and its pacing when the heap crossed its threshold. gc_before_alloc, the inline part,
    is the comparisons alone: an allocation-heavy loop pays a few loads and no call. */
 __attribute__((noinline)) static void gc_before_alloc_slow(void){
   if (TS_RT_UNLIKELY(!g_gc_config_inited)) gc_config_init();
+  gc_old_count_all();
   if (g_arena_depth) return;   /* an arena keeps what it allocates: nothing is collected inside one */
   if (g_young_new_since_minor>=g_young_threshold || g_young_fresh_bytes>=g_young_cap_bytes ||
       g_payload_fresh_bytes>=g_payload_budget_bytes)
@@ -1790,38 +1788,41 @@ static inline void gc_young_class_count(gc_pclass* c, unsigned cls){
     c->pend = 0;
   }
 }
-/* every young class's cells counted (a collection's start: its triggers and its statistics read them) */
-static void gc_young_count_all(void){
+/* Settle every allocated cell before a collector reads the bitmaps or heap counters. */
+static void gc_alloc_count_all(void){
+  gc_old_count_all();
   for (int cls = 0; cls < g_pclass_n; cls++){
     gc_young_class_count(&g_cclass[cls], (unsigned)cls);
     gc_young_class_count(&g_cclass_sized[cls], (unsigned)cls);
   }
 }
-/* every young class's next allocation through the slow path (the counters restarted, or a budget
+/* every cell class's next allocation through the slow path (the counters restarted, or a budget
    crossed elsewhere: a payload's, a debug mode switched on) */
-static void gc_young_limits_force(void){
+static void gc_alloc_limits_force(void){
   for (int cls = 0; cls < GC_PAYLOAD_NCLASS; cls++){
-    g_cclass[cls].limit = g_cclass[cls].ptr; g_cclass[cls].allow = 0;
-    g_cclass_sized[cls].limit = g_cclass_sized[cls].ptr; g_cclass_sized[cls].allow = 0;
+    for (unsigned fam = 0; fam < GC_RUN_PAYLOAD; fam++){
+      gc_pclass* c = &g_run_classes[fam][cls];
+      c->limit = c->ptr; c->allow = 0;
+    }
   }
 }
 /* after a collection (every class counted, the counters reset): no grant, nothing pending */
-static inline gc_pclass* gc_run_class(unsigned fam, unsigned cls){
-  return fam == GC_RUN_YOUNG ? &g_cclass[cls] : fam == GC_RUN_SIZED ? &g_cclass_sized[cls] : fam == GC_RUN_OLD ? &g_cclass_old[cls] : &g_pclass[cls];
-}
 /* The log from the classes' cursors: what each may still hand out of the run it is in. */
 static void gc_runs_restart(void){
   g_runs_len = 0; memset(g_run_cur, 0, sizeof g_run_cur);
-  for (unsigned fam = 0; fam < 4; fam++)
+  for (unsigned fam = 0; fam < GC_RUN_FAMILIES; fam++)
     for (int cls = 0; cls < g_pclass_n; cls++){
-      gc_pclass* c = gc_run_class(fam, (unsigned)cls);
+      gc_pclass* c = &g_run_classes[fam][cls];
       if (c->ptr && c->ptr < c->end) gc_run_log(c->ptr, c->end, (unsigned)cls, fam);
     }
 }
-static void gc_young_restart(void){
+static void gc_alloc_restart(void){
   for (int cls = 0; cls < GC_PAYLOAD_NCLASS; cls++){
-    gc_pclass* fam[2] = { &g_cclass[cls], &g_cclass_sized[cls] };
-    for (int k = 0; k < 2; k++){ fam[k]->acc = fam[k]->limit = fam[k]->ptr; fam[k]->pend = fam[k]->allow = 0; }
+    for (unsigned fam = 0; fam < GC_RUN_PAYLOAD; fam++){
+      gc_pclass* c = &g_run_classes[fam][cls];
+      c->acc = c->limit = c->ptr;
+      c->pend = c->allow = 0;
+    }
   }
   if (TS_RT_UNLIKELY(g_runs_on)) gc_runs_restart();
 }
@@ -1871,27 +1872,57 @@ __attribute__((noinline)) static void* gc_young_cell_slow(gc_pclass* classes, si
   if (!GC_CELL_RUNS_ZEROED) memset(p, 0, bytes);
   return p;
 }
+/* Bound each inline old run by the space left before full GC. The checking modes and
+   rollback close and account each cell immediately, and leave no inline room. */
+__attribute__((noinline)) static void* gc_old_cell_slow(gc_pclass* classes, size_t bytes){
+  if (TS_RT_UNLIKELY(!g_cage_base)) gc_cage_init();
+  unsigned cls = g_pclass_of[(bytes + 15u) >> 4];
+  gc_pclass* c = &classes[cls];
+  size_t size = g_pclass_size[cls];
+  gc_old_class_close(c, cls);
+  gc_before_alloc();
+  char* p = c->ptr;
+  if (!p || p + size > c->end){
+    int sized = classes == g_cclass_old_sized;
+    p = gc_space_refill_z(classes, GC_BLK_CELL, cls, 0, !sized);
+    c->acc = p;
+    if (TS_RT_UNLIKELY(g_runs_on)) gc_run_log(p, c->end, cls, sized ? GC_RUN_OLD_SIZED : GC_RUN_OLD);
+  }
+  c->ptr = p + size;
+  GC_PAYLOAD_UNPOISON(p, size);
+  if (!GC_CELL_RUNS_ZEROED) memset(p, 0, bytes);
+  if (g_tenured_inline && !g_alloc_every_slow){
+    size_t room = g_heap_bytes < g_full_threshold_bytes ? g_full_threshold_bytes - g_heap_bytes : 0;
+    if (room < size) room = size;
+    if (room > GC_YOUNG_GRANT_MAX) room = GC_YOUNG_GRANT_MAX;
+    size_t run = (size_t)(c->end - p);
+    c->limit = p + (room < run ? room : run);
+  } else {
+    c->limit = c->ptr;
+    gc_old_class_close(c, cls);
+  }
+  return p;
+}
 /* The fast path: a size of 256 bytes or less is its class by arithmetic (16-byte steps), a
    larger one through the table (the slow path initializes it). */
-static inline void* gc_young_cell(gc_pclass* classes, size_t bytes){
+static inline void* gc_small_cell(gc_pclass* classes, size_t bytes, int old){
   unsigned cls; size_t size;
   if (bytes <= 256u){ cls = (unsigned)((bytes + 15u) >> 4) - 1u; size = ((bytes + 15u) >> 4) << 4; }
   else {
-    if (TS_RT_UNLIKELY(!g_cage_base)) return gc_young_cell_slow(classes, bytes);
+    if (TS_RT_UNLIKELY(!g_cage_base)) return old ? gc_old_cell_slow(classes, bytes) : gc_young_cell_slow(classes, bytes);
     cls = g_pclass_of[(bytes + 15u) >> 4]; size = g_pclass_size[cls];
   }
   gc_pclass* c = &classes[cls];
   uintptr_t p = (uintptr_t)c->ptr;
-  if (TS_RT_UNLIKELY(p + size > (uintptr_t)c->limit)) return gc_young_cell_slow(classes, bytes);
+  if (TS_RT_UNLIKELY(p + size > (uintptr_t)c->limit)) return old ? gc_old_cell_slow(classes, bytes) : gc_young_cell_slow(classes, bytes);
   c->ptr = (char*)(p + size);
   return (void*)p;
 }
 /* A large young cell (its own blocks): the counters and the log per cell, as before. */
 __attribute__((noinline)) static void* gc_alloc_large_young(size_t sz){
   gc_before_alloc();
-  size_t cap;
-  ts_gc_header* h = (ts_gc_header*)gc_cell_alloc(sz, 0, &cap);
-  gc_account_alloc(sz, cap);
+  ts_gc_header* h = (ts_gc_header*)gc_cell_alloc_large(sz, 0);
+  gc_account_alloc(sz, sz);
   g_young_fresh_bytes += sz;
   g_young_new_since_minor++;
   return h;
@@ -1902,7 +1933,7 @@ TS_RT_ALWAYS_INLINE void* gc_alloc(size_t sz, uint8_t kind){
   G0_ALLOC(kind, sz);
   RT_STAT_INC(kind_alloc[kind]); RT_STAT_ADD(kind_bytes[kind], sz);
   int large = sz > GC_PAYLOAD_SMALL_MAX;
-  ts_gc_header* h = (ts_gc_header*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(sz) : gc_young_cell(g_cclass, sz));
+  ts_gc_header* h = (ts_gc_header*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(sz) : gc_small_cell(g_cclass, sz, 0));
   h->kind=kind; h->gen=TS_GEN_YOUNG;
   if (TS_RT_UNLIKELY(((g_young_log_kinds >> kind) & 1u) || large)) gc_young_log_once(h);
   RT_STAT_INC(young_alloc);
@@ -1913,17 +1944,25 @@ TS_RT_ALWAYS_INLINE void* gc_alloc(size_t sz, uint8_t kind){
    use the normal write barrier while initializing any young references in the
    new cell; the public pretenured constructors below enforce that for their
    direct proto/env stores. */
-static inline void* gc_alloc_pretenured(size_t sz, uint8_t kind){
-  gc_before_alloc();
+static inline void* gc_alloc_pretenured_from(gc_pclass* classes, size_t sz, uint8_t kind){
   G0_ALLOC(kind, sz); G0_ADD(g0_pretenured_bytes, sz);
   RT_STAT_INC(kind_alloc[kind]); RT_STAT_ADD(kind_bytes[kind], sz);
-  size_t cap;
-  ts_gc_header* h = (ts_gc_header*)gc_cell_alloc(sz, 1, &cap);
-  gc_account_alloc(sz, cap);
+  ts_gc_header* h;
+  if (TS_RT_UNLIKELY(sz > GC_PAYLOAD_SMALL_MAX)){
+    gc_before_alloc();
+    h = (ts_gc_header*)gc_cell_alloc_large(sz, 1);
+    g_heap_bytes += sz; g_old_bytes += sz;
+  } else {
+    h = (ts_gc_header*)gc_small_cell(classes, sz, 1);
+  }
+  RT_STAT_INC(alloc_count); RT_STAT_ADD(alloc_bytes, sz);
   h->kind=kind; h->gen=TS_GEN_OLD;
-  g_old_bytes += cap;
   RT_STAT_INC(pretenured_alloc);
   return h;
+}
+
+static inline void* gc_alloc_pretenured(size_t sz, uint8_t kind){
+  return gc_alloc_pretenured_from(g_cclass_old, sz, kind);
 }
 
 /* ---- allocation-site pretenuring (docs/site_pretenuring_design.md) ----
@@ -2142,7 +2181,12 @@ int g_typed_slow = 0;    /* declared in ts_rt.h; see ts_typed_slow there */
 int g_closed_receivers = 0;
 int g_conservative_roots = 0;
 /* (the young classes' next allocations through the slow path, which sets the cells' bits) */
-void ts_gc_set_conservative_roots(int on){ g_conservative_roots = on; gc_young_limits_force(); }
+void ts_gc_set_conservative_roots(int on){
+  /* Runs handed out while the allocation bitmap was active still need their bits. */
+  if (g_conservative_roots && !on) gc_alloc_count_all();
+  g_conservative_roots = on;
+  gc_alloc_limits_force();
+}
 #endif
 /* A foreign receiver can arise from here on. A closed program's typed
    accesses do not test the flag: the exporter's proof missed a route to this
@@ -2674,15 +2718,15 @@ tsv ts_call_method(tsv fn, tsv* args, int nargs){
 }
 /* In-object slots of a field-less class instance (docs/empty_class_instances_design.md). */
 #define TS_EMPTY_CLASS_SLOTS 8u
-static tsv ts_new_sized_impl(size_t size, int pretenured){
+static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
   (void)ts_sized_extent_words(size);   /* a size the header cannot describe aborts */
   /* A class without struct fields (`class SymbolLinks { declare _brand: any }`)
      has nothing for a descriptor to resolve; its instance is an ordinary
      shaped object with in-object slack, so the properties added later take
      the addition cache and the inline caches instead of dictionary entries. */
   if (size == sizeof(ts_sized_head) && g_empty_class_plain)
-    return ts_new_object_impl(pretenured, TS_EMPTY_CLASS_SLOTS);
-  if (!pretenured){
+    return ts_new_object_impl(old_classes != NULL, TS_EMPTY_CLASS_SLOTS);
+  if (!old_classes){
     /* A young instance from the unzeroed runs: every byte of the prefix is
        written here (the generated code writes every field), the flag and
        the extent before anything can remember the cell. */
@@ -2692,7 +2736,7 @@ static tsv ts_new_sized_impl(size_t size, int pretenured){
     /* the unzeroed family (every byte is written below and by the generated code); the zeroed one
        where cells are zeroed when handed out (ASan) */
     ts_sized_head* sh = (ts_sized_head*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(size)
-                                         : gc_young_cell(GC_CELL_RUNS_ZEROED ? g_cclass_sized : g_cclass, size));
+                                         : gc_small_cell(GC_CELL_RUNS_ZEROED ? g_cclass_sized : g_cclass, size, 0));
     sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_YOUNG; sh->h.flags = 0;
     sh->h.pin_word = 0;
     ts_hdr_init_sized(&sh->h, size);   /* the flag and the extent, through the helper */
@@ -2701,7 +2745,11 @@ static tsv ts_new_sized_impl(size_t size, int pretenured){
     RT_STAT_INC(young_alloc);
     return ts_obj((ts_object*)sh);
   }
-  ts_object* o = gc_alloc_pretenured(size, TS_KIND_OBJECT);
+  ts_sized_head* o = gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
+  if (old_classes == g_cclass_old_sized){
+    o->h.mark = 0; o->h.flags = 0; o->h.pin_word = 0;
+    o->proto = TS_UNDEFINED; o->cls = 0; o->dyn = NULL;
+  }
   /* The flag and the extent before anything can remember the cell (the
      site path's prototype barrier). */
   ts_hdr_init_sized(&o->h, size);
@@ -2718,15 +2766,36 @@ void ts_sized_extent_abort(size_t bytes){
           bytes, TS_SIZED_EXTENT_MAX);
   abort();
 }
-tsv ts_new_sized(size_t size){ return ts_new_sized_impl(size, 0); }
-tsv ts_new_sized_pretenured(size_t size){ return ts_new_sized_impl(size, 1); }
+tsv ts_new_sized(size_t size){ return ts_new_sized_impl(size, NULL); }
+tsv ts_new_sized_pretenured(size_t size){ return ts_new_sized_impl(size, g_cclass_old); }
 /* A generated class allocation (docs/site_pretenuring_design.md): young or
    old as its site has decided, the site's id in the header for the
    feedback, and the prototype stored here with the barrier an old cell
    needs (class prototypes start young). */
 tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
-  int old = gc_site_tenured(site);
-  tsv v = gc_site_note(ts_new_sized_impl(size, old), site);
+  if (site > TS_ALLOC_SITE_MAX) site = 0;
+  ts_alloc_site* s = &g_alloc_sites[site];
+  int old = site && s->state == TS_SITE_TENURED;
+  if (GC_CELL_RUNS_ZEROED && old && size > sizeof(ts_sized_head) && size <= 256u &&
+      (size - sizeof(ts_sized_head)) % sizeof(tsv) == 0){
+    size_t csz = (size + 15u) & ~(size_t)15u;
+    gc_pclass* c = &g_cclass_old_sized[csz / 16u - 1u];
+    char* p = c->ptr;
+    if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
+      c->ptr = p + csz;
+      ts_sized_head* sh = (ts_sized_head*)p;
+      sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_OLD; sh->h.flags = 0;
+      sh->h.pin_word = 0; sh->h.spare = (uint16_t)site;
+      ts_hdr_init_sized(&sh->h, size);
+      sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+      ts_write_barrier_hdr(&sh->h, proto);
+      s->allocs++; TS_SITE_STAT_TOTAL(s);
+      return ts_obj(sh);
+    }
+  }
+  gc_pclass* classes = NULL;
+  if (old) classes = GC_CELL_RUNS_ZEROED && g_tenured_inline && !g_alloc_every_slow ? g_cclass_old_sized : g_cclass_old;
+  tsv v = gc_site_note(ts_new_sized_impl(size, classes), site);
   ((ts_object*)ts_obj_ptr(v))->proto = proto;
   if (old) ts_write_barrier(v, proto);
   return v;
@@ -7449,7 +7518,7 @@ int ts_gc_debug_cell_gen(tsv v){   /* the header's generation byte (tests), -1 f
 }
 int ts_gc_debug_alloc_bit(tsv v){
   if (!g_cage_alloc_bits || !ts_heap_ref(v)) return 0;
-  gc_young_count_all();   /* the young cells handed out since their classes last counted get their bits */
+  gc_alloc_count_all();   /* settle allocation bits before inspecting one */
   uintptr_t off = (uintptr_t)ts_payload(v) - (uintptr_t)g_cage_base;
   if (off >= g_cage_bytes) return 0;
   return gc_alloc_bit_test((uint32_t)(off >> GC_BLOCK_SHIFT), (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4));
@@ -7778,8 +7847,8 @@ static void gc_cells_sweep_old(void){
   if (!g_cage_base) return;
   for (int cls = 0; cls < g_pclass_n; cls++){
     uint32_t size = g_pclass_size[cls];
-    for (int set = 0; set < 3; set++)   /* the young, old and unzeroed-sized families */
-    for (uint32_t l = (set == 0 ? g_cclass : set == 1 ? g_cclass_old : g_cclass_sized)[cls].head; l; l = g_blocks[l - 1u].next){
+    for (int set = 0; set < GC_RUN_PAYLOAD; set++)
+    for (uint32_t l = g_run_classes[set][cls].head; l; l = g_blocks[l - 1u].next){
       uint32_t bi = l - 1u;
       uint64_t* bm = gc_block_bitmap(bi);
       char* base = gc_block_base(bi);
@@ -7822,7 +7891,7 @@ static void gc_cells_sweep_old(void){
   }
 }
 /* Tests: log every young cell (the probe below needs them). */
-void ts_gc_debug_log_young(void){ g_young_log_kinds = ~0u; g_alloc_every_slow = 1; gc_young_limits_force(); }
+void ts_gc_debug_log_young(void){ gc_old_count_all(); g_young_log_kinds = ~0u; g_alloc_every_slow = 1; gc_alloc_limits_force(); }
 /* Tests: does `v` still name an allocated cell? A stale reference keeps the
    address of a freed cell; the cell space knows it is free (no mark bit,
    and not a young cell of this cycle). Needs ts_gc_debug_log_young. */
@@ -7832,6 +7901,7 @@ int ts_gc_debug_cell_live(tsv v){
   if (gc_payload_outside_heap(payload)) return 1;   /* a stack or static cell */
   char* p = (char*)(uintptr_t)payload;
   if (!gc_payload_in_cage(p)) return 0;
+  gc_old_count_all();
   for (size_t i = 0; i < g_young_log_len; i++) if ((char*)g_young_log[i] == p) return 1;
   gc_block* b = gc_cell_block((ts_gc_header*)p);
   int bit = b->state == GC_BLK_LARGE_CELL ? b->mark != 0
@@ -7904,8 +7974,8 @@ static void g0_dump(FILE* out){
   static const char* full_phases[6] = { "mark", "weak", "remset_reset", "old_sweep", "young_sweep", "rewrite_rest" };
   if (g0_fates_on() && g_cage_base){
     for (int cls = 0; cls < g_pclass_n; cls++)
-      for (int set = 0; set < 3; set++)   /* the young, old and unzeroed-sized families */
-    for (uint32_t l = (set == 0 ? g_cclass : set == 1 ? g_cclass_old : g_cclass_sized)[cls].head; l; l = g_blocks[l - 1u].next){
+      for (int set = 0; set < GC_RUN_PAYLOAD; set++)
+    for (uint32_t l = g_run_classes[set][cls].head; l; l = g_blocks[l - 1u].next){
         const uint64_t* bm = gc_block_bitmap(l - 1u);
         for (uint32_t w = 0; w < GC_BLOCK_BITMAP_WORDS; w++)
           for (uint64_t bits = bm[w]; bits; bits &= bits - 1u){
@@ -7953,9 +8023,9 @@ static uint64_t g_minor_collections = 0;   /* this process's young collections (
 static int g_gc_hold;
 void ts_gc_collect_young(void){
   if (TS_RT_UNLIKELY(g_gc_hold || g_arena_depth)) return;
-  gc_young_count_all();
+  gc_alloc_count_all();
   g_payload_fresh_bytes = 0;
-  if (!g_young_new_since_minor && !g_young_log_len){ g_young_fresh_bytes = 0; gc_young_restart(); return; }
+  if (!g_young_new_since_minor && !g_young_log_len){ g_young_fresh_bytes = 0; gc_alloc_restart(); return; }
   g_minor_collections++;
   g_gc_collecting = 1;
   RT_STAT_INC(minor_gc); RT_STAT_GC_T0;
@@ -8028,7 +8098,6 @@ void ts_gc_collect_young(void){
   G0_PHASE(g0_minor_ns, 4);
   g_young_new_since_minor = 0;
   g_young_fresh_bytes = 0;
-  gc_young_restart();
   gc_clear_nonheap_marks();
 #ifdef TSAOT_STACK_CHECK
   g_sc_minor = 0;
@@ -8036,6 +8105,7 @@ void ts_gc_collect_young(void){
 #endif
   if (g_gc_protect) gc_cell_quarantine_trim();
   gc_payload_after_collection(0);
+  gc_alloc_restart();
   gc_alloc_bits_settle();
   g_gc_collecting = 0;
   G0_PHASE(g0_minor_ns, 5);
@@ -8045,7 +8115,7 @@ void ts_gc_collect(void){
   if (TS_RT_UNLIKELY(g_gc_hold || g_arena_depth)) return;
   RT_STAT_INC(full_gc); RT_STAT_GC_T0;
   G0_T0;
-  gc_young_count_all();
+  gc_alloc_count_all();
   g_payload_fresh_bytes = 0;
   g_gc_collecting = 1;
   gc_payload_begin_full();
@@ -8100,10 +8170,10 @@ void ts_gc_collect(void){
   G0_PHASE(g0_full_ns, 3);
   g_young_new_since_minor = 0;
   g_young_fresh_bytes = 0;
-  gc_young_restart();
   gc_clear_nonheap_marks();
   if (g_gc_protect) gc_cell_quarantine_trim();
   gc_payload_after_collection(1);
+  gc_alloc_restart();
   gc_alloc_bits_settle();
   g_gc_collecting = 0;
   G0_PHASE(g0_full_ns, 5);
@@ -18745,7 +18815,7 @@ static tsv ta_new_buffer_max(double length, double max, int shared){
   gc_note_payload(n);
   ts_arraybuffer* b = (ts_arraybuffer*)gc_alloc(sizeof(ts_arraybuffer), TS_KIND_ARRAYBUFFER);
   g_heap_bytes += n;   /* after the allocation: a collection resets the count */
-  if (TS_RT_UNLIKELY(g_heap_bytes >= g_full_threshold_bytes)) gc_young_limits_force();   /* the trigger at the next young cell */
+  if (TS_RT_UNLIKELY(g_heap_bytes >= g_full_threshold_bytes)) gc_alloc_limits_force();   /* run the trigger at the next cell */
   b->bytes = bytes; b->byte_length = (uint32_t)length; b->shared = (uint8_t)(shared ? 1 : 0);
   b->resizable = max >= 0; b->detached = 0; b->max_byte_length = n;
   b->o.shape = TS_SHAPE_EMPTY;
@@ -22696,7 +22766,32 @@ static tsv new_object_layout_impl(ts_lit_layout* L, int pretenured){
 tsv ts_new_object_layout(ts_lit_layout* L){ return new_object_layout_impl(L, 0); }
 tsv ts_new_object_layout_pretenured(ts_lit_layout* L){ return new_object_layout_impl(L, 1); }
 tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
-  return gc_site_note(new_object_layout_impl(L, gc_site_tenured(site)), site);
+  if (site > TS_ALLOC_SITE_MAX) site = 0;
+  ts_alloc_site* s = &g_alloc_sites[site];
+  int old = site && s->state == TS_SITE_TENURED;
+  if (GC_CELL_RUNS_ZEROED && old){
+    uint32_t sh = L->shape, n = L->n;
+    size_t size = sizeof(ts_object) + sizeof(tsv) * (size_t)n;
+    if (sh - 1u < TS_SHAPE_MAX && n <= TS_INLINE_SLOTS_MAX && size <= 256u){
+      size_t csz = (size + 15u) & ~(size_t)15u;
+      gc_pclass* c = &g_cclass_old[csz / 16u - 1u];
+      char* p = c->ptr;
+      if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
+        c->ptr = p + csz;
+        ts_object* o = (ts_object*)p;
+        o->h.kind = TS_KIND_OBJECT; o->h.gen = TS_GEN_OLD; o->h.spare = (uint16_t)site;
+        gc_hdr_init_plain(&o->h, n);
+        o->proto = g_object_proto_v; o->shape = sh; obj_map_plain(o)->len = n;
+        tsv* slots = ts_obj_inline_vals(o);
+        for (uint32_t i = 0; i < n; i++)
+          slots[i] = (L->kinds && L->kinds[i]) ? ts_int_slot_word(0) : TS_UNDEFINED;
+        ts_write_barrier_hdr(&o->h, o->proto);
+        s->allocs++; TS_SITE_STAT_TOTAL(s);
+        return ts_obj(o);
+      }
+    }
+  }
+  return gc_site_note(new_object_layout_impl(L, old), site);
 }
 int ts_obj_adopt_layout(tsv obj, ts_lit_layout* L){
   if (TS_TOP16(obj) != TS_SEL_OBJECT) return 0;
@@ -26290,6 +26385,7 @@ static inline void gc_arena_stamp(ts_gc_header* h){
 void ts_arena_begin(void){
   if (g_arena_depth++) return;
   if (TS_RT_UNLIKELY(g_gc_hold)) ts_abort_msg("an arena inside a collection hold");
+  gc_old_count_all();
   if (!g_runs_on){
     /* the first arena of the process: no young cell from before the log */
     g_arena_depth = 0; ts_gc_collect_young(); g_arena_depth = 1;
@@ -26300,11 +26396,11 @@ void ts_arena_begin(void){
     /* what a class handed out of its run before the arena is not the arena's: the run ends at the
        cursor, and the rest of it is a run of the arena */
     g_arena_runs_from = g_runs_len;
-    for (unsigned fam = 0; fam < 4; fam++)
+    for (unsigned fam = 0; fam < GC_RUN_FAMILIES; fam++)
       for (int cls = 0; cls < g_pclass_n; cls++){
         uint32_t e = g_run_cur[fam][cls];
         if (!e) continue;
-        gc_pclass* c = gc_run_class(fam, (unsigned)cls);
+        gc_pclass* c = &g_run_classes[fam][cls];
         if (c->ptr && c->ptr >= g_runs[e - 1u].lo && c->ptr < g_runs[e - 1u].hi){
           char* hi = g_runs[e - 1u].hi;
           g_runs[e - 1u].hi = c->ptr;
@@ -26317,12 +26413,12 @@ void ts_arena_begin(void){
 void ts_arena_end(void){
   if (!g_arena_depth) ts_abort_msg("an arena ended that was not begun");
   if (--g_arena_depth) return;
-  gc_young_count_all();
+  gc_alloc_count_all();
   int stamp = g_region_mode;
   unsigned long long cells = 0; size_t bytes = 0;
   for (size_t i = 0; i < g_runs_len; i++){
     gc_run* e = &g_runs[i];
-    gc_pclass* c = gc_run_class(e->fam, e->cls);
+    gc_pclass* c = &g_run_classes[e->fam][e->cls];
     char* hi = (g_run_cur[e->fam][e->cls] == i + 1u && c->ptr >= e->lo && c->ptr <= e->hi) ? c->ptr : e->hi;
     if (hi <= e->lo) continue;
     size_t size = g_pclass_size[e->cls];
@@ -26344,7 +26440,7 @@ void ts_arena_end(void){
         }
         if (in_arena) gc_arena_stamp(h);
       }
-    } else if (e->fam == GC_RUN_OLD){
+    } else if (e->fam == GC_RUN_OLD || e->fam == GC_RUN_OLD_SIZED){
       if (in_arena)
         for (char* p = e->lo; p < hi; p += size) gc_arena_stamp((ts_gc_header*)p);
     } else {
@@ -26395,7 +26491,7 @@ void ts_arena_end(void){
   /* as after a collection that found everything alive */
   g_old_bytes = g_heap_bytes;
   g_young_new_since_minor = 0; g_young_fresh_bytes = 0; g_payload_fresh_bytes = 0;
-  gc_young_restart();
+  gc_alloc_restart();
   if (stamp && cells) prop_add_epoch_bump();
   if (stamp) (void)arena_check_on();
   g_arena_count++; g_arena_cells += cells; g_arena_bytes += bytes;
@@ -26960,7 +27056,9 @@ static void watch_close(ts_watch* w){
         mprotect(gc_block_base(w->region_lo), (size_t)(w->region_hi - w->region_lo) << GC_BLOCK_SHIFT, PROT_READ) != 0)
       perror("tsaot: mprotect(region)");
     if (g_shared_workers_alive && --g_shared_workers_alive == 0){
+      gc_old_count_all();
       g_full_threshold_bytes = g_full_threshold_saved; g_full_threshold_forced = g_full_threshold_forced_saved;
+      gc_alloc_limits_force();
     }
   }
   free(w->buf); free(w);
@@ -27253,8 +27351,7 @@ static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftr
          this worker's range, no full collection (the plain worker's rule) */
       g_region_mode = 1; g_region_lo = region_lo; g_region_cur = region_lo; g_region_hi = region_hi;
       for (int cls = 0; cls < GC_PAYLOAD_NCLASS; cls++){
-        gc_pclass* fam[4] = { &g_pclass[cls], &g_cclass[cls], &g_cclass_old[cls], &g_cclass_sized[cls] };
-        for (int k = 0; k < 4; k++){ fam[k]->ptr = fam[k]->end = fam[k]->limit = fam[k]->acc = NULL; fam[k]->head = 0; fam[k]->scan = 0; fam[k]->pend = fam[k]->allow = 0; }
+        for (unsigned fam = 0; fam < GC_RUN_FAMILIES; fam++) g_run_classes[fam][cls] = (gc_pclass){0};
       }
       g_free_blocks = 0; g_large_head = 0; g_large_cell_head = 0; g_alloc_dirty_len = 0;
       g_runs_len = 0; memset(g_run_cur, 0, sizeof g_run_cur); g_arena_depth = 0;

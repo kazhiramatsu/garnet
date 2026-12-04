@@ -741,10 +741,51 @@ static void test_shape_chains(void){
      ((ts_object*)ts_ptr(p))->shape != ((ts_object*)ts_ptr(o))->shape);
   ts_gc_unroot(3);
 }
+/* Exercise the generated allocation paths before the debug young log forces each
+   allocation through its slow path. The only references to the two young prototypes
+   across collection are in their respective old cells. */
+static int test_tenured_inline_sites(void){
+  const uint32_t site = TS_ALLOC_SITE_MAX;
+  const size_t size = sizeof(ts_sized_head) + sizeof(tsv);
+  const ts_key key = 4242u;
+  ts_lit_layout layout = {0, 1, &key, NULL};
+  g_alloc_sites[site].state = g_alloc_sites[site - 1u].state = TS_SITE_TENURED;
+  tsv sized = TS_NULL, plain = TS_NULL;
+  ts_gc_root(&sized); ts_gc_root(&plain);
+  tsv prev = g_object_proto_v; ts_gc_root(&prev);
+  tsv sized_proto = ts_new_object(); ts_gc_root(&sized_proto);
+  tsv plain_proto = ts_new_object(); ts_gc_root(&plain_proto);
+  ts_gc_set_conservative_roots(1);
+  for (int i = 0; i < 3; i++){
+    sized = ts_new_sized_site_in(size, site, sized_proto);
+    *(tsv*)((ts_sized_head*)ts_obj_ptr(sized) + 1) = TS_UNDEFINED;
+    g_object_proto_v = plain_proto;
+    plain = ts_new_object_layout_site_in(&layout, 1, NULL, site - 1u);
+    g_object_proto_v = prev;
+  }
+  ts_gc_set_conservative_roots(0);
+  int allocated = ts_gc_debug_alloc_bit(plain) && ts_gc_debug_alloc_bit(sized);
+  ts_gc_set_conservative_roots(1);
+  allocated = allocated && ts_gc_debug_alloc_bit(plain) && ts_gc_debug_alloc_bit(sized);
+  ts_gc_set_conservative_roots(0);
+  ts_gc_unroot(2);
+  ts_gc_collect_young();
+  ts_gc_collect();
+  int kept = ts_gc_debug_cell_live(sized) && ts_gc_debug_cell_live(plain)
+    && ts_gc_debug_cell_live(sized_proto) && ts_gc_debug_cell_live(plain_proto)
+    && ((ts_sized_head*)ts_obj_ptr(sized))->proto == sized_proto
+    && ((ts_object*)ts_obj_ptr(plain))->proto == plain_proto
+    && ts_gc_debug_cell_gen(sized) == TS_GEN_OLD && ts_gc_debug_cell_gen(plain) == TS_GEN_OLD
+    && ts_is_undef(ts_get(plain, key));
+  ts_gc_unroot(3);
+  return kept && allocated;
+}
 int main(){
+  int kept_tenured = test_tenured_inline_sites();
   ts_gc_debug_log_young();
   int fail=0;
   #define CK(name,cond) do{ printf("[%s] %s\n",name,(cond)?"PASS":"*** FAIL ***"); if(!(cond))fail++; }while(0)
+  CK("tenured site bumps keep sized and layout prototypes alive", kept_tenured);
   /* numbers round-trip and stay numbers */
   CK("num 3.5", ts_is_num(ts_num(3.5)) && ts_to_num(ts_num(3.5))==3.5);
   CK("num int", ts_is_num(ts_num(42)) && ts_to_num(ts_num(42))==42);
