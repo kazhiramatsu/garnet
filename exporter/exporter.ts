@@ -1214,6 +1214,14 @@ class Exporter {
    *  top-level statements as a function of its own. */
   private lazyModules = new Set<ts.SourceFile>();
   private lazyInitNodes = new Map<ts.SourceFile, ts.FunctionDeclaration>();
+  /** Static non-entry modules that have (or transitively depend on) top-level await:
+   *  each runs in its own async helper so an awaiting module never blocks independent siblings (A4). */
+  private tlaModNodes = new Map<ts.SourceFile, ts.FunctionDeclaration>();
+  private tlaModDeps = new Map<ts.SourceFile, ts.SourceFile[]>();
+  private tlaModDepsByFn = new Map<ts.Node, number>();
+  private tlaModStaticOrder: ts.SourceFile[] = [];
+  private tlaModStmtsByMod = new Map<ts.SourceFile, ts.Statement[]>();
+  private tlaModFirstInit: ts.Statement[] = [];
   /** The module graph's linking (module_link.ts), and the lazy modules that cannot be linked: an import of one rejects
    *  with a SyntaxError (its own error, or that of a module it imports), and none of it is compiled */
   private linker: ModuleLinker | undefined;
@@ -3408,6 +3416,8 @@ class Exporter {
     else if ((F as unknown) === this.moduleInitNode) {
       decl = new Set(own);
       for (const fn of this.lazyInitNodes.values())
+        for (const s of this.declaredInBody(fn as unknown as FnLike)) if (this.moduleScopeSyms.has(s)) decl.add(s);
+      for (const fn of this.tlaModNodes.values())
         for (const s of this.declaredInBody(fn as unknown as FnLike)) if (this.moduleScopeSyms.has(s)) decl.add(s);
     }
     this.declaredCache.set(F, decl);
@@ -18032,6 +18042,13 @@ class Exporter {
         }
       }
     }
+    const depParamLocals: number[] = [];
+    const tlaDepCount = this.tlaModDepsByFn.get(node as unknown as ts.Node) ?? 0;
+    for (let di = 0; di < tlaDepCount; di++) {
+      const lid = this.newLocal(ctx, "reference", `__tlaDep${di}`);
+      ctx.params.push(lid);
+      depParamLocals.push(lid);
+    }
     // 3. prologue: the scope record for the record-resident bindings this
     // function owns (one allocation; fields start as undefined), then a cell
     // for every other captured binding it owns (declared here & captured).
@@ -18156,7 +18173,47 @@ class Exporter {
       // yield* (generator delegation) is now supported via lowering to an explicit
       // driving loop in lowerExpr; no rejection here.
       if (ts.isBlock(node.body)) {
-        if (ctx.dynCtor && !ctx.dynCtor.isArrow) {
+        if (depParamLocals.length === 1) {
+          ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: depParamLocals[0] });
+        } else if (depParamLocals.length > 1) {
+          const site = this.site++;
+          this.recordSite(site, "array", "once", false, node);
+          const arr = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
+          for (const dp of depParamLocals) ctx.body.push({ kind: "ArrayPush", arr, src: dp });
+          const allP = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: allP, builtin: "promise.all", args: [arr] });
+          ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: allP });
+        }
+        if ((node as unknown) === this.moduleInitNode && this.tlaModNodes.size > 0) {
+          for (const st of this.tlaModFirstInit) this.lowerStmt(ctx, st);
+          const modPromises = new Map<ts.SourceFile, number>();
+          for (const m of this.tlaModStaticOrder) {
+            const tlaFn = this.tlaModNodes.get(m);
+            const deps = (this.tlaModDeps.get(m) ?? []).map((d) => modPromises.get(d)).filter((p): p is number => p !== undefined);
+            if (tlaFn) {
+              const fnVal = this.lowerClosure(ctx, tlaFn as unknown as FnLike, tlaFn.name?.text ?? "__tla_mod");
+              const p = this.newLocal(ctx, "reference", "__tlaPromise");
+              ctx.body.push({ kind: "Call", dst: p, callee: { kind: "Value", local: fnVal }, args: deps });
+              modPromises.set(m, p);
+            } else {
+              if (deps.length === 1) {
+                ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: deps[0] });
+              } else if (deps.length > 1) {
+                const site = this.site++;
+                this.recordSite(site, "array", "once", false, m);
+                const arr = this.newLocal(ctx, "reference");
+                ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
+                for (const dp of deps) ctx.body.push({ kind: "ArrayPush", arr, src: dp });
+                const allP = this.newLocal(ctx, "reference");
+                ctx.body.push({ kind: "CallBuiltinStatic", dst: allP, builtin: "promise.all", args: [arr] });
+                ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: allP });
+              }
+              for (const st of this.tlaModStmtsByMod.get(m) ?? []) this.lowerStmt(ctx, st);
+            }
+          }
+          ctx.body.push({ kind: "Return" });
+        } else if (ctx.dynCtor && !ctx.dynCtor.isArrow) {
           const retVal = this.newLocal(ctx, "reference", "__ctorRet");
           ctx.body.push({ kind: "Const", dst: retVal, value: { kind: "Undef" } });
           ctx.dynCtor.retVal = retVal;
@@ -19540,9 +19597,37 @@ class Exporter {
       // what stays of a lazy module (a function's value, a namespace object) is there before any module runs
       const firstInit = moduleStmts.filter((s) => lazyStmts.has(s.getSourceFile()));
       const restInit = moduleStmts.filter((s) => !lazyStmts.has(s.getSourceFile()));
-      const initBlock = ts.factory.createBlock([...firstInit, ...restInit], true);
+      // A4: If any non-entry static module has top-level await, lift each async non-entry module
+      // into its own async function so it suspends without blocking independent sibling modules.
+      const staticMods = this.modules.filter((m) => !lazyStmts.has(m));
+      const stmtsByMod = new Map<ts.SourceFile, ts.Statement[]>();
+      for (const s of restInit) {
+        const msf = s.getSourceFile();
+        let arr = stmtsByMod.get(msf);
+        if (!arr) { arr = []; stmtsByMod.set(msf, arr); }
+        arr.push(s);
+      }
+      const asyncMods = new Set<ts.SourceFile>();
+      for (const m of staticMods) {
+        const direct = this.hasTopLevelAwait(stmtsByMod.get(m) ?? []);
+        const adeps = this.moduleDeps(m, true).filter((d) => asyncMods.has(d));
+        if (direct || adeps.length > 0) {
+          asyncMods.add(m);
+          if (adeps.length > 0) this.tlaModDeps.set(m, adeps);
+        }
+      }
+      const entryMod = staticMods[staticMods.length - 1];
+      const hasAsyncDep = staticMods.some((m) => m !== entryMod && asyncMods.has(m));
+      let initStmts: ts.Statement[] = [...firstInit, ...restInit];
+      if (hasAsyncDep) {
+        this.tlaModStaticOrder = staticMods;
+        this.tlaModStmtsByMod = stmtsByMod;
+        this.tlaModFirstInit = firstInit;
+        initStmts = [...firstInit, ...restInit.filter((s) => !asyncMods.has(s.getSourceFile()) || s.getSourceFile() === entryMod)];
+      }
+      const initBlock = ts.factory.createBlock(initStmts, true);
       // Top-level await → lower __module_init as an async coroutine.
-      this.moduleInitIsAsync = this.hasTopLevelAwait(moduleStmts);
+      this.moduleInitIsAsync = this.hasTopLevelAwait(moduleStmts) || hasAsyncDep;
       const initMods = this.moduleInitIsAsync
         ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)]
         : undefined;
@@ -19555,6 +19640,26 @@ class Exporter {
       this.moduleInitId = this.fnId.size;
       this.fnId.set(initFn, this.moduleInitId);
       this._fnNodeById = undefined; // invalidate reverse-map cache (now includes init)
+      if (hasAsyncDep) {
+        let tlaIdx = 0;
+        for (const m of staticMods) {
+          if (m === entryMod || !asyncMods.has(m)) continue;
+          const stmts = stmtsByMod.get(m) ?? [];
+          const block = ts.factory.createBlock(stmts, true);
+          const fn = ts.factory.createFunctionDeclaration(
+            [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)],
+            undefined, `__tla_mod_${tlaIdx++}`, undefined, [], undefined, block,
+          );
+          (fn as any).parent = m;
+          (block as any).parent = fn;
+          ts.setTextRange(fn, m);
+          this.fnId.set(fn, this.fnId.size);
+          this.tlaModNodes.set(m, fn);
+          this.lazyInitFns.add(fn);
+          const depCount = (this.tlaModDeps.get(m) ?? []).length;
+          if (depCount > 0) this.tlaModDepsByFn.set(fn, depCount);
+        }
+      }
       for (const [m, stmts] of lazyStmts) {
         const block = ts.factory.createBlock(stmts, true);
         const fn = ts.factory.createFunctionDeclaration(this.hasTopLevelAwait(stmts) ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)] : undefined,
@@ -19597,6 +19702,7 @@ class Exporter {
     if (this.functionValuesInitNode) allFns.push(this.functionValuesInitNode as unknown as FnLike);
     if (this.moduleInitNode) allFns.push(this.moduleInitNode as unknown as FnLike);
     for (const fn of this.lazyInitNodes.values()) allFns.push(fn as unknown as FnLike);
+    for (const fn of this.tlaModNodes.values()) allFns.push(fn as unknown as FnLike);
     this.computeAssignedBindings();
     if (!this.untyped) this.computeForeignTypes();
     // can the program make a BigInt? It takes a literal or the name, in the program's own text
