@@ -4401,6 +4401,7 @@ typedef struct ts_proxy {
   uint32_t cls, shape;
   tsv handler;
   uint8_t revoked;
+  tsv priv;
 } ts_proxy;
 _Static_assert(TS_CELL_ZERO_WORDS(ts_proxy), "a Proxy answers the class and shape words with zero");
 tsv ts_proxy_new(tsv target, tsv handler);

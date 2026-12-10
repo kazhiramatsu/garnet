@@ -2137,6 +2137,10 @@ static tsv ts_key_to_value(ts_key k);
 static tsv sym_value_by_id(uint32_t sym_id);
 static tsv ts_proxy_get_v(tsv pv, tsv keyv, tsv receiver);
 static int ts_proxy_set_v(tsv pv, tsv keyv, tsv val, tsv receiver);
+static int key_is_private(ts_key key);
+static tsv proxy_priv_bag(tsv obj, int create);
+static tsv proxy_priv_get(tsv obj, ts_key key);
+static void proxy_priv_set(tsv obj, ts_key key, tsv val);
 static int ts_proxy_has_v(tsv pv, tsv keyv);
 static int ts_proxy_delete_v(tsv pv, tsv keyv);
 static tsv ts_proxy_own_keys_arr(tsv pv);
@@ -4137,7 +4141,7 @@ static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out)
 static int sized_absent_cached(ts_object* o, ts_key key);     /* the absent-read cache of sized receivers (defined with the addition cache) */
 static void sized_absent_fill(ts_object* o, ts_key key);
 tsv ts_get(tsv obj, ts_key key){
-  if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_get_v(obj, ts_key_to_value(key), obj);
+  if (g_has_proxies && ts_is_proxy(obj)) return key_is_private(key) ? proxy_priv_get(obj, key) : ts_proxy_get_v(obj, ts_key_to_value(key), obj);
   /* JSON and object-literal traffic overwhelmingly lands here. Bypass the
      primitive/function/promise ladder for an ordinary object while preserving
      the proxy gate above and the canonical lookup semantics below. */
@@ -4530,7 +4534,11 @@ static ts_pref ts_set_named_prop(tsv obj, ts_object* o, ts_key key, tsv val,
   return created;
 }
 void ts_set(tsv obj, ts_key key, tsv val){
-  if (g_has_proxies && ts_is_proxy(obj)){ ts_proxy_set_v(obj, ts_key_to_value(key), val, obj); return; }
+  if (g_has_proxies && ts_is_proxy(obj)){
+    if (key_is_private(key)) proxy_priv_set(obj, key, val);
+    else ts_proxy_set_v(obj, ts_key_to_value(key), val, obj);
+    return;
+  }
   /* Keep the dominant ordinary-object case out of the tag ladder and class
      static/function dispatch below. ts_set_named_prop owns the unchanged write
      ordering (struct field, own slot, inherited accessor, create). */
@@ -4899,6 +4907,13 @@ void ts_define_accessor_attr(tsv obj, ts_key key, tsv getter, tsv setter, int g_
      are valid ECMAScript property targets too (constructor statics and
      Function.prototype itself rely on this path). */
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return;
+  if (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(obj) && key_is_private(key)){
+    ts_gc_root(&obj); ts_gc_root(&getter); ts_gc_root(&setter);
+    tsv bag = proxy_priv_bag(obj, 1);
+    ts_define_accessor_attr(bag, key, getter, setter, g_this, s_this, e, c);
+    ts_gc_unroot(3);
+    return;
+  }
   /* an accessor on a prototype changes inherited reads and writes below it; on any other object, its own alone */
   if (obj_may_be_proto(obj)) prop_add_epoch_bump();
   ts_gc_root(&obj); ts_gc_root(&getter); ts_gc_root(&setter);
@@ -4950,9 +4965,14 @@ static int ta_define_index(tsv obj, ts_key key, uint32_t idx, unsigned present, 
 void ts_define_data(tsv obj, ts_key key, tsv value, int e, int w, int c){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return;
   if (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(obj)){
-    /* a field of a class whose base constructor answered a Proxy: its [[DefineOwnProperty]]. A Proxy holds no
-       private element here: the read that follows throws (docs/private_names_design.md) */
-    { const char* nm = ts_field_name(key); if (nm && strchr(nm, '\001')) return; }
+    /* Private elements live directly on the Proxy's [[PrivateElements]] bag without invoking traps. */
+    if (key_is_private(key)){
+      ts_gc_root(&obj); ts_gc_root(&value);
+      tsv bag = proxy_priv_bag(obj, 1);
+      ts_define_data(bag, key, value, e, w, c);
+      ts_gc_unroot(2);
+      return;
+    }
     ts_gc_root(&obj); ts_gc_root(&value);
     tsv d = ts_new_object(); ts_gc_root(&d);
     ts_set(d, ts_intern_field("value", 5), value);
@@ -6329,6 +6349,7 @@ tsv ts_regexp_last_index_write(tsv re, tsv v){
 static tsv ts_prim_method(tsv v, uint32_t field_key, uint32_t method_key){
   tsv m = ts_get(v, field_key);
   if (ts_is_callable(m)) return m;
+  if (g_has_proxies && ts_is_proxy(v)) return TS_UNDEFINED;
   /* an own property of that name that is no function shadows the method: `{ toString: undefined }` */
   if (ts_is_propbag(v) && !ts_is_func(v) && pref_ok(prop_find((ts_object*)ts_ptr(v), field_key))) return TS_UNDEFINED;
   if (method_key){ m = ts_get(v, method_key); if (ts_is_callable(m)) return m; }
@@ -7506,6 +7527,7 @@ static void gc_scan_cell(ts_gc_header* h, int young, int depth){
     gc_visit_slot(&r->o.proto, young, depth, stable);
   } else if (h->kind==TS_KIND_PROXY){ ts_proxy* px=(ts_proxy*)h;
     gc_visit_slot(&px->target, young, depth, stable); gc_visit_slot(&px->handler, young, depth, stable);
+    gc_visit_slot(&px->priv, young, depth, stable);
   } else if (h->kind==TS_KIND_TYPEDARRAY){ ts_typedarray* ta=(ts_typedarray*)h;
     /* the view's data points into its buffer's bytes, which never move */
     gc_visit_slot(&ta->buffer, young, depth, stable);
@@ -21440,9 +21462,79 @@ tsv ts_property_key_value(tsv v){
 /* SetFunctionName from a computed key: a symbol's description in brackets, a prefix for an accessor. */
 /* A private name's element is the object's own (docs/private_names_design.md): the prototype chain has no
    part in it and a Proxy is not asked. */
+static int key_is_private(ts_key key){
+  if (key >= TS_WKSYM_KEY_BASE) return 0;
+  const char* nm = ts_field_name(key);
+  if (!nm || nm[0] != '#') return 0;
+  return memchr(nm, '\001', ts_field_name_len(key)) != NULL;
+}
+static tsv proxy_priv_bag(tsv obj, int create){
+  ts_proxy* px = (ts_proxy*)ts_ptr(obj);
+  if (ts_is_obj(px->priv)) return px->priv;
+  if (!create) return TS_UNDEFINED;
+  ts_gc_root(&obj);
+  tsv bag = ts_new_object();
+  px = (ts_proxy*)ts_ptr(obj);
+  px->priv = bag;
+  ts_write_barrier(obj, bag);
+  ts_gc_unroot(1);
+  return bag;
+}
+static tsv* proxy_priv_lookup_proto(tsv obj, ts_key key){
+  tsv cur = ((ts_proxy*)ts_ptr(obj))->target;
+  int guard = 0;
+  while (guard++ < 64){
+    while (ts_is_proxy(cur) && guard++ < 64) cur = ((ts_proxy*)ts_ptr(cur))->target;
+    if (!ts_is_propbag(cur) || !kind_has_common_header(((ts_gc_header*)ts_ptr(cur))->kind)) return NULL;
+    ts_object* p = (ts_object*)ts_ptr(cur);
+    for (; p && guard++ < 128; ){
+      if (p->h.kind == TS_KIND_PROXY){ cur = ((ts_proxy*)p)->target; break; }
+      tsv* s = find_slot(p, key, 0);
+      if (s) return s;
+      p = ts_next_proto(p);
+    }
+    if (!p) return NULL;
+  }
+  return NULL;
+}
+static tsv proxy_priv_get(tsv obj, ts_key key){
+  tsv bag = proxy_priv_bag(obj, 0);
+  tsv* s = ts_is_obj(bag) ? find_slot((ts_object*)ts_ptr(bag), key, 0) : NULL;
+  if (!s) s = proxy_priv_lookup_proto(obj, key);
+  if (!s) return TS_UNDEFINED;
+  if (is_accessor(*s)){
+    ts_accessor* ac = (ts_accessor*)ts_ptr(*s);
+    if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
+    if (ac->g_this){ tsv a0 = obj; return ts_call(ac->getter, &a0, 1); }
+    return ts_call(ac->getter, NULL, 0);
+  }
+  return *s;
+}
+static void proxy_priv_set(tsv obj, ts_key key, tsv val){
+  ts_gc_root(&obj); ts_gc_root(&val);
+  tsv bag = proxy_priv_bag(obj, 1);
+  tsv* s = find_slot((ts_object*)ts_ptr(bag), key, 0);
+  if (!s){
+    tsv* ps = proxy_priv_lookup_proto(obj, key);
+    if (ps && is_accessor(*ps)){
+      invoke_setter((ts_accessor*)ts_ptr(*ps), obj, key, val);
+      ts_gc_unroot(2);
+      return;
+    }
+  } else if (is_accessor(*s)){
+    invoke_setter((ts_accessor*)ts_ptr(*s), obj, key, val);
+    ts_gc_unroot(2);
+    return;
+  }
+  ts_set(bag, key, val);
+  ts_gc_unroot(2);
+}
 static int private_present(tsv obj, ts_key key){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return 0;
-  if (g_has_proxies && ts_is_proxy(obj)) return 0;
+  if (g_has_proxies && ts_is_proxy(obj)){
+    tsv bag = proxy_priv_bag(obj, 0);
+    return ts_is_obj(bag) && ts_has_own(bag, key);
+  }
   if (ts_is_obj(obj) && !ts_is_prim_cell(obj)) {
     const char* nm = ts_field_name(key);
     if (nm && strncmp(nm, "#brand\001", 7) == 0) {
@@ -21468,8 +21560,13 @@ void ts_private_check(tsv obj, ts_key key){
 /* PrivateFieldAdd and PrivateMethodOrAccessorAdd on an object a base constructor gave: `cls` names the class of a
    brand, empty for a field. A class instance holds its fields from the allocation: only the property map tells. */
 void ts_private_add(tsv obj, ts_key key, const char* cls){
-  if (!ts_is_propbag(obj) || !kind_has_common_header(((ts_gc_header*)ts_ptr(obj))->kind)) return;
-  if (!find_slot((ts_object*)ts_ptr(obj), key, 0)) return;
+  if (g_has_proxies && ts_is_proxy(obj)){
+    tsv bag = proxy_priv_bag(obj, 0);
+    if (!ts_is_obj(bag) || !find_slot((ts_object*)ts_ptr(bag), key, 0)) return;
+  } else {
+    if (!ts_is_propbag(obj) || !kind_has_common_header(((ts_gc_header*)ts_ptr(obj))->kind)) return;
+    if (!find_slot((ts_object*)ts_ptr(obj), key, 0)) return;
+  }
   char buf[256];
   if (cls[0]) snprintf(buf, sizeof buf, "Cannot initialize private methods of class %s twice on the same object", cls);
   else {
@@ -22195,6 +22292,7 @@ static inline int sized_absent_cached_core(const ts_object* o, ts_key key);
 /* A Proxy's [[Get]] of a named key (the receiver is the proxy): out of line so the leaf read
    below tail-calls it without a frame of its own. */
 __attribute__((noinline)) static tsv ts_get_proxy_keyed(tsv pv, ts_key key){
+  if (key_is_private(key)) return proxy_priv_get(pv, key);
   return ts_proxy_get_v(pv, ts_key_to_value(key), pv);
 }
 /* A primitive receiver's read at a site with an absent record: the wrapper prototype's absent entry
@@ -22788,7 +22886,9 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
   TS_RT_STAT_PIC_SET_CALL();
   /* a Proxy receiver: its [[Set]] at once (as ts_set performs it) */
   if (g_has_proxies && TS_TOP16(obj) == TS_SEL_OBJECT && ((ts_gc_header*)ts_ptr(obj))->kind == TS_KIND_PROXY){
-    ts_proxy_set_v(obj, ts_key_to_value(key), val, obj); return;
+    if (key_is_private(key)) proxy_priv_set(obj, key, val);
+    else ts_proxy_set_v(obj, ts_key_to_value(key), val, obj);
+    return;
   }
   /* a megamorphic site: a sized receiver's slot through the registry's cache
      (the frozen bit refused as the struct path refuses it) */
@@ -23325,7 +23425,7 @@ tsv ts_proxy_new(tsv target, tsv handler){
      answer with shape 0 (no cached layout) instead of bytes past its end. */
   size_t sz = sizeof(ts_proxy) < sizeof(ts_object) ? sizeof(ts_object) : sizeof(ts_proxy);
   ts_proxy* px = (ts_proxy*)gc_alloc(sz, TS_KIND_PROXY);
-  px->target = target; px->handler = handler; px->revoked = 0;
+  px->target = target; px->handler = handler; px->priv = TS_UNDEFINED; px->revoked = 0;
   tsv pv = ts_obj(px);
   ts_write_barrier(pv, target); ts_write_barrier(pv, handler);
   typed_slow_raise("a Proxy");
@@ -24731,6 +24831,7 @@ _Static_assert(sizeof(ts_coro) % sizeof(tsv) == 0, "an adapter's first field fol
    inner settles and forwards the state to the outer promise `out_v`. This gives
    Promises/A+ semantics: a settled inner adopts one tick later (not synchronously),
    and a PENDING inner is chained (was previously left unadopted). */
+static void promise_attach_waiter_v(tsv pv, tsv cv);
 typedef struct { ts_coro c; tsv out_v; tsv inner_v; int registered; } ts_adopt;
 static tsv adopt_resume(tsv cv){
   ts_adopt* w=(ts_adopt*)ts_ptr(cv);
@@ -24738,7 +24839,7 @@ static tsv adopt_resume(tsv cv){
     w->registered=1;
     tsv inner=w->inner_v;
     ts_gc_root(&inner);
-    ts_await_register_v(inner,cv);
+    promise_attach_waiter_v(inner,cv);
     ts_gc_unroot(1);
     return TS_UNDEFINED;
   }
@@ -24877,9 +24978,30 @@ void ts_promise_resolve_v(tsv pv, tsv v){
 }
 void ts_promise_reject_v(tsv pv, tsv v){ ts_promise_settle_v(pv, v, 1); }
 
+/* ES PromiseResolve(%Promise%, x): if IsPromise(x), read x.constructor (may throw or
+   invoke a getter) and return x only when it is the intrinsic %Promise% constructor. */
+static int promise_has_intrinsic_ctor(tsv v){
+  static ts_key k_ctor = 0;
+  if (!k_ctor) k_ctor = ts_intern_field("constructor", 11);
+  ts_object* o = (ts_object*)ts_ptr(v);
+  if (o->proto == g_promise_proto_v && !find_slot(o, k_ctor, 0)){
+    if (!ts_proto_ref(g_promise_proto_v)) return 1;
+    tsv* ps = find_slot((ts_object*)ts_ptr(g_promise_proto_v), k_ctor, 0);
+    if (!ps) return 1;
+    if (!is_accessor(*ps) && ts_is_func(*ps) && ((ts_func*)ts_ptr(*ps))->native_ctor &&
+        ((ts_func*)ts_ptr(*ps))->name && strcmp(((ts_func*)ts_ptr(*ps))->name, "Promise") == 0)
+      return 1;
+  }
+  tsv ctor = ts_get(v, k_ctor);
+  return ts_is_func(ctor) && ((ts_func*)ts_ptr(ctor))->native_ctor &&
+         ((ts_func*)ts_ptr(ctor))->name && strcmp(((ts_func*)ts_ptr(ctor))->name, "Promise") == 0;
+}
 tsv ts_promise_resolved(tsv v){
-  if (ts_is_promise(v)) return v;
   ts_gc_root(&v);
+  if (ts_is_promise(v) && promise_has_intrinsic_ctor(v)){
+    ts_gc_unroot(1);
+    return v;
+  }
   tsv pv=ts_promise_new_v();
   ts_gc_root(&pv);
   ts_promise_resolve_v(pv, v);
@@ -25147,7 +25269,7 @@ tsv ts_promise_then(tsv pv, tsv on_f, tsv on_r){
   ts_then* w=(ts_then*)ts_ptr(wv);
   w->out_v=outv; w->cb0=on_f; w->cb1=on_r;
   ts_write_barrier(wv, outv); ts_write_barrier(wv, on_f); ts_write_barrier(wv, on_r);
-  ts_await_register_v(pv, wv);
+  promise_attach_waiter_v(pv, wv);
   ts_gc_unroot(5);
   return outv;
 }
@@ -25192,7 +25314,7 @@ tsv ts_promise_finally(tsv pv, tsv on_fin){
   ts_then* w=(ts_then*)ts_ptr(wv);
   w->out_v=outv; w->cb0=on_fin; w->cb1=TS_UNDEFINED;
   ts_write_barrier(wv, outv); ts_write_barrier(wv, on_fin);
-  ts_await_register_v(pv, wv);
+  promise_attach_waiter_v(pv, wv);
   ts_gc_unroot(4);
   return outv;
 }
@@ -25642,10 +25764,8 @@ tsv ts_promise_any(tsv arr){
   return outv;
 }
 
-/* register coroutine cv to resume when promise pv settles; if already settled,
-   enqueue immediately. The public runtime path uses the handle form so callers
-   don't keep raw coroutine pointers live across scheduler boundaries. */
-void ts_await_register_v(tsv pv, tsv cv){
+/* Attach coroutine cv directly to an existing promise pv (PerformPromiseThen). */
+static void promise_attach_waiter_v(tsv pv, tsv cv){
   if (!ts_is_coro_value(cv)) return;
   ts_gc_root(&pv); ts_gc_root(&cv);
   if (g_async_ctx_used){   /* the continuation carries the context it is registered under, for one resume */
@@ -25653,18 +25773,22 @@ void ts_await_register_v(tsv pv, tsv cv){
     rc->async_ctx = g_async_ctx; rc->ctx_captured = 1;
     ts_write_barrier(cv, g_async_ctx);
   }
-  if (!ts_is_promise(pv)){
-    /* Await uses PromiseResolve, so arbitrary thenables must be assimilated rather
-       than delivered as plain objects. Primitives/non-thenable objects become an
-       already-fulfilled promise and still resume through the microtask queue. */
-    pv=ts_promise_resolved(pv);
-  }
   unhandled_remove(pv);   /* (a `then` getter that throws has rejected the promise just made) */
   tsv value = TS_UNDEFINED;
   int state = promise_state_value_v(pv, &value);
   if (state==1){ coro_deliver_v(cv, value, 0); microq_push_v(cv); }
   else if (state==2){ coro_deliver_v(cv, value, 1); microq_push_v(cv); }
   else promise_add_waiter_v(pv, cv);
+  ts_gc_unroot(2);
+}
+/* register coroutine cv to resume when promise pv settles; if already settled,
+   enqueue immediately. Await runs PromiseResolve(%Promise%, pv), assimilating
+   thenables and checking pv.constructor on native promises. */
+void ts_await_register_v(tsv pv, tsv cv){
+  if (!ts_is_coro_value(cv)) return;
+  ts_gc_root(&pv); ts_gc_root(&cv);
+  pv = ts_promise_resolved(pv);
+  promise_attach_waiter_v(pv, cv);
   ts_gc_unroot(2);
 }
 
