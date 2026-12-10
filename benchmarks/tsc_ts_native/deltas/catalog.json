@@ -36,7 +36,7 @@
     {
       "id": "flow-memo",
       "title": "The type of a reference at a flow node kept across walks, by (flow node, reference key)",
-      "status": "candidate",
+      "status": "rejected",
       "tsrs": {
         "notes": [
           "notes/flow-memo.md",
@@ -55,7 +55,15 @@
         "probe": "getTypeAtFlowNode|isMatchingReference|narrowType|getFlowTypeOfReferenceAt|getTypeFactsWorker|isReachableFlowNode"
       },
       "exactness": "The seven conditions of flow-memo.md:29-64 (nothing transient, nothing specific to the reference node, the same instantiation counters, no new identities, the same caches, the depth limit, faithful shared flows); a shadow mode that walks every hit again found two of them.",
-      "note": "tsc-ts keeps one walk per reference key (FlowWalk, upstream 5dc9acc): the delta is the table by flow node with checkpoints every fourth node."
+      "note": "tsc-ts keeps one walk per reference key (FlowWalk, upstream 5dc9acc): the delta is the table by flow node with checkpoints every fourth node.",
+      "reason": "Compiler screening worse: +11.54% 1T / +8.47% default instructions; six report sets identical. Per-frame bookkeeping and key/checkpoint lookups outweigh savings over FlowWalk.",
+      "result": {
+        "commit": "89bc96b02625",
+        "one_thread": 1.1154,
+        "default_run": 1.0847,
+        "corpus": "none",
+        "date": "2026-12-10 17:21"
+      }
     },
     {
       "id": "type-facts-union-bit",
@@ -92,7 +100,7 @@
     {
       "id": "name-filter",
       "title": "A filter over the member names of Function, CallableFunction, NewableFunction and Object skips the fallback lookups of a property miss",
-      "status": "candidate",
+      "status": "rejected",
       "tsrs": {
         "notes": [
           "notes/perf-symbol-map-lookups.md"
@@ -110,7 +118,8 @@
         ],
         "probe": "getPropertyOfTypeEx|getPropertyOfObjectType|getPropertyOfType_d"
       },
-      "exactness": "Built once the four global types have resolved members, dropped where base types are reset; a rejected name is a key of none of the four tables, and the skipped steps have no side effects for a type with resolved members."
+      "exactness": "Built once the four global types have resolved members, dropped where base types are reset; a rejected name is a key of none of the four tables, and the skipped steps have no side effects for a type with resolved members.",
+      "reason": "probe < 0.3% on Compiler (17/5727 samples, 0.29684%, a97060f; harness rounds to 0.30%)"
     },
     {
       "id": "symbol-table-filter",
@@ -244,7 +253,7 @@
     {
       "id": "instantiation-keys",
       "title": "The cache key of an instantiation without an alias, the active mapper caches pooled, the inference visited map shrunk",
-      "status": "candidate",
+      "status": "rejected",
       "tsrs": {
         "notes": [
           "notes/cpu-checker.md:30-41",
@@ -261,7 +270,15 @@
         ],
         "probe": "instantiateTypeWithAlias|getObjectTypeInstantiation|pushInferenceContext|inferTypes|TypeListCache"
       },
-      "exactness": "Lookup structures only."
+      "exactness": "Lookup structures only.",
+      "reason": "Compiler screening worse: -0.04% 1T / +0.89% default instructions; six report sets identical. No-alias active mapper keys and freeMapperCaches already present; visited is allocated per inference.",
+      "result": {
+        "commit": "11714d49445a",
+        "one_thread": 0.9996,
+        "default_run": 1.0089,
+        "corpus": "none",
+        "date": "2026-12-10 17:23"
+      }
     },
     {
       "id": "list-copies",
