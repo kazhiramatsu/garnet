@@ -1,0 +1,73 @@
+Answer union nullability facts with a NonNullableUnion ObjectFlags bit
+
+diff --git a/packages/tsc-ts/src/compiler/checker-flow.ts b/packages/tsc-ts/src/compiler/checker-flow.ts
+index 8a82277..c38a9ef 100644
+--- a/packages/tsc-ts/src/compiler/checker-flow.ts
++++ b/packages/tsc-ts/src/compiler/checker-flow.ts
+@@ -286,6 +286,15 @@ function getTypeFactsWorker(c: Checker, t: Type, callerOnlyNeeds: TypeFacts): Ty
+   if ((flags & TypeFlags.NonPrimitive) !== 0) return strict ? TypeFacts.ObjectStrictFacts : TypeFacts.ObjectFacts;
+   if ((flags & TypeFlags.Never) !== 0) return TypeFacts.None;
+   if ((flags & TypeFlags.Union) !== 0) {
++    // Exactness: a union with NonNullableUnion holds only non-instantiable, non-intersection,
++    // non-nullable kinds. When callerOnlyNeeds asks for no object fact, every constituent would
++    // return a constant with none of those bits and resolve no members or base constraints.
++    if ((t.objectFlags & ObjectFlags.NonNullableUnion) !== 0) {
++      const possible = strict
++        ? TypeFacts.EmptyObjectStrictFacts | TypeFacts.FunctionStrictFacts | TypeFacts.ObjectStrictFacts
++        : TypeFacts.EmptyObjectFacts | TypeFacts.FunctionFacts | TypeFacts.ObjectFacts;
++      if ((callerOnlyNeeds & possible) === 0) return TypeFacts.None;
++    }
+     let facts = TypeFacts.None;
+     for (const u of typesOf(t)) facts |= getTypeFactsWorker(c, u, callerOnlyNeeds);
+     return facts;
+diff --git a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+index 18ef5b8..346c1d3 100644
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+@@ -1274,6 +1274,9 @@ function getUnionTypeWorker(
+   return getUnionTypeFromSortedList(c, typeSet, objectFlags, alias, origin);
+ }
+ 
++const NON_NULLABLE_UNION_KINDS =
++  TypeFlags.DefinitelyNonNullable & ~(TypeFlags.TemplateLiteral | TypeFlags.StringMapping);
++
+ /** Assumes `types` is sorted and deduplicated. */
+ export function getUnionTypeFromSortedList(
+   c: Checker,
+@@ -1294,9 +1297,22 @@ export function getUnionTypeFromSortedList(
+     result = c.unionTypes.get(key);
+   }
+   if (result === undefined) {
++    // Exactness: computed from the final sorted constituent list in the same pass as
++    // propagating object flags (never/nullable already filtered and unions already flattened).
++    // Every kind in NON_NULLABLE_UNION_KINDS returns a constant with no nullability facts and
++    // resolves nothing when the caller needs no object fact.
++    let propFlags = 0;
++    let kinds = TypeFlags.None;
++    for (let i = 0; i < types.length; i++) {
++      const t = types[i]!;
++      const f = t.flags;
++      kinds |= f;
++      if ((f & TypeFlags.Nullable) === 0) propFlags |= t.objectFlags;
++    }
++    const nonNullableBit = (kinds & ~NON_NULLABLE_UNION_KINDS) === 0 ? ObjectFlags.NonNullableUnion : ObjectFlags.None;
+     const union = newUnionType(
+       c,
+-      precomputedObjectFlags | getPropagatingFlagsOfTypes(types, TypeFlags.Nullable),
++      precomputedObjectFlags | nonNullableBit | (propFlags & ObjectFlags.PropagatingFlags),
+       types,
+     );
+     union.origin = origin;
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+index 625eacd..0343631 100644
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -183,6 +183,8 @@ export const enum ObjectFlags {
+   ContainsIntersections = 1 << 25,
+   IsUnknownLikeUnionComputed = 1 << 26,
+   IsUnknownLikeUnion = 1 << 27,
++  /** Every constituent's flags are within `NON_NULLABLE_UNION_KINDS` (no null/undefined/void/any/unknown/intersection/instantiable). */
++  NonNullableUnion = 1 << 28,
+   // Intersections only.
+   IsNeverIntersectionComputed = 1 << 25,
+   IsNeverIntersection = 1 << 26,

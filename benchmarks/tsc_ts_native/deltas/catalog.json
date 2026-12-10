@@ -60,7 +60,7 @@
     {
       "id": "type-facts-union-bit",
       "title": "A union of kinds that are never undefined or null answers the nullability facts with one bit",
-      "status": "candidate",
+      "status": "landed",
       "tsrs": {
         "notes": [
           "notes/perf-union-type-facts.md"
@@ -79,7 +79,15 @@
         ],
         "probe": "getTypeFactsWorker|getTypeFacts_d"
       },
-      "exactness": "The bit is set where the union is built from its final sorted list; the shortcut fires only when the caller needs no object fact, and the walk it skips resolves nothing."
+      "exactness": "The bit is set where the union is built from its final sorted list; the shortcut fires only when the caller needs no object fact, and the walk it skips resolves nothing.",
+      "patch": "0013-type-facts-union-bit",
+      "result": {
+        "commit": "80ac2ccb6a61",
+        "one_thread": 0.9975,
+        "default_run": 0.998,
+        "corpus": "full",
+        "date": "2026-12-10 14:18"
+      }
     },
     {
       "id": "name-filter",
@@ -133,7 +141,7 @@
     {
       "id": "control-flow-container-cache",
       "title": "The control flow container of a declaration kept by node",
-      "status": "candidate",
+      "status": "rejected",
       "tsrs": {
         "notes": [
           "notes/perf-checker-single-base-flag.md:185-188"
@@ -149,12 +157,20 @@
         ],
         "probe": "getControlFlowContainer"
       },
-      "exactness": "The tree does not change while it is checked."
+      "exactness": "The tree does not change while it is checked.",
+      "reason": "neutral/worse (+0.12% to +0.17% 1T across direct-mapped and declaration-only SparseLinkTable): short parent-pointer walks beat side-table lookup + write barrier",
+      "result": {
+        "commit": "dbbca378d526",
+        "one_thread": 1.0012,
+        "default_run": 1.0049,
+        "corpus": "none",
+        "date": "2026-12-10 14:04"
+      }
     },
     {
       "id": "union-run-merge",
       "title": "A union built by merging the sorted runs of its inputs",
-      "status": "candidate",
+      "status": "rejected",
       "tsrs": {
         "notes": [
           "notes/perf-tsgo-can1357-speedups.md:301-319"
@@ -171,7 +187,15 @@
         ],
         "probe": "addTypesToUnion|addTypeToUnion|getUnionType|compareTypes"
       },
-      "exactness": "compareTypes ends with the type id, so every correct sort gives one order; where the symbol order is not total the stable sort stays."
+      "exactness": "compareTypes ends with the type id, so every correct sort gives one order; where the symbol order is not total the stable sort stays.",
+      "reason": "worse (+0.15% 1T, +0.60% default): insertTypeNearLast finger search already handles sorted runs cheaply on Compiler's union sizes",
+      "result": {
+        "commit": "ce28b08a598d",
+        "one_thread": 1.0015,
+        "default_run": 1.006,
+        "corpus": "none",
+        "date": "2026-12-10 14:02"
+      }
     },
     {
       "id": "lazy-members",
@@ -242,7 +266,7 @@
     {
       "id": "list-copies",
       "title": "Lists returned as stored where Go returns its slice",
-      "status": "candidate",
+      "status": "present",
       "tsrs": {
         "notes": [
           "notes/cpu-checker.md:44-51",
@@ -259,7 +283,8 @@
         ],
         "probe": "getPropertiesOfType|getSignaturesOfType|getIndexInfosOfType|getTypeArguments|new_array_lit"
       },
-      "exactness": "No caller writes the list."
+      "exactness": "No caller writes the list.",
+      "reason": "tsc-ts already returns stored arrays directly from getPropertiesOf*, getSignaturesOf*, getIndexInfosOf*, getTypeArguments, and getElementTypes"
     },
     {
       "id": "sort-parity",
@@ -284,7 +309,7 @@
     {
       "id": "type-of-symbol-fast-path",
       "title": "The cached type of a symbol read before links are made; recursion identity and compareTypes take their common cases first",
-      "status": "candidate",
+      "status": "landed",
       "tsrs": {
         "notes": [
           "notes/perf-checker-cpu3.md:93-104",
@@ -301,7 +326,15 @@
         ],
         "probe": "getTypeOfSymbol_d|getRecursionIdentity|hasMatchingRecursionIdentity|compareTypes"
       },
-      "exactness": "Reordered tests."
+      "exactness": "Reordered tests.",
+      "patch": "0012-type-of-symbol-fast-path",
+      "result": {
+        "commit": "ce204a399a48",
+        "one_thread": 0.9962,
+        "default_run": 0.9996,
+        "corpus": "full",
+        "date": "2026-12-10 14:08"
+      }
     },
     {
       "id": "deprecated-symbol",

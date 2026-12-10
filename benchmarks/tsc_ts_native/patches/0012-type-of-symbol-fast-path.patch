@@ -1,0 +1,25 @@
+Fast-path cached symbolTypes lookup at the entry of getTypeOfSymbol
+
+diff --git a/packages/tsc-ts/src/compiler/checker-symbol-types.ts b/packages/tsc-ts/src/compiler/checker-symbol-types.ts
+index 8fa596f..8c3168b 100644
+--- a/packages/tsc-ts/src/compiler/checker-symbol-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbol-types.ts
+@@ -130,6 +130,18 @@ import { getTypeWithFacts, TypeFacts, hasTypeFacts, getNonNullableType } from '.
+ import { getTypeOfModuleExportsSymbol, getWidenedTypeForAssignmentDeclaration } from './checker-javascript.js';
+ 
+ export function getTypeOfSymbol(c: Checker, symbol: Symbol): Type {
++  // Exactness: every resolution branch below caches its result in `c.symbolTypes` and returns it
++  // immediately when present. Guarding on `symbol.id !== 0` avoids assigning a symbol id for
++  // symbols that have not yet been given one (matching the slow path's id assignment order).
++  const id = symbol.id;
++  if (id !== 0) {
++    const cached = c.symbolTypes.get(id);
++    if (cached !== undefined) return cached;
++  }
++  return getTypeOfSymbolSlow(c, symbol);
++}
++
++function getTypeOfSymbolSlow(c: Checker, symbol: Symbol): Type {
+   const checkFlags = symbol.checkFlags;
+   if ((checkFlags & CheckFlags.DeferredType) !== 0) return getTypeOfSymbolWithDeferredType(c, symbol);
+   if ((checkFlags & CheckFlags.Instantiated) !== 0) return getTypeOfInstantiatedSymbol(c, symbol);
