@@ -73,11 +73,29 @@ export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeCh
   dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl));
   dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
   return verdict;
+}
+/** A class with private members declared inside a function or loop: each evaluation of the class
+ *  must mint distinct private names and brand, plus fresh private method closures. */
+export function isMultiEvalPrivateClass(decl: ts.ClassLikeDeclaration): boolean {
+  let hasPrivate = false;
+  for (const m of decl.members) {
+    const nm = (m as { name?: ts.PropertyName }).name;
+    if (nm && ts.isPrivateIdentifier(nm)) { hasPrivate = true; break; }
+  }
+  if (!hasPrivate) return false;
+  for (let p: ts.Node | undefined = decl.parent; p; p = p.parent) {
+    if (ts.isFunctionLike(p) || ts.isClassStaticBlockDeclaration(p) ||
+        ts.isForStatement(p) || ts.isForInStatement(p) || ts.isForOfStatement(p) ||
+        ts.isWhileStatement(p) || ts.isDoStatement(p)) {
+      return true;
+    }
+  }
+  return false;
 }
 /** A class whose instance field initializer references a private field declared at or after it
  *  (e.g. `y = this.#x; #x;` or `#x = this.#x;`): on a static sized struct all slots exist from

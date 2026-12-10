@@ -24773,6 +24773,13 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
                 _ if builtin.starts_with("newtarget.take:") => (format!("ts_take_new_target((ts_code)FN_TABLE[{}])", &builtin["newtarget.take:".len()..]), false),
                 _ if builtin.starts_with("import.meta:") => (format!("ts_import_meta({}u, {})", &builtin["import.meta:".len()..], v(0)), false),
                 "function.keyName" => (format!("ts_fn_key_name({})", v(0)), false),
+                "private.evalSuffix" => ("ts_private_eval_suffix()".to_string(), false),
+                "private.checkDyn" => (format!("(ts_private_check_dyn({}, {}), TS_UNDEFINED)", v(0), v(1)), false),
+                _ if builtin.starts_with("private.addDyn:") => {
+                    let class = &builtin["private.addDyn:".len()..];
+                    (format!("(ts_private_add_dyn({}, {}, {}), TS_UNDEFINED)", v(0), v(1), c_string_lit(class)), false)
+                }
+                "private.hasDyn" => (format!("ts_bool(ts_private_has_dyn({}, {}))", v(0), v(1)), false),
                 _ if builtin.starts_with("private.check:") => (private_check_expr(&v(0), &builtin["private.check:".len()..]), false),
                 _ if builtin.starts_with("private.add:") => {
                     let rest = &builtin["private.add:".len()..];

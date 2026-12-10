@@ -19,7 +19,7 @@
 import * as ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
-import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, dynamicClasses } from "./class_extract";
+import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, isMultiEvalPrivateClass, dynamicClasses } from "./class_extract";
 import { jsEarlyErrors } from "./early_errors";
 import { ModuleLinker } from "./module_link";
 import { rewriteUsing } from "./using_rewrite";
@@ -1123,7 +1123,7 @@ function isObjLitFn(n: ts.Node): boolean {
 
 /** What a private name resolves to: a field, or a method or accessor with its functions; `brand` is the hidden
  *  field an instance of a class with private methods or accessors carries. */
-interface PrivateMember { classId: number; kind: "field" | "method" | "accessor"; isStatic: boolean; method?: number; getter?: number; setter?: number; brand?: string }
+interface PrivateMember { classId: number; classNode?: ts.ClassLikeDeclaration; kind: "field" | "method" | "accessor"; isStatic: boolean; method?: number; getter?: number; setter?: number; brand?: string }
 /** A destructuring property's key: a name the program spells, or a local holding a computed key. */
 type PatternKey = { field: string } | { key: number };
 
@@ -1459,6 +1459,46 @@ class Exporter {
   /** An anonymous class expression's `name`: the binding or the key its site gives it. */
   private arrayIteratorNamed = false;
   private dynamicClassNodes: ts.ClassLikeDeclaration[] = [];
+  private privScopeSyms = new Map<ts.ClassLikeDeclaration, ts.Symbol>();
+  private privScopeOwnerCls = new Map<ts.Symbol, ts.ClassLikeDeclaration>();
+  private privScopeSym(cn: ts.ClassLikeDeclaration): ts.Symbol {
+    let s = this.privScopeSyms.get(cn);
+    if (!s) {
+      s = { name: `<privScope:${this.privScopeSyms.size}>`, flags: 0 } as unknown as ts.Symbol;
+      this.privScopeSyms.set(cn, s);
+      this.privScopeOwnerCls.set(s, cn);
+    }
+    return s;
+  }
+  private findPrivateDeclaringClass(id: ts.PrivateIdentifier): ts.ClassLikeDeclaration | undefined {
+    for (let p: ts.Node | undefined = id.parent; p; p = p.parent) {
+      if (!ts.isClassLike(p)) continue;
+      for (const m of p.members) {
+        const nm = (m as { name?: ts.PropertyName }).name;
+        if (nm && ts.isPrivateIdentifier(nm) && nm.text === id.text) return p;
+      }
+    }
+    return undefined;
+  }
+  private enclosingFnOfNode(n: ts.Node): ts.Node | undefined {
+    for (let p: ts.Node | undefined = n.parent; p; p = p.parent) {
+      if (isFunctionLike(p)) return p;
+    }
+    return undefined;
+  }
+  private privateKeyExpr(ctx: FnCtx, ownerCls: ts.ClassLikeDeclaration | undefined, baseName: string): number | undefined {
+    if (!ownerCls || !isMultiEvalPrivateClass(ownerCls)) return undefined;
+    const cell = ctx.cellAccess.get(this.privScopeSym(ownerCls));
+    if (cell === undefined) return undefined;
+    const suffix = this.newLocal(ctx, "reference");
+    ctx.body.push({ kind: "LoadField", dst: suffix, obj: cell, field: this.VALUE });
+    const key = this.newLocal(ctx, "reference");
+    ctx.body.push({ kind: "BinOp", dst: key, op: "+", lhs: this.constString(ctx, baseName), rhs: suffix });
+    return key;
+  }
+  private pushPrivateAddDyn(ctx: FnCtx, obj: number, key: number, className: string): void {
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `private.addDyn:${className}`, args: [obj, key] });
+  }
   private dynamicCtors = new Map<ts.ClassLikeDeclaration, ts.ConstructorDeclaration>();
   private synthDynamicCtors = new WeakSet<ts.Node>();
   private dynamicFieldKeys = new Map<ts.ClassElement, string>();
@@ -3553,6 +3593,10 @@ class Exporter {
           }
         }
       }
+      if (ts.isPrivateIdentifier(n)) {
+        const ownerCls = this.findPrivateDeclaringClass(n);
+        if (ownerCls && isMultiEvalPrivateClass(ownerCls)) res.add(this.privScopeSym(ownerCls));
+      }
       // `new C()` / `super(...)`: F Direct-calls that ctor and must thread its
       // FUNCTION-LOCAL capture cells (emitCtorCall), so F transitively captures
       // them. (Module-scope ones travel via GLOBALS, so they're not rolled up.)
@@ -3629,7 +3673,9 @@ class Exporter {
     if (F.body) scanExpr(F.body);
     // a dynamic class's constructor runs the field initializers
     if (ts.isConstructorDeclaration(F as unknown as ts.Node) && (F as unknown as ts.Node).parent && dynamicClasses.has((F as unknown as ts.Node).parent)) {
-      for (const m of ((F as unknown as ts.Node).parent as ts.ClassLikeDeclaration).members) {
+      const dcls = (F as unknown as ts.Node).parent as ts.ClassLikeDeclaration;
+      if (isMultiEvalPrivateClass(dcls)) res.add(this.privScopeSym(dcls));
+      for (const m of dcls.members) {
         if (ts.isPropertyDeclaration(m) && m.initializer && !this.isStaticMember(m)) scanExpr(m.initializer);
       }
     }
@@ -3703,6 +3749,10 @@ class Exporter {
       for (const s of this.freeVarsInner(cn as unknown as FnLike)) {
         if (!this.isScriptGlobalVarSymbol(s) && !decl.has(s) && !this.moduleScopeSyms.has(s)) res.add(s);
       }
+    }
+    for (const s of [...res]) {
+      const ownerCls = this.privScopeOwnerCls.get(s);
+      if (ownerCls && this.enclosingFnOfNode(ownerCls) === (F as unknown as ts.Node)) res.delete(s);
     }
     this.freeInProgress.delete(F);
     this.freePass.set(F, res);
@@ -8550,7 +8600,12 @@ class Exporter {
         const obj = this.lowerExpr(ctx, node.right);
         const dst = this.newLocal(ctx, "reference");
         const m = this.privateMember(node.left);
-        ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.has:${this.internField(m?.brand ?? node.left.text)}`, args: [obj] });
+        const dynKey = m ? this.privateKeyExpr(ctx, m.classNode, m.brand ?? node.left.text) : undefined;
+        if (dynKey !== undefined) {
+          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "private.hasDyn", args: [obj, dynKey] });
+        } else {
+          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.has:${this.internField(m?.brand ?? node.left.text)}`, args: [obj] });
+        }
         return dst;
       }
       // "key" in obj : with a string-literal key we know the field id statically.
@@ -15460,6 +15515,16 @@ class Exporter {
     const staticHome = this.newHomeCell(ctx, node);
     const savedHome = ctx.cellAccess.get(this.lexicalHomeSym);
     ctx.cellAccess.set(this.lexicalHomeSym, protoHome);
+    const multiEvalPriv = isMultiEvalPrivateClass(node);
+    const privSym = multiEvalPriv ? this.privScopeSym(node) : undefined;
+    const savedPriv = privSym ? ctx.cellAccess.get(privSym) : undefined;
+    if (privSym) {
+      const privCell = this.newHomeCell(ctx, node);
+      const suffix = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: suffix, builtin: "private.evalSuffix", args: [] });
+      ctx.body.push({ kind: "StoreField", obj: privCell, field: this.VALUE, src: suffix });
+      ctx.cellAccess.set(privSym, privCell);
+    }
     const F = this.lowerClosure(ctx, this.dynamicCtorNode(node) as unknown as FnLike, node.name?.text ?? "class");
     const proto = this.newLocal(ctx, "reference", "proto");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: proto, builtin: ext ? "dynclass.define:1" : "dynclass.define:0", args: ext ? [F, base!] : [F] });
@@ -15483,7 +15548,7 @@ class Exporter {
       }
       const holder = isStatic ? F : proto;
       if (isMember) {
-        key ??= this.constString(ctx, this.memberKeyName(nm) ?? "");
+        key ??= (ts.isPrivateIdentifier(nm) ? this.privateKeyExpr(ctx, node, nm.text) : undefined) ?? this.constString(ctx, this.memberKeyName(nm) ?? "");
         ctx.cellAccess.set(this.lexicalHomeSym, isStatic ? staticHome : protoHome);
         const fn = this.lowerClosure(ctx, m as unknown as FnLike, "", /*thisParam*/ true);
         const kind = ts.isGetAccessorDeclaration(m) ? "get" : ts.isSetAccessorDeclaration(m) ? "set" : "method";
@@ -15515,7 +15580,7 @@ class Exporter {
         if (ts.isClassStaticBlockDeclaration(m)) { m.body.statements.forEach((st) => this.lowerStmt(ctx, st)); continue; }
         if (!ts.isPropertyDeclaration(m) || !this.isStaticMember(m)) continue;
         if (ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
-        const key = staticKeys.get(m) ?? this.constString(ctx, this.memberKeyName(m.name) ?? "");
+        const key = staticKeys.get(m) ?? (ts.isPrivateIdentifier(m.name) ? this.privateKeyExpr(ctx, node, m.name.text) : undefined) ?? this.constString(ctx, this.memberKeyName(m.name) ?? "");
         let v: number;
         if (!m.initializer) { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
         else v = staticKeys.has(m) ? this.lowerNamedByKey(ctx, m.initializer, key) : this.lowerExpr(ctx, m.initializer);
@@ -15523,6 +15588,10 @@ class Exporter {
         ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `object.defineData:${enumerable}:1:1`, args: [F, key, v] });
       }
     });
+    if (privSym) {
+      if (savedPriv !== undefined) ctx.cellAccess.set(privSym, savedPriv);
+      else ctx.cellAccess.delete(privSym);
+    }
     if (savedHome !== undefined) ctx.cellAccess.set(this.lexicalHomeSym, savedHome);
     else ctx.cellAccess.delete(this.lexicalHomeSym);
     if (selfSym) {
@@ -15583,8 +15652,12 @@ class Exporter {
     if (brand !== undefined) {
       const yes = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "Const", dst: yes, value: { kind: "Bool", value: true } });
-      if (dc.derived) this.pushPrivateAdd(ctx, self, brand, dc.classNode.name?.text ?? "anonymous");
-      defineOn(this.constString(ctx, brand), yes, 0);
+      const dynBrand = this.privateKeyExpr(ctx, dc.classNode, brand);
+      if (dc.derived) {
+        if (dynBrand !== undefined) this.pushPrivateAddDyn(ctx, self, dynBrand, dc.classNode.name?.text ?? "anonymous");
+        else this.pushPrivateAdd(ctx, self, brand, dc.classNode.name?.text ?? "anonymous");
+      }
+      defineOn(dynBrand ?? this.constString(ctx, brand), yes, 0);
     }
     const ctor = this.dynamicCtorNode(dc.classNode);
     if (!this.synthDynamicCtors.has(ctor)) this.emitParameterProperties(ctx, ctor, self);
@@ -15595,17 +15668,24 @@ class Exporter {
         if (!ts.isPropertyDeclaration(m) || this.isStaticMember(m)) continue;
         if (ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
         let key: number;
+        let dynPrivKey: number | undefined;
         if (ts.isComputedPropertyName(m.name)) {
           // the key the class's evaluation left on the prototype
           const proto = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadField", dst: proto, obj: dc.active, field: this.internField("prototype") });
           key = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadField", dst: key, obj: proto, field: this.internField(this.dynamicHiddenKey(m)) });
-        } else key = this.constString(ctx, this.memberKeyName(m.name) ?? "");
+        } else {
+          dynPrivKey = ts.isPrivateIdentifier(m.name) ? this.privateKeyExpr(ctx, dc.classNode, m.name.text) : undefined;
+          key = dynPrivKey ?? this.constString(ctx, this.memberKeyName(m.name) ?? "");
+        }
         let v: number;
         if (!m.initializer) { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
         else v = ts.isComputedPropertyName(m.name) ? this.lowerNamedByKey(ctx, m.initializer, key) : this.lowerExpr(ctx, m.initializer);
-        if (derived && ts.isPrivateIdentifier(m.name)) this.pushPrivateAdd(ctx, self, this.memberKeyName(m.name) ?? "", "");
+        if (derived && ts.isPrivateIdentifier(m.name)) {
+          if (dynPrivKey !== undefined) this.pushPrivateAddDyn(ctx, self, dynPrivKey, "");
+          else this.pushPrivateAdd(ctx, self, this.memberKeyName(m.name) ?? "", "");
+        }
         defineOn(key, v, ts.isPrivateIdentifier(m.name) ? 0 : 1);
       }
     });
@@ -15623,24 +15703,25 @@ class Exporter {
     ctx.body.push({ kind: "Return", src: r });
   }
   /** The class member a private name resolves to (the names are unique: private_names.ts). */
+  private addDynamicPrivateMembers(out: Map<string, PrivateMember>, cn: ts.ClassLikeDeclaration): void {
+    const brand = privateBrand(cn);
+    for (const m of cn.members) {
+      const nm = (m as { name?: ts.PropertyName }).name;
+      if (!nm || !ts.isPrivateIdentifier(nm)) continue;
+      const isStatic = this.isStaticMember(m);
+      const kind = ts.isPropertyDeclaration(m) ? "field" : ts.isMethodDeclaration(m) ? "method" : "accessor";
+      // on the chain under the hidden key: reached by key, no direct call
+      const e: PrivateMember = out.get(nm.text) ?? { classId: -1, classNode: cn, kind, isStatic };
+      if (ts.isGetAccessorDeclaration(m)) e.getter = -1;
+      if (ts.isSetAccessorDeclaration(m)) e.setter = -1;
+      if (kind !== "field" && !isStatic) e.brand = brand;
+      out.set(nm.text, e);
+    }
+  }
   private privateMember(id: ts.PrivateIdentifier): PrivateMember | undefined {
     if (!this.privateMembers) {
       const out = new Map<string, PrivateMember>();
-      for (const cn of this.dynamicClassNodes) {
-        const brand = privateBrand(cn);
-        for (const m of cn.members) {
-          const nm = (m as { name?: ts.PropertyName }).name;
-          if (!nm || !ts.isPrivateIdentifier(nm)) continue;
-          const isStatic = this.isStaticMember(m);
-          const kind = ts.isPropertyDeclaration(m) ? "field" : ts.isMethodDeclaration(m) ? "method" : "accessor";
-          // on the chain under the hidden key: reached by key, no direct call
-          const e: PrivateMember = out.get(nm.text) ?? { classId: -1, kind, isStatic };
-          if (ts.isGetAccessorDeclaration(m)) e.getter = -1;
-          if (ts.isSetAccessorDeclaration(m)) e.setter = -1;
-          if (kind !== "field" && !isStatic) e.brand = brand;
-          out.set(nm.text, e);
-        }
-      }
+      for (const cn of this.dynamicClassNodes) this.addDynamicPrivateMembers(out, cn);
       for (const [classId, cn] of this.classNodeOfId) {
         const brand = privateBrand(cn);
         for (const m of cn.members) {
@@ -15648,7 +15729,7 @@ class Exporter {
           if (!nm || !ts.isPrivateIdentifier(nm)) continue;
           const isStatic = this.isStaticMember(m);
           const kind = ts.isPropertyDeclaration(m) ? "field" : ts.isMethodDeclaration(m) ? "method" : "accessor";
-          const e: PrivateMember = out.get(nm.text) ?? { classId, kind, isStatic };
+          const e: PrivateMember = out.get(nm.text) ?? { classId, classNode: cn, kind, isStatic };
           const key = isStatic ? `${classId}:static:${nm.text}` : undefined;
           if (ts.isMethodDeclaration(m)) e.method = key ? this.staticMethodFunc.get(key) : this.methodFunc.get(`${classId}:method:${nm.text}`);
           else if (ts.isGetAccessorDeclaration(m)) e.getter = key ? this.staticGetterFunc.get(key) : this.methodFunc.get(`${classId}:getter:${nm.text}`);
@@ -15659,7 +15740,15 @@ class Exporter {
       }
       this.privateMembers = out;
     }
-    return this.privateMembers.get(id.text);
+    let found = this.privateMembers.get(id.text);
+    if (!found) {
+      const cn = this.findPrivateDeclaringClass(id);
+      if (cn) {
+        this.addDynamicPrivateMembers(this.privateMembers, cn);
+        found = this.privateMembers.get(id.text);
+      }
+    }
+    return found;
   }
   /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as the class is
    *  trusted as every typed access is; `this` in the class's own code too, unless the program has foreign
@@ -15680,6 +15769,11 @@ class Exporter {
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
   private checkPrivate(ctx: FnCtx, recvExpr: ts.Expression, recv: number, m: PrivateMember, text: string): void {
     if (this.privateReceiverProven(recvExpr, m)) return;
+    const dynKey = this.privateKeyExpr(ctx, m.classNode, m.brand ?? text);
+    if (dynKey !== undefined) {
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "private.checkDyn", args: [recv, dynKey] });
+      return;
+    }
     // an instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance;
     // a derived class's brand must also check that super() has installed the brand slot, not only the class index)
     const derivedBrand = m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined;
@@ -15690,6 +15784,12 @@ class Exporter {
     const text = access.name.text;
     const m = this.privateMember(access.name as ts.PrivateIdentifier);
     const field = (): number => {
+      const dynKey = m ? this.privateKeyExpr(ctx, m.classNode, text) : undefined;
+      if (dynKey !== undefined) {
+        const dst = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "LoadFieldDynamic", dst, obj: recv, key: dynKey });
+        return dst;
+      }
       this.readingPrivateField = true;
       const v = this.lowerReadFromRef(ctx, access, { obj: recv });
       this.readingPrivateField = false;
@@ -15727,6 +15827,11 @@ class Exporter {
       if (m.kind === "accessor" && m.setter === undefined) { this.emitThrowTypeError(ctx, access, `'${privateDisplayName(text)}' was defined without a setter`); return; }
       if (m.kind === "accessor" && !m.isStatic && m.classId >= 0) {
         ctx.body.push({ kind: "Call", dst: this.newLocal(ctx, "reference"), recv, callee: { kind: "Direct", func: m.setter! }, args: [rhs] });
+        return;
+      }
+      const dynKey = this.privateKeyExpr(ctx, m.classNode, text);
+      if (dynKey !== undefined) {
+        ctx.body.push({ kind: "StoreFieldDynamic", obj: recv, key: dynKey, src: rhs });
         return;
       }
     }

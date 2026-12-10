@@ -21581,6 +21581,28 @@ int ts_private_has(tsv obj, ts_key key){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) ts_throw_type_error_msg("Cannot use 'in' operator to search for a private name in a value that is not an object");
   return private_present(obj, key);
 }
+tsv ts_private_eval_suffix(void){
+  static uint64_t seq = 0;
+  char buf[24];
+  int n = snprintf(buf, sizeof buf, "\001%llu", (unsigned long long)++seq);
+  return ts_new_string(buf, (uint32_t)n);
+}
+void ts_private_check_dyn(tsv obj, tsv keyv){
+  ts_key key;
+  if (!ts_key_from_value(keyv, &key)) ts_throw_type_error_msg("Cannot access private member on an object whose class did not declare it");
+  ts_private_check(obj, key);
+}
+void ts_private_add_dyn(tsv obj, tsv keyv, const char* cls){
+  ts_key key;
+  if (!ts_key_from_value(keyv, &key)) return;
+  ts_private_add(obj, key, cls);
+}
+int ts_private_has_dyn(tsv obj, tsv keyv){
+  if (!ts_is_obj(obj) && !ts_is_func(obj)) ts_throw_type_error_msg("Cannot use 'in' operator to search for a private name in a value that is not an object");
+  ts_key key;
+  if (!ts_key_from_value(keyv, &key)) return 0;
+  return private_present(obj, key);
+}
 /* SetFunctionName's text for a property key: a symbol in brackets, its description (none: empty). */
 tsv ts_fn_key_name(tsv key){
   if (!ts_is_prim_cell(key)) return ts_to_string_v(key);
@@ -23002,7 +23024,10 @@ tsv ts_get_dyn_checked(tsv obj, tsv keyv){
 }
 tsv ts_get_dyn(tsv obj, tsv keyv){
   if (ts_is_null(obj) || ts_is_undef(obj)) return ts_get_dyn_checked(obj, keyv);   /* V8's TypeError (a symbol key read undefined) */
-  if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_get_v(obj, keyv, obj);
+  if (g_has_proxies && ts_is_proxy(obj)){
+    if (ts_is_str(keyv)){ ts_key key; if (ts_key_from_value(keyv, &key) && key_is_private(key)) return proxy_priv_get(obj, key); }
+    return ts_proxy_get_v(obj, keyv, obj);
+  }
   if (ts_is_str(keyv)){
     /* a string key reaches its id without an allocation (interning is the table's own memory): no root */
     ts_key key;
@@ -23055,7 +23080,10 @@ tsv ts_get_dyn_pic_checked(tsv obj, tsv keyv, ts_prop_ic* ic){
 
 /* obj[key] = v: dynamic property store using ToPropertyKey. */
 void ts_set_dyn(tsv obj, tsv keyv, tsv v){
-  if (g_has_proxies && ts_is_proxy(obj)){ ts_proxy_set_v(obj, keyv, v, obj); return; }
+  if (g_has_proxies && ts_is_proxy(obj)){
+    if (ts_is_str(keyv)){ ts_key key; if (ts_key_from_value(keyv, &key) && key_is_private(key)){ proxy_priv_set(obj, key, v); return; } }
+    ts_proxy_set_v(obj, keyv, v, obj); return;
+  }
   if (ts_is_str(keyv)){
     ts_gc_root(&obj); ts_gc_root(&v);
     ts_key key;
