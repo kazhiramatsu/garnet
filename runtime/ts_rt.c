@@ -3467,6 +3467,18 @@ static void shape_tables_reserve(void){
   }
   ts_abort_msg("cannot reserve the shape tables");
 }
+static void shape_publish_slots(uint32_t id, const ts_shape_desc* d, ts_shape_vec* v){
+  g_ts_shape_keys[id] = v->keys;
+  g_ts_shape_flags[id] = v->kflags;
+  for (uint32_t i = 0; i < TS_STATIC_SLOT_LIMIT; i++){
+    ts_key k = i < d->depth ? v->keys[i] : TS_KEY_NONE;
+    uint8_t f = i < d->depth ? v->kflags[i] : 0;
+    size_t at = (size_t)id * TS_STATIC_SLOT_LIMIT + i;
+    ts_key kt = (f & TS_PROP_INT32) ? (k | TS_PROBE_INT_TAG) : k;   /* an integer slot answers the tagged key */
+    g_ts_probe_rkeys[at] = !(f & TS_PROP_ACCESSOR) ? kt : TS_KEY_NONE;
+    g_ts_probe_wkeys[at] = (f & (TS_PROP_ACCESSOR | TS_PROP_WRITABLE)) == TS_PROP_WRITABLE ? kt : TS_KEY_NONE;
+  }
+}
 static void shape_desc_record(uint32_t id, uint32_t parent, ts_key key, uint8_t flags){
   if (TS_RT_UNLIKELY(!g_shapes)) shape_tables_reserve();
   if (TS_RT_UNLIKELY(id >= g_shapes_cap)) ts_abort_msg("a shape id beyond the reserved shape tables");
@@ -3488,16 +3500,7 @@ static void shape_desc_record(uint32_t id, uint32_t parent, ts_key key, uint8_t 
   v->keys[pdepth] = key; v->kflags[pdepth] = flags;
   v->claimed = d->depth;
   d->vec = v;
-  g_ts_shape_keys[id] = v->keys;
-  g_ts_shape_flags[id] = v->kflags;
-  for (uint32_t i = 0; i < TS_STATIC_SLOT_LIMIT; i++){
-    ts_key k = i < d->depth ? v->keys[i] : TS_KEY_NONE;
-    uint8_t f = i < d->depth ? v->kflags[i] : 0;
-    size_t at = (size_t)id * TS_STATIC_SLOT_LIMIT + i;
-    ts_key kt = (f & TS_PROP_INT32) ? (k | TS_PROBE_INT_TAG) : k;   /* an integer slot answers the tagged key */
-    g_ts_probe_rkeys[at] = !(f & TS_PROP_ACCESSOR) ? kt : TS_KEY_NONE;
-    g_ts_probe_wkeys[at] = (f & (TS_PROP_ACCESSOR | TS_PROP_WRITABLE)) == TS_PROP_WRITABLE ? kt : TS_KEY_NONE;
-  }
+  shape_publish_slots(id, d, v);
   if (d->depth >= TS_PROP_INDEX_MIN) shape_vec_index_add(v, pdepth);
 }
 /* Slot of `key` in a shape with an index, or -1: an entry of the chain's
@@ -3685,19 +3688,15 @@ static uint32_t shape_sibling_boxed(uint32_t sid, uint32_t slot){
   if (g_sibling_cache[hh].sibling && g_sibling_cache[hh].sid == sid && g_sibling_cache[hh].slot == slot) return g_sibling_cache[hh].sibling;
   uint32_t depth = g_shapes[sid].depth;
   if (slot >= depth) return TS_SHAPE_NONE;
-  uint32_t small[64];
-  uint32_t* ids = depth <= 64u ? small : (uint32_t*)malloc(sizeof(uint32_t) * depth);
-  if (!ids) return TS_SHAPE_NONE;
-  uint32_t id = sid;
-  for (uint32_t i = depth; i-- > 0; ){ ids[i] = id; id = g_shapes[id].parent; }
+  /* A batch shape has no intermediate descriptors. Its vector, like an ordinary
+     shape's, contains every slot in insertion order. Re-read it after each
+     transition because extending a shared vector may relocate its arrays. */
   uint32_t sh = TS_SHAPE_EMPTY;
   for (uint32_t i = 0; i < depth && sh != TS_SHAPE_NONE; i++){
-    const ts_shape_desc* d = &g_shapes[ids[i]];
-    uint8_t f = d->flags;
+    uint8_t f = g_ts_shape_flags[sid][i];
     if (i == slot) f = (uint8_t)(f & ~TS_PROP_INT32);
-    sh = shape_transition_f(sh, d->key, f);
+    sh = shape_transition_f(sh, g_ts_shape_keys[sid][i], f);
   }
-  if (ids != small) free(ids);
   if (sh != TS_SHAPE_NONE){ g_sibling_cache[hh].sid = sid; g_sibling_cache[hh].slot = slot; g_sibling_cache[hh].sibling = sh; }
   return sh;
 }
@@ -4966,6 +4965,69 @@ void ts_define_accessor_attr(tsv obj, ts_key key, tsv getter, tsv setter, int g_
   ts_write_barrier(obj, pref_val(p));
   ts_gc_unroot(3);
 }
+/* Reserve the public slots of a new, rooted prototype before installing its
+   methods. The emitter groups descriptors by class. Only statically named
+   data descriptors participate, so accessors and late interning keep their
+   original order. A duplicate rejects the entire class before publication. */
+static int props_define_fresh_batch(ts_object* o, ts_key constructor,
+                                    const ts_proto_method_desc* methods, uint32_t count){
+  if (count < 2 || g_shape_limit || g_region_mode || ts_obj_shape_id(o) != TS_SHAPE_EMPTY ||
+      obj_map_plain(o)->len || o->h.inline_cap || count > (1u << 27)) return 0;
+  uint32_t n = 1;
+  for (uint32_t i = 0; i < count; i++){
+    const ts_proto_method_desc* m = &methods[i];
+    if ((m->flags & (TS_PROTO_GETTER | TS_PROTO_SETTER)) || m->prop_name ||
+        m->method_key >= TS_USERSYM_KEY_BASE ||
+        (m->prop_key != TS_KEY_NONE && m->prop_key >= TS_USERSYM_KEY_BASE)) return 0;
+    n += 1u + (m->prop_key != TS_KEY_NONE);
+  }
+  if (!g_shapes) shape_tables_reserve();
+  if (g_next_shape >= g_shape_ids_limit) return 0;
+  ts_shape_vec* v = shape_vec_new(NULL, 0, n);
+  v->keys[0] = constructor;
+  uint32_t j = 1;
+  for (uint32_t i = 0; i < count; i++){
+    v->keys[j++] = methods[i].method_key;
+    if (methods[i].prop_key != TS_KEY_NONE) v->keys[j++] = methods[i].prop_key;
+  }
+  /* Reuse the duplicate detector as the permanent lookup index on wide shapes. */
+  if (n >= TS_PROP_INDEX_MIN){
+    uint32_t cap = 16u;
+    while ((uint64_t)n * 4u >= (uint64_t)cap * 3u) cap *= 2u;
+    v->index = calloc(cap, sizeof(*v->index));
+    if (!v->index) ts_abort_msg("out of memory indexing prototype");
+    v->index_cap = cap;
+    for (uint32_t i = 0; i < n; i++){
+      uint32_t at = prop_key_hash(v->keys[i]) & (cap - 1u);
+      while (v->index[at]){
+        if (v->keys[v->index[at] - 1u] == v->keys[i]) goto duplicate;
+        at = (at + 1u) & (cap - 1u);
+      }
+      v->index[at] = i + 1u;
+    }
+  } else {
+    for (uint32_t i = 1; i < n; i++)
+      for (uint32_t k = 0; k < i; k++) if (v->keys[k] == v->keys[i]) goto duplicate;
+  }
+  v->claimed = n;
+  memset(v->kflags, TS_PROP_WRITABLE | TS_PROP_CONFIGURABLE, n);
+  uint32_t id = g_next_shape++;
+  ts_shape_desc* d = &g_shapes[id];
+  d->parent = TS_SHAPE_EMPTY; d->key = v->keys[n - 1]; d->flags = v->kflags[n - 1];
+  d->depth = n; d->vec = v;
+  shape_publish_slots(id, d, v);
+  tsv* vals = gc_owned_alloc(&o->h, sizeof(tsv) * (size_t)n);
+  for (uint32_t i = 0; i < n; i++) vals[i] = TS_UNDEFINED;
+  ts_propmap* map = obj_map_plain(o);
+  map->props = (ts_prop*)vals; map->cap = n; map->len = n;
+  ts_obj_set_shape(o, id);
+  SHAPE_CHECK(o);
+  return 1;
+duplicate:
+  free(v->keys); free(v->kflags); free(v->index); free(v);
+  return 0;
+}
+
 void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_proto,
                                const ts_proto_class_desc* classes, uint32_t nclasses,
                                const ts_proto_method_desc* methods, uint32_t nmethods,
@@ -4976,6 +5038,9 @@ void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_p
     ts_gc_root(slot);
     if (set_cls_proto) ((ts_object*)ts_obj_ptr(*slot))->cls = TS_CLS_PROTO;
   }
+  const char* knob = getenv("TSAOT_PROTO_BATCH_SHAPE");
+  uint32_t* slots = nmethods && (!knob || strcmp(knob, "0")) ? calloc(nmethods, sizeof(*slots)) : NULL;
+  uint32_t cursor = 0;
   ts_key constructor = TS_KEY_NONE;
   for (uint32_t i = 0; i < nclasses; i++){
     int32_t parent = classes[i].parent;
@@ -4985,7 +5050,16 @@ void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_p
     uint32_t cid = classes[i].class_id;
     ts_set_proto(class_proto[cid], proto);
     if (constructor == TS_KEY_NONE) constructor = ts_intern_field("constructor", 11);
-    ts_define_data(class_proto[cid], constructor, TS_UNDEFINED, 0, 1, 1);
+    uint32_t first = cursor;
+    while (cursor < nmethods && methods[cursor].class_id == cid) cursor++;
+    if (slots && cursor != first && props_define_fresh_batch(ts_obj_ptr(class_proto[cid]), constructor,
+                                                             &methods[first], cursor - first)){
+      uint32_t slot = 1;
+      for (uint32_t j = first; j < cursor; j++){
+        slots[j] = slot;
+        slot += 1u + (methods[j].prop_key != TS_KEY_NONE);
+      }
+    } else ts_define_data(class_proto[cid], constructor, TS_UNDEFINED, 0, 1, 1);
   }
 
   /* Class slots stay rooted for the program lifetime. Root the temporary above
@@ -5000,6 +5074,18 @@ void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_p
     if (id != UINT32_MAX){
       ts_set_fn_meta(fn, fn_arity[id], fn_name[id]);
       if (fn_kind[id]) fn = ts_set_fn_kind(fn, fn_kind[id], id);
+    }
+    if (slots && slots[i]){
+      ts_object* o = ts_obj_ptr(*slot);
+      tsv* dest = ts_obj_slot_ptr(o, slots[i]);
+      *dest = fn;
+      ts_write_barrier_ptr(*slot, dest, fn);
+      if (m->prop_key != TS_KEY_NONE){
+        dest = ts_obj_slot_ptr(o, slots[i] + 1u);
+        *dest = fn;
+        ts_write_barrier_ptr(*slot, dest, fn);
+      }
+      continue;
     }
     ts_define_data(*slot, m->method_key, fn, 0, 1, 1);
     ts_key key = m->prop_key;
@@ -5023,6 +5109,7 @@ void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_p
       ts_define_accessor_attr(*slot, key, setter ? TS_UNDEFINED : fn, setter ? fn : TS_UNDEFINED, 1, 1, 0, 1);
     }
   }
+  free(slots);
   ts_gc_unroot(1);
 }
 

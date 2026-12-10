@@ -741,6 +741,42 @@ static void test_shape_chains(void){
      ((ts_object*)ts_ptr(p))->shape != ((ts_object*)ts_ptr(o))->shape);
   ts_gc_unroot(3);
 }
+/* Both table paths must publish the same keys and probes, including an overwrite
+   on a duplicated public name. The wide class also exercises indexed lookup. */
+static int test_prototype_batch(void){
+  const ts_proto_class_desc classes[] = {{0, -1}, {1, 0}};
+  ts_proto_method_desc methods[14];
+  tsv protos[2];
+  for (uint32_t i = 0; i < 14; i++){
+    methods[i] = (ts_proto_method_desc){
+      i < 12 ? 0u : 1u, UINT32_MAX, test_echo_handler, TS_KEY_METHOD(i),
+      i < 12 ? 610000u + i : 610012u, NULL, 0, TS_PROTO_THIS
+    };
+  }
+  ts_setup_prototypes_table(protos, TS_NULL, 1, classes, 2, methods, 14, NULL, NULL, NULL);
+  ts_gc_collect_young();
+  int ok = 1;
+  for (uint32_t c = 0; c < 2; c++){
+    ts_object* o = ts_obj_ptr(protos[c]);
+    uint32_t sid = ts_obj_shape_id(o);
+    uint32_t len = obj_map_plain(o)->len;
+    ok &= len == (c ? 4u : 25u) && sid != TS_SHAPE_NONE;
+    for (uint32_t slot = 0; slot < TS_STATIC_SLOT_LIMIT; slot++){
+      ts_key key = slot < len ? g_ts_shape_keys[sid][slot] : TS_KEY_NONE;
+      size_t probe = (size_t)sid * TS_STATIC_SLOT_LIMIT + slot;
+      ok &= g_ts_probe_rkeys[probe] == key && g_ts_probe_wkeys[probe] == key;
+    }
+  }
+  for (uint32_t i = 0; i < 14; i++){
+    tsv proto = protos[methods[i].class_id];
+    tsv fn = ts_get(proto, methods[i].method_key);
+    ok &= ts_is_func(fn);
+    if (i != 12) ok &= fn == ts_get(proto, methods[i].prop_key);
+    else ok &= fn != ts_get(proto, methods[i].prop_key);
+  }
+  ts_gc_unroot(2);
+  return ok;
+}
 /* Exercise the generated allocation paths before the debug young log forces each
    allocation through its slow path. The only references to the two young prototypes
    across collection are in their respective old cells. */
@@ -2402,6 +2438,8 @@ int main(){
     ts_gc_unroot(5);
   }
   test_conservative_roots();
+  int proto_batch_ok = test_prototype_batch();
+  CK("prototype table keys, probes and duplicate overwrite", proto_batch_ok);
   test_shape_chains();
   CK("shape chain: every key of a 600-key object reads back", g_sc_results[0]);
   CK("shape chain: a branch reads its own keys", g_sc_results[1]);
