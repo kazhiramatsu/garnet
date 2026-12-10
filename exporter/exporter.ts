@@ -3981,10 +3981,63 @@ class Exporter {
       n.forEachChild(scopes);
     };
     for (const m of this.modules) scopes(m);
+    // Cyclic or self-imported module bindings (A1/A2): if module `i` imports from (or
+    // re-exports via a cycle) a binding declared in module `declIdx >= i`, that binding
+    // has not finished initializing when `i` starts running, so lexical (`let`/`const`/
+    // `using`/`class`) and value `export default` bindings must carry a TDZ hole cell.
+    const modIndex = new Map<ts.SourceFile, number>();
+    this.modules.forEach((m, idx) => modIndex.set(m, idx));
+    const markModuleTdz = (sym: ts.Symbol | undefined, importerIdx: number): void => {
+      if (!sym || !this.moduleScopeSyms.has(sym)) return;
+      const decl = (sym.valueDeclaration ?? sym.declarations?.[0]) as ts.Node | undefined;
+      if (!decl) return;
+      const declIdx = modIndex.get(decl.getSourceFile());
+      if (declIdx === undefined || declIdx < importerIdx) return;
+      const isLexicalVar = ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
+        (decl.parent.flags & ts.NodeFlags.BlockScoped) !== 0;
+      const isClass = ts.isClassDeclaration(decl);
+      const isDefaultVal = this.isValueDefaultExport(decl) && !ts.isFunctionDeclaration(decl);
+      if (!isLexicalVar && !isClass && !isDefaultVal) return;
+      this.tdzBindings.add(sym);
+      this.cellBindings.add(sym);
+      this.cellOnlySyms.add(sym);
+    };
+    for (let i = 0; i < this.modules.length; i++) {
+      const m = this.modules[i];
+      for (const st of m.statements) {
+        if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
+        const clause = st.importClause;
+        if (clause.name) markModuleTdz(this.symbolOf(clause.name), i);
+        if (clause.namedBindings) {
+          if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) markModuleTdz(this.symbolOf(el.name), i);
+          } else if (ts.isNamespaceImport(clause.namedBindings)) {
+            const target = this.resolveModuleSf(st.moduleSpecifier);
+            const modSym = target ? this.moduleSymbolOf(target) : undefined;
+            if (modSym) {
+              for (const exp of this.checker.getExportsOfModule(modSym)) {
+                const canonical = this.unwrapImportAlias(exp) ?? exp;
+                markModuleTdz(canonical, i);
+              }
+            }
+          }
+        }
+      }
+    }
   }
-  /** The bindings a `let`, `const` or `using` statement declares. */
+  /** The bindings a `let`, `const`, `using`, `class`, or value `export default` statement declares. */
   private lexicalNames(stmt: ts.Statement): ts.Symbol[] {
     const out: ts.Symbol[] = [];
+    if (ts.isClassDeclaration(stmt)) {
+      const s = stmt.name ? this.symbolOf(stmt.name) : this.defaultExportSymbolOf(stmt);
+      if (s) out.push(s);
+      return out;
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && !ts.isIdentifier(stmt.expression)) {
+      const s = this.defaultExportSymbolOf(stmt);
+      if (s) out.push(s);
+      return out;
+    }
     if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.BlockScoped)) return out;
     const names = (n: ts.BindingName): void => {
       if (ts.isIdentifier(n)) { const s = this.symbolOf(n); if (s) out.push(s); return; }
@@ -4099,7 +4152,16 @@ class Exporter {
     };
     for (const it of items) {
       if (ts.isFunctionDeclaration(it)) continue;
-      if (ts.isClassDeclaration(it)) { runClass(it); continue; }
+      if (ts.isClassDeclaration(it)) {
+        runClass(it);
+        for (const s of this.lexicalNames(it)) if (reached.has(s) && lexical.has(s)) { this.tdzBindings.add(s); this.cellOnlySyms.add(s); }
+        continue;
+      }
+      if (ts.isExportAssignment(it) && !it.isExportEquals && !ts.isIdentifier(it.expression)) {
+        if (!holder(it.expression)) walk(it.expression);
+        for (const s of this.lexicalNames(it)) if (reached.has(s) && lexical.has(s)) { this.tdzBindings.add(s); this.cellOnlySyms.add(s); }
+        continue;
+      }
       if (ts.isVariableStatement(it)) {
         for (const d of it.declarationList.declarations) {
           if (d.initializer && !holder(d.initializer)) walk(d.initializer);

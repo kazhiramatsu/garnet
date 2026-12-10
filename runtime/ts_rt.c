@@ -13813,9 +13813,30 @@ static void cb_push_entry(uint32_t key, tsv val, void* ud){
 static void object_enum_check(tsv obj){
   if (ts_is_null(obj) || ts_is_undef(obj)) ts_throw_type_error_msg("Cannot convert undefined or null to object");
 }
+static int own_name_visible(uint32_t key);
+static tsv module_ns_value(tsv obj, ts_pref p);
 tsv ts_object_keys(tsv obj){
   object_enum_check(obj);
   if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_enumerable_keys(obj);
+  if (TS_RT_UNLIKELY(ts_is_obj(obj) && (((ts_object*)ts_ptr(obj))->h.flags & TS_HDR_MODULE_NS))){
+    ts_gc_root(&obj);
+    tsv out = ts_new_array(0); ts_gc_root(&out);
+    ts_object* o = (ts_object*)ts_ptr(obj);
+    uint32_t n = obj_map(o)->len;
+    for (uint32_t i = 0; i < n; i++){
+      o = (ts_object*)ts_ptr(obj);
+      if (i >= obj_map(o)->len) break;
+      ts_key k = obj_key_at(o, i);
+      if (!own_name_visible(k)) continue;
+      ts_pref p = { o, i };
+      if (!pref_is_enumerable(p)) continue;
+      /* ModuleNamespace [[GetOwnProperty]] calls [[Get]], throwing ReferenceError on uninitialized bindings. */
+      (void)module_ns_value(obj, p);
+      ts_array_push_rooted(out, ts_new_string_from_field_key(k));
+    }
+    ts_gc_unroot(2);
+    return out;
+  }
   ts_gc_root(&obj);
   enum_arr_ctx c; c.arr=ts_new_array(0); c.recv=obj; ts_gc_root(&c.arr);
   ts_prop_own_enum(obj, cb_push_key, &c);
@@ -18126,6 +18147,12 @@ int ts_has_own_dyn(tsv obj, tsv keyv){
   if (TS_RT_UNLIKELY(ts_object_like(keyv))) keyv = ts_property_key_value(keyv);
   /* [[GetOwnProperty]]: the trap (ts_has_own is the runtime's, which asks a Proxy nothing) */
   if (g_has_proxies && ts_is_proxy(obj)){ int own = !ts_is_undef(ts_proxy_get_own_desc(obj, keyv)); ts_gc_unroot(1); return own; }
+  if (TS_RT_UNLIKELY(ts_is_obj(obj) && (((ts_object*)ts_ptr(obj))->h.flags & TS_HDR_MODULE_NS))){
+    ts_key key;
+    int own = ts_key_from_value(keyv, &key) && !ts_is_undef(module_ns_descriptor(obj, key));
+    ts_gc_unroot(1);
+    return own;
+  }
   ts_key key;
   int ok = ts_key_from_value(keyv, &key);
   int r = ok ? ts_has_own(obj, key) : 0;
