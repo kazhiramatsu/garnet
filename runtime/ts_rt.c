@@ -2783,21 +2783,40 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
   if (site > TS_ALLOC_SITE_MAX) site = 0;
   ts_alloc_site* s = &g_alloc_sites[site];
   int old = site && s->state == TS_SITE_TENURED;
-  if (GC_CELL_RUNS_ZEROED && old && size > sizeof(ts_sized_head) && size <= 256u &&
+  if (GC_CELL_RUNS_ZEROED && size > sizeof(ts_sized_head) && size <= 256u &&
       (size - sizeof(ts_sized_head)) % sizeof(tsv) == 0){
-    size_t csz = (size + 15u) & ~(size_t)15u;
-    gc_pclass* c = &g_cclass_old_sized[csz / 16u - 1u];
-    char* p = c->ptr;
-    if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
-      c->ptr = p + csz;
-      ts_sized_head* sh = (ts_sized_head*)p;
-      sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_OLD; sh->h.flags = 0;
-      sh->h.pin_word = 0; sh->h.spare = (uint16_t)site;
-      ts_hdr_init_sized(&sh->h, size);
-      sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
-      ts_write_barrier_hdr(&sh->h, proto);
-      s->allocs++; TS_SITE_STAT_TOTAL(s);
-      return ts_obj(sh);
+    if (!old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)){
+      size_t csz = (size + 15u) & ~(size_t)15u;
+      gc_pclass* c = &g_cclass_sized[csz / 16u - 1u];
+      char* p = c->ptr;
+      if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
+        c->ptr = p + csz;
+        G0_ALLOC(TS_KIND_OBJECT, size);
+        RT_STAT_INC(kind_alloc[TS_KIND_OBJECT]); RT_STAT_ADD(kind_bytes[TS_KIND_OBJECT], size);
+        RT_STAT_INC(young_alloc);
+        ts_sized_head* sh = (ts_sized_head*)p;
+        sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_YOUNG; sh->h.flags = 0;
+        sh->h.pin_word = 0; sh->h.spare = (uint16_t)site;
+        ts_hdr_init_sized(&sh->h, size);
+        sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+        if (site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
+        return ts_obj(sh);
+      }
+    } else if (old){
+      size_t csz = (size + 15u) & ~(size_t)15u;
+      gc_pclass* c = &g_cclass_old_sized[csz / 16u - 1u];
+      char* p = c->ptr;
+      if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
+        c->ptr = p + csz;
+        ts_sized_head* sh = (ts_sized_head*)p;
+        sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_OLD; sh->h.flags = 0;
+        sh->h.pin_word = 0; sh->h.spare = (uint16_t)site;
+        ts_hdr_init_sized(&sh->h, size);
+        sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+        ts_write_barrier_hdr(&sh->h, proto);
+        s->allocs++; TS_SITE_STAT_TOTAL(s);
+        return ts_obj(sh);
+      }
     }
   }
   gc_pclass* classes = NULL;
@@ -3181,7 +3200,33 @@ static inline tsv new_array_lit4_impl(uint32_t n, tsv a, tsv b, tsv c, tsv d, in
 tsv ts_new_array_lit4(uint32_t n, tsv a, tsv b, tsv c, tsv d){ return new_array_lit4_impl(n, a, b, c, d, 0); }
 tsv ts_new_array_lit4_pretenured(uint32_t n, tsv a, tsv b, tsv c, tsv d){ return new_array_lit4_impl(n, a, b, c, d, 1); }
 tsv ts_new_array_lit4_site(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site){
-  return gc_site_note(new_array_lit4_impl(n, a, b, c, d, gc_site_tenured(site)), site);
+  if (site > TS_ALLOC_SITE_MAX) site = 0;
+  ts_alloc_site* s = &g_alloc_sites[site];
+  int old = site && s->state == TS_SITE_TENURED;
+  if (GC_CELL_RUNS_ZEROED && !old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_ARRAY) & 1u) && ts_proto_ref(g_array_proto_v)){
+    uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+    size_t size = ts_array_cell_bytes(cap);
+    size_t csz = (size + 15u) & ~(size_t)15u;
+    gc_pclass* pc = &g_cclass[csz / 16u - 1u];
+    char* p = pc->ptr;
+    if ((uintptr_t)p + csz <= (uintptr_t)pc->limit){
+      pc->ptr = p + csz;
+      G0_ALLOC(TS_KIND_ARRAY, size);
+      RT_STAT_INC(kind_alloc[TS_KIND_ARRAY]); RT_STAT_ADD(kind_bytes[TS_KIND_ARRAY], size);
+      RT_STAT_INC(young_alloc);
+      ts_array* arr = (ts_array*)p;
+      arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.gen = TS_GEN_YOUNG; arr->o.h.spare = (uint16_t)site;
+      arr->o.proto = g_array_proto_v;
+      arr->o.shape = TS_SHAPE_EMPTY;
+      arr->len = n; arr->cap = cap;
+      arr->data = ts_array_cell_elements(arr);
+      arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
+      if (cap == 4u) arr->data[3] = d;
+      if (site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
+      return ts_obj(arr);
+    }
+  }
+  return gc_site_note(new_array_lit4_impl(n, a, b, c, d, old), site);
 }
 tsv ts_new_array_lit(uint32_t n, const tsv* vals){ return new_array_lit_impl(n, vals, 0); }
 tsv ts_new_array_lit_pretenured(uint32_t n, const tsv* vals){ return new_array_lit_impl(n, vals, 1); }
@@ -10606,6 +10651,172 @@ tsv ts_map_set(tsv mv, tsv k, tsv v){
   TS_PUBLISHED_CHECK(mv, "Map");
   return map_set_unchecked(mv, k, v);
 }
+static inline long mapset_probe_ident(const uint32_t* index, uint32_t index_cap, const tsv* keys,
+                                      tsv k, uint32_t h, uint32_t* slot_out){
+  uint32_t mask = index_cap - 1u;
+  uint32_t slot = h & mask;
+  long ins = -1;
+  for (;;){
+    uint32_t w = index[slot];
+    if (w == 0u){
+      if (slot_out) *slot_out = (ins >= 0) ? (uint32_t)ins : slot;
+      return -1;
+    }
+    if (w == 1u){
+      if (ins < 0) ins = (long)slot;
+    } else if (((w ^ h) & ~mask) == 0u){
+      uint32_t di = (w & mask) - 2u;
+      if (keys[di] == k){
+        if (slot_out) *slot_out = slot;
+        return (long)di;
+      }
+    }
+    slot = (slot + 1u) & mask;
+  }
+}
+static inline long mapset_scan_ident(const tsv* keys, uint32_t len, tsv k){
+  for (uint32_t i = 0; i < len; i++){
+    if (keys[i] == k) return (long)i;
+  }
+  return -1;
+}
+tsv ts_map_set_num(tsv mv, double d, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv))){ tsv a[2] = { ts_num(d), v }; return ts_collection_method_dynamic(mv, "set", a, 2); }
+  TS_PUBLISHED_CHECK(mv, "Map");
+  ts_map* m = ts_obj_ptr(mv);
+  if (m->direct){
+    if (TS_RT_LIKELY(d >= 0.0 && d < (double)TS_MAP_DIRECT_MAX)){
+      uint32_t u = (uint32_t)d;
+      if (TS_RT_LIKELY((double)u == d)){
+        if (TS_RT_LIKELY(u < m->direct_cap)){
+          uint32_t di = m->direct[u];
+          if (di){
+            m->vals[di - 1u] = v;
+            if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, di - 1u, v);
+            return mv;
+          }
+        } else if ((uint64_t)u + 1u <= (uint64_t)(m->len - m->tombs + 1u) * TS_MAP_DIRECT_SPARSITY + 64u){
+          uint32_t cap = m->direct_cap;
+          while (cap < u + 1u) cap <<= 1;
+          uint32_t* nd = (uint32_t*)gc_owned_realloc(&m->o.h, m->direct, sizeof(uint32_t) * m->direct_cap, sizeof(uint32_t) * cap);
+          memset(nd + m->direct_cap, 0, sizeof(uint32_t) * (cap - m->direct_cap));
+          m->direct = nd; m->direct_cap = cap;
+        } else {
+          map_direct_to_hash(m);
+          goto hashed_num;
+        }
+        if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
+        uint32_t idx = m->len++;
+        if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
+        double du = (double)u;
+        uint32_t dh = sv0_hash_num_d(du);
+        m->keys[idx] = ts_num_nonnan(du); m->vals[idx] = v; m->hashes[idx] = dh;
+        m->bloom |= ts_mapset_bloom32(dh);
+        m->direct[u] = idx + 1u;
+        if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, idx, v);
+        return mv;
+      }
+    }
+    map_direct_to_hash(m);
+  }
+hashed_num:;
+  if (d == 0.0) d = 0.0;
+  tsv k = ts_num(d);
+  uint32_t h = sv0_hash_num_d(d);
+  uint32_t b = ts_mapset_bloom32(h);
+  uint32_t slot = 0;
+  long i;
+  if (TS_RT_UNLIKELY(d != d)){
+    if (m->index) i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot);
+    else if (!m->len || (m->bloom & b) != b) i = -1;
+    else i = mapset_scan(m->keys, m->hashes, m->len, k, h);
+  } else if (m->index){
+    i = mapset_probe_ident(m->index, m->index_cap, m->keys, k, h, &slot);
+  } else if (!m->len || (m->bloom & b) != b){
+    i = -1;
+  } else {
+    i = mapset_scan_ident(m->keys, m->len, k);
+  }
+  if (i >= 0){
+    m->vals[i] = v;
+    if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
+    return mv;
+  }
+  if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
+  uint32_t idx = m->len++;
+  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
+  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  m->bloom |= b;
+  if (m->index){
+    m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
+    map_index_maintain(m);
+  } else {
+    map_index_maintain(m);
+  }
+  if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, idx, v);
+  return mv;
+}
+tsv ts_map_set_str(tsv mv, tsv k, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv) || !ts_is_str(k))) return ts_map_set(mv, k, v);
+  TS_PUBLISHED_CHECK(mv, "Map");
+  ts_map* m = ts_obj_ptr(mv);
+  if (TS_RT_UNLIKELY(m->direct != NULL)) map_direct_to_hash(m);
+  uint32_t h = ts_str_hash_fast(k);
+  uint32_t b = ts_mapset_bloom32(h);
+  uint32_t slot = 0;
+  long i;
+  if (m->index) i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot);
+  else if (!m->len || (m->bloom & b) != b) i = -1;
+  else i = mapset_scan(m->keys, m->hashes, m->len, k, h);
+  if (i >= 0){
+    m->vals[i] = v;
+    if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
+    return mv;
+  }
+  if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
+  uint32_t idx = m->len++;
+  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
+  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  m->bloom |= b;
+  if (m->index) m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
+  mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+  if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)){
+    map_write_barrier(m, idx, k);
+    map_write_barrier(m, idx, v);
+  }
+  return mv;
+}
+tsv ts_map_set_ref(tsv mv, tsv k, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv) || !(ts_is_obj(k) || ts_is_func(k)) ||
+                     (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(k)))) return ts_map_set(mv, k, v);
+  TS_PUBLISHED_CHECK(mv, "Map");
+  ts_map* m = ts_obj_ptr(mv);
+  if (TS_RT_UNLIKELY(m->direct != NULL)) map_direct_to_hash(m);
+  uint32_t h = ts_ref_hash(k);
+  uint32_t b = ts_mapset_bloom32(h);
+  uint32_t slot = 0;
+  long i;
+  if (m->index) i = mapset_probe_ident(m->index, m->index_cap, m->keys, k, h, &slot);
+  else if (!m->len || (m->bloom & b) != b) i = -1;
+  else i = mapset_scan_ident(m->keys, m->len, k);
+  if (i >= 0){
+    m->vals[i] = v;
+    if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
+    return mv;
+  }
+  if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
+  uint32_t idx = m->len++;
+  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
+  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  m->bloom |= b;
+  if (m->index) m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
+  mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+  if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)){
+    map_write_barrier(m, idx, k);
+    map_write_barrier(m, idx, v);
+  }
+  return mv;
+}
 /* The common lookup, without a call: an indexed map and a number key, found
    by the key's very bits (a stored number key is canonical: +0, one NaN) or
    absent. -2 for anything else (another kind of key, a slot whose key is an
@@ -11172,6 +11383,82 @@ tsv ts_set_add(tsv sv, tsv v){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))) return ts_collection_method_dynamic(sv, "add", &v, 1);
   TS_PUBLISHED_CHECK(sv, "Set");
   return set_add_unchecked(sv, v);
+}
+tsv ts_set_add_num(tsv sv, double d){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv))){ tsv v = ts_num(d); return ts_collection_method_dynamic(sv, "add", &v, 1); }
+  TS_PUBLISHED_CHECK(sv, "Set");
+  ts_set_t* s = ts_obj_ptr(sv);
+  if (d == 0.0) d = 0.0;
+  tsv v = ts_num(d);
+  uint32_t h = sv0_hash_num_d(d);
+  uint32_t b = ts_mapset_bloom32(h);
+  uint32_t slot = 0;
+  long i;
+  if (TS_RT_UNLIKELY(d != d)){
+    if (s->index) i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot);
+    else if (!s->len || (s->bloom & b) != b) i = -1;
+    else i = mapset_scan(s->elems, s->hashes, s->len, v, h);
+  } else if (s->index){
+    i = mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, &slot);
+  } else if (!s->len || (s->bloom & b) != b){
+    i = -1;
+  } else {
+    i = mapset_scan_ident(s->elems, s->len, v);
+  }
+  if (i >= 0) return sv;
+  if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
+  uint32_t idx = s->len++;
+  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
+  s->elems[idx] = v; s->hashes[idx] = h;
+  s->bloom |= b;
+  if (s->index) s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  return sv;
+}
+tsv ts_set_add_str(tsv sv, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv) || !ts_is_str(v))) return ts_set_add(sv, v);
+  TS_PUBLISHED_CHECK(sv, "Set");
+  ts_set_t* s = ts_obj_ptr(sv);
+  uint32_t h = ts_str_hash_fast(v);
+  uint32_t b = ts_mapset_bloom32(h);
+  uint32_t slot = 0;
+  long i;
+  if (s->index) i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot);
+  else if (!s->len || (s->bloom & b) != b) i = -1;
+  else i = mapset_scan(s->elems, s->hashes, s->len, v, h);
+  if (i >= 0) return sv;
+  if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
+  uint32_t idx = s->len++;
+  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
+  s->elems[idx] = v; s->hashes[idx] = h;
+  s->bloom |= b;
+  if (s->index) s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
+  return sv;
+}
+tsv ts_set_add_ref(tsv sv, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv) || !(ts_is_obj(v) || ts_is_func(v)) ||
+                     (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(v)))) return ts_set_add(sv, v);
+  TS_PUBLISHED_CHECK(sv, "Set");
+  ts_set_t* s = ts_obj_ptr(sv);
+  uint32_t h = ts_ref_hash(v);
+  uint32_t b = ts_mapset_bloom32(h);
+  uint32_t slot = 0;
+  long i;
+  if (s->index) i = mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, &slot);
+  else if (!s->len || (s->bloom & b) != b) i = -1;
+  else i = mapset_scan_ident(s->elems, s->len, v);
+  if (i >= 0) return sv;
+  if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
+  uint32_t idx = s->len++;
+  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
+  s->elems[idx] = v; s->hashes[idx] = h;
+  s->bloom |= b;
+  if (s->index) s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
+  return sv;
 }
 int ts_set_has(tsv sv, tsv v){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))) return ts_truthy(ts_collection_method_dynamic(sv, "has", &v, 1));
@@ -23191,25 +23478,45 @@ tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
   if (site > TS_ALLOC_SITE_MAX) site = 0;
   ts_alloc_site* s = &g_alloc_sites[site];
   int old = site && s->state == TS_SITE_TENURED;
-  if (GC_CELL_RUNS_ZEROED && old){
+  if (GC_CELL_RUNS_ZEROED){
     uint32_t sh = L->shape, n = L->n;
     size_t size = sizeof(ts_object) + sizeof(tsv) * (size_t)n;
     if (sh - 1u < TS_SHAPE_MAX && n <= TS_INLINE_SLOTS_MAX && size <= 256u){
       size_t csz = (size + 15u) & ~(size_t)15u;
-      gc_pclass* c = &g_cclass_old[csz / 16u - 1u];
-      char* p = c->ptr;
-      if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
-        c->ptr = p + csz;
-        ts_object* o = (ts_object*)p;
-        o->h.kind = TS_KIND_OBJECT; o->h.gen = TS_GEN_OLD; o->h.spare = (uint16_t)site;
-        gc_hdr_init_plain(&o->h, n);
-        o->proto = g_object_proto_v; o->shape = sh; obj_map_plain(o)->len = n;
-        tsv* slots = ts_obj_inline_vals(o);
-        for (uint32_t i = 0; i < n; i++)
-          slots[i] = (L->kinds && L->kinds[i]) ? ts_int_slot_word(0) : TS_UNDEFINED;
-        ts_write_barrier_hdr(&o->h, o->proto);
-        s->allocs++; TS_SITE_STAT_TOTAL(s);
-        return ts_obj(o);
+      if (!old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)){
+        gc_pclass* c = &g_cclass[csz / 16u - 1u];
+        char* p = c->ptr;
+        if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
+          c->ptr = p + csz;
+          G0_ALLOC(TS_KIND_OBJECT, size);
+          RT_STAT_INC(kind_alloc[TS_KIND_OBJECT]); RT_STAT_ADD(kind_bytes[TS_KIND_OBJECT], size);
+          RT_STAT_INC(young_alloc);
+          ts_object* o = (ts_object*)p;
+          o->h.kind = TS_KIND_OBJECT; o->h.gen = TS_GEN_YOUNG; o->h.spare = (uint16_t)site;
+          gc_hdr_init_plain(&o->h, n);
+          o->proto = g_object_proto_v; o->shape = sh; obj_map_plain(o)->len = n;
+          tsv* slots = ts_obj_inline_vals(o);
+          for (uint32_t i = 0; i < n; i++)
+            slots[i] = (L->kinds && L->kinds[i]) ? ts_int_slot_word(0) : TS_UNDEFINED;
+          if (site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
+          return ts_obj(o);
+        }
+      } else if (old){
+        gc_pclass* c = &g_cclass_old[csz / 16u - 1u];
+        char* p = c->ptr;
+        if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
+          c->ptr = p + csz;
+          ts_object* o = (ts_object*)p;
+          o->h.kind = TS_KIND_OBJECT; o->h.gen = TS_GEN_OLD; o->h.spare = (uint16_t)site;
+          gc_hdr_init_plain(&o->h, n);
+          o->proto = g_object_proto_v; o->shape = sh; obj_map_plain(o)->len = n;
+          tsv* slots = ts_obj_inline_vals(o);
+          for (uint32_t i = 0; i < n; i++)
+            slots[i] = (L->kinds && L->kinds[i]) ? ts_int_slot_word(0) : TS_UNDEFINED;
+          ts_write_barrier_hdr(&o->h, o->proto);
+          s->allocs++; TS_SITE_STAT_TOTAL(s);
+          return ts_obj(o);
+        }
       }
     }
   }

@@ -1031,7 +1031,7 @@ interface FnCtx {
   localOfSymbol: Map<ts.Symbol, number>;
   cellAccess: Map<ts.Symbol, number>; // captured/owned cell binding -> local holding the cell
   recordLocals?: Map<ts.Node, number>; // capture contexts: owner function -> local holding its scope record
-  recordAccess?: Map<ts.Symbol, { obj: number; field: number }>; // record-resident binding -> (record local, field)
+  recordAccess?: Map<ts.Symbol, { obj: number; field: number; cls?: number }>; // record-resident binding -> (record local, field)
   storageLocals?: Set<number>;         // canonical variable-slot locals (written in place by `=`/`++`);
                                        // a read of one ALIASES the slot, so it must be snapshotted when
                                        // a later sibling in the same expression mutates it (eval order).
@@ -1377,6 +1377,7 @@ class Exporter {
   recordOwnerOf = new Map<ts.Symbol, ts.Node>();
   moduleCtxGlobal: number | undefined = undefined;
   freeCache = new Map<ts.Node, Set<ts.Symbol>>();
+  directFreeVars = new Map<ts.Node, Set<ts.Symbol>>();
   // freeVars fixpoint state: per-round results, previous-round results (used as
   // the value for in-progress nodes on call cycles), and the in-progress guard.
   freePass = new Map<ts.Node, Set<ts.Symbol>>();
@@ -3753,6 +3754,7 @@ class Exporter {
         }
       }
     }
+    this.directFreeVars.set(F, new Set(res));
     for (const g of nested) {
       for (const s of this.freeVarsInner(g)) {
         // A named function expression creates its own lexical self binding at
@@ -4382,7 +4384,12 @@ class Exporter {
     for (const s of frees) {
       if (this.valueBindings.has(s)) { values.push(s); continue; }
       const owner = this.captureContexts ? this.recordOwnerOf.get(s) : undefined;
-      if (owner === undefined) { cells.push(s); continue; }
+      if (owner === undefined) {
+        if (this.moduleCellGlobal.has(s)) continue;
+        cells.push(s);
+        continue;
+      }
+      if (owner === this.moduleInitNode && this.moduleCtxGlobal !== undefined) continue;
       let arr = recs.get(owner);
       if (!arr) { arr = []; recs.set(owner, arr); }
       arr.push(s);
@@ -4470,7 +4477,7 @@ class Exporter {
     (ctx.paramClasses ??= {})[lid] = slot.classId;
   }
   /** Where a captured binding's value lives in this function: (record, field) or (cell, VALUE). */
-  private capturedRef(ctx: FnCtx, sym: ts.Symbol): { obj: number; field: number } | undefined {
+  private capturedRef(ctx: FnCtx, sym: ts.Symbol): { obj: number; field: number; cls?: number } | undefined {
     const r = ctx.recordAccess?.get(sym);
     if (r !== undefined) return r;
     const cell = ctx.cellAccess.get(sym);
@@ -4482,11 +4489,11 @@ class Exporter {
   }
   loadCaptured(ctx: FnCtx, sym: ts.Symbol, dst: number): void {
     const r = this.capturedRef(ctx, sym)!;
-    ctx.body.push({ kind: "LoadField", dst, obj: r.obj, field: r.field });
+    ctx.body.push({ kind: "LoadField", dst, obj: r.obj, field: r.field, ...(r.cls ? { cls: r.cls } : {}) });
   }
   storeCaptured(ctx: FnCtx, sym: ts.Symbol, src: number): void {
     const r = this.capturedRef(ctx, sym)!;
-    ctx.body.push({ kind: "StoreField", obj: r.obj, field: r.field, src });
+    ctx.body.push({ kind: "StoreField", obj: r.obj, field: r.field, src, ...(r.cls ? { cls: r.cls } : {}) });
   }
   /** A module-scope binding published for methods (Step E): its record field,
    *  or the cell loaded from its GLOBALS[] slot. */
@@ -17969,6 +17976,40 @@ class Exporter {
     const captureSlots = this.captureSlots(freeVars);
     const emitCells = () => {
       for (const slot of captureSlots) this.bindCaptureParam(ctx, slot);
+      if (
+        this.moduleCtxGlobal !== undefined &&
+        this.moduleInitNode !== undefined &&
+        (node as unknown as ts.Node) !== this.moduleInitNode &&
+        !ctx.recordLocals?.has(this.moduleInitNode)
+      ) {
+        const rec = this.recordOfOwner.get(this.moduleInitNode);
+        if (rec !== undefined) {
+          const direct = this.directFreeVars.get(node as unknown as ts.Node);
+          let needsModCtx = this.lazyInitFns.has(node as unknown as ts.Node) || name === "__function_values_init";
+          if (!needsModCtx && direct !== undefined) {
+            for (const s of direct) {
+              if (this.recordOwnerOf.get(s) === this.moduleInitNode) { needsModCtx = true; break; }
+            }
+          }
+          if (needsModCtx) {
+            const lid = this.newLocal(ctx, "reference", "ctx___module_init", rec.binding);
+            ctx.body.push({ kind: "LoadGlobal", dst: lid, gref: this.moduleCtxGlobal });
+            (ctx.recordLocals ??= new Map()).set(this.moduleInitNode, lid);
+            const cls = this.recordClassHint(rec.classId);
+            for (const s of rec.syms) (ctx.recordAccess ??= new Map()).set(s, { obj: lid, field: rec.fields.get(s)!, cls });
+          }
+        }
+      }
+      if (this.lazyInitFns.has(node as unknown as ts.Node) || name === "__function_values_init") {
+        for (const s of freeVars) {
+          if (ctx.cellAccess.has(s) || ctx.recordAccess?.has(s)) continue;
+          const gid = this.moduleCellGlobal.get(s);
+          if (gid === undefined) continue;
+          const lid = this.newLocal(ctx, "reference", `modcell_${(s as { name?: string }).name ?? "v"}`, this.bindingIdOf(s));
+          ctx.body.push({ kind: "LoadGlobal", dst: lid, gref: gid });
+          ctx.cellAccess.set(s, lid);
+        }
+      }
       if (arrowThis) {
         // trailing lexical-this cell param; body reads `this` from its VALUE.
         const lid = this.newLocal(ctx, "reference", "cell_this", this.bindingIdOf(this.lexicalThisSym));

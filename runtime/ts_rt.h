@@ -2641,6 +2641,9 @@ double ts_json_dom_stringify_len(tjson_value* value);
 tsv      ts_new_map(void);
 int      ts_is_map(tsv v);
 tsv      ts_map_set(tsv m, tsv k, tsv v); /* returns the map (chainable) */
+tsv      ts_map_set_num(tsv m, double d, tsv v);
+tsv      ts_map_set_str(tsv m, tsv k, tsv v);
+tsv      ts_map_set_ref(tsv m, tsv k, tsv v);
 tsv      ts_map_get(tsv m, tsv k);        /* value or undefined */
 int      ts_map_has(tsv m, tsv k);
 int      ts_map_delete(tsv m, tsv k);     /* 1 if existed */
@@ -2658,6 +2661,9 @@ void     ts_map_foreach(tsv m, tsv cb);   /* cb(value, key) */
 tsv      ts_new_set(void);
 int      ts_is_set(tsv v);
 tsv      ts_set_add(tsv s, tsv v);        /* returns the set (chainable) */
+tsv      ts_set_add_num(tsv s, double d);
+tsv      ts_set_add_str(tsv s, tsv v);
+tsv      ts_set_add_ref(tsv s, tsv v);
 tsv      ts_set_seed(tsv s, tsv iterable);/* new Set(iterable) */
 tsv      ts_map_seed(tsv m, tsv iterable);/* new Map(iterable) */
 int      ts_set_has(tsv s, tsv v);

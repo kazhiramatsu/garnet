@@ -26626,6 +26626,18 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     false,
                 ),
                 // ---- Map ----
+                "map.set" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => (
+                    format!("ts_map_set_num({}, {}, {})", r, ctx.numc_double(args[0].0), v(1)),
+                    false,
+                ),
+                "map.set" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
+                    format!("ts_map_set_str({}, {}, {})", r, v(0), v(1)),
+                    false,
+                ),
+                "map.set" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
+                    format!("ts_map_set_ref({}, {}, {})", r, v(0), v(1)),
+                    false,
+                ),
                 "map.set" => (format!("ts_map_set({}, {}, {})", r, v(0), v(1)), false),
                 // a number key from an unboxed local: the indexed map's probe in
                 // line (ts_rt.h ts_map_get_num; TSAOT_MAP_NUM_INLINE=0 keeps the call)
@@ -26678,6 +26690,18 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "weakmap.has" => (format!("ts_bool(ts_weakmap_has({}, {}))", r, v(0)), false),
                 "weakmap.delete" => (format!("ts_bool(ts_weakmap_delete({}, {}))", r, v(0)), false),
                 // ---- Set ----
+                "set.add" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => (
+                    format!("ts_set_add_num({}, {})", r, ctx.numc_double(args[0].0)),
+                    false,
+                ),
+                "set.add" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
+                    format!("ts_set_add_str({}, {})", r, v(0)),
+                    false,
+                ),
+                "set.add" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
+                    format!("ts_set_add_ref({}, {})", r, v(0)),
+                    false,
+                ),
                 "set.add" => (format!("ts_set_add({}, {})", r, v(0)), false),
                 "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
                     format!("ts_bool(ts_set_has_str({}, {}))", r, v(0)),
