@@ -124,17 +124,19 @@ for arrows/methods/async/generators/non-functions. Remaining gaps:
   return the prototype (silent; use `Object.setPrototypeOf` /
   `Object.getPrototypeOf`).
 
-## for..of over a value of no known iterable type: no IteratorClose (Session 350, x65)
+## for..of over a value of no known iterable type: no IteratorClose on a throw (Session 350, x65; Session 371)
 
 A `for..of` whose expression type settles neither an array, a string nor a
 known iterable (`any`, `unknown`, a union of kinds, a type parameter) picks
-the protocol at run time (`docs/array_iterators_design.md`). When such a
-loop ends early (`break`, `return`, a throw) over an iterator that has a
-`return()` method (a generator, a custom iterator), the method is not
-called: V8 calls it (a generator's `finally` blocks run then; garnet runs
-them only if the generator is resumed). Arrays, strings, Map and Set
-iterators have no `return()` and are unaffected; typed loops over
-generators and iterators close as before.
+the protocol at run time (`docs/array_iterators_design.md`). Since Session 371
+a `break`, a `continue` of an outer loop and a `return` that leave such a loop
+close its iterator (IteratorClose, a no-op for an array), but in a typed program
+a throw out of the loop does not, nor does a jump that crosses a `try` with a
+`finally` inside the loop: V8 calls `return()` there (a generator's `finally`
+blocks run then; garnet runs them only if the generator is resumed). An untyped
+program closes it on every abrupt exit. Arrays, strings, Map and Set iterators
+have no `return()` and are unaffected; typed loops over generators and
+iterators close as before.
 
 ## Generators: parameters and an own `next` (Session 362)
 

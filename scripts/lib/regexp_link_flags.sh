@@ -125,7 +125,8 @@ tsaot_prepare_fetch_runtime() {
   local outdir="$work/fetch"
   mkdir -p "$outdir"
   local obj="$outdir/ts_rt_fetch.o"
-  if [[ ! -f "$obj" || "$default_rt_obj" -nt "$obj" || "$ROOT/runtime/ts_rt.h" -nt "$obj" || "$ROOT/runtime/ts_rt.c" -nt "$obj" ]]; then
+  # (made again when the default object or any runtime source is newer: a persistent work directory kept a stale one)
+  if [[ ! -f "$obj" || "$default_rt_obj" -nt "$obj" || -n "$(find "$ROOT/runtime" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$obj" -print -quit)" ]]; then
     $CC -c "$ROOT/runtime/ts_rt.c" -DTSAOT_ENABLE_FETCH=1 \
       -I"$ROOT/runtime" -o "$obj" || return 1
   fi

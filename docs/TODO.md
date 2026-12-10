@@ -14023,3 +14023,254 @@ Next session, in order:
    instruction classes (`scripts/insnclass.py`).
 3. The three fixtures of `attic/wt360-inspect-draft` that fail on main (`node/util_inspect`, `stdlib/console_format`,
    `errors/error_inspect`): the differences from Node listed above, then the fixtures on main.
+
+## Session 371 (2026-12-01): test262, what the night run had finished: the harness's module cases, import() of values, module linking, silent hoisting values
+
+Kaz: implement what is not implemented, from what the night's measurement has finished so far. The night run was still
+going in `build/wt_dc` (`language/statements`), so the work is in a new worktree, `build/wt_fix`, branch `s371-test262`
+from `s370-test262` (743290a). The finished chunks (`language` up to `statementList`, 14,249 cases): in scope 12,210,
+pass 12,035 (98.57%), not passing 175 (68 wrong, 107 refused).
+
+- **The harness hid the module cases.** The `dir` tier's V8 oracle was one flat directory of the cases: a case that
+  imports a fixture (or itself) failed under V8 with ERR_MODULE_NOT_FOUND, and the summary counted it as V8's failure
+  (`v8-also`): 137 cases of `language/module-code`, 45 of `expressions`, 7 of `import` so far, among them garnet's own
+  failures. Now `run_conformance.sh` writes the oracle as a tree, each case where it is beside its fixtures
+  (`exporter.js --transpile-batch` makes a name's directories), and `gen.mjs` copies a JSON, text or bytes fixture as
+  it is (it took `.js` only: every JSON module case was refused as an import of a missing module). asyncHelpers.js
+  looks for `$DONE` on the global object, which a module's top-level function is not: every `asyncTest` case (335
+  files) failed under V8 too; `gen.mjs` writes `globalThis.$DONE = $DONE`. A refused case is V8's failure as well when
+  V8 fails it in any way (it took a SyntaxError only, and V8's failures that print `TypeError [ERR_...]` were not
+  seen), a negative case V8 does not refuse either (a script's early error, which a module has not) is `v8-also`, and a
+  function built from a string reached through a value (`ctor('#!\n')`) is `no-eval`, negative cases included.
+  `language/module-code`, `language/import` and `language/expressions/dynamic-import` with the fixed harness on the
+  unchanged compiler: in scope 1,357, pass 1,161 (85.56%).
+- **import() of a value** (`docs/dynamic_import_design.md`): the modules a value can name are bundled, lazily, as a
+  literal's are: the string literals its type allows (`const m = "./a.js"`, a union) and the relative specifiers its
+  module spells as strings (`import(table[k])`, a specifier built at run time), as a bundler takes them; the program's
+  roots grow by the files TypeScript does not take as imports (`dynamicImportRoots`). The value's ToString picks the
+  module at run time (`ts_import_select`), a string that names none rejects as before. The literal-typed case no
+  longer trusts the type: a compile-time reject ("a static import is its compiled form") came from the file not being
+  in the program.
+- **`import.source(x)`** (source phase imports): the specifier's ToString rejects the promise when it throws; a module
+  the program has, or a file a relative specifier names at run time, is a JavaScript module with no source object (a
+  SyntaxError, as V8 rejects); another is not found (an Error). TypeScript 5.9's 18061 on it is not an error.
+- **Module linking** (`exporter/module_link.ts`, `docs/module_linking_design.md`): ResolveExport and the link errors of
+  each import and indirect export, through star exports, before anything is compiled. A missing export, a star
+  export's ambiguity and a cycle of indirect exports are SyntaxErrors: a compile error for a module the program runs
+  statically, a failed record for a lazy one (`ts_import_failed`: every `import()` of it, or of a lazy module importing
+  it, rejects with the SyntaxError, and none of it runs), its early errors and syntax errors too. A name a star export
+  reaches through a cycle resolved to nothing in TypeScript (garnet read undefined: silent); it takes ResolveExport's
+  binding. A namespace leaves out an ambiguous name. An import with `with { type: "json" }` of a name other than the
+  default is a link error (without the attribute the named exports stay, as a bundler's). A module's top level is
+  checked for lexical duplicates (its functions, classes, `let`/`const` and imports against each other and its vars:
+  `var f; function f() {}`); a string export name with a lone surrogate, a default or named import in `import defer`
+  (18058, 18059) are early errors. A namespace import's object is made at the start of the module initialization (its
+  binding exists before any module's code runs). An anonymous `export default function () {}` (or `function*`) is
+  hoisted as a named declaration (an importer in a cycle called undefined).
+- **A default-exported function its body assigns** (`export default function fn() { fn = 2; }`): the rebinding
+  rewrite takes it (`var fn = function () {}` and `export { fn as default }`); the default is the binding.
+- **Silent values found on the way**, each also wrong in typed programs:
+  - `function f(x) { var x; return x; }` was undefined (the hoisting set every var to undefined, a parameter's and a
+    function declaration's too): FunctionDeclarationInstantiation keeps them.
+  - A captured `var` read before its initializer (through a hoisted function: `var r = h(); var y = 1; function h() {
+    return y; }`) read 0: its record field had an integer representation, whose scalar starts at 0, not undefined.
+    Undefined is stored at the prologue where a read may come first (`capturedVarMayBeReadFirst`: no initialized
+    declaration as a statement of the body, a use before it, or a hoisted function's use with code running before
+    it). A var TypeScript types as a number stays that number's slot in a typed program (TypeScript assumes a closure
+    runs after the initializer; its 2454 reports direct reads only).
+  - A method's or an accessor's computed name in an object literal inside a function read an unset local: the free
+    variable analysis skipped the member with its name (`{ get [K]() {} }` defined "undefined", `get [f()]` called
+    undefined).
+  - An object literal's dynamic key `"__proto__"` set the prototype in a program that names `__proto__` (it defines an
+    own property): defined there, as is the literal `["__proto__"]`; a symbol or a BigInt as `{ __proto__: v }` was
+    taken as the prototype (cells with the object selector).
+- Smaller: a static member whose computed name is "prototype" is a TypeError where the class is defined
+  (`class.staticKey`); a symbol-keyed method of an object literal is named `[description]`; a computed method key's
+  ToPropertyKey runs once; `new undefined` is a TypeError (it was the ReferenceError of a missing global); a BigInt
+  literal as a property name is its decimal string (`rewriteBigIntPropertyNames`); `with {}` is accepted; a static
+  method called with spread arguments takes the general call. `dt` and `mf` relinked a stale `build/fetch/ts_rt_fetch.o`
+  (made once, never again: a link error after a runtime change); it follows the runtime's sources now.
+- Fixtures: bundler `dynamic_import_value`, `module_link`, `reject_link_missing` (EXPECT-REJECT), `default_fn_hoisted`;
+  conformance `objects/literal_proto_keys`, `objects/symbol_method_names`, `objects/bigint_property_names`,
+  `objects/computed_member_key_scope`, `classes/static_prototype_key`, `classes/static_call_spread`,
+  `expressions/new_undefined`, `hoisting/var_redeclares_parameter`, `hoisting/captured_var_read_first` (the last
+  three fail on the previous build). `mf`'s Node baseline names a sibling module spelled as a string with `.mjs`.
+- Gates (`build/gates_s371c`, the final state; `gates_s371b` the round before the last four changes): unit; conformance
+  855 / 855 plain; bundler 60 / 60; bench within its budgets; tsc-ts (`tsc_ts_native_s371c`) outputs identical,
+  instructions 1.0000 against Session 370's last build (`t3`); hono 1.0000, hono_app 1.0001, vue 0.9999, outputs
+  identical. ir-parity: 233 files differ, every difference one of the changes (a symbol-keyed method named, a computed
+  method key normalized once, a static computed key checked, `__proto__` keys defined, a captured var's undefined
+  stored, the namespace objects made first, `import.meta`'s and a reject's path in this worktree), 62 new.
+- Measured after the batch (`language/module-code`, `language/import`, `language/expressions/dynamic-import`, the fixed
+  harness): in scope 1,385, pass 1,348 (97.33%), from 1,161 of 1,357 (85.56%) on the unchanged compiler. The other
+  directories the night had finished, run again where a fix touched them (`expressions/object`,
+  `computed-property-names`, `expressions/new`, `arguments-object`, `expressions/assignment/dstr`, `class/elements`):
+  98.3% and up, what is left listed below.
+- **Second batch** (`gates_s371d`): JavaScript's early errors TypeScript reports as type errors only or lets through
+  unchecked: `delete ((x))` in strict code, two `__proto__: v` of one literal (not of a destructuring pattern), an
+  escaped `async`. `static constructor() {}` (and its async, generator and accessor forms) is a static method named
+  "constructor": written `static ["constructor"]()` before the program is built (TypeScript takes it for a
+  constructor, 1089). `tests/rejects_syntax.sh` has the new rejects, fixture `classes/static_constructor_method`.
+  - `gate.sh ci`'s fetch-aot check looked for `ts_global_set("fetch"`, which Session 370's 5860fe5 made
+    `ts_global_set_enumerable`: the gate had failed since (the gates after it ran no `ci`). Updated.
+  - Gates: ci (after the fix); conformance 856 / 856; bundler 60 / 60; bench within its budgets; ir-parity identical,
+    6 new (the fixture); tsc-ts outputs identical, instructions 1.0000 against the first batch's build.
+
+- **Third batch: the module namespace object** (`gates_s371e`). Its exports were getters, which
+  `getOwnPropertyDescriptor` showed and `defineProperty` refused to turn into data properties. Marked now
+  (`TS_HDR_MODULE_NS`, `object.markNamespace`), it answers as the specification's exotic object: an export's
+  descriptor is a data property of the binding's current value, `[[DefineOwnProperty]]` succeeds only as what the
+  export already is (`module_ns_define` under `define_own_property`, so the literal descriptors' emitted forms too),
+  `Object.freeze` of a namespace with an export is a TypeError (`docs/module_linking_design.md`). Bundler fixture
+  `namespace_object`. `dynamic-import/namespace` 59 of 59 in scope, `module-code/namespace` 30 of 37 (the rest an
+  uninitialized binding read through the namespace); `built-ins/Object/defineProperty` 1,110 of 1,112 (the two a
+  JSON method as a value). Gates: unit; conformance 856 / 856; bundler 61 / 61; bench within its budgets; ir-parity
+  23 differ, each a namespace's mark, 3 new; tsc-ts instructions 1.0001, hono 0.9999, hono_app 1.0000, vue 1.0001,
+  outputs identical.
+
+What is left of the finished chunks (in scope, after the three batches), largest first:
+1. **An imported binding's dead zone in a cycle** (12 of `module-code`: `instn-iee-bndng-*`, `instn-named-bndng-*`,
+   and 7 of `module-code/namespace`, read through the namespace): a `let`/`const`/`class` export read before its
+   module evaluated is a ReferenceError (`docs/tdz_design.md` does not see through an import cycle, and a class
+   binding keeps the undefined test of `binding.check`).
+2. A namespace's `[[Set]]` and `[[Delete]]` messages (V8 fails those cases too, as it runs them sloppy-only).
+3. **Private names per class evaluation** (7 of `expressions/class`): CLAUDE.md's known item.
+4. **The constructor's this-binding state** (3): a second `super()` calls the parent and then throws a ReferenceError,
+   `this` through an arrow before `super()` too.
+5. TypeScript's parser: an escaped `get` / `static` as a class field's name before a line break (6, TS1260/1005),
+   Unicode 16 and 17 identifier characters (4, TS1127), `export const x = await {}` (2, TS1005), a hashbang after the
+   harness's header (1).
+6. One each: a function's own `prototype` set to undefined drops the property (`async-generator/default-proto`); the
+   key order of a class prototype with computed members; `export * as "a string"`; `import defer` of a missing module;
+   a dynamic import of a specifier built by concatenation, through a patched `Array.prototype.toString`; two
+   top-level-await orderings; `yield*` over a boolean through a patched `Boolean.prototype[Symbol.iterator]`;
+   `arguments[Symbol.iterator]` as an own property and `delete arguments.length` (CLAUDE.md).
+
+State at the end of the session: `s371-test262` (in `build/wt_fix`) pushed, three commits on `s370-test262`, not merged
+into main. ir-parity's snapshot taken at its tip (the morning's kept as `build/ir_parity/snap_2026-12-01`). The night
+run goes on in `build/wt_dc` with the harness of 743290a.
+
+`language/statements` ended during the session (9,399 cases, in scope 98.59%, 122 not passing under the old build):
+its 122 run again on this branch's tip, 8 pass and 7 are V8's failures under the fixed harness; 107 are left, by
+cause: 26 early errors of `await using` (in a `switch` clause and the like), 13 `this` before `super()` (the
+constructor's this-binding state, item 4 above), 11 a private field set on an object without it is no TypeError, 8 a
+`for..of` iterator's close (`return` null or a getter, after break / continue / throw / return), 6 private methods
+and accessors installed before `super()` returns, 5 `for await` over a sync iterable refused, 5 `extends Function`, 5
+the lexical scopes of `for` and `catch` heads (`scope-*-lex-open/close`), 4 aborts of "dynamic method dispatch is not
+yet implemented" (`derived-class-return-override-*-arrow`: loud, a crash), 4 private names per evaluation, and single
+ones. The list: `scripts/test262/cases.sh` with those paths, from `build/t262_saved` in `build/wt_fix`.
+
+**The night run stopped** (Kaz, 12:59): every directory of `language` and `built-ins/AbstractModuleSource`,
+`AggregateError` done, `built-ins/Array` redone when it goes on. **The list of what is not implemented**, from all of
+them run again on this branch where they failed or the old harness had hidden them: `docs/test262_language_gaps.md`
+(166 cases not passing, 156 of them garnet's, by cause and size; implementation not started, Kaz's word).
+
+Next session, in order:
+0. The night run's results, once it ends (about 21:40 on 2026-12-01), read with this branch's harness: its logs were
+   made with the old one, so every case that imports a fixture or itself counts as V8's failure there, and so does
+   every `asyncTest` case (`built-ins/Array/fromAsync`, much of `Promise`, `AsyncGenerator...`). Summarize with this
+   branch's `scripts/test262/summary.py`, then run again with `scripts/test262/cases.sh` from `build/wt_fix` the
+   directories with `flags: [async]` or fixtures, and fix the largest causes first, each with a fixture.
+1. The items left above, the dead zone of an imported binding first.
+2. Session 370's list: `ts_obj_ptr` in the runtime's hot functions; slice 4's measurements; the three fixtures of
+   `attic/wt360-inspect-draft`.
+
+## Session 371 (2) (2026-12-01): test262's list fixed from the small and silent end; the silent bugs found on the way
+
+Kaz: "fix whatever can be fixed, one after another", from `docs/test262_language_gaps.md`. Worked in `build/wt_fix`
+(`s371-test262`); the night run stays stopped.
+
+Silent miscompiles found while fixing the list (each a fixture):
+- **`for (let ...)` heads with captured bindings** (`closures/for_let_per_iteration_decls.ts`): only a head of one
+  identifier got a binding per iteration, so `for (let i = 0, n = 3; i < n; i++) fns.push(() => i)` gave `3,3,3`
+  (a pattern too); and the copy between iterations went through a number local, so a string or an object became NaN
+  (`for (let s = "a"; s.length < 4; s += "a")` ran once, typed and untyped). Every captured name of the head is a cell per
+  iteration now, copied as a reference; a closure an initializer made keeps the first environment (the copy before
+  the first test).
+- **Closures made in a try block and in its catch** (`exceptions/closures_in_try_and_catch.ts`): LLVM's stack coloring
+  takes a stack slot's lifetime to start at its first use and the CFG has no edge for the longjmp, so a stack closure
+  first touched in a try body and one first touched in the catch body shared a slot: the try's closure ran the catch's
+  (typed, `-O1` and up). emit_c initializes the stack cells where they are declared in a function with a try
+  (`= {0}`, `emit_stack_cell_decls`).
+- **`export default x` was an alias of x** (bundler `default_export_value`): a later `x = 2` changed what importers saw,
+  and an unresolvable x was no ReferenceError (list A3). A source rewrite reads x into a const where the statement
+  stands when the two can differ (`rewriteDefaultExportedBindings`, `docs/module_linking_design.md`).
+- **A static field over a member of its name** (`classes/static_field_define.ts`, list B10): it was a [[Set]], so an
+  ancestor's static setter ran instead of the definition, and the class's own static method of the name stayed what
+  `C.g` resolved to. A static field over a method or accessor, its own or an ancestor's, is defined now, and such a name
+  is not resolved to the method at compile time.
+- **The Error constructors** (`errors/error_constructor_edges.ts`, F2): a Symbol message was stored as "Symbol(s)" (a
+  TypeError), `Error.prototype = {}` replaced the prototype (not writable: a TypeError in a module), AggregateError's
+  length was 1.
+- **A function's `prototype`** (`functions/prototype_not_an_object.ts`, F3): set to undefined it stopped being an own
+  property (and a generator's could not be written again), a Symbol or a BigInt one became the instance's [[Prototype]],
+  and Reflect.construct's newTarget whose `prototype` is not an object gave the target's prototype instead of
+  Object.prototype (`proto_undef`, `proto_value_is_object`).
+- **A `for..of` over a value of no known iterable type** (`iteration/forof_any_close.ts`, C1): a `break`, a `continue` of
+  an outer loop or a `return` left the iterator open (an `any` generator's `finally` never ran). They close it now where
+  they jump (`emitLoopExitCloses`), a throw only in untyped programs (a try/finally around the loop there; the typed gap is
+  in `KNOWN_GAPS.md`).
+- **A catch parameter's closure** was right; what looked like one was the stack-slot bug above.
+
+The list's items done: D1-D4 (early errors: `using` in a case clause and a `for..of` head with an initializer, hidden
+by the using rewrite; a catch parameter redeclared, `return` in a static block, a for head's name redeclared by `var`,
+an assignment pattern's rest not last; `early_errors.ts`, `tests/rejects_syntax.sh`), A3, A6 (`export * as "a b"`), A7
+(a lazy module whose static import names no file fails its `import()`), A8 (2 of 3: concatenated `import()` specifiers,
+`concatenatedStrings`; the third patches `Array.prototype.toString`), B7 (`extends` a Proxy of a non-constructor, the
+message without the program's code), B10, C1, C2 (`for await` over a value whose type shows no iterator: GetIterator at
+run time), C4 (the head scopes: per-iteration cells, a pattern's names in the head expression's dead zone), E1 (a `for
+(using x of [x])` reads its own binding uninitialized; an `await using` never evaluated makes no await; `delete C.name` of
+a class with statics), F2, F3, F6 (`Object.constructor` as a value).
+
+test262 on this branch (cases.sh): `language/statements/for-of` 713 of 717 in scope; `for`, `for-in`, `try`, `using`,
+`await-using` 811 of 812; `module-code`, `export`, `import` 563 of 584; the early-error cases 26 of 26.
+
+Gates (`build/gates_s371f`): unit, conf all 866/866, bundler 64/64, bench in budget.
+
+Later the same evening (second batch):
+- **B5 / B6, derived constructors**: `this` stays unbound through super()'s own arguments (`super(this)`, `super(super.m())`,
+  `super.m()` before super()), and a derived constructor that completes or returns before any super() is a ReferenceError
+  (`checkDerivedReturn`; left alone when an arrow of the constructor calls super()). A dynamic derived class's `return`
+  of a primitive is a TypeError of the construction, not of the `return` (a catch of the constructor's own saw it):
+  `ts_dyn_result` answers `TS_DYN_BAD_RETURN` and `ts_construct` throws; a Symbol is no object to return; a `return` in
+  a dynamic constructor closes the `for..of` loops it leaves. Left: super() through an arrow in a dynamic class (an
+  abort), a `return;` before a finally's super(), `this` in an arrow before super().
+- **B8, a class declaration the program assigns** (unchecked code): `let C = class C {};` where it stands
+  (`fn_rebind_rewrite.ts`). `new C()` after `C = null` made an instance of the class (static resolution), a method read
+  the outer binding, an assignment in the class body was no TypeError.
+- **v8-also** (Kaz: implement what the specification settles, V8's failure or not). `summary.py` counted a case garnet
+  passes and V8 fails as V8's: 496 of them in the night run's logs (proper tail calls the C compiler made loops, the
+  key V8 converts twice). Of the 766 left after the sloppy-only (`noStrict`, 726) and the unsettled proposals (import
+  defer, source phase, decorators, 231), 522 pass on this branch. Fixed: an assignment that reads and writes `o[k]`
+  converts an object key once (`key.once`; V8 converts it twice, so `tests/spec_over_v8.sh` in ci_fast holds it, not a
+  differential fixture), a class field named by an escaped contextual keyword before a line break
+  (`escaped_keyword_rewrite.ts`, 23 cases), a hashbang case keeps its first line first (gen.mjs), and test262 runs leave
+  an unhandled rejection unreported (`TSAOT_UNHANDLED_REJECTIONS=none`, Node's `--unhandled-rejections=none` for the
+  oracle). What stays V8's: the script-goal cases (a module reserves `await`, has no global `this`, refuses a function and
+  a `var` of one name at its top level), host hooks (`$262.createRealm`), Unicode 16/17 identifiers (TypeScript's
+  scanner), `with`.
+
+test262 on this branch: `language/statements/class` 4,240 of 4,276 in scope (no case the night run passed fails);
+the v8-also candidates 522 of 540 in scope; `summary.py` over the night run's logs: 21,235 of 21,501 (98.76%).
+Gates (`build/gates_s371f`): unit, conf all 868/868, bundler 64/64, bench in budget, ci (with `tests/spec_over_v8.sh`).
+
+Third batch:
+- **A regression of the second batch, found by running the expression directories**: converting an object key once
+  (`key.once`) ran the key's `toString` before the read's ToObject of the base, so `null[key] ^= v` threw the key's
+  error instead of the TypeError (33 cases of compound-assignment, logical-assignment and the update expressions).
+  `ts_property_key_once(base, key)` tests the base first; `expressions/compound_assignment_null_base.ts`.
+- **F4, a primitive's property write**: `0..x = v` goes through Number.prototype's chain (a setter or a Proxy's set
+  trap runs with the primitive as the receiver: `primitive_set_through_chain`), else the TypeError; a Symbol's write was
+  silently ignored and is a TypeError now; a string's own `length` and indices say "read only" as V8 does.
+- **F5, a primitive's iteration**: `yield*`, `for..of`, a spread and an array pattern over a number, a boolean, a Symbol
+  or a BigInt take the iterator its wrapper's prototype has (`ts_iter_acquire`, `forof_open_limit`, the spread):
+  `objects/primitive_wrapper_chain.ts`.
+- **A1, part**: the dead zone of a module's `let` / `const` read back through an import cycle from a closure (the TDZ
+  pass follows an import that names the module's own binding, `tdzScope`). Classes stay outside the pass.
+- **The test262 runner's silent unhandled rejections** kept a top-level await's rejection quiet too (4 negative cases):
+  the entry module's evaluation promise is handed to the runtime (`ts_entry_result`, emit_c) and reported whatever the
+  mode.
+
+test262: compound-assignment, logical-assignment, prefix/postfix 567 of 567 in scope; `module-code` 552 of 571 (the
+rest A1 classes, A2, A4, A5); `top-level-await` 245 of 249. Gates: unit, conf all 870/870, bundler 64/64, bench in
+budget, ci.

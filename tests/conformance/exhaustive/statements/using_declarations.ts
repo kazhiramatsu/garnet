@@ -17,7 +17,8 @@ for (using r of [res("1"), res("2")]) log.push("loop " + r.name);
 console.log(flush());
 for (using i = res("i"); log.length < 1;) log.push("iter");
 console.log(flush());
-switch (1) { case 1: using s = res("s"); log.push("case"); break; default: log.push("no"); }
+// (a using declaration directly in a case clause is an early error: in a block of its own)
+switch (1) { case 1: { using s = res("s"); log.push("case"); break; } default: log.push("no"); }
 console.log(flush());
 { using n = null, u = undefined; log.push("null ok"); }
 console.log(flush());

@@ -61,6 +61,7 @@ grep -q 'TSAOT_NEEDS_FETCH' "$tmp/fetch.c" || {
   echo "[fetch-aot] FAIL: fetch call did not emit fetch marker"
   exit 1
 }
+# (fetch is a host global Node makes enumerable: ts_global_set_enumerable since Session 370's 5860fe5)
 grep -Fq 'ts_global_set_enumerable("fetch", ts_make_global_fn(ts_fnval_global_fetch,' "$tmp/fetch.c" || {
   echo "[fetch-aot] FAIL: fetch program did not register global fetch"
   exit 1

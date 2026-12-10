@@ -36,6 +36,7 @@ bash "$ROOT/tests/rejects_unsupported_stdlib.sh" || rc=1
 bash "$ROOT/tests/rejects_bigint_etc.sh" || rc=1
 bash "$ROOT/tests/rejects_symbol.sh" || rc=1
 bash "$ROOT/tests/known_neg_zero.sh" || rc=1
+echo ">>> what the specification says where V8 does not"; bash "$ROOT/tests/spec_over_v8.sh" || rc=1
 bash "$ROOT/tests/string_concat_aot_gate.sh" || rc=1
 bash "$ROOT/tests/jsx_aot_gate.sh" || rc=1
 bash "$ROOT/tests/runtime_anymethod_safe.sh" || rc=1

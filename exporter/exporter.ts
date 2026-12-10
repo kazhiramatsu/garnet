@@ -19,10 +19,12 @@
 import * as ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
-import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, dynamicClasses } from "./class_extract";
+import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, isMultiEvalPrivateClass, dynamicClasses } from "./class_extract";
 import { jsEarlyErrors } from "./early_errors";
+import { ModuleLinker } from "./module_link";
 import { rewriteUsing } from "./using_rewrite";
-import { rewriteReboundFunctions } from "./fn_rebind_rewrite";
+import { rewriteDefaultExportedBindings, rewriteReboundFunctions } from "./fn_rebind_rewrite";
+import { rewriteEscapedKeywordMembers } from "./escaped_keyword_rewrite";
 import { uniquePrivateNames, privateDisplayName, privateBrand, PRIVATE_MARK } from "./private_names";
 import { JSX_ENTITIES } from "./jsx_entities";
 /** A regexp literal's text split into its source and flags (`/src/flags`). */
@@ -104,10 +106,18 @@ function isNodeBuiltinSpecifier(spec: string): boolean {
  *  an object literal is valid). */
 const NOT_EARLY_GRAMMAR = new Set([1117, 1149, 1202, 1203, 1205, 1208, 1259, 1261, 1286, 1287, 1323, 1324, 1343, 1371, 1375, 1378, 1432, 1470, 1471, 1479, 1484]);
 /** JavaScript's early errors that TypeScript makes in the checker. */
-const CHECKER_EARLY_ERRORS = new Set([2300, 2303, 2305, 2306, 2459, 2460, 2614, 2661, 2335, 2337, 2338, 2357, 2364, 2392, 2451, 2462, 2523, 2524, 2660, 2777, 2779, 2815, 5076, 17006, 17007, 17012, 17013, 18006, 18011, 18012, 18016, 18061]);
+const CHECKER_EARLY_ERRORS = new Set([2300, 2303, 2305, 2306, 2459, 2460, 2614, 2661, 2335, 2337, 2338, 2357, 2364, 2392, 2451, 2462, 2523, 2524, 2660, 2777, 2779, 2815, 5076, 17006, 17007, 17012, 17013, 18006, 18011, 18012, 18016, 18058, 18059, 18061]);
+/** TypeScript's "not a valid meta-property" on `import.source(...)`, the source phase import (garnet lowers it, a
+ *  TypeScript that does not know it yet types the call as any). */
+function isImportSourceDiagnostic(d: ts.Diagnostic): boolean {
+  // (the diagnostic stands on the name: `source`, after `import.`)
+  return d.code === 18061 && d.file !== undefined && d.start !== undefined &&
+    /\bimport\s*\.\s*$/.test(d.file.text.slice(Math.max(0, d.start - 64), d.start)) && /^source\s*\(/.test(d.file.text.slice(d.start, d.start + 64));
+}
 /** Does this diagnostic say what JavaScript itself refuses before running? Under TSAOT_UNTYPED no type is
  *  trusted, but such a program is still not compiled. */
 function isEarlyError(d: ts.Diagnostic): boolean {
+  if (isImportSourceDiagnostic(d)) return false;
   // two functions of one name: a module's lexical declarations, a script's hoisted vars
   if (d.code === 2393) return d.file !== undefined && ts.isExternalModule(d.file);
   // a redeclaration against another file (a script's `name` and lib.dom's) is the checker's view of scripts
@@ -589,6 +599,49 @@ function jsonModuleSource(text: string): string {
   const init = text.length > 256 * 1024 ? `const __json: any = JSON.parse(${JSON.stringify(text)});` : `const __json = ${text.trim()};`;
   return `${init}\nexport default __json;\n${named}`;
 }
+/** A BigInt literal as a property name (`{ 1n: v }`, `1n() {}`, `{ 1n: a } = o`) is the property named by its
+ *  value's decimal string, as a numeric literal's is: written as that string before the program is built. */
+function rewriteBigIntPropertyNames(sf: ts.SourceFile): string | undefined {
+  if (!/[0-9a-fA-F_]n\s*[:(]/.test(sf.text)) return undefined;
+  const edits: { pos: number; end: number; text: string }[] = [];
+  const visit = (n: ts.Node): void => {
+    const name = (ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n) || ts.isPropertyDeclaration(n) || ts.isGetAccessorDeclaration(n) ||
+      ts.isSetAccessorDeclaration(n)) ? n.name : ts.isBindingElement(n) ? n.propertyName : undefined;
+    if (name && name.kind === ts.SyntaxKind.BigIntLiteral) {
+      let v: string | undefined;
+      try { v = BigInt((name as ts.BigIntLiteral).text.replace(/n$/, "").replace(/_/g, "")).toString(); } catch { v = undefined; }
+      if (v !== undefined) edits.push({ pos: name.getStart(sf), end: name.end, text: JSON.stringify(v) });
+    }
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  if (edits.length === 0) return undefined;
+  let text = sf.text;
+  for (const e of edits.sort((a, b) => b.pos - a.pos)) text = text.slice(0, e.pos) + e.text + text.slice(e.end);
+  return text;
+}
+/** `static constructor() {}` (or its async, generator or accessor form) is a static method named "constructor", which
+ *  TypeScript takes for a constructor (1089): written `static ["constructor"]() {}` before the program is built. */
+function rewriteStaticConstructorMethods(sf: ts.SourceFile): string | undefined {
+  if (!/\bstatic\b[\s\S]*\bconstructor\b/.test(sf.text)) return undefined;
+  const edits: { pos: number; end: number }[] = [];
+  const visit = (n: ts.Node): void => {
+    const isStatic = ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+    if (isStatic && ts.isConstructorDeclaration(n)) {
+      const kw = n.getChildren(sf).find((c) => c.kind === ts.SyntaxKind.ConstructorKeyword);
+      if (kw) edits.push({ pos: kw.getStart(sf), end: kw.end });
+    } else if (isStatic && (ts.isMethodDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) &&
+               ts.isIdentifier(n.name) && n.name.text === "constructor") {
+      edits.push({ pos: n.name.getStart(sf), end: n.name.end });
+    }
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  if (edits.length === 0) return undefined;
+  let text = sf.text;
+  for (const e of edits.sort((a, b) => b.pos - a.pos)) text = text.slice(0, e.pos) + '["constructor"]' + text.slice(e.end);
+  return text;
+}
 function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | undefined): ts.CompilerHost {
   const base = host ?? ts.createCompilerHost(options);
   return Object.assign({}, base, {
@@ -596,16 +649,105 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
       let sf = base.getSourceFile(fileName, languageVersion, onError, shouldCreate);
       if (sf && fileName.endsWith(".json")) return ts.createSourceFile(fileName, jsonModuleSource(sf.text), languageVersion, true, ts.ScriptKind.TS);
       if (sf && !sf.isDeclarationFile) {
+        // a class field named by an escaped contextual keyword (`s\u0065t` then a line break): a string name
+        const escaped = rewriteEscapedKeywordMembers(sf);
+        if (escaped !== undefined) sf = ts.createSourceFile(fileName, escaped, languageVersion, true);
         const rewritten = rewriteUsing(sf);
         if (rewritten !== undefined) sf = ts.createSourceFile(fileName, rewritten, languageVersion, true);
         // a function declaration the unchecked program assigns: a hoisted `var f = function () {}` (fn_rebind_rewrite.ts)
         const rebound = rewriteReboundFunctions(sf, process.env.TSAOT_UNTYPED === "1");
         if (rebound !== undefined) sf = ts.createSourceFile(fileName, rebound, languageVersion, true);
+        // `export default x` of a binding whose value can change after it: the value where it stands
+        const defaults = rewriteDefaultExportedBindings(sf, process.env.TSAOT_UNTYPED === "1");
+        if (defaults !== undefined) sf = ts.createSourceFile(fileName, defaults, languageVersion, true);
+        const bigintNames = rewriteBigIntPropertyNames(sf);
+        if (bigintNames !== undefined) sf = ts.createSourceFile(fileName, bigintNames, languageVersion, true);
+        const staticCtors = rewriteStaticConstructorMethods(sf);
+        if (staticCtors !== undefined) sf = ts.createSourceFile(fileName, staticCtors, languageVersion, true);
         uniquePrivateNames(sf);
       }
       return sf;
     },
   });
+}
+/** The specifiers a type allows when they are all it allows of strings: a string literal type, or the string
+ *  literals of a union (`false | "./a.js"`, `"./a.js" | "./b.js"`). */
+function stringLiteralsOfType(t: ts.Type): string[] {
+  if (t.flags & ts.TypeFlags.StringLiteral) return [(t as ts.StringLiteralType).value];
+  if (t.isUnion()) return t.types.filter((u) => (u.flags & ts.TypeFlags.StringLiteral) !== 0).map((u) => (u as ts.StringLiteralType).value);
+  return [];
+}
+/** The relative specifiers a module spells as strings (`"./a.js"`, a template without substitutions), each a
+ *  module an `import()` of a value made at run time may name: as a bundler takes the files such an import can reach
+ *  from what the source says. */
+function relativeSpecifierLiterals(sf: ts.SourceFile): string[] {
+  const out = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && /^\.\.?\/./.test(n.text) && n.text.length < 1024) out.add(n.text);
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  return [...out];
+}
+/** Does the module call `import()` with an argument that is not a string literal? */
+/** The strings an `import()` argument can make by concatenation (`dir + name`, `x += ".js"`, a template), each name it
+ *  reads taken as its declaration's initializer: as a bundler takes `import(dir + name)` from what the source spells.
+ *  Undefined past what can be known, or past a bound of 32 strings. */
+function concatenatedStrings(e: ts.Expression, checker: ts.TypeChecker, depth = 0): string[] | undefined {
+  if (depth > 8) return undefined;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isStringLiteralLike(e)) return [e.text];
+  const product = (l: string[] | undefined, r: string[] | undefined): string[] | undefined =>
+    l && r && l.length * r.length <= 32 ? l.flatMap((a) => r.map((b) => a + b)) : undefined;
+  if (ts.isIdentifier(e)) {
+    const d = checker.getSymbolAtLocation(e)?.valueDeclaration;
+    return d && ts.isVariableDeclaration(d) && d.initializer && ts.isIdentifier(d.name) ? concatenatedStrings(d.initializer, checker, depth + 1) : undefined;
+  }
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.PlusToken || e.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken)) {
+    return product(concatenatedStrings(e.left, checker, depth + 1), concatenatedStrings(e.right, checker, depth + 1));
+  }
+  if (ts.isTemplateExpression(e)) {
+    let acc: string[] | undefined = [e.head.text];
+    for (const span of e.templateSpans) acc = product(product(acc, concatenatedStrings(span.expression, checker, depth + 1)), [span.literal.text]);
+    return acc;
+  }
+  return undefined;
+}
+function hasValueImport(sf: ts.SourceFile): boolean {
+  if (!/\bimport\s*\(/.test(sf.text)) return false;
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments.length > 0 && !ts.isStringLiteralLike(n.arguments[0])) { found = true; return; }
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  return found;
+}
+/** The files an `import()` names through a value (`const m = "./a.js"; import(m)`, `import(table[lang])`), which
+ *  TypeScript does not take as imports (a literal argument it does), not in the program yet: the specifiers the
+ *  value's type allows, and the relative specifiers its module spells (a value made at run time may be one). */
+function dynamicImportRoots(program: ts.Program, options: ts.CompilerOptions, host: ts.CompilerHost): string[] {
+  let checker: ts.TypeChecker | undefined;
+  const out = new Set<string>();
+  const add = (spec: string, f: ts.SourceFile): void => {
+    const r = ts.resolveModuleName(spec, f.fileName, options, host).resolvedModule;
+    if (r && !/\.d\.[cm]?ts$/.test(r.resolvedFileName) && !program.getSourceFile(r.resolvedFileName)) out.add(r.resolvedFileName);
+  };
+  for (const f of program.getSourceFiles()) {
+    if (f.isDeclarationFile || program.isSourceFileDefaultLibrary(f) || program.isSourceFileFromExternalLibrary(f) || !hasValueImport(f)) continue;
+    const visit = (n: ts.Node): void => {
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments.length > 0 && !ts.isStringLiteralLike(n.arguments[0])) {
+        checker ??= program.getTypeChecker();
+        for (const spec of stringLiteralsOfType(checker.getTypeAtLocation(n.arguments[0]))) add(spec, f);
+        for (const spec of concatenatedStrings(n.arguments[0], checker) ?? []) if (/^\.\.?\//.test(spec)) add(spec, f);
+      }
+      n.forEachChild(visit);
+    };
+    visit(f);
+    for (const spec of relativeSpecifierLiterals(f)) add(spec, f);
+  }
+  return [...out];
 }
 function programWithJsxRuntime(rootNames: string[], options: ts.CompilerOptions, host: ts.CompilerHost | undefined,
                                sourceMode: SourceMode): ts.Program {
@@ -613,6 +755,16 @@ function programWithJsxRuntime(rootNames: string[], options: ts.CompilerOptions,
   // merged with lib.dom's (`const name = ...`), with or without an import of its own.
   if (sourceMode === "module") options = { ...options, moduleDetection: ts.ModuleDetectionKind.Force };
   host = privateNameHost(options, host);
+  // what an import() names through a value joins the roots, and what those files import with them
+  for (let round = 0; ; round++) {
+    const program = programWithJsxRuntimeRoots(rootNames, options, host, sourceMode);
+    const extra = round < 4 && sourceMode === "module" ? dynamicImportRoots(program, options, host) : [];
+    if (extra.length === 0) return program;
+    rootNames = [...rootNames, ...extra];
+  }
+}
+function programWithJsxRuntimeRoots(rootNames: string[], options: ts.CompilerOptions, host: ts.CompilerHost,
+                                    sourceMode: SourceMode): ts.Program {
   const program = programWithNodeSupport(rootNames, options, host, sourceMode);
   if (options.jsx === ts.JsxEmit.ReactJSX) return program;
   const automatic = program.getSourceFiles().some((f) => !f.isDeclarationFile && f.languageVariant === ts.LanguageVariant.JSX &&
@@ -900,7 +1052,15 @@ interface FnCtx {
   isAsync?: boolean;
   isGenerator?: boolean;
   /** A dynamic class's constructor: the class, the active function, whether `this` waits for super(). */
-  dynCtor?: { classNode: ts.ClassLikeDeclaration; active: number; derived: boolean };
+  dynCtor?: {
+    classNode: ts.ClassLikeDeclaration;
+    active: number;
+    derived: boolean;
+    thisCell?: number;
+    retVal?: number;
+    exitLoopIndex?: number;
+    isArrow?: boolean;
+  };
   /** A derived class's constructor, lowered up to its first super(). */
   thisBeforeSuper?: boolean;
   // A named function expression binds its name only inside its own body:
@@ -910,6 +1070,8 @@ interface FnCtx {
   // unlabeled continue skips their entries when resolving its actual target.
   loopStack?: string[];
   loopLabels?: (string | undefined)[]; // label of each loop on loopStack (parallel)
+  /** Parallel to loopStack: a `for..of` whose iterator a jump out of it closes (lowerDynamicForOf), else undefined. */
+  loopCloses?: ({ it: number; loop: ts.Node } | undefined)[];
   pendingLabel?: string;               // label to attach to the next loop entered
   hoistedFns: Set<ts.Node>;            // function decls already hoisted at prologue (Step D)
   ownThisCells?: Set<number>;          // lexical-this cells this function made (not an inherited parameter)
@@ -971,7 +1133,7 @@ function isObjLitFn(n: ts.Node): boolean {
 
 /** What a private name resolves to: a field, or a method or accessor with its functions; `brand` is the hidden
  *  field an instance of a class with private methods or accessors carries. */
-interface PrivateMember { classId: number; kind: "field" | "method" | "accessor"; isStatic: boolean; method?: number; getter?: number; setter?: number; brand?: string }
+interface PrivateMember { classId: number; classNode?: ts.ClassLikeDeclaration; kind: "field" | "method" | "accessor"; isStatic: boolean; method?: number; getter?: number; setter?: number; brand?: string }
 /** A destructuring property's key: a name the program spells, or a local holding a computed key. */
 type PatternKey = { field: string } | { key: number };
 
@@ -1054,11 +1216,28 @@ class Exporter {
    *  top-level statements as a function of its own. */
   private lazyModules = new Set<ts.SourceFile>();
   private lazyInitNodes = new Map<ts.SourceFile, ts.FunctionDeclaration>();
+  /** Static non-entry modules that have (or transitively depend on) top-level await:
+   *  each runs in its own async helper so an awaiting module never blocks independent siblings (A4). */
+  private tlaModNodes = new Map<ts.SourceFile, ts.FunctionDeclaration>();
+  private tlaModDeps = new Map<ts.SourceFile, ts.SourceFile[]>();
+  private tlaModDepsByFn = new Map<ts.Node, number>();
+  private tlaModStaticOrder: ts.SourceFile[] = [];
+  private tlaModStmtsByMod = new Map<ts.SourceFile, ts.Statement[]>();
+  private tlaModFirstInit: ts.Statement[] = [];
+  /** The module graph's linking (module_link.ts), and the lazy modules that cannot be linked: an import of one rejects
+   *  with a SyntaxError (its own error, or that of a module it imports), and none of it is compiled */
+  private linker: ModuleLinker | undefined;
+  private failedModules = new Map<ts.SourceFile, string>();
   private lazyInitFns = new Set<unknown>();
   /** The targets of `import()`, static or lazy. */
   private dynamicImportTargets = new Set<ts.SourceFile>();
   /** The runtime's record of each lazy module and each target. */
   private importRecords = new Map<ts.SourceFile, number>();
+  /** each module's relative specifier literals (relativeSpecifierLiterals), for its `import()` of a value */
+  private relativeSpecifierCache = new Map<ts.SourceFile, string[]>();
+  /** The program names `__proto__`: Object.prototype has the accessor, which an object literal's computed key of that
+   *  name must not reach (the literal defines its own property) */
+  private protoAccessorNamed = false;
   /** JSX (docs/jsx_react_ssr_design.md): per file, the automatic runtime's module (undefined under the
    *  classic transform) and whether it has a JSX element; per runtime module, the exports it calls. */
   jsxRuntimeModules = new Map<ts.SourceFile, ts.SourceFile | undefined>();
@@ -1127,6 +1306,16 @@ class Exporter {
   get lexicalThisSym(): ts.Symbol {
     if (!this._lexicalThisSym) this._lexicalThisSym = { name: "<this>", flags: 0 } as unknown as ts.Symbol;
     return this._lexicalThisSym;
+  }
+  _lexicalDynActiveSym?: ts.Symbol;
+  get lexicalDynActiveSym(): ts.Symbol {
+    if (!this._lexicalDynActiveSym) this._lexicalDynActiveSym = { name: "<dynActive>", flags: 0 } as unknown as ts.Symbol;
+    return this._lexicalDynActiveSym;
+  }
+  _lexicalDynNtSym?: ts.Symbol;
+  get lexicalDynNtSym(): ts.Symbol {
+    if (!this._lexicalDynNtSym) this._lexicalDynNtSym = { name: "<dynNewTarget>", flags: 0 } as unknown as ts.Symbol;
+    return this._lexicalDynNtSym;
   }
   staticMethodFunc = new Map<string, number>(); // `${classId}:static:${name}` -> fnId
   staticGetterFunc = new Map<string, number>(); // `${classId}:static:${name}` -> fnId (static get)
@@ -1298,6 +1487,46 @@ class Exporter {
   /** An anonymous class expression's `name`: the binding or the key its site gives it. */
   private arrayIteratorNamed = false;
   private dynamicClassNodes: ts.ClassLikeDeclaration[] = [];
+  private privScopeSyms = new Map<ts.ClassLikeDeclaration, ts.Symbol>();
+  private privScopeOwnerCls = new Map<ts.Symbol, ts.ClassLikeDeclaration>();
+  private privScopeSym(cn: ts.ClassLikeDeclaration): ts.Symbol {
+    let s = this.privScopeSyms.get(cn);
+    if (!s) {
+      s = { name: `<privScope:${this.privScopeSyms.size}>`, flags: 0 } as unknown as ts.Symbol;
+      this.privScopeSyms.set(cn, s);
+      this.privScopeOwnerCls.set(s, cn);
+    }
+    return s;
+  }
+  private findPrivateDeclaringClass(id: ts.PrivateIdentifier): ts.ClassLikeDeclaration | undefined {
+    for (let p: ts.Node | undefined = id.parent; p; p = p.parent) {
+      if (!ts.isClassLike(p)) continue;
+      for (const m of p.members) {
+        const nm = (m as { name?: ts.PropertyName }).name;
+        if (nm && ts.isPrivateIdentifier(nm) && nm.text === id.text) return p;
+      }
+    }
+    return undefined;
+  }
+  private enclosingFnOfNode(n: ts.Node): ts.Node | undefined {
+    for (let p: ts.Node | undefined = n.parent; p; p = p.parent) {
+      if (isFunctionLike(p)) return p;
+    }
+    return undefined;
+  }
+  private privateKeyExpr(ctx: FnCtx, ownerCls: ts.ClassLikeDeclaration | undefined, baseName: string): number | undefined {
+    if (!ownerCls || !isMultiEvalPrivateClass(ownerCls)) return undefined;
+    const cell = ctx.cellAccess.get(this.privScopeSym(ownerCls));
+    if (cell === undefined) return undefined;
+    const suffix = this.newLocal(ctx, "reference");
+    ctx.body.push({ kind: "LoadField", dst: suffix, obj: cell, field: this.VALUE });
+    const key = this.newLocal(ctx, "reference");
+    ctx.body.push({ kind: "BinOp", dst: key, op: "+", lhs: this.constString(ctx, baseName), rhs: suffix });
+    return key;
+  }
+  private pushPrivateAddDyn(ctx: FnCtx, obj: number, key: number, className: string): void {
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `private.addDyn:${className}`, args: [obj, key] });
+  }
   private dynamicCtors = new Map<ts.ClassLikeDeclaration, ts.ConstructorDeclaration>();
   private synthDynamicCtors = new WeakSet<ts.Node>();
   private dynamicFieldKeys = new Map<ts.ClassElement, string>();
@@ -1310,6 +1539,8 @@ class Exporter {
   classExprNameGlobals = new Map<number, number>();
   /** The class whose computed keys are being evaluated: its name is in the TDZ there. */
   classInKeys: number | undefined = undefined;
+  /** The dynamic class whose `extends` heritage expression is being evaluated: its own name is in TDZ in that function. */
+  tdzClassHeritage: { sym: ts.Symbol; ctx: FnCtx } | undefined = undefined;
   /** class id -> its declaration node (for generic class specialization/cloning). */
   classNodeOfId = new Map<number, ts.ClassLikeDeclaration>();
   /** Cache of class specializations: "classId|tag" -> specialized class id. */
@@ -1362,15 +1593,18 @@ class Exporter {
           node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AccessorKeyword)) {
         this.unsupported(node, "auto-accessor class fields");
       }
-      if (ts.isMetaProperty(node) && node.getText() !== "new.target" && node.getText() !== "import.meta") {
-        this.unsupported(node, `${node.getText()} meta-property`);
+      if (ts.isMetaProperty(node) && !(node.keywordToken === ts.SyntaxKind.NewKeyword && node.name.text === "target") &&
+          !(node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === "meta") &&
+          !(node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === "source" && ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+        this.unsupported(node, `${ts.tokenToString(node.keywordToken)}.${node.name.text} meta-property`);
       }
       if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.attributes) {
         // `with { type: "json" }` on a JSON module is what the module already is
         const e = node.attributes.elements;
         const json = e.length === 1 && e[0].name.text === "type" && ts.isStringLiteral(e[0].value) && e[0].value.text === "json" &&
           node.moduleSpecifier !== undefined && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text.endsWith(".json");
-        if (!json) this.unsupported(node, "import/export attributes");
+        // (`with {}` asks nothing of the module)
+        if (!json && e.length > 0) this.unsupported(node, "import/export attributes");
       }
       node.forEachChild(visit);
     };
@@ -1825,9 +2059,12 @@ class Exporter {
       if (parameterOf(decl) !== undefined && parameterOf(node) !== undefined) lexical = true;
     }
     if (!lexical) return false;
+    // the declaration a name of a pattern belongs to (`for (let [x] of expr)`)
+    let headDecl: ts.Node = decl;
+    while (ts.isBindingElement(headDecl) || ts.isArrayBindingPattern(headDecl) || ts.isObjectBindingPattern(headDecl)) headDecl = headDecl.parent;
     // (a closure in the expression of `for (let x of expr)` keeps that scope, whose binding never initializes)
-    if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)) {
-      const loop = decl.parent.parent;
+    if (ts.isVariableDeclaration(headDecl) && ts.isVariableDeclarationList(headDecl.parent)) {
+      const loop = headDecl.parent.parent;
       if ((ts.isForInStatement(loop) || ts.isForOfStatement(loop)) && node.pos >= loop.expression.pos && node.end <= loop.expression.end) return true;
     }
     if (this.enclosingFunction(node) !== this.enclosingFunction(decl)) return false;
@@ -1839,8 +2076,8 @@ class Exporter {
     const declPos = decl.getStart(sf);
     if (usePos < declPos) return true;
     // the expression of `for (let x of expr)` sees the binding uninitialized
-    if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)) {
-      const loop = decl.parent.parent;
+    if (ts.isVariableDeclaration(headDecl) && ts.isVariableDeclarationList(headDecl.parent)) {
+      const loop = headDecl.parent.parent;
       if ((ts.isForInStatement(loop) || ts.isForOfStatement(loop)) && usePos >= loop.expression.getStart(sf) && usePos < loop.expression.getEnd()) return true;
     }
 
@@ -2689,7 +2926,18 @@ class Exporter {
     // unwrapping to the alias target (the interface) keyed every module's local
     // of that name to one symbol and conflated the two bindings.
     if (sym && (sym.flags & ts.SymbolFlags.Alias) && !(sym.flags & ts.SymbolFlags.Value)) {
-      try { const t = this.checker.getAliasedSymbol(sym); if (t) return t; } catch { /* keep original */ }
+      let t: ts.Symbol | undefined;
+      try { t = this.checker.getAliasedSymbol(sym); } catch { /* keep original */ }
+      // TypeScript resolved the import to nothing (a name a star export reaches through a cycle, which the
+      // specification's ResolveExport skips): the binding the module graph's linking finds
+      if (t && (!t.declarations || t.declarations.length === 0) && this.linker) {
+        const d = sym.declarations?.[0];
+        const res = d && (ts.isImportSpecifier(d) || ts.isImportClause(d)) ? this.linker.resolveImportSpecifier(d) : undefined;
+        const name = res && typeof res === "object" ? (res.decl as { name?: ts.Node } | undefined)?.name : undefined;
+        const found = name && ts.isIdentifier(name) ? this.checker.getSymbolAtLocation(name) : undefined;
+        if (found) return found;
+      }
+      if (t) return t;
     }
     return sym;
   }
@@ -3176,6 +3424,8 @@ class Exporter {
       decl = new Set(own);
       for (const fn of this.lazyInitNodes.values())
         for (const s of this.declaredInBody(fn as unknown as FnLike)) if (this.moduleScopeSyms.has(s)) decl.add(s);
+      for (const fn of this.tlaModNodes.values())
+        for (const s of this.declaredInBody(fn as unknown as FnLike)) if (this.moduleScopeSyms.has(s)) decl.add(s);
     }
     this.declaredCache.set(F, decl);
     return decl;
@@ -3378,6 +3628,10 @@ class Exporter {
           }
         }
       }
+      if (ts.isPrivateIdentifier(n)) {
+        const ownerCls = this.findPrivateDeclaringClass(n);
+        if (ownerCls && isMultiEvalPrivateClass(ownerCls)) res.add(this.privScopeSym(ownerCls));
+      }
       // `new C()` / `super(...)`: F Direct-calls that ctor and must thread its
       // FUNCTION-LOCAL capture cells (emitCtorCall), so F transitively captures
       // them. (Module-scope ones travel via GLOBALS, so they're not rolled up.)
@@ -3431,6 +3685,12 @@ class Exporter {
       }
       n.forEachChild((c) => {
         if (!isFunctionLike(c)) scan(c);
+        else {
+          // a method's or an accessor's computed name is evaluated where its object literal or class is, not in
+          // the member's body (`function f() { return { get [K]() {} }; }` reads K in f)
+          const name = (c as { name?: ts.Node }).name;
+          if (name && ts.isComputedPropertyName(name)) scan(name.expression);
+        }
       });
     };
     // Scan an expression/body subtree that may ITSELF be a function-like node:
@@ -3448,7 +3708,9 @@ class Exporter {
     if (F.body) scanExpr(F.body);
     // a dynamic class's constructor runs the field initializers
     if (ts.isConstructorDeclaration(F as unknown as ts.Node) && (F as unknown as ts.Node).parent && dynamicClasses.has((F as unknown as ts.Node).parent)) {
-      for (const m of ((F as unknown as ts.Node).parent as ts.ClassLikeDeclaration).members) {
+      const dcls = (F as unknown as ts.Node).parent as ts.ClassLikeDeclaration;
+      if (isMultiEvalPrivateClass(dcls)) res.add(this.privScopeSym(dcls));
+      for (const m of dcls.members) {
         if (ts.isPropertyDeclaration(m) && m.initializer && !this.isStaticMember(m)) scanExpr(m.initializer);
       }
     }
@@ -3522,6 +3784,10 @@ class Exporter {
       for (const s of this.freeVarsInner(cn as unknown as FnLike)) {
         if (!this.isScriptGlobalVarSymbol(s) && !decl.has(s) && !this.moduleScopeSyms.has(s)) res.add(s);
       }
+    }
+    for (const s of [...res]) {
+      const ownerCls = this.privScopeOwnerCls.get(s);
+      if (ownerCls && this.enclosingFnOfNode(ownerCls) === (F as unknown as ts.Node)) res.delete(s);
     }
     this.freeInProgress.delete(F);
     this.freePass.set(F, res);
@@ -3735,13 +4001,62 @@ class Exporter {
       n.forEachChild(scopes);
     };
     for (const m of this.modules) scopes(m);
+    // Cyclic or self-imported module bindings (A1/A2): if module `i` imports from (or
+    // re-exports via a cycle) a binding declared in module `declIdx >= i`, that binding
+    // has not finished initializing when `i` starts running, so lexical (`let`/`const`/
+    // `using`/`class`) and value `export default` bindings must carry a TDZ hole cell.
+    const modIndex = new Map<ts.SourceFile, number>();
+    this.modules.forEach((m, idx) => modIndex.set(m, idx));
+    const markModuleTdz = (sym: ts.Symbol | undefined, importerIdx: number): void => {
+      if (!sym || !this.moduleScopeSyms.has(sym)) return;
+      const decl = (sym.valueDeclaration ?? sym.declarations?.[0]) as ts.Node | undefined;
+      if (!decl) return;
+      const declIdx = modIndex.get(decl.getSourceFile());
+      if (declIdx === undefined || declIdx < importerIdx) return;
+      const isLexicalVar = ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
+        (decl.parent.flags & ts.NodeFlags.BlockScoped) !== 0;
+      const isClass = ts.isClassDeclaration(decl);
+      const isDefaultVal = this.isValueDefaultExport(decl) && !ts.isFunctionDeclaration(decl);
+      if (!isLexicalVar && !isClass && !isDefaultVal) return;
+      this.tdzBindings.add(sym);
+      this.cellBindings.add(sym);
+      this.cellOnlySyms.add(sym);
+    };
+    for (let i = 0; i < this.modules.length; i++) {
+      const m = this.modules[i];
+      for (const st of m.statements) {
+        if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
+        const clause = st.importClause;
+        if (clause.name) markModuleTdz(this.symbolOf(clause.name), i);
+        if (clause.namedBindings) {
+          if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) markModuleTdz(this.symbolOf(el.name), i);
+          } else if (ts.isNamespaceImport(clause.namedBindings)) {
+            const target = this.resolveModuleSf(st.moduleSpecifier);
+            const modSym = target ? this.moduleSymbolOf(target) : undefined;
+            if (modSym) {
+              for (const exp of this.checker.getExportsOfModule(modSym)) {
+                const canonical = this.unwrapImportAlias(exp) ?? exp;
+                markModuleTdz(canonical, i);
+              }
+            }
+          }
+        }
+      }
+    }
   }
-  /** Lexical variables, and named classes when analyzing direct calls and construction. */
+  /** The bindings a `let`, `const`, `using`, `class`, or value `export default` statement declares. */
   private lexicalNames(stmt: ts.Statement): ts.Symbol[] {
     const out: ts.Symbol[] = [];
-    if (this.elideClassTdz && ts.isClassDeclaration(stmt) && stmt.name) {
-      const sym = this.symbolOf(stmt.name);
-      return sym ? [sym] : [];
+    if (ts.isClassDeclaration(stmt)) {
+      const s = stmt.name ? this.symbolOf(stmt.name) : this.defaultExportSymbolOf(stmt);
+      if (s) out.push(s);
+      return out;
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && !ts.isIdentifier(stmt.expression)) {
+      const s = this.defaultExportSymbolOf(stmt);
+      if (s) out.push(s);
+      return out;
     }
     if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.BlockScoped)) return out;
     const names = (n: ts.BindingName): void => {
@@ -3819,10 +4134,19 @@ class Exporter {
         }
       }
     }
-    // only these names matter: what the scope declares
+    // only these names matter: what the scope declares, and a module's imports that name one of them back through an
+    // import cycle (`import { B } from "./m"` where m re-exports this module's `let A` as B: `B` reads A)
     const interest = new Set<string>();
     for (const s of lexical) interest.add((s as { name?: string }).name ?? "");
     for (const s of bodies.keys()) interest.add((s as { name?: string }).name ?? "");
+    for (const it of items) {
+      const clause = ts.isImportDeclaration(it) ? it.importClause : undefined;
+      if (!clause || clause.isTypeOnly) continue;
+      const names: ts.Identifier[] = [];
+      if (clause.name) names.push(clause.name);
+      if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) for (const e of clause.namedBindings.elements) names.push(e.name);
+      for (const nm of names) { const s = this.symbolOf(nm); if (s && (lexical.has(s) || bodies.has(s))) interest.add(nm.text); }
+    }
     const reached = new Set<ts.Symbol>();
     const directClassReads = new Set<ts.Symbol>();
     const walk = (n: ts.Node): void => {
@@ -3838,7 +4162,7 @@ class Exporter {
         return;
       }
       if (ts.isTypeNode(n) && n.kind !== K.ExpressionWithTypeArguments) return;
-      if (ts.isExportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+      if (ts.isExportDeclaration(n) || ts.isImportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
       n.forEachChild(walk);
     };
     // Destructuring evaluates keys and defaults here, and can expose methods from the initializer
@@ -3876,6 +4200,14 @@ class Exporter {
         runClass(it);
         const s = this.elideClassTdz && it.name ? this.symbolOf(it.name) : undefined;
         if (s && (reached.has(s) || directClassReads.has(s))) this.classTdzBindings.add(s);
+        for (const ls of this.lexicalNames(it)) if ((reached.has(ls) || directClassReads.has(ls)) && this.cellBindings.has(ls)) {
+          this.tdzBindings.add(ls); this.cellOnlySyms.add(ls);
+        }
+        continue;
+      }
+      if (ts.isExportAssignment(it) && !it.isExportEquals && !ts.isIdentifier(it.expression)) {
+        if (!holder(it.expression)) walk(it.expression);
+        for (const ls of this.lexicalNames(it)) if (reached.has(ls) && lexical.has(ls)) { this.tdzBindings.add(ls); this.cellOnlySyms.add(ls); }
         continue;
       }
       if (ts.isVariableStatement(it)) {
@@ -4908,7 +5240,7 @@ class Exporter {
   }
   /** The namespace object of the module `moduleSpecifier` names, bound as `name` (`import * as name` and
    *  `export * as name from`): the module's exports as fields (getters for the exports that live in cells). */
-  private materializeNamespace(ctx: FnCtx, moduleSpecifier: ts.Expression, name: ts.Identifier, stmt: ts.Statement): void {
+  private materializeNamespace(ctx: FnCtx, moduleSpecifier: ts.Expression, name: ts.Identifier | ts.StringLiteral, stmt: ts.Statement): void {
     const target = this.resolveModuleSf(moduleSpecifier);
     if (!target) return;
     const modSym = this.moduleSymbolOf(target);
@@ -4946,8 +5278,11 @@ class Exporter {
     ctx.body.push({ kind: "Const", dst: nullValue, value: { kind: "Null" } });
     ctx.body.push({ kind: "SetProto", dst: this.newLocal(ctx, "reference"), obj, proto: nullValue });
     const exports = [...this.checker.getExportsOfModule(modSym)].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const moduleFile = modSym.valueDeclaration && ts.isSourceFile(modSym.valueDeclaration) ? modSym.valueDeclaration : undefined;
     for (const exp of exports) {
       const name = exp.name;
+      // a name two star exports provide differently is not the namespace's (GetModuleNamespace)
+      if (moduleFile && this.linker && this.linker.resolveExport(moduleFile, name) === "ambiguous") continue;
       const canonical = this.unwrapImportAlias(exp) ?? exp;
       const decl = (canonical.valueDeclaration ?? canonical.declarations?.[0]) as ts.Node | undefined;
       if (!decl) continue; // type-only export (interface/type alias) — erased
@@ -4966,12 +5301,34 @@ class Exporter {
     ctx.body.push({ kind: "CallBuiltinStatic", dst: tag, builtin: "symbol.wksym:4", args: [] });
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.defineData:0:0:0", args: [obj, tag, this.constString(ctx, "Module")] });
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.preventExtensions", args: [obj] });
+    // its exports read as data properties of the live bindings, a definition answers as the exotic object's
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.markNamespace", args: [obj] });
     return obj;
+  }
+  /** At the start of __module_init, after the import records: the namespace object of each `import * as ns` of a
+   *  module the program runs statically, as a namespace import's binding is initialized before any module's code
+   *  runs (InitializeEnvironment; its properties read the exporting module's bindings through getters). */
+  private emitNamespaceImports(ctx: FnCtx): void {
+    for (const m of this.modules) {
+      if (this.lazyModules.has(m)) continue;
+      for (const st of m.statements) {
+        if (!ts.isImportDeclaration(st) || !this.isNamespaceImportStmt(st)) continue;
+        const target = this.resolveModuleSf(st.moduleSpecifier);
+        const modSym = target ? this.moduleSymbolOf(target) : undefined;
+        if (modSym) this.namespaceOfModule(ctx, modSym, (st.importClause!.namedBindings as ts.NamespaceImport).name.text, st);
+      }
+    }
   }
   /** At the start of __module_init: the runtime's record of each module `import()` can reach, with the namespace of a
    *  target, the function of a lazy module and the lazy modules it imports. */
   private emitImportRecords(ctx: FnCtx): void {
     for (const [m, k] of this.importRecords) {
+      const failure = this.failedModules.get(m);
+      if (failure !== undefined) {
+        ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "import.failed",
+          args: [this.constNumber(ctx, k), this.constString(ctx, failure)] });
+        continue;
+      }
       let ns: number;
       const modSym = this.moduleSymbolOf(m);
       if (this.dynamicImportTargets.has(m) && modSym) ns = this.namespaceOfModule(ctx, modSym, "ns", m);
@@ -6092,12 +6449,23 @@ class Exporter {
     const t = arg ? this.checker.getTypeAtLocation(arg) : undefined;
     const spec = t && (t.flags & ts.TypeFlags.StringLiteral) ? (t as ts.StringLiteralType).value : undefined;
     const dst = this.newLocal(ctx, "reference", "import");
-    const bundled = this.dynamicImportTarget(arg);
+    const bundled = arg && ts.isStringLiteralLike(arg) ? this.resolveModuleSf(arg) : undefined;
     if (bundled && this.importRecords.has(bundled)) {
-      if (arg && !ts.isStringLiteralLike(arg)) this.lowerExpr(ctx, arg);   // (a const: its read)
       const options = node.arguments[1] ? this.lowerExpr(ctx, node.arguments[1]) : this.newLocal(ctx, "reference");
       if (!node.arguments[1]) ctx.body.push({ kind: "Const", dst: options, value: { kind: "Undef" } });
       ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "import.bundled", args: [this.constNumber(ctx, this.importRecords.get(bundled)!), options] });
+      return dst;
+    }
+    // a value the type says is the specifier of a module the program has (or one of several): its string picks the
+    // module at run time, as a type that lied would otherwise import the wrong one
+    const candidates = arg && !ts.isStringLiteralLike(arg) ? this.dynamicImportCandidates(arg).filter((c) => this.importRecords.has(c.sf)) : [];
+    if (arg && candidates.length > 0) {
+      const v = this.lowerExpr(ctx, arg);
+      const options = node.arguments[1] ? this.lowerExpr(ctx, node.arguments[1]) : this.newLocal(ctx, "reference");
+      if (!node.arguments[1]) ctx.body.push({ kind: "Const", dst: options, value: { kind: "Undef" } });
+      ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "import.select", args: [v, options,
+        this.constString(ctx, candidates.map((c) => c.spec).join("\n")),
+        this.constString(ctx, candidates.map((c) => this.importRecords.get(c.sf)!).join(","))] });
       return dst;
     }
     if (spec === undefined) {
@@ -6117,6 +6485,22 @@ class Exporter {
     const err = this.newLocal(ctx, "reference");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: err, builtin: `error.new:${this.errorKindIndex("Error")}`, args: [msg] });
     ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "promise.reject", args: [err] });
+    return dst;
+  }
+
+  /** `import.source(specifier)`, the source phase of an import (no module is evaluated): a promise the
+   *  specifier's ToString rejects when it throws, else rejected as V8 rejects it, a JavaScript module having no
+   *  source object (a SyntaxError) and another specifier no module (an Error). The specifiers that name a module of
+   *  the program are known here, from the literals the specifier's type allows. */
+  private lowerImportSource(ctx: FnCtx, node: ts.CallExpression): number {
+    const arg = node.arguments[0];
+    const v = this.lowerExpr(ctx, arg);
+    for (const a of node.arguments.slice(1)) this.lowerExpr(ctx, a);
+    const known = stringLiteralsOfType(this.rawChecker.getTypeAtLocation(arg)).filter((spec) =>
+      ts.resolveModuleName(spec, node.getSourceFile().fileName, this.program.getCompilerOptions(), ts.sys).resolvedModule !== undefined);
+    const dst = this.newLocal(ctx, "reference", "import");
+    const dir = path.dirname(node.getSourceFile().fileName);
+    ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "import.source", args: [v, this.constString(ctx, known.join("\n")), this.constString(ctx, dir)] });
     return dst;
   }
 
@@ -6325,6 +6709,8 @@ class Exporter {
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) return this.lowerJsxElement(ctx, node);
     if (ts.isJsxFragment(node)) return this.lowerJsxFragment(ctx, node);
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) return this.lowerDynamicImport(ctx, node);
+    if (ts.isCallExpression(node) && ts.isMetaProperty(node.expression) && node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+        node.expression.name.text === "source") return this.lowerImportSource(ctx, node);
     if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
       const lowered = this.lowerRegExpLiteralObject(ctx, node, node.getText(), hint);
       if (lowered !== undefined) return lowered;
@@ -6556,7 +6942,10 @@ class Exporter {
             const keyL = this.newLocal(ctx, "reference");
             ctx.body.push({ kind: "Const", dst: keyL, value: { kind: "Str", value: nameExpr.text } });
             const v = this.lowerNamedByKey(ctx, p.initializer, keyL);
-            ctx.body.push({ kind: "StoreField", obj: dst, field: this.internField(nameExpr.text), src: v });
+            // `{ ["__proto__"]: v }` is an own property (only the plain form sets the prototype): defined, not stored
+            // through Object.prototype's __proto__ setter
+            if (nameExpr.text === "__proto__") ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.defineData:1:1:1", args: [dst, keyL, v] });
+            else ctx.body.push({ kind: "StoreField", obj: dst, field: this.internField(nameExpr.text), src: v });
           } else if (ts.isNumericLiteral(nameExpr)) {
             // numeric computed key -> JS coerces to the string form of the number
             const keyL = this.newLocal(ctx, "reference");
@@ -6573,7 +6962,8 @@ class Exporter {
               ctx.body.push({ kind: "CallBuiltinStatic", dst: key, builtin: "key.normalize", args: [raw] });
             }
             const v = this.lowerNamedByKey(ctx, p.initializer, key);
-            ctx.body.push({ kind: "StoreFieldDynamic", obj: dst, key, src: v });
+            if (this.protoAccessorNamed) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.defineData:1:1:1", args: [dst, key, v] });
+            else ctx.body.push({ kind: "StoreFieldDynamic", obj: dst, key, src: v });
           }
         } else if (ts.isShorthandPropertyAssignment(p)) {
           // {a} === {a: a}: symbolOf resolves the shorthand name to its value
@@ -6623,6 +7013,8 @@ class Exporter {
           // so for-of resolves it identically.
           const fnLocal = this.lowerClosure(ctx, p as unknown as FnLike, "symmethod", /*thisParam*/ true);
           const symLocal = this.lowerExpr(ctx, p.name.expression);
+          // named from the symbol: `[description]`, or "" for a symbol without one
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "function.nameFromKey:method", args: [fnLocal, symLocal] });
           ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"),
             builtin: "symbol.set", args: [dst, symLocal, fnLocal] });
         } else if ((ts.isMethodDeclaration(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) && p.body) {
@@ -6630,7 +7022,11 @@ class Exporter {
           // the function named from it (an accessor's other half stays: a merging definition)
           let key: number;
           if (ts.isComputedPropertyName(p.name)) {
-            key = this.lowerExpr(ctx, p.name.expression);
+            // ToPropertyKey once: the function's name and the definition take the same key (a key object's
+            // toString runs once)
+            const raw = this.lowerExpr(ctx, p.name.expression);
+            key = this.newLocal(ctx, "reference");
+            ctx.body.push({ kind: "CallBuiltinStatic", dst: key, builtin: "key.normalize", args: [raw] });
           } else {
             key = this.newLocal(ctx, "reference");
             ctx.body.push({ kind: "Const", dst: key, value: { kind: "Str", value: ts.isNumericLiteral(p.name) ? String(Number(p.name.text)) : (p.name as ts.StringLiteral).text } });
@@ -6725,7 +7121,7 @@ class Exporter {
     if (node.kind === ts.SyntaxKind.ThisKeyword && ctx.dynCtor?.derived) {
       // no `this` before super() has returned
       const dst = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "dynclass.thisCheck", args: [ctx.thisLocal!] });
+      ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "dynclass.thisCheck", args: [this.dynCtorThis(ctx)] });
       return dst;
     }
     if (node.kind === ts.SyntaxKind.ThisKeyword) {
@@ -7086,9 +7482,10 @@ class Exporter {
           ctx.body.push({ kind: "Const", dst, value: { kind: "Undef" } });
           return dst;
         }
-        // the members the runtime or a library puts on the object itself
+        // the members the runtime or a library puts on the object itself, and its inherited `constructor` (Function for a
+        // constructor, Object for Math / JSON / Reflect)
         if ((nsName === "Promise" && this.promiseProtocol) || LIBRARY_NAMESPACE_MEMBERS.has(node.name.text) ||
-            node.name.text === "length" || node.name.text === "name") {
+            node.name.text === "length" || node.name.text === "name" || node.name.text === "constructor") {
           const nsObj = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadBuiltinFn", dst: nsObj, builtin: `globalobj.${nsName}` });
           const dst = this.newLocal(ctx, "reference");
@@ -7537,9 +7934,10 @@ class Exporter {
       } else if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.dynCtor !== undefined) {
         return this.lowerDynamicSuper(ctx, node);
       } else if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.currentClass !== undefined) {
-        // super(...) constructor call -> Direct to the parent's constructor.
+        // super(...) constructor call -> Direct to the parent's constructor. `this` is bound once the call has
+        // returned: its arguments still see it unbound (`super(this)` is a ReferenceError), thisBeforeSuper drops
+        // after the call (below, and at the general call's end)
         ctx.superCallLowered = true;   // the derived class's inits follow this statement (lowerStmt)
-        ctx.thisBeforeSuper = false;
         const parent = this.parentIdOf(ctx.currentClass);
         const cfunc = parent !== undefined ? this.methodFunc.get(`${parent}:ctor`) : undefined;
         if (cfunc !== undefined) {
@@ -7551,6 +7949,7 @@ class Exporter {
           if (cells !== null && cells.length > 0) {
             const argLs = this.lowerSequenced(ctx, node.arguments);
             ctx.body.push({ kind: "Call", args: [...cells, ctx.thisLocal!, ...argLs], callee: { kind: "Direct", func: cfunc } });
+            ctx.thisBeforeSuper = false;
             const u = this.newLocal(ctx, "reference");
             ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
             return u;
@@ -7575,6 +7974,7 @@ class Exporter {
           } else if (parent !== undefined && ctx.thisLocal !== undefined) {
             this.emitImplicitConstruction(ctx, parent, ctx.thisLocal, argLs);
           }
+          ctx.thisBeforeSuper = false;
           const u = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
           return u;
@@ -7586,7 +7986,8 @@ class Exporter {
         // subclass reads/writes the subclass's static view (`this.X` -> ts_get/ts_set
         // walking the chain): subclass-aware without specialization. (`this.m()`
         // inside a body is a generic dynamic dispatch on the container `this`.)
-        if (ts.isIdentifier(fn.expression)) {
+        // (a spread argument takes the general call below, over an argument array)
+        if (ts.isIdentifier(fn.expression) && !node.arguments.some(ts.isSpreadElement)) {
           const csym = this.symbolOf(fn.expression);
           const cid = csym ? this.classSymToId.get(csym) : undefined;
           if (cid !== undefined) {
@@ -8115,6 +8516,7 @@ class Exporter {
         // prototype (docs/conformance_fixes.md, "super calls through a
         // dynamic parent").
         if (fn.expression.kind === ts.SyntaxKind.SuperKeyword && ctx.currentClass !== undefined) {
+          this.checkThisBound(ctx);   // `super.m()` calls with `this`: unbound before super() in a derived constructor
           const parent = this.parentIdOf(ctx.currentClass);
           const func = parent !== undefined ? this.resolveMemberFunc(parent, fn.name.text, "method") : undefined;
           if (func !== undefined) {
@@ -8314,6 +8716,7 @@ class Exporter {
       const inst: any = { kind: "Call", dst, callee, args };
       if (recv !== undefined) inst.recv = recv;
       ctx.body.push(inst);
+      if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.dynCtor === undefined) ctx.thisBeforeSuper = false;   // super() returned
       return dst;
     }
     // instanceof: resolved at compile time from the LHS's static class and the
@@ -8329,7 +8732,12 @@ class Exporter {
         const obj = this.lowerExpr(ctx, node.right);
         const dst = this.newLocal(ctx, "reference");
         const m = this.privateMember(node.left);
-        ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.has:${this.internField(m?.brand ?? node.left.text)}`, args: [obj] });
+        const dynKey = m ? this.privateKeyExpr(ctx, m.classNode, m.brand ?? node.left.text) : undefined;
+        if (dynKey !== undefined) {
+          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "private.hasDyn", args: [obj, dynKey] });
+        } else {
+          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.has:${this.internField(m?.brand ?? node.left.text)}`, args: [obj] });
+        }
         return dst;
       }
       // "key" in obj : with a string-literal key we know the field id statically.
@@ -8556,7 +8964,7 @@ class Exporter {
         // prototype targets have no double-eval hazard, so keep the simple path.
         const useRef = ts.isElementAccessExpression(lhs) || (ts.isPropertyAccessExpression(lhs) && this.isPlainFieldStoreTarget(lhs));
         if (useRef) {
-          const pre = this.lowerAssignRefPre(ctx, lhs, this.mayHaveSideEffect(node.right));
+          const pre = this.lowerAssignRefPre(ctx, lhs, this.mayHaveSideEffect(node.right), true);
           const cur = this.lowerReadFromRef(ctx, lhs, pre);
           const rhs = this.lowerExpr(ctx, node.right);
           const res = this.newLocal(ctx, this.refKindOf(node));
@@ -8582,7 +8990,7 @@ class Exporter {
       // the target's reference is evaluated once, whatever is read and written through it
       const target = this.unwrapAssignTarget(node.left);
       const pre = ts.isElementAccessExpression(target) || (ts.isPropertyAccessExpression(target) && this.isPlainFieldStoreTarget(target))
-        ? this.lowerAssignRefPre(ctx, target, this.mayHaveSideEffect(node.right)) : undefined;
+        ? this.lowerAssignRefPre(ctx, target, this.mayHaveSideEffect(node.right), true) : undefined;
       const cur = pre ? this.lowerReadFromRef(ctx, target, pre) : this.lowerExpr(ctx, node.left);
       this.markTypedOperand(ctx, cur, target);
       const res = this.newLocal(ctx, this.refKindOf(node));
@@ -8825,9 +9233,10 @@ class Exporter {
       const update = op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken;
       const updateTarget = update ? this.unwrapAssignTarget(node.operand) : undefined;
       const updatePre = updateTarget && ((ts.isElementAccessExpression(updateTarget) &&
-          (this.mayHaveSideEffect(updateTarget.expression) || this.mayHaveSideEffect(updateTarget.argumentExpression))) ||
+          (this.mayHaveSideEffect(updateTarget.expression) || this.mayHaveSideEffect(updateTarget.argumentExpression) ||
+           this.keyMayBeObject(updateTarget.argumentExpression))) ||
         (ts.isPropertyAccessExpression(updateTarget) && this.isPlainFieldStoreTarget(updateTarget) && this.mayHaveSideEffect(updateTarget.expression)))
-        ? this.lowerAssignRefPre(ctx, updateTarget, false) : undefined;
+        ? this.lowerAssignRefPre(ctx, updateTarget, false, true) : undefined;
       const operand = updatePre ? this.lowerReadFromRef(ctx, updateTarget!, updatePre) : this.lowerExpr(ctx, node.operand);
       if (op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken) {
         // ++/-- always operate numerically: oldValue = ToNumber(operand),
@@ -9059,8 +9468,7 @@ class Exporter {
       // runtime (silent miscompile). Loud-reject until the namespace object is
       // materialized at this export site.
       if (named && ts.isNamespaceExport(named)) {
-        if (!ts.isIdentifier(named.name)) this.unsupported(stmt, "`export * as \"string name\"` (a string export name) is not supported");
-        return true;   // the identifier form is lowered by materializeNamespace (lowerStatement)
+        return true;   // lowered by materializeNamespace (lowerStatement), a string name (`export * as "a b" from`) too
       }
       // `export {x}` / `export {x} from "m"` / `export * from "m"`: re-exports are
       // resolved by the alias chain at the importing site — no runtime code. A
@@ -9113,8 +9521,9 @@ class Exporter {
       this.unsupported(node, `specialized callback '${node.text}' used as a value where its captures are unavailable`);
       sym = target;
     }
-    if (this.classInKeys !== undefined && sym && this.classSymToId.get(sym) === this.classInKeys) {
-      // a computed key reads the class's name before the class exists
+    if ((this.classInKeys !== undefined && sym && this.classSymToId.get(sym) === this.classInKeys) ||
+        (this.tdzClassHeritage !== undefined && this.tdzClassHeritage.ctx === ctx && sym === this.tdzClassHeritage.sym)) {
+      // a computed key or extends heritage expression reads the class's name before the class exists
       const undef = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "Const", dst: undef, value: { kind: "Undef" } });
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `binding.check:${node.text}`, args: [undef] });
@@ -11240,19 +11649,31 @@ class Exporter {
   private emitComputedClassMembers(ctx: FnCtx, classId: number, classValue?: number): void {
     const cnode = this.classNodeOfId.get(classId);
     if (!cnode) return;
-    const members = cnode.members.filter((m) => this.isDynComputedMember(m));
+    // (a static member whose computed name is the literal "prototype" cannot be defined: the class's own
+    // `prototype` is neither writable nor configurable, a TypeError where the definition reaches it)
+    const staticPrototype = (m: ts.ClassElement): boolean => this.isStaticMember(m) && m.name !== undefined &&
+      ts.isComputedPropertyName(m.name) && memberKeyName(m.name) === "prototype" && !(ts.isPropertyDeclaration(m) &&
+      ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword));
+    const members = cnode.members.filter((m) => this.isDynComputedMember(m) || staticPrototype(m));
     if (members.length === 0) return;
     // a class evaluated more than once has a prototype per evaluation: its members can capture
     const perEvaluation = classValue !== undefined && !this.sharedClassProto(classId);
     let proto = -1;
     for (const m of members) {
       if (ts.isPropertyDeclaration(m) && ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+      if (staticPrototype(m)) {
+        const name = this.constString(ctx, "prototype");
+        ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "class.staticKey", args: [name] });
+        continue;
+      }
       const outerKeys = this.classInKeys;
       this.classInKeys = classId;
       const raw = this.lowerExpr(ctx, (m.name as ts.ComputedPropertyName).expression);
       this.classInKeys = outerKeys;
       const key = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "CallBuiltinStatic", dst: key, builtin: "key.normalize", args: [raw] });
+      // a static member's key: not the class's own `prototype`
+      if (this.isStaticMember(m)) ctx.body.push({ kind: "CallBuiltinStatic", dst: key, builtin: "class.staticKey", args: [key] });
       if (ts.isPropertyDeclaration(m) || this.isStaticMember(m)) {
         ctx.body.push({ kind: "StoreGlobal", gref: this.computedKeyGlobal(m), src: key });
         continue;
@@ -11820,7 +12241,8 @@ class Exporter {
     // in the ctor body (see lowerFunctionLike 3b). When a class has field
     // initializers but no explicit ctor, a synthetic ctor is created so they run.
     const cfunc = classId !== undefined ? this.methodFunc.get(`${classId}:ctor`) : undefined;
-    const ambientCallee = ts.isIdentifier(node.expression) && this.isAmbientGlobalSymbol(this.symbolOf(node.expression));
+    // (`undefined` is a value the runtime has: `new undefined` is its TypeError, not a missing global's ReferenceError)
+    const ambientCallee = ts.isIdentifier(node.expression) && node.expression.text !== "undefined" && this.isAmbientGlobalSymbol(this.symbolOf(node.expression));
     // any other callee is a value: read before the arguments, tested by the runtime after them
     let valueCallee: number | undefined;
     if (classId === undefined && !ambientCallee && !(ts.isIdentifier(node.expression) && calleeName === "Function")) {
@@ -11884,7 +12306,7 @@ class Exporter {
       // a program whose dynamic path is never taken (a dev-only validator, an eval fallback) compiles.
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), args: [],
         builtin: "throw.eval:Code generation from strings is not available in a compiled program (new Function)" });
-    } else if (ts.isIdentifier(node.expression) && this.isAmbientGlobalSymbol(this.symbolOf(node.expression))) {
+    } else if (ambientCallee) {
       // A constructor the environment declares (lib.dom's ReadableStream, CustomEvent, WebSocket) that
       // the runtime does not provide: the construct goes through the global object at run time, a
       // ReferenceError where it is reached (as Node throws for a global it lacks), so a program whose
@@ -13722,7 +14144,9 @@ class Exporter {
     const rk = this.builtinReceiverKind(expr);
     const objSymSync = plainObject && (this.typeHasSymbolIterator(expr, "iterator") || (!!opts.forceAsync && (rk === "array" || rk === "string")));
     const unknownSource = (this.checker.getTypeAtLocation(expr).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-    const objSymAsync = plainObject && (this.typeHasSymbolIterator(expr, "asyncIterator") || (!!opts.forceAsync && unknownSource));
+    // for-await over a value its type does not settle (`any`, or an object whose iterator an unchecked program assigned:
+    // `const o = {}; o[Symbol.asyncIterator] = f`): GetIterator(async) at run time, a TypeError if it has none
+    const objSymAsync = plainObject && (this.typeHasSymbolIterator(expr, "asyncIterator") || (!!opts.forceAsync && (unknownSource || !objSymSync)));
     // for-await takes [Symbol.asyncIterator] when there is one; a sync loop needs [Symbol.iterator]
     const useAsyncSym = objSymAsync && (!!opts.forceAsync || !objSymSync);
     const objSymIterable = useAsyncSym || objSymSync;
@@ -14210,9 +14634,9 @@ class Exporter {
   /** `for..of` over a value whose iteration protocol is a run-time question
    *  (docs/array_iterators_design.md): `forof.open` gives an array (walked by
    *  index, no iterator object) or an iterator (GetIterator); `forof.next`
-   *  returns the next element or the done marker. The iterator is not closed
-   *  on an abrupt exit (KNOWN_GAPS.md): a try/finally per loop entry costs
-   *  more than the loops it would serve. */
+   *  returns the next element or the done marker. A jump out of the loop closes the iterator
+   *  (emitLoopExitCloses); a throw does in an untyped program only (KNOWN_GAPS.md): a try/finally
+   *  per loop entry costs more than the typed loops it would serve. */
   private lowerDynamicForOf(ctx: FnCtx, init: ts.ForInitializer, statement: ts.Statement, expr: ts.Expression): void {
     const src = this.lowerExpr(ctx, expr);
     const it = this.newLocal(ctx, "reference", "forofIter");
@@ -14227,15 +14651,29 @@ class Exporter {
     const decl = ts.isVariableDeclarationList(init) ? init.declarations[0] : undefined;
     const captureCells = decl && (init.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
       ? this.setupForOfCaptureCells(ctx, decl.name, decl) : [];
+    // An untyped program closes the iterator on every abrupt exit, a throw's included: the loop runs in a try whose
+    // finally closes it unless the record is done (a step that ended it, or threw: `open` false across a step). A typed
+    // one closes it at the jumps that leave the loop (emitLoopExitCloses), with no handler around the loop.
+    const guarded = this.untyped;
+    let open = -1, yes = -1, no = -1;
+    if (guarded) {
+      open = this.newLocal(ctx, "primitive");
+      yes = this.constBool(ctx, true);
+      no = this.constBool(ctx, false);
+      ctx.body.push({ kind: "Copy", dst: open, src: no });
+    }
     let condLocal = -1;
     const condBody = this.captureBody(ctx, () => {
+      if (guarded) ctx.body.push({ kind: "Copy", dst: open, src: no });
       ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: "forof.next", recv: it, args: [idx, nextMethod] });
       const done = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "CallBuiltin", dst: done, builtin: "forof.isDone", recv: elem, args: [] });
       condLocal = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "UnOp", dst: condLocal, op: "!", operand: done });
     });
+    const loopNode = statement.parent;
     const bodyB = this.captureLoopBody(ctx, "forof", () => {
+      if (guarded) ctx.body.push({ kind: "Copy", dst: open, src: yes });
       // the index advances before user code (continue must not skip it)
       this.emitIndexStep(ctx, idx, 1);
       for (const c of captureCells) {
@@ -14245,12 +14683,31 @@ class Exporter {
       else this.lowerAssignTarget(ctx, init as ts.Expression, elem);
       this.emitPerIterationBodyCells(ctx, statement);
       this.lowerStmt(ctx, statement);
-    });
+    }, guarded ? undefined : { it, loop: loopNode });
     for (const c of captureCells) {
       if (c.saved !== undefined) ctx.cellAccess.set(c.sym, c.saved);
       else ctx.cellAccess.delete(c.sym);
     }
-    ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB });
+    if (!guarded) { ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB }); return; }
+    const threw = this.newLocal(ctx, "primitive");
+    ctx.body.push({ kind: "Copy", dst: threw, src: no });
+    const thrown = this.newLocal(ctx, "reference");
+    const close = (): void => {
+      ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.close:${this.internName("return")}`, recv: it, args: [] });
+    };
+    const finallyBody = this.captureBody(ctx, () => {
+      // on a throw completion what the close throws is dropped for the throw in flight
+      const dropping = this.captureBody(ctx, () => {
+        ctx.body.push({ kind: "TryCatch", tryBody: this.captureBody(ctx, close), catchVar: this.newLocal(ctx, "reference"), catchBody: [], finallyBody: [] });
+      });
+      const closing = this.captureBody(ctx, close);
+      ctx.body.push({ kind: "If", cond: open, thenBody: [{ kind: "If", cond: threw, thenBody: dropping, elseBody: closing }], elseBody: [] });
+    });
+    ctx.body.push({ kind: "TryCatch",
+      tryBody: [{ kind: "Loop", cond: condLocal, condBody, body: bodyB }],
+      catchVar: thrown,
+      catchBody: [{ kind: "Copy", dst: threw, src: yes }, { kind: "Throw", src: thrown }],
+      finallyBody });
   }
   /** `TSAOT_ARRAY_ITER_FOROF=0`: `for..of` over `arr.values()` / `keys()` /
    *  `entries()` iterates the builtin's result instead of the array itself. */
@@ -14810,7 +15267,19 @@ class Exporter {
    *  snapshot of bare-variable object/key when the RHS may mutate them. Returns
    *  pre-lowered locals to hand to lowerAssignTarget. Only for element access and
    *  plain-field property access (the eval-order-sensitive targets). */
-  lowerAssignRefPre(ctx: FnCtx, lhs: ts.Expression, rhsMayMutate: boolean): { obj?: number; key?: number } {
+  /** Could an element key be an object, whose ToPropertyKey runs the program's code (`o[k] += 1` with k an object)? */
+  private keyMayBeObject(key: ts.Expression): boolean {
+    let e = key;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    if (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return false;
+    if (this.untyped) return true;
+    const t = this.checker.getTypeAtLocation(e);
+    const prim = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
+      ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null;
+    const parts = t.isUnion() ? t.types : [t];
+    return parts.some((u) => (u.flags & prim) === 0);
+  }
+  lowerAssignRefPre(ctx: FnCtx, lhs: ts.Expression, rhsMayMutate: boolean, keyOnce = false): { obj?: number; key?: number } {
     const snap = (loc: number, e: ts.Expression): number => {
       if (rhsMayMutate && this.isMutableStorageLocal(ctx, loc)) {
         const s = this.newLocal(ctx, this.refKindOf(e));
@@ -14829,7 +15298,14 @@ class Exporter {
       return { key: snap(this.lowerExpr(ctx, ea.argumentExpression), ea.argumentExpression) };
     }
     const obj = snap(this.lowerExpr(ctx, ea.expression), ea.expression);
-    const key = snap(this.lowerExpr(ctx, ea.argumentExpression), ea.argumentExpression);
+    let key = snap(this.lowerExpr(ctx, ea.argumentExpression), ea.argumentExpression);
+    // a read and a write through one reference (`o[k] += v`, `o[k]++`): ToPropertyKey once, at the read (GetValue
+    // keeps the key it made); a primitive's conversion runs no code and stays where it is
+    if (keyOnce && this.keyMayBeObject(ea.argumentExpression)) {
+      const k = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: k, builtin: "key.once", args: [obj, key] });
+      key = k;
+    }
     return { obj, key };
   }
 
@@ -15173,12 +15649,26 @@ class Exporter {
       ctx.cellAccess.set(selfSym, selfCell);
     }
     let base: number | undefined;
+    const classNameSym = node.name ? this.symbolOf(node.name) : undefined;
+    const prevHeritage = this.tdzClassHeritage;
+    if (classNameSym) this.tdzClassHeritage = { sym: classNameSym, ctx };
     if (ext) base = ext.kind === ts.SyntaxKind.NullKeyword ? undefined : this.lowerExpr(ctx, ext);
+    this.tdzClassHeritage = prevHeritage;
     if (ext && base === undefined) { base = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: base, value: { kind: "Null" } }); }
     const protoHome = this.newHomeCell(ctx, node);
     const staticHome = this.newHomeCell(ctx, node);
     const savedHome = ctx.cellAccess.get(this.lexicalHomeSym);
     ctx.cellAccess.set(this.lexicalHomeSym, protoHome);
+    const multiEvalPriv = isMultiEvalPrivateClass(node);
+    const privSym = multiEvalPriv ? this.privScopeSym(node) : undefined;
+    const savedPriv = privSym ? ctx.cellAccess.get(privSym) : undefined;
+    if (privSym) {
+      const privCell = this.newHomeCell(ctx, node);
+      const suffix = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: suffix, builtin: "private.evalSuffix", args: [] });
+      ctx.body.push({ kind: "StoreField", obj: privCell, field: this.VALUE, src: suffix });
+      ctx.cellAccess.set(privSym, privCell);
+    }
     const F = this.lowerClosure(ctx, this.dynamicCtorNode(node) as unknown as FnLike, node.name?.text ?? "class");
     const proto = this.newLocal(ctx, "reference", "proto");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: proto, builtin: ext ? "dynclass.define:1" : "dynclass.define:0", args: ext ? [F, base!] : [F] });
@@ -15202,7 +15692,7 @@ class Exporter {
       }
       const holder = isStatic ? F : proto;
       if (isMember) {
-        key ??= this.constString(ctx, this.memberKeyName(nm) ?? "");
+        key ??= (ts.isPrivateIdentifier(nm) ? this.privateKeyExpr(ctx, node, nm.text) : undefined) ?? this.constString(ctx, this.memberKeyName(nm) ?? "");
         ctx.cellAccess.set(this.lexicalHomeSym, isStatic ? staticHome : protoHome);
         const fn = this.lowerClosure(ctx, m as unknown as FnLike, "", /*thisParam*/ true);
         const kind = ts.isGetAccessorDeclaration(m) ? "get" : ts.isSetAccessorDeclaration(m) ? "set" : "method";
@@ -15234,7 +15724,7 @@ class Exporter {
         if (ts.isClassStaticBlockDeclaration(m)) { m.body.statements.forEach((st) => this.lowerStmt(ctx, st)); continue; }
         if (!ts.isPropertyDeclaration(m) || !this.isStaticMember(m)) continue;
         if (ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
-        const key = staticKeys.get(m) ?? this.constString(ctx, this.memberKeyName(m.name) ?? "");
+        const key = staticKeys.get(m) ?? (ts.isPrivateIdentifier(m.name) ? this.privateKeyExpr(ctx, node, m.name.text) : undefined) ?? this.constString(ctx, this.memberKeyName(m.name) ?? "");
         let v: number;
         if (!m.initializer) { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
         else v = staticKeys.has(m) ? this.lowerNamedByKey(ctx, m.initializer, key) : this.lowerExpr(ctx, m.initializer);
@@ -15242,6 +15732,10 @@ class Exporter {
         ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `object.defineData:${enumerable}:1:1`, args: [F, key, v] });
       }
     });
+    if (privSym) {
+      if (savedPriv !== undefined) ctx.cellAccess.set(privSym, savedPriv);
+      else ctx.cellAccess.delete(privSym);
+    }
     if (savedHome !== undefined) ctx.cellAccess.set(this.lexicalHomeSym, savedHome);
     else ctx.cellAccess.delete(this.lexicalHomeSym);
     if (selfSym) {
@@ -15249,6 +15743,55 @@ class Exporter {
       else ctx.cellAccess.delete(selfSym);
     }
     return F;
+  }
+  private ctorHasArrowThisOrSuper(classNode: ts.ClassLikeDeclaration): boolean {
+    const ctor = classNode.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
+    if (!ctor?.body) return false;
+    let found = false;
+    const walk = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isArrowFunction(n)) {
+        if (this.arrowUsesThis(n)) { found = true; return; }
+      }
+      if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) ||
+          ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isConstructorDeclaration(n) ||
+          ts.isClassLike(n)) return;
+      ts.forEachChild(n, walk);
+    };
+    walk(ctor.body);
+    return found;
+  }
+  private arrowEnclosingDerivedDynClass(node: ts.ArrowFunction): ts.ClassLikeDeclaration | undefined {
+    for (let p: ts.Node | undefined = node.parent; p; p = p.parent) {
+      if (ts.isArrowFunction(p)) continue;
+      if (ts.isConstructorDeclaration(p) && p.parent && dynamicClasses.has(p.parent)) {
+        const cls = p.parent as ts.ClassLikeDeclaration;
+        if (cls.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return cls;
+      }
+      if (isFunctionLike(p) || ts.isClassLike(p)) return undefined;
+    }
+    return undefined;
+  }
+  private arrowUsesSuperCall(node: ts.ArrowFunction): boolean {
+    let found = false;
+    const visit = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword) { found = true; return; }
+      if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) ||
+          ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isConstructorDeclaration(n)) return;
+      ts.forEachChild(n, visit);
+    };
+    if (node.body) visit(node.body);
+    return found;
+  }
+  private dynCtorThis(ctx: FnCtx): number {
+    const dc = ctx.dynCtor;
+    if (dc?.thisCell !== undefined) {
+      const t = this.newLocal(ctx, "reference", "this");
+      ctx.body.push({ kind: "LoadField", dst: t, obj: dc.thisCell, field: this.VALUE });
+      return t;
+    }
+    return ctx.thisLocal!;
   }
   /** A dynamic class's constructor, on entry: what `new` left (nothing: the class was called), and `this`. */
   private emitDynamicCtorEntry(ctx: FnCtx, classNode: ts.ClassLikeDeclaration): void {
@@ -15259,10 +15802,22 @@ class Exporter {
     const active = this.newLocal(ctx, "reference", "activeFunction");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: active, builtin: "dynclass.active", args: [] });
     ctx.newTargetLocal = nt;
-    ctx.dynCtor = { classNode, active, derived };
     ctx.thisLocal = this.newLocal(ctx, "reference", "this");
     if (derived) ctx.body.push({ kind: "Const", dst: ctx.thisLocal, value: { kind: "Undef" } });
     else ctx.body.push({ kind: "CallBuiltinStatic", dst: ctx.thisLocal, builtin: "dynclass.this", args: [nt] });
+    let thisCell: number | undefined;
+    if (derived && this.ctorHasArrowThisOrSuper(classNode)) {
+      thisCell = this.newHomeCell(ctx, classNode);
+      ctx.body.push({ kind: "StoreField", obj: thisCell, field: this.VALUE, src: ctx.thisLocal });
+      ctx.cellAccess.set(this.lexicalThisSym, thisCell);
+      const activeCell = this.newHomeCell(ctx, classNode);
+      ctx.body.push({ kind: "StoreField", obj: activeCell, field: this.VALUE, src: active });
+      ctx.cellAccess.set(this.lexicalDynActiveSym, activeCell);
+      const ntCell = this.newHomeCell(ctx, classNode);
+      ctx.body.push({ kind: "StoreField", obj: ntCell, field: this.VALUE, src: nt });
+      ctx.cellAccess.set(this.lexicalDynNtSym, ntCell);
+    }
+    ctx.dynCtor = { classNode, active, derived, thisCell };
   }
   /** Every argument of the running constructor, as an array. */
   private dynamicAllArguments(ctx: FnCtx): number {
@@ -15286,15 +15841,16 @@ class Exporter {
     const dc = ctx.dynCtor!;
     const made = this.newLocal(ctx, "reference");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: made, builtin: "dynclass.super", args: [dc.active, ctx.newTargetLocal!, args] });
-    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.bindCheck", args: [ctx.thisLocal!] });
-    ctx.body.push({ kind: "Copy", dst: ctx.thisLocal!, src: made });
-    this.emitDynamicInits(ctx);
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.bindCheck", args: [this.dynCtorThis(ctx)] });
+    if (dc.thisCell !== undefined) ctx.body.push({ kind: "StoreField", obj: dc.thisCell, field: this.VALUE, src: made });
+    if (ctx.thisLocal !== undefined) ctx.body.push({ kind: "Copy", dst: ctx.thisLocal, src: made });
+    this.emitDynamicInits(ctx, made);
     return made;
   }
   /** The instance elements of a dynamic class on `this`: the brand, the parameter properties, the fields. */
-  private emitDynamicInits(ctx: FnCtx): void {
+  private emitDynamicInits(ctx: FnCtx, selfOverride?: number): void {
     const dc = ctx.dynCtor!;
-    const self = ctx.thisLocal!;
+    const self = selfOverride ?? ctx.thisLocal!;
     const brand = privateBrand(dc.classNode);
     const defineOn = (key: number, v: number, enumerable: number): void => {
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `object.defineData:${enumerable}:1:1`, args: [self, key, v] });
@@ -15302,11 +15858,15 @@ class Exporter {
     if (brand !== undefined) {
       const yes = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "Const", dst: yes, value: { kind: "Bool", value: true } });
-      if (dc.derived) this.pushPrivateAdd(ctx, self, brand, dc.classNode.name?.text ?? "anonymous");
-      defineOn(this.constString(ctx, brand), yes, 0);
+      const dynBrand = this.privateKeyExpr(ctx, dc.classNode, brand);
+      if (dc.derived) {
+        if (dynBrand !== undefined) this.pushPrivateAddDyn(ctx, self, dynBrand, dc.classNode.name?.text ?? "anonymous");
+        else this.pushPrivateAdd(ctx, self, brand, dc.classNode.name?.text ?? "anonymous");
+      }
+      defineOn(dynBrand ?? this.constString(ctx, brand), yes, 0);
     }
     const ctor = this.dynamicCtorNode(dc.classNode);
-    if (!this.synthDynamicCtors.has(ctor)) this.emitParameterProperties(ctx, ctor, self);
+    if (!dc.isArrow && !this.synthDynamicCtors.has(ctor)) this.emitParameterProperties(ctx, ctor, self);
     const derived = dc.derived;
     dc.derived = false;   // `this` is bound from here on
     this.withThisValue(ctx, self, () => {
@@ -15314,17 +15874,24 @@ class Exporter {
         if (!ts.isPropertyDeclaration(m) || this.isStaticMember(m)) continue;
         if (ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
         let key: number;
+        let dynPrivKey: number | undefined;
         if (ts.isComputedPropertyName(m.name)) {
           // the key the class's evaluation left on the prototype
           const proto = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadField", dst: proto, obj: dc.active, field: this.internField("prototype") });
           key = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "LoadField", dst: key, obj: proto, field: this.internField(this.dynamicHiddenKey(m)) });
-        } else key = this.constString(ctx, this.memberKeyName(m.name) ?? "");
+        } else {
+          dynPrivKey = ts.isPrivateIdentifier(m.name) ? this.privateKeyExpr(ctx, dc.classNode, m.name.text) : undefined;
+          key = dynPrivKey ?? this.constString(ctx, this.memberKeyName(m.name) ?? "");
+        }
         let v: number;
         if (!m.initializer) { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
         else v = ts.isComputedPropertyName(m.name) ? this.lowerNamedByKey(ctx, m.initializer, key) : this.lowerExpr(ctx, m.initializer);
-        if (derived && ts.isPrivateIdentifier(m.name)) this.pushPrivateAdd(ctx, self, this.memberKeyName(m.name) ?? "", "");
+        if (derived && ts.isPrivateIdentifier(m.name)) {
+          if (dynPrivKey !== undefined) this.pushPrivateAddDyn(ctx, self, dynPrivKey, "");
+          else this.pushPrivateAdd(ctx, self, this.memberKeyName(m.name) ?? "", "");
+        }
         defineOn(key, v, ts.isPrivateIdentifier(m.name) ? 0 : 1);
       }
     });
@@ -15338,28 +15905,29 @@ class Exporter {
   private emitDynamicReturn(ctx: FnCtx, v: number): void {
     const dc = ctx.dynCtor!;
     const r = this.newLocal(ctx, "reference");
-    ctx.body.push({ kind: "CallBuiltinStatic", dst: r, builtin: `dynclass.result:${dc.derived ? 1 : 0}`, args: [v, ctx.thisLocal!] });
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: r, builtin: `dynclass.result:${dc.derived ? 1 : 0}`, args: [v, this.dynCtorThis(ctx)] });
     ctx.body.push({ kind: "Return", src: r });
   }
   /** The class member a private name resolves to (the names are unique: private_names.ts). */
+  private addDynamicPrivateMembers(out: Map<string, PrivateMember>, cn: ts.ClassLikeDeclaration): void {
+    const brand = privateBrand(cn);
+    for (const m of cn.members) {
+      const nm = (m as { name?: ts.PropertyName }).name;
+      if (!nm || !ts.isPrivateIdentifier(nm)) continue;
+      const isStatic = this.isStaticMember(m);
+      const kind = ts.isPropertyDeclaration(m) ? "field" : ts.isMethodDeclaration(m) ? "method" : "accessor";
+      // on the chain under the hidden key: reached by key, no direct call
+      const e: PrivateMember = out.get(nm.text) ?? { classId: -1, classNode: cn, kind, isStatic };
+      if (ts.isGetAccessorDeclaration(m)) e.getter = -1;
+      if (ts.isSetAccessorDeclaration(m)) e.setter = -1;
+      if (kind !== "field" && !isStatic) e.brand = brand;
+      out.set(nm.text, e);
+    }
+  }
   private privateMember(id: ts.PrivateIdentifier): PrivateMember | undefined {
     if (!this.privateMembers) {
       const out = new Map<string, PrivateMember>();
-      for (const cn of this.dynamicClassNodes) {
-        const brand = privateBrand(cn);
-        for (const m of cn.members) {
-          const nm = (m as { name?: ts.PropertyName }).name;
-          if (!nm || !ts.isPrivateIdentifier(nm)) continue;
-          const isStatic = this.isStaticMember(m);
-          const kind = ts.isPropertyDeclaration(m) ? "field" : ts.isMethodDeclaration(m) ? "method" : "accessor";
-          // on the chain under the hidden key: reached by key, no direct call
-          const e: PrivateMember = out.get(nm.text) ?? { classId: -1, kind, isStatic };
-          if (ts.isGetAccessorDeclaration(m)) e.getter = -1;
-          if (ts.isSetAccessorDeclaration(m)) e.setter = -1;
-          if (kind !== "field" && !isStatic) e.brand = brand;
-          out.set(nm.text, e);
-        }
-      }
+      for (const cn of this.dynamicClassNodes) this.addDynamicPrivateMembers(out, cn);
       for (const [classId, cn] of this.classNodeOfId) {
         const brand = privateBrand(cn);
         for (const m of cn.members) {
@@ -15367,7 +15935,7 @@ class Exporter {
           if (!nm || !ts.isPrivateIdentifier(nm)) continue;
           const isStatic = this.isStaticMember(m);
           const kind = ts.isPropertyDeclaration(m) ? "field" : ts.isMethodDeclaration(m) ? "method" : "accessor";
-          const e: PrivateMember = out.get(nm.text) ?? { classId, kind, isStatic };
+          const e: PrivateMember = out.get(nm.text) ?? { classId, classNode: cn, kind, isStatic };
           const key = isStatic ? `${classId}:static:${nm.text}` : undefined;
           if (ts.isMethodDeclaration(m)) e.method = key ? this.staticMethodFunc.get(key) : this.methodFunc.get(`${classId}:method:${nm.text}`);
           else if (ts.isGetAccessorDeclaration(m)) e.getter = key ? this.staticGetterFunc.get(key) : this.methodFunc.get(`${classId}:getter:${nm.text}`);
@@ -15378,13 +15946,24 @@ class Exporter {
       }
       this.privateMembers = out;
     }
-    return this.privateMembers.get(id.text);
+    let found = this.privateMembers.get(id.text);
+    if (!found) {
+      const cn = this.findPrivateDeclaringClass(id);
+      if (cn) {
+        this.addDynamicPrivateMembers(this.privateMembers, cn);
+        found = this.privateMembers.get(id.text);
+      }
+    }
+    return found;
   }
   /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as the class is
    *  trusted as every typed access is; `this` in the class's own code too, unless the program has foreign
    *  receivers at all (closedReceivers). */
   private privateReceiverProven(recv: ts.Expression, m: PrivateMember): boolean {
     if (m.isStatic) return false;
+    // A derived class installs its private method/accessor brand only when super() returns; a method
+    // called from the base constructor or base field initializer sees `this` before the brand is set.
+    if (m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined) return false;
     let cur = this.classOfExpr(recv);
     if (cur === undefined) return false;
     while (cur !== undefined && cur !== m.classId) cur = this.parentIdOf(cur);
@@ -15396,14 +15975,27 @@ class Exporter {
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
   private checkPrivate(ctx: FnCtx, recvExpr: ts.Expression, recv: number, m: PrivateMember, text: string): void {
     if (this.privateReceiverProven(recvExpr, m)) return;
-    // an instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance)
-    const cls = m.isStatic || m.classId < 0 ? "" : `:${m.classId}`;
+    const dynKey = this.privateKeyExpr(ctx, m.classNode, m.brand ?? text);
+    if (dynKey !== undefined) {
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "private.checkDyn", args: [recv, dynKey] });
+      return;
+    }
+    // an instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance;
+    // a derived class's brand must also check that super() has installed the brand slot, not only the class index)
+    const derivedBrand = m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined;
+    const cls = m.isStatic || m.classId < 0 || derivedBrand ? "" : `:${m.classId}`;
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `private.check:${this.internField(m.brand ?? text)}${cls}`, args: [recv] });
   }
   private lowerPrivateRead(ctx: FnCtx, access: ts.PropertyAccessExpression, recv: number): number {
     const text = access.name.text;
     const m = this.privateMember(access.name as ts.PrivateIdentifier);
     const field = (): number => {
+      const dynKey = m ? this.privateKeyExpr(ctx, m.classNode, text) : undefined;
+      if (dynKey !== undefined) {
+        const dst = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "LoadFieldDynamic", dst, obj: recv, key: dynKey });
+        return dst;
+      }
       this.readingPrivateField = true;
       const v = this.lowerReadFromRef(ctx, access, { obj: recv });
       this.readingPrivateField = false;
@@ -15441,6 +16033,11 @@ class Exporter {
       if (m.kind === "accessor" && m.setter === undefined) { this.emitThrowTypeError(ctx, access, `'${privateDisplayName(text)}' was defined without a setter`); return; }
       if (m.kind === "accessor" && !m.isStatic && m.classId >= 0) {
         ctx.body.push({ kind: "Call", dst: this.newLocal(ctx, "reference"), recv, callee: { kind: "Direct", func: m.setter! }, args: [rhs] });
+        return;
+      }
+      const dynKey = this.privateKeyExpr(ctx, m.classNode, text);
+      if (dynKey !== undefined) {
+        ctx.body.push({ kind: "StoreFieldDynamic", obj: recv, key: dynKey, src: rhs });
         return;
       }
     }
@@ -15622,7 +16219,15 @@ class Exporter {
       if (ts.isFunctionLike(n) && !ts.isArrowFunction(n)) return;
       if (ts.isClassLike(n)) return;
       if (ts.isPropertyAccessExpression(n) && !lengthToo && !inArrow && n.name.text === "length" &&
-          ts.isIdentifier(n.expression) && n.expression.text === "arguments") return;
+          ts.isIdentifier(n.expression) && n.expression.text === "arguments") {
+        let e: ts.Node = n;
+        while (ts.isParenthesizedExpression(e.parent)) e = e.parent;
+        const q = e.parent;
+        const mutated = ts.isDeleteExpression(q) ||
+          (ts.isBinaryExpression(q) && q.left === e && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          ((ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q)) && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
+        if (!mutated) return;
+      }
       if (ts.isIdentifier(n) && n.text === "arguments" && this.isVarRef(n) && !this.symbolOf(n)?.declarations?.length) { found = true; return; }
       ts.forEachChild(n, (c) => visit(c, inArrow || ts.isArrowFunction(n)));
     };
@@ -15694,7 +16299,30 @@ class Exporter {
    *  checker refuses `this`, a program it does not check throws. */
   private checkThisBound(ctx: FnCtx): void {
     if (ctx.thisBeforeSuper) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
-    else if (ctx.dynCtor?.derived) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [ctx.thisLocal!] });
+    else if (ctx.dynCtor?.derived) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.dynCtorThis(ctx)] });
+  }
+  /** A derived constructor that completes before any super() call was lowered (its end, a `return;`): `this` is
+   *  unbound, a ReferenceError. A super() made by an arrow of the constructor is no lowering of this one: unknown here. */
+  private checkDerivedReturn(ctx: FnCtx, at: ts.Node): void {
+    if (!ctx.thisBeforeSuper) return;
+    let ctor: ts.Node | undefined = at;
+    while (ctor && !ts.isConstructorDeclaration(ctor)) ctor = ctor.parent;
+    if (!ctor || this.superCallInArrow(ctor)) return;
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
+  }
+  /** Does an arrow function of this constructor (or an arrow inside one) call super()? */
+  private superCallInArrow(ctor: ts.Node): boolean {
+    let found = false;
+    const visit = (n: ts.Node, inArrow: boolean): void => {
+      if (found) return;
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword && inArrow) { found = true; return; }
+      if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) || ts.isAccessor(n) || ts.isClassLike(n)) {
+        if (n !== ctor) return;
+      }
+      ts.forEachChild(n, (c) => visit(c, inArrow || ts.isArrowFunction(n)));
+    };
+    visit(ctor, false);
+    return found;
   }
   /** `super[k]`, and a call of it. */
   private isComputedSuper(node: ts.Expression): boolean {
@@ -15874,6 +16502,10 @@ class Exporter {
     if (this.objectSuperOwner(node as ts.Node)) {
       captures.push({ binding: this.bindingIdOf(this.lexicalHomeSym), cell: ctx.cellAccess.get(this.lexicalHomeSym)! });
     }
+    if (ts.isArrowFunction(node) && this.arrowUsesSuperCall(node as ts.ArrowFunction) && this.arrowEnclosingDerivedDynClass(node as ts.ArrowFunction) !== undefined) {
+      captures.push({ binding: this.bindingIdOf(this.lexicalDynActiveSym), cell: ctx.cellAccess.get(this.lexicalDynActiveSym)! });
+      captures.push({ binding: this.bindingIdOf(this.lexicalDynNtSym), cell: ctx.cellAccess.get(this.lexicalDynNtSym)! });
+    }
     const site = this.site++;
     const dst = this.newLocal(ctx, "reference", hint);
     this.labels[site] = `${hint ?? "closure"}@${ctx.name}`;
@@ -15975,17 +16607,40 @@ class Exporter {
   }
   // capture a loop/switch body with its kind on the loopStack so break/continue
   // inside it lower correctly.
-  captureLoopBody(ctx: FnCtx, kind: string, fn: () => void): any[] {
+  captureLoopBody(ctx: FnCtx, kind: string, fn: () => void, close?: { it: number; loop: ts.Node }): any[] {
     if (!ctx.loopStack) ctx.loopStack = [];
     if (!ctx.loopLabels) ctx.loopLabels = [];
+    if (!ctx.loopCloses) ctx.loopCloses = [];
     ctx.loopStack.push(kind);
     // consume a pending label (from an enclosing LabeledStatement) for THIS loop
     ctx.loopLabels.push(ctx.pendingLabel);
+    ctx.loopCloses.push(close);
     ctx.pendingLabel = undefined;
     const body = this.captureBody(ctx, fn);
     ctx.loopStack.pop();
     ctx.loopLabels.pop();
+    ctx.loopCloses.pop();
     return body;
+  }
+  /** A jump that leaves the innermost `exited` loops (a break, a continue of an outer loop, a return): IteratorClose of
+   *  each `for..of` among them whose iterator is still open (innermost first, an array's a no-op), before the jump. A loop
+   *  past a try with a finally on the way is left open: the finally runs first, which this cannot order. */
+  emitLoopExitCloses(ctx: FnCtx, jump: ts.Node, exited: number): void {
+    const closes = ctx.loopCloses ?? [];
+    for (let i = closes.length - 1; i >= 0 && i >= closes.length - exited; i--) {
+      const c = closes[i];
+      if (c === undefined) continue;
+      if (this.tryFinallyBetween(jump, c.loop)) return;
+      ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.close:${this.internName("return")}`, recv: c.it, args: [] });
+    }
+  }
+  /** Is a try with a finally block between a node and an enclosing one (the node in its try or catch block)? */
+  private tryFinallyBetween(node: ts.Node, outer: ts.Node): boolean {
+    let child: ts.Node = node;
+    for (let p = node.parent; p && p !== outer; child = p, p = p.parent) {
+      if (ts.isTryStatement(p) && p.finallyBlock && (child === p.tryBlock || child === p.catchClause)) return true;
+    }
+    return false;
   }
   constBool(ctx: FnCtx, b: boolean): number {
     const dst = this.newLocal(ctx, "primitive");
@@ -16142,12 +16797,20 @@ class Exporter {
       }
     } else if (ts.isExpressionStatement(stmt)) {
       this.lowerExpr(ctx, stmt.expression);
-    } else if (ts.isReturnStatement(stmt) && ctx.dynCtor) {
+    } else if (ts.isReturnStatement(stmt) && ctx.dynCtor && !ctx.dynCtor.isArrow) {
       let v: number;
       if (stmt.expression) v = this.lowerExpr(ctx, stmt.expression);
       else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
-      this.emitDynamicReturn(ctx, v);
+      this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
+      if (ctx.dynCtor.retVal !== undefined && ctx.dynCtor.exitLoopIndex !== undefined) {
+        ctx.body.push({ kind: "Copy", dst: ctx.dynCtor.retVal, src: v });
+        const up = (ctx.loopStack?.length ?? 1) - 1 - ctx.dynCtor.exitLoopIndex;
+        ctx.body.push(up > 0 ? { kind: "Break", up } : { kind: "Break" });
+      } else {
+        this.emitDynamicReturn(ctx, v);
+      }
     } else if (ts.isReturnStatement(stmt)) {
+      if (ctx.thisBeforeSuper && !stmt.expression) this.checkDerivedReturn(ctx, stmt);
       if (stmt.expression) {
         let src=this.lowerExpr(ctx, stmt.expression);
         if (ctx.isAsync && ctx.isGenerator) {
@@ -16155,8 +16818,12 @@ class Exporter {
           ctx.body.push({ kind:"Await",dst:awaited,operand:src });
           src=awaited;
         }
+        this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
         ctx.body.push({ kind: "Return", src });
-      } else ctx.body.push({ kind: "Return" });
+      } else {
+        this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
+        ctx.body.push({ kind: "Return" });
+      }
     } else if (ts.isThrowStatement(stmt)) {
       ctx.body.push({ kind: "Throw", src: this.lowerExpr(ctx, stmt.expression) });
     } else if (ts.isIfStatement(stmt)) {
@@ -16184,96 +16851,90 @@ class Exporter {
       // observe iter-N's value, not the final value. Detect this and emit a
       // per-iteration cell-allocation structure (the captured-let path).
       // Non-captured `let` and `var` keep the single-cell fast path.
-      let capturedLetSym: ts.Symbol | undefined;
-      let capturedLetDecl: ts.VariableDeclaration | undefined;
-      if (stmt.initializer && ts.isVariableDeclarationList(stmt.initializer) &&
-          (stmt.initializer.flags & ts.NodeFlags.Let) !== 0 &&
-          stmt.initializer.declarations.length === 1) {
-        const d = stmt.initializer.declarations[0];
-        if (ts.isIdentifier(d.name)) {
-          const sym = this.symbolOf(d.name);
-          if (sym && this.cellBindings.has(sym)) {
-            capturedLetSym = sym;
-            capturedLetDecl = d;
-          }
-        }
+      // the head's `let` bindings a closure captures: every declaration's, a pattern's names included (`let i = 0,
+      // n = a.length`, `let [a, b] = ...`): each one a cell per iteration
+      const capturedLets: { sym: ts.Symbol; id: ts.Identifier }[] = [];
+      if (stmt.initializer && ts.isVariableDeclarationList(stmt.initializer) && (stmt.initializer.flags & ts.NodeFlags.Let) !== 0) {
+        const collect = (n: ts.BindingName): void => {
+          if (ts.isIdentifier(n)) {
+            const sym = this.symbolOf(n);
+            if (sym && this.cellBindings.has(sym)) capturedLets.push({ sym, id: n });
+          } else for (const el of n.elements) if (!ts.isOmittedExpression(el)) collect(el.name);
+        };
+        for (const d of stmt.initializer.declarations) collect(d.name);
       }
 
-      if (capturedLetSym && capturedLetDecl) {
-        // CAPTURED-LET PER-ITERATION PATH (closures__capture semantics).
-        // Allocate the iter-0 cell directly (bypassing the prologue cell which
-        // is dead for this loop), then per cond_body allocate a fresh cell
-        // seeded from the previous one's value. cellAccess is overridden inside
-        // the loop so reads/writes of `i` (and the update, which is `i++` etc.)
-        // route through the live per-iteration cell.
-        const sym = capturedLetSym;
-        const d = capturedLetDecl;
-        const nameTxt = (d.name as ts.Identifier).text;
-        const bindingId = this.bindingIdOf(sym);
-
-        // local that always points to the CURRENT iteration's cell
-        const cellLocal = this.newLocal(ctx, "reference", `cell_${nameTxt}`, bindingId);
-
-        // 1. allocate iter-0 cell and seed with E_init
-        const initSite = this.site++;
-        this.labels[initSite] = `cell:${nameTxt}@iter0`;
-        this.recordSite(initSite, "cell", "once", true, d, true);
-        ctx.body.push({ kind: "AllocObject", dst: cellLocal, typeId: 0, site: initSite, classId: this.cellClassId });
-        if (d.initializer) {
-          const r = this.lowerExpr(ctx, d.initializer, nameTxt);
-          ctx.body.push({ kind: "StoreField", obj: cellLocal, field: this.VALUE, src: r });
-        }
-        // 2. first-iteration flag
+      if (capturedLets.length > 0) {
+        // CAPTURED-LET PER-ITERATION PATH (closures__capture semantics, ForBodyEvaluation's
+        // CreatePerIterationEnvironment). The declarations store into iteration-0 cells (a closure an
+        // initializer makes keeps those), then each iteration copies every cell into a fresh one: before the
+        // first test when an initializer made a closure (it must not see the iterations' writes), and before
+        // each increment. cellAccess is overridden inside the loop so reads and writes of the bindings (the
+        // update's `i++` included) route through the live cells.
+        const cells = capturedLets.map(({ sym, id }) => {
+          const nameTxt = id.text;
+          const cellLocal = this.newLocal(ctx, "reference", `cell_${nameTxt}`, this.bindingIdOf(sym));
+          const initSite = this.site++;
+          this.labels[initSite] = `cell:${nameTxt}@iter0`;
+          this.recordSite(initSite, "cell", "once", true, id.parent, true);
+          ctx.body.push({ kind: "AllocObject", dst: cellLocal, typeId: 0, site: initSite, classId: this.cellClassId });
+          // the per-iteration site: allocated once here, reused by every iteration (multiplicity "many")
+          const perSite = this.site++;
+          this.labels[perSite] = `cell:${nameTxt}@per_iter`;
+          this.recordSite(perSite, "cell", "many", true, id.parent, true);
+          const saved = ctx.cellAccess.get(sym);
+          ctx.cellAccess.set(sym, cellLocal);
+          return { sym, cellLocal, perSite, saved };
+        });
+        this.lowerStmt(ctx, ts.factory.createVariableStatement(undefined, stmt.initializer as ts.VariableDeclarationList));
+        const copyCells = (): void => {
+          // each cell's value as it is (a reference local: a string or an object is no number)
+          const values = cells.map((c) => {
+            const v = this.newLocal(ctx, "reference");
+            ctx.body.push({ kind: "LoadField", dst: v, obj: c.cellLocal, field: this.VALUE });
+            return v;
+          });
+          cells.forEach((c, i) => {
+            ctx.body.push({ kind: "AllocObject", dst: c.cellLocal, typeId: 0, site: c.perSite, classId: this.cellClassId });
+            ctx.body.push({ kind: "StoreField", obj: c.cellLocal, field: this.VALUE, src: values[i] });
+          });
+        };
+        let initializerMakesClosure = false;
+        const scan = (n: ts.Node): void => {
+          if (initializerMakesClosure) return;
+          if (isFunctionLike(n) || ts.isClassLike(n)) { initializerMakesClosure = true; return; }
+          ts.forEachChild(n, scan);
+        };
+        scan(stmt.initializer!);
+        if (initializerMakesClosure) copyCells();
         const firstFlag = this.newLocal(ctx, "primitive");
         const trueK = this.newLocal(ctx, "primitive");
         ctx.body.push({ kind: "Const", dst: trueK, value: { kind: "Bool", value: true } });
         ctx.body.push({ kind: "Copy", dst: firstFlag, src: trueK });
 
-        // The per-iteration site is allocated ONCE here (the SAME site id is
-        // reused for every iteration's AllocObject; site multiplicity is "many").
-        const perSite = this.site++;
-        this.labels[perSite] = `cell:${nameTxt}@per_iter`;
-        this.recordSite(perSite, "cell", "many", true, d, true);
-
-        // Override cellAccess so any reads/writes of `sym` inside cond/update/body
-        // route through cellLocal. Save and restore.
-        const savedCell = ctx.cellAccess.get(sym);
-        ctx.cellAccess.set(sym, cellLocal);
-
         let condLocal = -1;
         const condBody = this.captureBody(ctx, () => {
-          // if (!first) { prev_val = cellLocal.value; cellLocal = freshCell;
-          //               cellLocal.value = prev_val; run_update_via_cellLocal }
+          // if (!first) { copy the cells; run the update through the new ones }
           const notFirstBody = this.captureBody(ctx, () => {
-            const prevVal = this.newLocal(ctx, "primitive");
-            ctx.body.push({ kind: "LoadField", dst: prevVal, obj: cellLocal, field: this.VALUE });
-            ctx.body.push({ kind: "AllocObject", dst: cellLocal, typeId: 0, site: perSite, classId: this.cellClassId });
-            ctx.body.push({ kind: "StoreField", obj: cellLocal, field: this.VALUE, src: prevVal });
-            // run the update — with cellAccess pointing to cellLocal, `i++` etc.
-            // becomes LoadField/BinOp/StoreField on the NEW cell.
+            copyCells();
             if (stmt.incrementor) this.lowerExpr(ctx, stmt.incrementor);
           });
           ctx.body.push({ kind: "If", cond: firstFlag, thenBody: [], elseBody: notFirstBody });
-          // first = false
           const falseK = this.newLocal(ctx, "primitive");
           ctx.body.push({ kind: "Const", dst: falseK, value: { kind: "Bool", value: false } });
           ctx.body.push({ kind: "Copy", dst: firstFlag, src: falseK });
-          // condition
           condLocal = stmt.condition ? this.lowerCond(ctx, stmt.condition) : this.constBool(ctx, true);
         });
-        // continue jumps to cond_body where the update is — so a real C continue
-        // is correct. Use the "forc" loop kind we already wired up.
+        // continue jumps to cond_body where the update is: a real C continue ("forc")
         const bodyB = this.captureLoopBody(ctx, "forc", () => {
           this.emitPerIterationBodyCells(ctx, stmt.statement);
           this.lowerStmt(ctx, stmt.statement);
         });
         ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB });
-
-        // Restore cellAccess. After the loop, reads of `i` (if any — usually
-        // out-of-scope) would fall back to savedCell, but `let` is block-scoped
-        // so this is mostly defensive.
-        if (savedCell !== undefined) ctx.cellAccess.set(sym, savedCell);
-        else ctx.cellAccess.delete(sym);
+        for (const c of cells) {
+          if (c.saved !== undefined) ctx.cellAccess.set(c.sym, c.saved);
+          else ctx.cellAccess.delete(c.sym);
+        }
         return;
       }
 
@@ -16507,6 +17168,7 @@ class Exporter {
             return;
           }
           if (isBreak) {
+            this.emitLoopExitCloses(ctx, stmt, depth + 1);
             ctx.body.push({ kind: "Break", up: depth });
           } else {
             const targetKind = stack[stack.length - 1 - depth];
@@ -16514,6 +17176,7 @@ class Exporter {
               this.unsupported(stmt, `labeled continue '${targetLabel}' to a ${targetKind} loop (increment-skipping not yet modeled)`);
               return;
             }
+            this.emitLoopExitCloses(ctx, stmt, depth);
             ctx.body.push({ kind: "Continue", up: depth });
           }
           return;
@@ -16530,7 +17193,7 @@ class Exporter {
         while (stack[stack.length - 1 - depth] === "block") depth++;
         if (stack[stack.length - 1 - depth] === undefined) this.unsupported(stmt, "break outside any loop/switch");
         else if (this.insideTryWithFinally(stmt)) this.unsupported(stmt, "break out of a labeled block inside a try/finally");
-        else ctx.body.push({ kind: "Break", up: depth });
+        else { this.emitLoopExitCloses(ctx, stmt, depth + 1); ctx.body.push({ kind: "Break", up: depth }); }
       } else if (ctxKind === "switch" || ctxKind === "block") {
         if (isBreak) ctx.body.push({ kind: "Break" });
         else {
@@ -16538,12 +17201,13 @@ class Exporter {
           while (stack[stack.length - 1 - depth] === "switch" || stack[stack.length - 1 - depth] === "block") depth++;
           const targetKind = stack[stack.length - 1 - depth];
           if (ctxKind === "block" && this.insideTryWithFinally(stmt)) this.unsupported(stmt, "continue out of a labeled block inside a try/finally");
-          else if (continueSafe(targetKind)) ctx.body.push({ kind: "Continue", up: depth });
+          else if (continueSafe(targetKind)) { this.emitLoopExitCloses(ctx, stmt, depth); ctx.body.push({ kind: "Continue", up: depth }); }
           else this.unsupported(stmt, "continue without an enclosing iteration statement");
         }
       } else if (ctxKind === "do") {
         this.unsupported(stmt, `${ts.SyntaxKind[stmt.kind]} in do-while (not yet modeled)`);
       } else if (isBreak) {
+        this.emitLoopExitCloses(ctx, stmt, 1);
         ctx.body.push({ kind: "Break" });
       } else {
         // Every supported loop advances before the user body or in condBody.
@@ -16713,14 +17377,16 @@ class Exporter {
       // implementation owns code, a function value, and capture parameters.
     } else if (ts.isFunctionDeclaration(stmt) && stmt.body && !stmt.name) {
       // `export default function () {...}`: the anonymous declaration is the module's default export,
-      // its closure bound to the export's symbol (an importer's `import f from "./m"` resolves to it)
+      // its closure bound to the export's symbol (an importer's `import f from "./m"` resolves to it); hoisted
+      // with the named declarations at the prologue (hoistDeclarations)
+      if (ctx.hoistedFns.has(stmt)) return;
       const v = this.lowerClosure(ctx, stmt as unknown as ts.FunctionExpression, undefined);
       this.bindDefaultExport(ctx, stmt, v);
     } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && !ts.isIdentifier(stmt.expression)) {
       // `export default <expression>`: the value bound to the default export's symbol in __module_init
       const v = this.lowerExpr(ctx, stmt.expression);
       this.bindDefaultExport(ctx, stmt, v);
-    } else if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined && ts.isIdentifier(stmt.exportClause.name)) {
+    } else if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined) {
       // `export * as ns from "m"`: the namespace object of m, bound as this module's `ns` (as `import * as ns` is)
       this.materializeNamespace(ctx, stmt.moduleSpecifier, stmt.exportClause.name, stmt);
     } else if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) {
@@ -16818,9 +17484,9 @@ class Exporter {
       (ts.isClassDeclaration(stmt) && stmt.name === undefined);
   }
   /** The binding of a namespace statement (`import * as name from` or `export * as name from`), else undefined. */
-  private namespaceBindingName(stmt: ts.Node): ts.Identifier | undefined {
+  private namespaceBindingName(stmt: ts.Node): ts.Identifier | ts.StringLiteral | undefined {
     if (ts.isImportDeclaration(stmt) && this.isNamespaceImportStmt(stmt)) return (stmt.importClause!.namedBindings as ts.NamespaceImport).name;
-    if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined && ts.isIdentifier(stmt.exportClause.name)) return stmt.exportClause.name;
+    if (ts.isExportDeclaration(stmt) && stmt.exportClause !== undefined && ts.isNamespaceExport(stmt.exportClause) && stmt.moduleSpecifier !== undefined) return stmt.exportClause.name;
     return undefined;
   }
   /** Binds a default export's value to its symbol in __module_init (a cell when importers capture it). */
@@ -16840,6 +17506,9 @@ class Exporter {
   hoistDeclarations(ctx: FnCtx, body: ts.Block, loopBody = false) {
     const fnDecls: ts.FunctionDeclaration[] = [];
     const varNames: ts.Identifier[] = [];
+    /** `export default function () {}` of a module this body initializes: hoisted as a named one is (its value is the
+     *  default export's before any of the module's code runs, as an importer in a cycle sees it) */
+    const anonymousDefaults: ts.FunctionDeclaration[] = [];
     // `var` bindings are function-scoped: collected through every nested block
     // and loop (not into other functions) and hoisted once, at the prologue.
     const collectVars = (n: ts.Node) => {
@@ -16861,6 +17530,10 @@ class Exporter {
       // function-like early-return, since a FunctionDeclaration is function-like.
       if (ts.isFunctionDeclaration(n) && n.body && n.name) {
         fnDecls.push(n);
+        return;
+      }
+      if (ts.isFunctionDeclaration(n) && n.body && !n.name && ts.isSourceFile(n.parent)) {
+        anonymousDefaults.push(n);
         return;
       }
       // A function declaration inside a loop body is block-scoped: it is
@@ -16941,20 +17614,36 @@ class Exporter {
       if (fgid !== undefined) ctx.body.push({ kind: "StoreGlobal", gref: fgid, src: dst });
       ctx.hoistedFns.add(fd);
     }
+    for (const fd of anonymousDefaults) {
+      const v = this.lowerClosure(ctx, fd as unknown as ts.FunctionExpression, undefined);
+      this.bindDefaultExport(ctx, fd, v);
+      ctx.hoistedFns.add(fd);
+    }
     // Hoist `var` bindings: initialize to undefined (unless already a cell that
     // a function hoist filled, or a param). Reads before assignment see undefined.
     // (A loop body's hoist handles its function declarations only: the vars
     // persist across iterations and were initialized at the prologue.)
     if (loopBody) return;
+    const hoistedFnSyms = new Set(fnDecls.map((fd) => this.symbolOf(fd.name!)));
     for (const id of varNames) {
       const sym = this.symbolOf(id);
       if (!sym) continue;
+      // a `var` of a parameter's name, or of a function declared in the scope, is that binding: its value stays
+      // (`function f(x) { var x; return x; }` is the argument, FunctionDeclarationInstantiation's step 27)
+      if (hoistedFnSyms.has(sym) || sym.declarations?.some((d) => ts.isParameter(d))) continue;
       if (this.isScriptGlobalVarSymbol(sym)) {
         this.declareGlobalVarProperty(ctx, id.text);
         continue;
       }
       if (this.hasCaptured(ctx, sym)) {
-        // captured var: its cell or record field already starts as undefined.
+        // captured var: its cell or record field already starts as undefined, unless the analysis gives the field a
+        // number's representation (every store an integer), whose scalar starts at 0: undefined is stored where a
+        // read may come before the var's initializer runs
+        if (this.capturedVarMayBeReadFirst(body, sym)) {
+          const u = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
+          this.storeCaptured(ctx, sym, u);
+        }
         continue;
       }
       // plain local: ensure it exists and init to undefined.
@@ -16963,6 +17652,52 @@ class Exporter {
       ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
       ctx.body.push({ kind: "Copy", dst: lid, src: u });
     }
+  }
+
+  /** Can a captured `var` of this body be read before its initializer runs? Not when a `var` of it with an
+   *  initializer is a statement of the body itself, no use of the name comes before it outside the hoisted function
+   *  declarations, and, when such a declaration uses it (callable before the var's statement), nothing before that
+   *  statement runs code: the body's other declarations with plain initializers, a parameter list without defaults.
+   *  (`function g() { var r = h(); var y = 1; function h() { return y; } }` reads y first.) */
+  private capturedVarMayBeReadFirst(body: ts.Block, sym: ts.Symbol): boolean {
+    const declIndex = body.statements.findIndex((st) => ts.isVariableStatement(st) &&
+      st.declarationList.declarations.some((d) => d.initializer !== undefined && ts.isIdentifier(d.name) && this.symbolOf(d.name) === sym));
+    if (declIndex < 0) return true;
+    const decl = body.statements[declIndex] as ts.VariableStatement;
+    let usedEarly = false, usedInHoisted = false;
+    const visit = (n: ts.Node, inHoisted: boolean): void => {
+      if (usedEarly && usedInHoisted) return;
+      if (ts.isIdentifier(n) && n.text === sym.name && this.symbolOf(n) === sym) {
+        if (inHoisted) usedInHoisted = true;
+        else if (n.pos < decl.pos) usedEarly = true;
+      }
+      n.forEachChild((c) => visit(c, inHoisted || (ts.isFunctionDeclaration(c) && c.body !== undefined)));
+    };
+    body.forEachChild((c) => visit(c, ts.isFunctionDeclaration(c) && c.body !== undefined));
+    if (usedEarly) return true;
+    if (!usedInHoisted) return false;
+    const fn = body.parent;
+    if (fn && ts.isFunctionLike(fn) && fn.parameters.some((p) => p.initializer !== undefined || !ts.isIdentifier(p.name))) return true;
+    /** an expression that runs no code of the program's: a literal, a name, a function or a class value made */
+    const plain = (e: ts.Expression | undefined): boolean => {
+      if (!e) return true;
+      if (ts.isParenthesizedExpression(e)) return plain(e.expression);
+      if (ts.isLiteralExpression(e) || ts.isIdentifier(e) || ts.isFunctionExpression(e) || ts.isArrowFunction(e) ||
+          e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword ||
+          e.kind === ts.SyntaxKind.ThisKeyword) return true;
+      if (ts.isPrefixUnaryExpression(e) && ts.isNumericLiteral(e.operand)) return true;
+      if (ts.isArrayLiteralExpression(e)) return e.elements.every((x) => !ts.isSpreadElement(x) && plain(x));
+      if (ts.isObjectLiteralExpression(e)) return e.properties.every((p) => ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && plain(p.initializer));
+      return false;
+    };
+    for (let i = 0; i < declIndex; i++) {
+      const st = body.statements[i];
+      if (ts.isFunctionDeclaration(st) || ts.isEmptyStatement(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) continue;
+      if (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression)) continue;   // a directive
+      if (ts.isVariableStatement(st) && st.declarationList.declarations.every((d) => ts.isIdentifier(d.name) && plain(d.initializer))) continue;
+      return true;
+    }
+    return !decl.declarationList.declarations.every((d) => ts.isIdentifier(d.name) && plain(d.initializer));
   }
 
   /** The context-derived name a function's C symbol carries (`fn_<id>_<name>`; docs/agent_workflow.md,
@@ -17201,7 +17936,9 @@ class Exporter {
     const arrowThis = ts.isArrowFunction(node) && this.arrowUsesThis(node as ts.ArrowFunction);
     const arrowArguments = ts.isArrowFunction(node) && this.arrowCapturesArguments(node as ts.ArrowFunction);
     const objectHome = this.objectSuperOwner(node as ts.Node);
-    const hasCaptures = freeVars.length > 0 || arrowThis || arrowArguments || objectHome;
+    const arrowDerivedDynCls = ts.isArrowFunction(node) ? this.arrowEnclosingDerivedDynClass(node as ts.ArrowFunction) : undefined;
+    const arrowDynSuper = arrowDerivedDynCls !== undefined && this.arrowUsesSuperCall(node as ts.ArrowFunction);
+    const hasCaptures = freeVars.length > 0 || arrowThis || arrowArguments || objectHome || arrowDynSuper;
     if (arrowThis) {
       const home = this.arrowHomeClass(node as ts.ArrowFunction);
       if (home?.isStatic) ctx.staticClass = home.classId;
@@ -17254,10 +17991,28 @@ class Exporter {
         ctx.params.push(lid);
         this.markCellParam(ctx, lid);
       }
+      if (arrowDynSuper) {
+        const activeCell = this.newLocal(ctx, "reference", "cell_dynActive", this.bindingIdOf(this.lexicalDynActiveSym));
+        ctx.cellAccess.set(this.lexicalDynActiveSym, activeCell);
+        ctx.params.push(activeCell);
+        this.markCellParam(ctx, activeCell);
+        const ntCell = this.newLocal(ctx, "reference", "cell_dynNt", this.bindingIdOf(this.lexicalDynNtSym));
+        ctx.cellAccess.set(this.lexicalDynNtSym, ntCell);
+        ctx.params.push(ntCell);
+        this.markCellParam(ctx, ntCell);
+        const active = this.newLocal(ctx, "reference", "activeFunction");
+        ctx.body.push({ kind: "LoadField", dst: active, obj: activeCell, field: this.VALUE });
+        const nt = this.newLocal(ctx, "reference", "newTarget");
+        ctx.body.push({ kind: "LoadField", dst: nt, obj: ntCell, field: this.VALUE });
+        ctx.newTargetLocal = nt;
+        ctx.dynCtor = { classNode: arrowDerivedDynCls!, active, derived: true, thisCell: ctx.cellAccess.get(this.lexicalThisSym), isArrow: true };
+      } else if (arrowThis && arrowDerivedDynCls !== undefined) {
+        ctx.dynCtor = { classNode: arrowDerivedDynCls, active: -1, derived: true, thisCell: ctx.cellAccess.get(this.lexicalThisSym), isArrow: true };
+      }
     };
     if (hasCaptures) { emitCells(); emitThis(); }   // [cells..., this]
     else { emitThis(); }                            // [this] (no cells)
-    ctx.captureCount = hasCaptures ? captureSlots.length + (arrowThis ? 1 : 0) + (arrowArguments ? 1 : 0) + (objectHome ? 1 : 0) : 0;
+    ctx.captureCount = hasCaptures ? captureSlots.length + (arrowThis ? 1 : 0) + (arrowArguments ? 1 : 0) + (objectHome ? 1 : 0) + (arrowDynSuper ? 2 : 0) : 0;
     if (!ts.isArrowFunction(node)) ctx.argumentsOffset = ctx.params.length;
     const dynClass = ts.isConstructorDeclaration(node as ts.Node) && (node as ts.Node).parent && dynamicClasses.has((node as ts.Node).parent)
       ? (node as ts.Node).parent as ts.ClassLikeDeclaration : undefined;
@@ -17340,6 +18095,13 @@ class Exporter {
           ctx.cellAccess.set(this.lexicalArgumentsSym, cell);
         }
       }
+    }
+    const depParamLocals: number[] = [];
+    const tlaDepCount = this.tlaModDepsByFn.get(node as unknown as ts.Node) ?? 0;
+    for (let di = 0; di < tlaDepCount; di++) {
+      const lid = this.newLocal(ctx, "reference", `__tlaDep${di}`);
+      ctx.params.push(lid);
+      depParamLocals.push(lid);
     }
     // 3. prologue: the scope record for the record-resident bindings this
     // function owns (one allocation; fields start as undefined), then a cell
@@ -17437,7 +18199,10 @@ class Exporter {
     // functions or class bodies) for these declarations and emit their bindings
     // here at the prologue, before the textual body runs.
     if (node.body && ts.isBlock(node.body)) {
-      if ((node as unknown) === this.moduleInitNode) this.emitImportRecords(ctx);
+      if ((node as unknown) === this.moduleInitNode) {
+        this.emitImportRecords(ctx);
+        this.emitNamespaceImports(ctx);
+      }
       this.hoistDeclarations(ctx, node.body);
     }
     // FunctionDeclarationInstantiation runs at the call, ahead of the generator object: a default's effects
@@ -17462,21 +18227,76 @@ class Exporter {
       // yield* (generator delegation) is now supported via lowering to an explicit
       // driving loop in lowerExpr; no rejection here.
       if (ts.isBlock(node.body)) {
-        this.lowerStmt(ctx, node.body);
-        if (ctx.deferredCtorInits !== undefined && !ctx.deferredCtorInits.emitted) {
-          this.unsupported(node, "a derived class's constructor whose super() call is not a statement of its own body (its field initializers and parameter properties run when super() returns)");
+        if (depParamLocals.length === 1) {
+          ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: depParamLocals[0] });
+        } else if (depParamLocals.length > 1) {
+          const site = this.site++;
+          this.recordSite(site, "array", "once", false, node);
+          const arr = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
+          for (const dp of depParamLocals) ctx.body.push({ kind: "ArrayPush", arr, src: dp });
+          const allP = this.newLocal(ctx, "reference");
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: allP, builtin: "promise.all", args: [arr] });
+          ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: allP });
         }
-        // A reachable end of the body is an implicit `return undefined`. Make
-        // it explicit so the analyzer sees the undefined result: a function
-        // whose explicit returns are all numeric but whose end is reachable
-        // must not get a numeric direct-call clone (it would read the
-        // fall-through as 0).
-        if (this.statementsCompleteNormally(node.body.statements)) {
-          if (ctx.dynCtor) {
-            const u = this.newLocal(ctx, "reference");
-            ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
-            this.emitDynamicReturn(ctx, u);
-          } else ctx.body.push({ kind: "Return" });
+        if ((node as unknown) === this.moduleInitNode && this.tlaModNodes.size > 0) {
+          for (const st of this.tlaModFirstInit) this.lowerStmt(ctx, st);
+          const modPromises = new Map<ts.SourceFile, number>();
+          for (const m of this.tlaModStaticOrder) {
+            const tlaFn = this.tlaModNodes.get(m);
+            const deps = (this.tlaModDeps.get(m) ?? []).map((d) => modPromises.get(d)).filter((p): p is number => p !== undefined);
+            if (tlaFn) {
+              const fnVal = this.lowerClosure(ctx, tlaFn as unknown as FnLike, tlaFn.name?.text ?? "__tla_mod");
+              const p = this.newLocal(ctx, "reference", "__tlaPromise");
+              ctx.body.push({ kind: "Call", dst: p, callee: { kind: "Value", local: fnVal }, args: deps });
+              modPromises.set(m, p);
+            } else {
+              if (deps.length === 1) {
+                ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: deps[0] });
+              } else if (deps.length > 1) {
+                const site = this.site++;
+                this.recordSite(site, "array", "once", false, m);
+                const arr = this.newLocal(ctx, "reference");
+                ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
+                for (const dp of deps) ctx.body.push({ kind: "ArrayPush", arr, src: dp });
+                const allP = this.newLocal(ctx, "reference");
+                ctx.body.push({ kind: "CallBuiltinStatic", dst: allP, builtin: "promise.all", args: [arr] });
+                ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: allP });
+              }
+              for (const st of this.tlaModStmtsByMod.get(m) ?? []) this.lowerStmt(ctx, st);
+            }
+          }
+          ctx.body.push({ kind: "Return" });
+        } else if (ctx.dynCtor && !ctx.dynCtor.isArrow) {
+          const retVal = this.newLocal(ctx, "reference", "__ctorRet");
+          ctx.body.push({ kind: "Const", dst: retVal, value: { kind: "Undef" } });
+          ctx.dynCtor.retVal = retVal;
+          const prevLabel = ctx.pendingLabel;
+          ctx.pendingLabel = "__ctorExit";
+          const loopBody = this.captureLoopBody(ctx, "block", () => {
+            ctx.dynCtor!.exitLoopIndex = (ctx.loopStack?.length ?? 1) - 1;
+            this.lowerStmt(ctx, node.body as ts.Block);
+            ctx.body.push({ kind: "Break" });
+          });
+          ctx.pendingLabel = prevLabel;
+          const condTrue = this.newLocal(ctx, "primitive");
+          ctx.body.push({ kind: "Const", dst: condTrue, value: { kind: "Num", value: 1 } });
+          ctx.body.push({ kind: "Loop", cond: condTrue, condBody: [], body: loopBody });
+          this.emitDynamicReturn(ctx, retVal);
+        } else {
+          this.lowerStmt(ctx, node.body);
+          if (ctx.deferredCtorInits !== undefined && !ctx.deferredCtorInits.emitted) {
+            this.unsupported(node, "a derived class's constructor whose super() call is not a statement of its own body (its field initializers and parameter properties run when super() returns)");
+          }
+          // A reachable end of the body is an implicit `return undefined`. Make
+          // it explicit so the analyzer sees the undefined result: a function
+          // whose explicit returns are all numeric but whose end is reachable
+          // must not get a numeric direct-call clone (it would read the
+          // fall-through as 0).
+          if (this.statementsCompleteNormally(node.body.statements)) {
+            this.checkDerivedReturn(ctx, node);
+            ctx.body.push({ kind: "Return" });
+          }
         }
       } else ctx.body.push({ kind: "Return", src: this.lowerExpr(ctx, node.body) });
     }
@@ -17698,6 +18518,9 @@ class Exporter {
   resolveStaticMethod(classId: number, name: string): { fnId: number; declClass: number } | undefined {
     let cur: number | undefined = classId;
     while (cur !== undefined) {
+      // a static field of the name replaces the method when it is defined (`static g() {}; static g = this.g()`): the
+      // container's property, the method before that and the field's value after
+      if (this.classStaticFieldNames.get(cur)?.has(name)) return undefined;
       const fn = this.staticMethodFunc.get(`${cur}:static:${name}`);
       if (fn !== undefined) return { fnId: fn, declClass: cur };
       cur = this.parentIdOf(cur);
@@ -18107,16 +18930,27 @@ class Exporter {
     ctx.body.push({ kind: "LoadGlobal", dst: cont, gref: this.classStaticGlobal.get(containerClass)! });
     return cont;
   }
+  /** Does a static field `name` of `classId` meet a member a [[Set]] would not replace: a static method or accessor of the
+   *  class itself, an ancestor's static accessor (its setter would run)? The field is then defined. */
+  private staticFieldOverMember(classId: number, name: string): boolean {
+    const key = (c: number): string => `${c}:static:${name}`;
+    if (this.staticMethodFunc.has(key(classId))) return true;
+    for (let cur: number | undefined = classId; cur !== undefined; cur = this.parentIdOf(cur)) {
+      if (this.staticGetterFunc.has(key(cur)) || this.staticSetterFunc.has(key(cur))) return true;
+    }
+    return false;
+  }
   /** A static accessor of `name` reached from `classId` up the chain, unless a class below the accessor's
    *  declares a static data field of the name (its own property shadows the inherited accessor). */
   staticAccessorBeforeField(classId: number, name: string, which: "get" | "set"): number | undefined {
     const table = which === "get" ? this.staticGetterFunc : this.staticSetterFunc;
     let cur: number | undefined = classId;
     while (cur !== undefined) {
+      // a field of the class replaces its own accessor of the name when it is defined: the container's property
+      if (this.classStaticFieldNames.get(cur)?.has(name)) return undefined;
       const fn = table.get(`${cur}:static:${name}`);
       if (fn !== undefined) return fn;
       if (this.staticGetterFunc.has(`${cur}:static:${name}`) || this.staticSetterFunc.has(`${cur}:static:${name}`)) return undefined;   // the other half only
-      if (this.classStaticFieldNames.get(cur)?.has(name)) return undefined;
       cur = this.parentIdOf(cur);
     }
     return undefined;
@@ -18304,8 +19138,9 @@ class Exporter {
         else { src = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: src, value: { kind: "Undef" } }); }
         const c2 = this.newLocal(ctx, "reference");
         ctx.body.push({ kind: "LoadGlobal", dst: c2, gref: gid });
-        // a field defines: `name` and `length` of the class are read only, not its fields' business
-        if (sfname === "name" || sfname === "length") defineStaticData(c2, sfname, src, 1, 1, 1);
+        // a field defines (CreateDataPropertyOrThrow): `name` and `length` of the class are read only, not its fields'
+        // business; a static method or accessor of the class of its name is replaced, an ancestor's accessor is not called
+        if (sfname === "name" || sfname === "length" || this.staticFieldOverMember(classId, sfname)) defineStaticData(c2, sfname, src, 1, 1, 1);
         else if (ts.isPrivateIdentifier(m.name!)) defineStaticData(c2, sfname, src, 0, 1, 1);   // no reflection sees it
         else ctx.body.push({ kind: "StoreField", obj: c2, field: this.internField(sfname), src });
       } else if (ts.isClassStaticBlockDeclaration(m)) {
@@ -18520,18 +19355,37 @@ class Exporter {
   private dynamicImportTarget(arg: ts.Expression | undefined): ts.SourceFile | undefined {
     if (!arg) return undefined;
     if (ts.isStringLiteralLike(arg)) return this.resolveModuleSf(arg);
-    const t = this.checker.getTypeAtLocation(arg);
-    if (!(t.flags & ts.TypeFlags.StringLiteral)) return undefined;
-    const r = ts.resolveModuleName((t as ts.StringLiteralType).value, arg.getSourceFile().fileName, this.program.getCompilerOptions(), ts.sys).resolvedModule;
-    const f = r ? this.program.getSourceFile(r.resolvedFileName) : undefined;
-    return f && !f.isDeclarationFile ? f : undefined;
+    const c = this.dynamicImportCandidates(arg);
+    return c.length === 1 && c[0].all ? c[0].sf : undefined;
+  }
+  /** The modules of the program an `import(value)` can name: a specifier of each string literal the value's type
+   *  allows (`all`: the type allows that one string only), then each relative specifier the module spells (a value
+   *  made at run time may be one of them, dynamicImportRoots). */
+  private dynamicImportCandidates(arg: ts.Expression): { spec: string; sf: ts.SourceFile; all: boolean }[] {
+    const t = this.rawChecker.getTypeAtLocation(arg);
+    const typed = stringLiteralsOfType(t);
+    const out: { spec: string; sf: ts.SourceFile; all: boolean }[] = [];
+    const seen = new Set<string>();
+    const from = arg.getSourceFile();
+    let spelled = this.relativeSpecifierCache.get(from);
+    if (spelled === undefined) this.relativeSpecifierCache.set(from, spelled = relativeSpecifierLiterals(from));
+    const concatenated = (concatenatedStrings(arg, this.rawChecker) ?? []).filter((spec) => /^\.\.?\//.test(spec));
+    for (const spec of [...typed, ...concatenated, ...spelled]) {
+      if (seen.has(spec)) continue;
+      seen.add(spec);
+      const r = ts.resolveModuleName(spec, from.fileName, this.program.getCompilerOptions(), ts.sys).resolvedModule;
+      const f = r ? this.program.getSourceFile(r.resolvedFileName) : undefined;
+      if (f && !f.isDeclarationFile) out.push({ spec, sf: f, all: typed.length === 1 && typed[0] === spec && (t.flags & ts.TypeFlags.StringLiteral) !== 0 });
+    }
+    return out;
   }
   private dynamicImportsOf(sf: ts.SourceFile): ts.SourceFile[] {
     const out: ts.SourceFile[] = [];
     const visit = (n: ts.Node): void => {
-      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) {
-        const t = this.dynamicImportTarget(n.arguments[0]);
-        if (t) out.push(t);
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments.length > 0) {
+        const arg = n.arguments[0];
+        if (ts.isStringLiteralLike(arg)) { const t = this.resolveModuleSf(arg); if (t) out.push(t); }
+        else for (const c of this.dynamicImportCandidates(arg)) out.push(c.sf);
       }
       n.forEachChild(visit);
     };
@@ -18555,13 +19409,56 @@ class Exporter {
     return found;
   }
 
+  /** Link the module graph before anything is compiled: a module's early errors and the link errors of its imports and
+   *  indirect exports (module_link.ts). A module the program runs statically stops the compile with them; a lazy one,
+   *  only `import()` reaches, is a failed module instead, with every lazy module that imports it statically. */
+  /** A lazy module's static imports of a relative specifier no file answers (neither a module of the program nor one
+   *  TypeScript resolves): HostLoadImportedModule fails, and the module fails with every lazy module importing it, as
+   *  nothing of a graph that cannot load is evaluated (an `import defer` too: loading is not deferred). A module the
+   *  program runs statically meets the exporter's reject of the import instead. */
+  private unloadableImports(m: ts.SourceFile): { node: ts.Node; message: string }[] {
+    const out: { node: ts.Node; message: string }[] = [];
+    for (const st of m.statements) {
+      const spec = ts.isImportDeclaration(st) ? (st.importClause?.isTypeOnly ? undefined : st.moduleSpecifier)
+        : ts.isExportDeclaration(st) && !st.isTypeOnly ? st.moduleSpecifier : undefined;
+      if (!spec || !ts.isStringLiteral(spec) || !/^\.\.?\//.test(spec.text)) continue;
+      if (this.resolveModuleSf(spec) || this.checker.getSymbolAtLocation(spec)) continue;
+      out.push({ node: st, message: `Cannot find module '${spec.text}'` });
+    }
+    return out;
+  }
+  private linkModules(): void {
+    if (this.sourceMode !== "module") return;
+    this.linker = new ModuleLinker((spec) => this.resolveModuleSf(spec));
+    for (const m of this.modules) {
+      const lazy = this.lazyModules.has(m);
+      // (TypeScript's syntax errors: the single-file driver has refused them before; the conformance runner's batch
+      // checks its entry only, and an untyped program's other modules here, a typed one's being TypeScript's verdict)
+      const syntax = lazy || this.untyped ? this.program.getSyntacticDiagnostics(m).filter(isSyntaxError).map((d) =>
+        ({ node: m as ts.Node, message: ts.flattenDiagnosticMessageText(d.messageText, " ") })) : [];
+      const errors = [...syntax, ...jsEarlyErrors(m), ...this.linker.linkErrors(m), ...(lazy ? this.unloadableImports(m) : [])];
+      if (errors.length === 0) continue;
+      if (lazy) this.failedModules.set(m, errors[0].message);
+      else for (const e of errors) this.unsupported(e.node, `SyntaxError: ${e.message}`);
+    }
+    for (let grew = this.failedModules.size > 0; grew; ) {
+      grew = false;
+      for (const m of this.lazyModules) {
+        if (this.failedModules.has(m)) continue;
+        const d = this.moduleDeps(m, true).find((x) => this.failedModules.has(x));
+        if (d) { this.failedModules.set(m, this.failedModules.get(d)!); grew = true; }
+      }
+    }
+    if (this.failedModules.size > 0) this.modules = this.modules.filter((m) => !this.failedModules.has(m));
+  }
+
   run(sf: ts.SourceFile) {
     this.modules = this.computeModuleOrder(sf);
+    this.linkModules();
     this.modules.forEach((module, index) => this.moduleInitializationOrder.set(module, index));
     for (const m of this.lazyModules) this.importRecords.set(m, this.importRecords.size);
     for (const m of this.dynamicImportTargets) if (!this.importRecords.has(m)) this.importRecords.set(m, this.importRecords.size);
     this.sf = sf;
-    if (this.sourceMode === "module") for (const m of this.modules) for (const e of jsEarlyErrors(m)) this.unsupported(e.node, `SyntaxError: ${e.message}`);
     for (const m of this.modules) this.preflightRuntimeSyntax(m);
     for (const m of this.modules) this.assignIds(m);
     this.setupClasses(sf);
@@ -18720,7 +19617,7 @@ class Exporter {
     // so symbol/position resolution stays per-module-correct.
     const moduleStmts: ts.Statement[] = [];
     const lazyStmts = new Map<ts.SourceFile, ts.Statement[]>();
-    for (const m of this.lazyModules) lazyStmts.set(m, []);
+    for (const m of this.lazyModules) if (!this.failedModules.has(m)) lazyStmts.set(m, []);
     for (const stmt of allTopStmts) {
       if (stmt.flags & AMBIENT_NODE_FLAG) continue;
       if (ts.isFunctionDeclaration(stmt)) {
@@ -18755,9 +19652,37 @@ class Exporter {
       // what stays of a lazy module (a function's value, a namespace object) is there before any module runs
       const firstInit = moduleStmts.filter((s) => lazyStmts.has(s.getSourceFile()));
       const restInit = moduleStmts.filter((s) => !lazyStmts.has(s.getSourceFile()));
-      const initBlock = ts.factory.createBlock([...firstInit, ...restInit], true);
+      // A4: If any non-entry static module has top-level await, lift each async non-entry module
+      // into its own async function so it suspends without blocking independent sibling modules.
+      const staticMods = this.modules.filter((m) => !lazyStmts.has(m));
+      const stmtsByMod = new Map<ts.SourceFile, ts.Statement[]>();
+      for (const s of restInit) {
+        const msf = s.getSourceFile();
+        let arr = stmtsByMod.get(msf);
+        if (!arr) { arr = []; stmtsByMod.set(msf, arr); }
+        arr.push(s);
+      }
+      const asyncMods = new Set<ts.SourceFile>();
+      for (const m of staticMods) {
+        const direct = this.hasTopLevelAwait(stmtsByMod.get(m) ?? []);
+        const adeps = this.moduleDeps(m, true).filter((d) => asyncMods.has(d));
+        if (direct || adeps.length > 0) {
+          asyncMods.add(m);
+          if (adeps.length > 0) this.tlaModDeps.set(m, adeps);
+        }
+      }
+      const entryMod = staticMods[staticMods.length - 1];
+      const hasAsyncDep = staticMods.some((m) => m !== entryMod && asyncMods.has(m));
+      let initStmts: ts.Statement[] = [...firstInit, ...restInit];
+      if (hasAsyncDep) {
+        this.tlaModStaticOrder = staticMods;
+        this.tlaModStmtsByMod = stmtsByMod;
+        this.tlaModFirstInit = firstInit;
+        initStmts = [...firstInit, ...restInit.filter((s) => !asyncMods.has(s.getSourceFile()) || s.getSourceFile() === entryMod)];
+      }
+      const initBlock = ts.factory.createBlock(initStmts, true);
       // Top-level await → lower __module_init as an async coroutine.
-      this.moduleInitIsAsync = this.hasTopLevelAwait(moduleStmts);
+      this.moduleInitIsAsync = this.hasTopLevelAwait(moduleStmts) || hasAsyncDep;
       const initMods = this.moduleInitIsAsync
         ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)]
         : undefined;
@@ -18770,6 +19695,26 @@ class Exporter {
       this.moduleInitId = this.fnId.size;
       this.fnId.set(initFn, this.moduleInitId);
       this._fnNodeById = undefined; // invalidate reverse-map cache (now includes init)
+      if (hasAsyncDep) {
+        let tlaIdx = 0;
+        for (const m of staticMods) {
+          if (m === entryMod || !asyncMods.has(m)) continue;
+          const stmts = stmtsByMod.get(m) ?? [];
+          const block = ts.factory.createBlock(stmts, true);
+          const fn = ts.factory.createFunctionDeclaration(
+            [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)],
+            undefined, `__tla_mod_${tlaIdx++}`, undefined, [], undefined, block,
+          );
+          (fn as any).parent = m;
+          (block as any).parent = fn;
+          ts.setTextRange(fn, m);
+          this.fnId.set(fn, this.fnId.size);
+          this.tlaModNodes.set(m, fn);
+          this.lazyInitFns.add(fn);
+          const depCount = (this.tlaModDeps.get(m) ?? []).length;
+          if (depCount > 0) this.tlaModDepsByFn.set(fn, depCount);
+        }
+      }
       for (const [m, stmts] of lazyStmts) {
         const block = ts.factory.createBlock(stmts, true);
         const fn = ts.factory.createFunctionDeclaration(this.hasTopLevelAwait(stmts) ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)] : undefined,
@@ -18812,6 +19757,7 @@ class Exporter {
     if (this.functionValuesInitNode) allFns.push(this.functionValuesInitNode as unknown as FnLike);
     if (this.moduleInitNode) allFns.push(this.moduleInitNode as unknown as FnLike);
     for (const fn of this.lazyInitNodes.values()) allFns.push(fn as unknown as FnLike);
+    for (const fn of this.tlaModNodes.values()) allFns.push(fn as unknown as FnLike);
     this.computeAssignedBindings();
     if (!this.untyped) this.computeForeignTypes();
     // can the program make a BigInt? It takes a literal or the name, in the program's own text
@@ -18821,7 +19767,10 @@ class Exporter {
     this.regexpProtocol = this.modules.some((m) => /web[\/\\]regexp_protocol\.ts$/.test(m.fileName));
     if (this.regexpProtocol) this.internField(REGEXP_PROTOCOL_TRIGGER);
     this.promiseProtocol = this.modules.some((m) => /web[\/\\]promise_protocol\.ts$/.test(m.fileName));
-    if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && /\b__proto__\b/.test(m.text))) this.internField("__garnet_proto_accessor");   // (startup only: a JSON text counts too)
+    if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && /\b__proto__\b/.test(m.text))) {
+      this.internField("__garnet_proto_accessor");   // (startup only: a JSON text counts too)
+      this.protoAccessorNamed = true;
+    }
     if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\btoStringTag\b/))) this.internField("__garnet_builtin_tags");
     if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\bhasInstance\b/))) this.internField("__garnet_has_instance");
     if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\.caller\b|["']caller["']|ThrowTypeError/))) this.internField("__garnet_function_poison");
@@ -19323,6 +20272,8 @@ function main() {
         // Test files now carry an explicit top-level `main();` (Step 0(c)
         // migration), which both the V8 reference (here) and the AOT path
         // (__module_init) execute exactly once.
+        // a name with a directory (the `dir` tier's tree, its modules beside each case) is made where it says
+        fs.mkdirSync(path.dirname(`${outDir}/${name}.js`), { recursive: true });
         fs.writeFileSync(`${outDir}/${name}.js`, out + "\n");
         process.stdout.write(`${name}\tOK\n`);
       } catch (err) {
@@ -19425,7 +20376,7 @@ function main() {
           ...userFiles.flatMap(declarationsInStatementPosition),
           ...program.getGlobalDiagnostics(),
           ...program.getOptionsDiagnostics(),
-        ].filter((d) => !(d.file !== undefined && path.resolve(d.file.fileName).startsWith(libDir) && lintOnly.has(d.code)));
+        ].filter((d) => !(d.file !== undefined && path.resolve(d.file.fileName).startsWith(libDir) && lintOnly.has(d.code)) && !isImportSourceDiagnostic(d));
     if (diagnostics.length > 0) {
       const fmtHost: ts.FormatDiagnosticsHost = {
         getCanonicalFileName: (f) => f,

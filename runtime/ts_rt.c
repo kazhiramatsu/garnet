@@ -2224,6 +2224,10 @@ static tsv ts_key_to_value(ts_key k);
 static tsv sym_value_by_id(uint32_t sym_id);
 static tsv ts_proxy_get_v(tsv pv, tsv keyv, tsv receiver);
 static int ts_proxy_set_v(tsv pv, tsv keyv, tsv val, tsv receiver);
+static int key_is_private(ts_key key);
+static tsv proxy_priv_bag(tsv obj, int create);
+static tsv proxy_priv_get(tsv obj, ts_key key);
+static void proxy_priv_set(tsv obj, ts_key key, tsv val);
 static int ts_proxy_has_v(tsv pv, tsv keyv);
 static int ts_proxy_delete_v(tsv pv, tsv keyv);
 static tsv ts_proxy_own_keys_arr(tsv pv);
@@ -2305,6 +2309,9 @@ tsv ts_get_proto(tsv obj){
    the new chain via ts_get, matching JS semantics. */
 /* The cell `proto` is about to be some object's [[Prototype]] (ts_rt.h TS_HDR_IS_PROTO); a published
    cell (a shared worker's region, possibly mapped read-only) is not written. */
+/* GetPrototypeFromConstructor's test of a `prototype` value: an Object (a Symbol's or a BigInt's cell has the object
+   selector too); anything else takes the intrinsic default */
+static inline int proto_value_is_object(tsv v){ return ts_proto_ref(v) && !ts_is_prim_cell(v); }
 static inline void obj_mark_proto(tsv proto){
   if (ts_is_obj(proto) || ts_is_func(proto)){
     ts_gc_header* h = (ts_gc_header*)ts_ptr(proto);
@@ -2577,9 +2584,9 @@ void ts_set_fn_prototype_lazy(tsv fn){
   f->proto_lazy = 1;
 }
 static void gen_fn_prototype_stored(ts_func* f, tsv val);
-/* An own `.prototype` exists while the slot holds an object or is pending. */
+/* An own `.prototype` exists while the slot holds a value or is pending, undefined included (proto_undef). */
 static inline int fn_has_own_prototype(const ts_func* f){
-  return !ts_is_undef(f->prototype_prop) || f->proto_lazy;
+  return !ts_is_undef(f->prototype_prop) || f->proto_lazy || f->proto_undef;
 }
 /* Create the pending prototype and/or its `constructor` before fn.prototype
    becomes observable. The lazy object allocation may run a moving
@@ -4180,7 +4187,18 @@ static tsv proxy_test_integrity(tsv pv, int frozen);
 /* TestIntegrityLevel of a non-extensible object without the mark: what its properties say (an object
    with no properties left that could change, or none at all) */
 static int object_test_integrity(tsv v, int frozen);
-tsv ts_object_freeze(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set_integrity(v, 1); if (ts_is_propbag(v)){ ta_integrity_check(v, 1); ts_obj_add_integrity((ts_object*)ts_ptr(v), 1u); prop_add_epoch_bump(); } return v; }
+static void module_ns_freeze_refused(tsv v);
+tsv ts_object_freeze(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set_integrity(v, 1); if (ts_is_propbag(v)){ if (TS_RT_UNLIKELY(((ts_object*)ts_ptr(v))->h.flags & TS_HDR_MODULE_NS)) module_ns_freeze_refused(v); ta_integrity_check(v, 1); ts_obj_add_integrity((ts_object*)ts_ptr(v), 1u); prop_add_epoch_bump(); } return v; }
+/* Object.freeze of a module namespace object: an export is a writable binding, which a definition cannot make
+   read-only (module_ns_define refuses `writable: false`), so a namespace with any export is a TypeError */
+static void module_ns_freeze_refused(tsv v){
+  tsv keys = ts_object_keys(v);
+  if (ts_array_len(keys) == 0) return;
+  uint32_t n = 0; char* nm = ts_string_cstr_copy(ts_array_get(keys, 0), &n);
+  char buf[200]; snprintf(buf, sizeof buf, "Cannot redefine property: %.150s", nm);
+  free(nm);
+  ts_throw_type_error_msg(buf);
+}
 /* Object.freeze as a value in a program whose scan found no freezer (`may_freeze_instances_init`):
    only a key computed at run time reaches it. That program's typed stores test no frozen bit, so a
    class instance is refused here, loudly, rather than left writable. */
@@ -4235,7 +4253,7 @@ static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out)
 static int sized_absent_cached(ts_object* o, ts_key key);     /* the absent-read cache of sized receivers (defined with the addition cache) */
 static void sized_absent_fill(ts_object* o, ts_key key);
 tsv ts_get(tsv obj, ts_key key){
-  if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_get_v(obj, ts_key_to_value(key), obj);
+  if (g_has_proxies && ts_is_proxy(obj)) return key_is_private(key) ? proxy_priv_get(obj, key) : ts_proxy_get_v(obj, ts_key_to_value(key), obj);
   /* JSON and object-literal traffic overwhelmingly lands here. Bypass the
      primitive/function/promise ladder for an ordinary object while preserving
      the proxy gate above and the canonical lookup semantics below. */
@@ -4446,6 +4464,37 @@ TS_RT_NORETURN static void ts_throw_not_extensible(ts_key key){
    Internal heap kinds without the common header (promise/coro) keep the
    historical no-op — their props are unmodeled (U-5), and V8 treats them as
    ordinary objects, so throwing would be the wrong direction for those. */
+/* PutValue on a primitive base is ToObject(base).[[Set]](key, v, base): the wrapper's prototype chain decides, a
+   setter or a Proxy's set trap running with the primitive itself as the receiver; a data property or nothing ends the
+   walk at the receiver, which is no object (false: the strict TypeError). 1 when the chain took the write. */
+static int primitive_set_through_chain(tsv prim, ts_key key, tsv val){
+  tsv proto = ts_is_num(prim) ? ts_number_proto() : ts_is_str(prim) ? ts_string_proto() : ts_is_bool(prim) ? ts_boolean_proto()
+            : ts_is_symbol(prim) ? ts_symbol_proto() : ts_is_bigint(prim) ? ts_bigint_proto() : TS_NULL;
+  if (!ts_proto_ref(proto)) return 0;
+  if (ts_is_str(prim)){   /* a string's own `length` and indices are its data properties */
+    uint32_t idx;
+    if (key == ts_intern_field("length", 6) || (prop_key_is_array_index(key, &idx) && idx < ts_str_len_typed(prim))) return 0;
+  }
+  for (ts_object* p = ts_proto_ptr(proto); p; ){
+    if (chain_link_exotic(p)){
+      ts_object* next;
+      ts_gc_root(&prim); ts_gc_root(&val);
+      int done = chain_exotic_set(p, key, prim, val, &next);
+      ts_gc_unroot(2);
+      if (done) return 1;
+      p = next;
+      continue;
+    }
+    tsv* sl = find_slot(p, key, 0);
+    if (sl){
+      if (!is_accessor(*sl)) return 0;
+      invoke_setter((ts_accessor*)ts_ptr(*sl), prim, key, val);
+      return 1;
+    }
+    p = ts_next_proto(p);
+  }
+  return 0;
+}
 static void ts_throw_bad_write_receiver(tsv obj, ts_key key){
   const char* nm = ts_field_name(key);
   char buf[256];
@@ -4467,8 +4516,11 @@ static void ts_throw_bad_write_receiver(tsv obj, ts_key key){
     ts_throw_type_error_msg(buf);
   }
   if (ts_is_str(obj)){
-    uint32_t sl; char* sc = ts_string_cstr_copy(obj, &sl);
-    snprintf(buf, sizeof buf, "Cannot create property '%s' on string '%s'", nm ? nm : "?", sc ? sc : "?");
+    uint32_t sl, idx; char* sc = ts_string_cstr_copy(obj, &sl);
+    /* the string's own `length` and indices are read-only data properties */
+    int own = key == ts_intern_field("length", 6) || (prop_key_is_array_index(key, &idx) && idx < ts_str_len_typed(obj));
+    snprintf(buf, sizeof buf, own ? "Cannot assign to read only property '%s' of string '%s'" : "Cannot create property '%s' on string '%s'",
+             nm ? nm : "?", sc ? sc : "?");
     free(sc);
     ts_throw_type_error_msg(buf);
   }
@@ -4477,7 +4529,19 @@ static void ts_throw_bad_write_receiver(tsv obj, ts_key key){
              nm ? nm : "?", ts_truthy(obj) ? "true" : "false");
     ts_throw_type_error_msg(buf);
   }
-  /* other non-propbag kinds (symbol, promise, coro, ...): historical no-op */
+  if (ts_is_symbol(obj)){
+    uint32_t sl; char* sc = ts_string_cstr_copy(ts_to_string_v(obj), &sl);   /* String(sym): Symbol(description) */
+    snprintf(buf, sizeof buf, "Cannot create property '%s' on symbol '%s'", nm ? nm : "?", sc ? sc : "?");
+    free(sc);
+    ts_throw_type_error_msg(buf);
+  }
+  /* other non-propbag kinds (promise, coro, ...): historical no-op */
+}
+/* A write to a property of a primitive: its wrapper's chain, else the strict TypeError. */
+static void primitive_or_bad_write(tsv obj, ts_key key, tsv val){
+  if (!ts_is_undef(obj) && !ts_is_null(obj) && (ts_is_num(obj) || ts_is_str(obj) || ts_is_bool(obj) || ts_is_symbol(obj) || ts_is_bigint(obj)) &&
+      primitive_set_through_chain(obj, key, val)) return;
+  ts_throw_bad_write_receiver(obj, key);
 }
 static ts_pref ts_set_named_prop(tsv obj, ts_object* o, ts_key key, tsv val,
                                   int check_struct_fields){
@@ -4582,7 +4646,11 @@ static ts_pref ts_set_named_prop(tsv obj, ts_object* o, ts_key key, tsv val,
   return created;
 }
 void ts_set(tsv obj, ts_key key, tsv val){
-  if (g_has_proxies && ts_is_proxy(obj)){ ts_proxy_set_v(obj, ts_key_to_value(key), val, obj); return; }
+  if (g_has_proxies && ts_is_proxy(obj)){
+    if (key_is_private(key)) proxy_priv_set(obj, key, val);
+    else ts_proxy_set_v(obj, ts_key_to_value(key), val, obj);
+    return;
+  }
   /* Keep the dominant ordinary-object case out of the tag ladder and class
      static/function dispatch below. ts_set_named_prop owns the unchanged write
      ordering (struct field, own slot, inherited accessor, create). */
@@ -4602,14 +4670,15 @@ void ts_set(tsv obj, ts_key key, tsv val){
       }
     }
   }
-  if (!ts_is_propbag(obj)){ ts_throw_bad_write_receiver(obj, key); return; }
+  if (!ts_is_propbag(obj)){ primitive_or_bad_write(obj, key, val); return; }
   if (ts_is_func(obj)){
     ts_func* f = (ts_func*)ts_ptr(obj);
     fn_keys_init();
     if (key == g_fn_key_prototype && fn_has_own_prototype(f)){
-      /* a class's prototype is not writable, nor a frozen function's */
-      if (ts_is_class_value(obj) || f->dyn_class || (ts_obj_integrity(&f->o) & 1u)){ ts_throw_readonly_write(obj, key); return; }
-      f->prototype_prop = val; f->ctor_pending = 0; f->proto_lazy = 0; ts_write_barrier(obj, val);
+      /* a class's prototype is not writable, nor a runtime constructor's (an Error kind's) or a frozen function's: what
+         its descriptor says */
+      if (ts_is_class_value(obj) || f->dyn_class || f->native_ctor || (ts_obj_integrity(&f->o) & 1u)){ ts_throw_readonly_write(obj, key); return; }
+      f->prototype_prop = val; f->ctor_pending = 0; f->proto_lazy = 0; f->proto_undef = ts_is_undef(val); ts_write_barrier(obj, val);
       if (TS_RT_UNLIKELY(f->gen_fn)) gen_fn_prototype_stored(f, val);
       return;
     }
@@ -4625,6 +4694,8 @@ void ts_set(tsv obj, ts_key key, tsv val){
      the first ts_set), matching V8's fast->dictionary transition; their indexed
      elements still use the ts_array_set fast path. */
   if (!kind_has_common_header(o->h.kind)){
+    /* a Symbol or a BigInt is a primitive: its wrapper's chain, else the strict TypeError */
+    if (o->h.kind == TS_KIND_SYMBOL || o->h.kind == TS_KIND_BIGINT){ primitive_or_bad_write(obj, key, val); return; }
     /* a promise (a generator object, an accessor) carries no property map: a write was a silent no-op,
        a miscompile (hono's css helper keeps a class name's data on a Promise); a TypeError names it */
     const char* nm = ts_field_name(key);
@@ -4948,6 +5019,13 @@ void ts_define_accessor_attr(tsv obj, ts_key key, tsv getter, tsv setter, int g_
      are valid ECMAScript property targets too (constructor statics and
      Function.prototype itself rely on this path). */
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return;
+  if (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(obj) && key_is_private(key)){
+    ts_gc_root(&obj); ts_gc_root(&getter); ts_gc_root(&setter);
+    tsv bag = proxy_priv_bag(obj, 1);
+    ts_define_accessor_attr(bag, key, getter, setter, g_this, s_this, e, c);
+    ts_gc_unroot(3);
+    return;
+  }
   /* an accessor on a prototype changes inherited reads and writes below it; on any other object, its own alone */
   if (obj_may_be_proto(obj)) prop_add_epoch_bump();
   ts_gc_root(&obj); ts_gc_root(&getter); ts_gc_root(&setter);
@@ -5147,9 +5225,14 @@ static int ta_define_index(tsv obj, ts_key key, uint32_t idx, unsigned present, 
 void ts_define_data(tsv obj, ts_key key, tsv value, int e, int w, int c){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return;
   if (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(obj)){
-    /* a field of a class whose base constructor answered a Proxy: its [[DefineOwnProperty]]. A Proxy holds no
-       private element here: the read that follows throws (docs/private_names_design.md) */
-    { const char* nm = ts_field_name(key); if (nm && strchr(nm, '\001')) return; }
+    /* Private elements live directly on the Proxy's [[PrivateElements]] bag without invoking traps. */
+    if (key_is_private(key)){
+      ts_gc_root(&obj); ts_gc_root(&value);
+      tsv bag = proxy_priv_bag(obj, 1);
+      ts_define_data(bag, key, value, e, w, c);
+      ts_gc_unroot(2);
+      return;
+    }
     ts_gc_root(&obj); ts_gc_root(&value);
     tsv d = ts_new_object(); ts_gc_root(&d);
     ts_set(d, ts_intern_field("value", 5), value);
@@ -6529,6 +6612,7 @@ tsv ts_regexp_last_index_write(tsv re, tsv v){
 static tsv ts_prim_method(tsv v, uint32_t field_key, uint32_t method_key){
   tsv m = ts_get(v, field_key);
   if (ts_is_callable(m)) return m;
+  if (g_has_proxies && ts_is_proxy(v)) return TS_UNDEFINED;
   /* an own property of that name that is no function shadows the method: `{ toString: undefined }` */
   if (ts_is_propbag(v) && !ts_is_func(v) && pref_ok(prop_find((ts_object*)ts_ptr(v), field_key))) return TS_UNDEFINED;
   if (method_key){ m = ts_get(v, method_key); if (ts_is_callable(m)) return m; }
@@ -7793,6 +7877,7 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     gc_visit_slot(&r->o.proto, mode, depth, stable);
   } else if (h->kind==TS_KIND_PROXY){ ts_proxy* px=(ts_proxy*)h;
     gc_visit_slot(&px->target, mode, depth, stable); gc_visit_slot(&px->handler, mode, depth, stable);
+    gc_visit_slot(&px->priv, mode, depth, stable);
   } else if (h->kind==TS_KIND_TYPEDARRAY){ ts_typedarray* ta=(ts_typedarray*)h;
     /* the view's data points into its buffer's bytes, which never move */
     gc_visit_slot(&ta->buffer, mode, depth, stable);
@@ -9103,7 +9188,7 @@ tsv ts_arguments_object(tsv arr){
   uint32_t n = ts_array_len(arr);
   for (uint32_t i = 0; i < n; i++) ts_define_data(o, array_index_key(i), ts_array_get(arr, i), 1, 1, 1);
   ts_define_data(o, ts_intern_field("length", 6), ts_num((double)n), 0, 1, 1);
-  ts_define_data(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR), ts_get(g_array_proto_v, ts_intern_field("values", 6)), 0, 1, 1);
+  ts_define_data(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR), ts_get(g_array_proto_v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)), 0, 1, 1);
   tsv thrower = ts_throw_type_error_value();
   ts_define_accessor_attr(o, ts_intern_field("callee", 6), thrower, thrower, 0, 0, 0, 0);
   ts_define_data(o, ts_intern_field("__arguments", 11), ts_bool(1), 0, 0, 0);
@@ -13169,7 +13254,7 @@ tsv ts_error_ctor_value(int kind){
   tsv env[1] = { ts_num((double)kind) };
   tsv f = ts_make_fn_t(ts_error_ctor_thunk, env, 1, 0);
   ts_gc_root(&f);
-  ts_set_fn_meta(f, 1, TS_ERROR_NAMES[kind]);
+  ts_set_fn_meta(f, kind == TS_ERR_AGGREGATE ? 2 : 1, TS_ERROR_NAMES[kind]);   /* (errors, message) or (message) */
   ts_set_fn_prototype(f, ts_error_proto(kind));   /* constructable; `constructor` defined on the first observation */
   ((ts_func*)ts_ptr(f))->native_ctor = 1;
   g_error_ctor_values[kind] = f;
@@ -13209,7 +13294,7 @@ tsv ts_new_error(int kind, tsv msg){
     ts_gc_root(&e);
     /* `message` is an own data property but NON-enumerable (JS semantics): it must
        not show up in Object.keys / JSON.stringify of the error. */
-    ts_define_data(e, ts_intern_field("message", 7), ts_to_string_v(msg), 0, 1, 1);
+    ts_define_data(e, ts_intern_field("message", 7), ts_to_string_template(msg), 0, 1, 1);   /* ToString: a Symbol throws */
     ts_gc_unroot(1);
   }
   ts_gc_unroot(1);
@@ -13328,7 +13413,8 @@ void ts_error_init(tsv e, int kind, tsv* args, int n){
   tsv msg = n > agg ? args[agg] : TS_UNDEFINED;
   tsv opts = n > agg + 1 ? args[agg + 1] : TS_UNDEFINED;
   ts_gc_root(&e); ts_gc_root(&errors); ts_gc_root(&msg); ts_gc_root(&opts);
-  if (!ts_is_undef(msg)) ts_define_data(e, ts_intern_field("message", 7), ts_to_string_v(msg), 0, 1, 1);
+  /* ToString: a Symbol message is a TypeError (String(sym) would describe it) */
+  if (!ts_is_undef(msg)) ts_define_data(e, ts_intern_field("message", 7), ts_to_string_template(msg), 0, 1, 1);
   if (ts_is_obj(opts) || ts_is_func(opts)){
     ts_key cause = ts_intern_field("cause", 5);
     if (ts_has_prop(opts, cause)) ts_define_data(e, cause, ts_get(opts, cause), 0, 1, 1);
@@ -14091,9 +14177,30 @@ static void cb_push_entry(uint32_t key, tsv val, void* ud){
 static void object_enum_check(tsv obj){
   if (ts_is_null(obj) || ts_is_undef(obj)) ts_throw_type_error_msg("Cannot convert undefined or null to object");
 }
+static int own_name_visible(uint32_t key);
+static tsv module_ns_value(tsv obj, ts_pref p);
 tsv ts_object_keys(tsv obj){
   object_enum_check(obj);
   if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_enumerable_keys(obj);
+  if (TS_RT_UNLIKELY(ts_is_obj(obj) && (((ts_object*)ts_ptr(obj))->h.flags & TS_HDR_MODULE_NS))){
+    ts_gc_root(&obj);
+    tsv out = ts_new_array(0); ts_gc_root(&out);
+    ts_object* o = (ts_object*)ts_ptr(obj);
+    uint32_t n = obj_map(o)->len;
+    for (uint32_t i = 0; i < n; i++){
+      o = (ts_object*)ts_ptr(obj);
+      if (i >= obj_map(o)->len) break;
+      ts_key k = obj_key_at(o, i);
+      if (!own_name_visible(k)) continue;
+      ts_pref p = { o, i };
+      if (!pref_is_enumerable(p)) continue;
+      /* ModuleNamespace [[GetOwnProperty]] calls [[Get]], throwing ReferenceError on uninitialized bindings. */
+      (void)module_ns_value(obj, p);
+      ts_array_push_rooted(out, ts_new_string_from_field_key(k));
+    }
+    ts_gc_unroot(2);
+    return out;
+  }
   ts_gc_root(&obj);
   enum_arr_ctx c; c.arr=ts_new_array(0); c.recv=obj; ts_gc_root(&c.arr);
   ts_prop_own_enum(obj, cb_push_key, &c);
@@ -15456,7 +15563,8 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
       g_native_new = 1;
       tsv r = ts_call(ctorv, args, n);
       g_native_new = 0;
-      if (!ts_is_obj(r) && !ts_is_func(r)) ts_throw_type_error("constructor returned a non-object");
+      if (TS_RT_UNLIKELY(r == TS_DYN_BAD_RETURN)) ts_throw_type_error_msg("Derived constructors may only return object or undefined");
+      if ((!ts_is_obj(r) || ts_is_prim_cell(r)) && !ts_is_func(r)) ts_throw_type_error("constructor returned a non-object");
       /* a built-in under another new.target: its instance, behind that target's prototype */
       if (!dyn && !ts_is_undef(target)) construct_relink(r, target);
       ts_gc_unroot(1);
@@ -15491,7 +15599,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
       ts_gc_root(&target);
       tsv tp = ts_get(target, ts_intern_field("prototype", 9));
       ts_gc_unroot(1);
-      if (ts_is_obj(tp) || ts_is_func(tp)) proto = tp;
+      proto = proto_value_is_object(tp) ? tp : ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
     }
     /* In-object slack tracking: the first instance gets a generous inline
        area; afterwards the learned count (largest instance so far plus a
@@ -15499,7 +15607,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     uint8_t est = ((ts_func*)ts_ptr(ctorv))->inst_slots;
     tsv inst = ts_new_object_n(est ? est : 12u);
     ts_gc_root(&inst);
-    ((ts_object*)ts_obj_ptr(inst))->proto = ts_proto_ref(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
+    ((ts_object*)ts_obj_ptr(inst))->proto = proto_value_is_object(proto) ? proto : ts_object_proto();   /* a function is an object (F.prototype = G) */
     g_new_target = ts_is_undef(target) ? ctorv : target;
     g_new_target_code = ((ts_func*)ts_ptr(ctorv))->code;
     int pm = n + 1;
@@ -15547,7 +15655,8 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     ts_gc_root(&inst);
     tsv tp = ts_get(target, ts_intern_field("prototype", 9));
     ts_gc_unroot(1);
-    if ((ts_is_obj(tp) || ts_is_func(tp)) && tp != proto){ proto = tp; retargeted = 1; }
+    if (!proto_value_is_object(tp)) tp = ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
+    if (tp != proto){ proto = tp; retargeted = 1; }
   }
   ((ts_object*)ts_obj_ptr(inst))->proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
   if (cid < g_class_index_n){
@@ -16968,7 +17077,8 @@ void ts_array_push_all(tsv dst, tsv src){
     ts_gc_unroot(2);
     return;
   }
-  if (ts_object_like(src)){
+  if (ts_object_like(src) || (!ts_is_undef(src) && !ts_is_null(src))){
+    /* (a number, a boolean, a Symbol, a BigInt: what its wrapper's prototype gives it, a program's iterator) */
     /* An ITERABLE (object with [Symbol.iterator]) or an ITERATOR/generator. First
        acquire the iterator: call src[Symbol.iterator]() if present (a user iterable
        returns a SEPARATE iterator object); a generator is its own iterator (no such
@@ -16981,6 +17091,7 @@ void ts_array_push_all(tsv dst, tsv src){
     tsv itf = ts_get(src, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
     if (itf != TS_UNDEFINED && itf != TS_NULL && !ts_is_callable(itf))
       ts_throw_type_error_msg("Symbol.iterator is not callable");
+    if (!ts_object_like(src) && !ts_is_callable(itf)){ ts_gc_unroot(2); ts_throw_type_error_msg("Value is not iterable"); }
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = src;
@@ -17165,8 +17276,14 @@ static tsv forof_open_limit(tsv v, double limit){
   if (ts_is_str(v)){
     r = ts_new_array(0);
     array_push_code_points(r, v, limit < 0 ? UINT32_MAX : (uint32_t)limit);
-  } else if (ts_iter_object(v)){
+  } else if (ts_iter_object(v) || (!ts_is_undef(v) && !ts_is_null(v))){
+    /* (a number, a boolean, a Symbol, a BigInt: its wrapper's prototype may give it an iterator) */
     tsv itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+    if (!ts_iter_object(v) && !ts_is_callable(itf)){
+      char buf[96];
+      snprintf(buf, sizeof(buf), "%s is not iterable", ts_is_num(v) ? "number" : ts_is_bool(v) ? "boolean" : "value");
+      ts_throw_type_error_msg(buf);
+    }
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = v;
@@ -17612,6 +17729,12 @@ static int fn_delete(tsv obj, ts_key key, int strict){
     if (sealed){ if (strict) fn_delete_refused(key); return 0; }
     if (which == FN_VIRTUAL_NAME) f->name_gone = 1; else f->length_gone = 1;
     prop_add_epoch_bump();
+    /* a class value with statics keeps its `name` and `length` on the container too (the static initializer
+       defines them there): the one own property goes from both */
+    if (f->class_id){
+      ts_object* sc = ts_class_static_container(obj);
+      if (sc && find_slot(sc, key, 0)) (void)props_delete_own(sc, key);
+    }
     return 1;
   }
   ts_object* holder = find_slot(&f->o, key, 0) ? &f->o : NULL;
@@ -17622,6 +17745,9 @@ static int fn_delete(tsv obj, ts_key key, int strict){
   if (!holder) return 1;
   int r = props_delete_own(holder, key);
   if (!r && strict) fn_delete_refused(key);
+  /* the own `name` / `length` an entry stood for is gone: the metadata's must not come back in its place */
+  if (r && key == g_fn_key_name) f->name_gone = 1;
+  else if (r && key == g_fn_key_length) f->length_gone = 1;
   return r;
 }
 int ts_delete_prop(tsv obj, ts_key key){
@@ -17699,6 +17825,26 @@ static tsv descriptor_from_prop_map(ts_object* o, ts_key key){
   ts_pref p = prop_find(o, key);
   return pref_ok(p) ? descriptor_from_prop(p, ts_obj_integrity(o)) : TS_UNDEFINED;
 }
+/* A module namespace object's export (TS_HDR_MODULE_NS): the binding's value, a getter's for a live binding (an
+   uninitialized one throws there); @@toStringTag is an ordinary read-only data property. */
+static tsv module_ns_value(tsv obj, ts_pref p){
+  if (!pref_is_accessor(p)) return pref_val(p);
+  ts_accessor* ac = (ts_accessor*)ts_ptr(pref_val(p));
+  if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
+  if (ac->g_this){ tsv a0 = obj; return ts_call(ac->getter, &a0, 1); }
+  return ts_call(ac->getter, NULL, 0);
+}
+static tsv module_ns_descriptor(tsv obj, ts_key key){
+  ts_object* o = ts_ptr(obj);
+  ts_pref p = prop_find(o, key);
+  if (!pref_ok(p)) return TS_UNDEFINED;
+  if (!pref_is_accessor(p) && !pref_is_writable(p)) return descriptor_from_prop(p, ts_obj_integrity(o));
+  ts_gc_root(&obj);
+  tsv v = module_ns_value(obj, p); ts_gc_root(&v);
+  tsv d = build_data_descriptor(v, 1, 1, 0);
+  ts_gc_unroot(2);
+  return d;
+}
 /* descriptor for an already-interned own key (used by the public entry + the
    getOwnPropertyDescriptors walker). */
 static tsv ts_own_descriptor_by_key(tsv obj, ts_key key){
@@ -17746,6 +17892,7 @@ static tsv ts_own_descriptor_by_key(tsv obj, ts_key key){
     }
   }
   ts_object* o = ts_ptr(obj);
+  if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_MODULE_NS)) return module_ns_descriptor(obj, key);
   if (o->h.kind == TS_KIND_OBJECT){ size_t off; int numeric;
     if (class_field_lookup(o, key, &off, &numeric)){
       /* writable unless frozen; enumerable and configurable as the instance's record says (the defaults
@@ -18017,7 +18164,15 @@ static int array_define_length(tsv obj, ts_key key, unsigned present, tsv value,
   if (!ok && throws) define_property_error("Cannot redefine property: %s", key);
   return ok;
 }
+static int define_own_property_ordinary(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws);
+static int module_ns_define(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws);
+/* [[DefineOwnProperty]]: a module namespace object's own (module_ns_define), else the ordinary one */
 static int define_own_property(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws){
+  if (TS_RT_UNLIKELY(ts_is_propbag(obj) && (((ts_object*)ts_ptr(obj))->h.flags & TS_HDR_MODULE_NS)))
+    return module_ns_define(obj, key, present, value, getter, setter, e, w, c, throws);
+  return define_own_property_ordinary(obj, key, present, value, getter, setter, e, w, c, throws);
+}
+static int define_own_property_ordinary(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws){
   uint32_t array_index = 0; int is_element = 0;
   { uint32_t idx;
     if (TS_RT_UNLIKELY(ts_is_typed_array(obj)) && ta_numeric_key(key, &idx))
@@ -18220,6 +18375,28 @@ static int define_property_from(tsv obj, tsv keyv, tsv desc, int throws){
   ts_gc_unroot(6);
   return ok;
 }
+/* [[DefineOwnProperty]] of a module namespace object (10.4.6.6): an export's definition succeeds only as what the
+   export already is (a data property, writable, enumerable, not configurable, its current value); another key is
+   refused; @@toStringTag is ordinary. */
+static int module_ns_define(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws){
+  ts_object* o = ts_ptr(obj);
+  ts_pref p = prop_find(o, key);
+  if (pref_ok(p) && !pref_is_accessor(p) && !pref_is_writable(p)) return define_own_property_ordinary(obj, key, present, value, getter, setter, e, w, c, throws);
+  int ok = pref_ok(p) && !((present & DEF_CONFIGURABLE) && c) && !((present & DEF_ENUMERABLE) && !e) &&
+           !(present & (DEF_GET | DEF_SET)) && !((present & DEF_WRITABLE) && !w);
+  if (ok && (present & DEF_VALUE)){
+    ts_gc_root(&obj); ts_gc_root(&value);
+    tsv cur = module_ns_value(obj, p);
+    ok = ts_object_is(value, cur);
+    ts_gc_unroot(2);
+  }
+  if (!ok && throws){
+    const char* nm = ts_field_name(key);
+    char buf[200]; snprintf(buf, sizeof buf, "Cannot redefine property: %.150s", nm ? nm : "?");
+    ts_throw_type_error(buf);
+  }
+  return ok;
+}
 void ts_define_property(tsv obj, tsv keyv, tsv desc){ (void)define_property_from(obj, keyv, desc, 1); }
 
 /* ToPropertyDescriptor into a plain object: the user's getters run here, once, and the checks answer here. */
@@ -18350,6 +18527,12 @@ int ts_has_own_dyn(tsv obj, tsv keyv){
   if (TS_RT_UNLIKELY(ts_object_like(keyv))) keyv = ts_property_key_value(keyv);
   /* [[GetOwnProperty]]: the trap (ts_has_own is the runtime's, which asks a Proxy nothing) */
   if (g_has_proxies && ts_is_proxy(obj)){ int own = !ts_is_undef(ts_proxy_get_own_desc(obj, keyv)); ts_gc_unroot(1); return own; }
+  if (TS_RT_UNLIKELY(ts_is_obj(obj) && (((ts_object*)ts_ptr(obj))->h.flags & TS_HDR_MODULE_NS))){
+    ts_key key;
+    int own = ts_key_from_value(keyv, &key) && !ts_is_undef(module_ns_descriptor(obj, key));
+    ts_gc_unroot(1);
+    return own;
+  }
   ts_key key;
   int ok = ts_key_from_value(keyv, &key);
   int r = ok ? ts_has_own(obj, key) : 0;
@@ -21667,6 +21850,13 @@ tsv ts_import_meta(uint32_t module, tsv path){
   return o;
 }
 /* ToPropertyKey as a value: a computed class member's key is taken once, at the definition. */
+/* An assignment's object key, converted once at the read (ts_property_key_once): the read's ToObject of the base comes
+   first, so a null or undefined base is the TypeError and the key's toString does not run. */
+tsv ts_property_key_once_slow(tsv base, tsv k){
+  if (ts_is_undef(base) || ts_is_null(base))
+    ts_throw_type_error_msg(ts_is_null(base) ? "Cannot read properties of null" : "Cannot read properties of undefined");
+  return ts_property_key_value(k);
+}
 tsv ts_property_key_value(tsv v){
   if (ts_is_str(v) || ts_is_symbol(v)) return v;
   if (ts_object_like(v)){
@@ -21679,9 +21869,90 @@ tsv ts_property_key_value(tsv v){
 /* SetFunctionName from a computed key: a symbol's description in brackets, a prefix for an accessor. */
 /* A private name's element is the object's own (docs/private_names_design.md): the prototype chain has no
    part in it and a Proxy is not asked. */
+static int key_is_private(ts_key key){
+  if (key >= TS_WKSYM_KEY_BASE) return 0;
+  const char* nm = ts_field_name(key);
+  if (!nm || nm[0] != '#') return 0;
+  return memchr(nm, '\001', ts_field_name_len(key)) != NULL;
+}
+static tsv proxy_priv_bag(tsv obj, int create){
+  ts_proxy* px = (ts_proxy*)ts_ptr(obj);
+  if (ts_is_obj(px->priv)) return px->priv;
+  if (!create) return TS_UNDEFINED;
+  ts_gc_root(&obj);
+  tsv bag = ts_new_object();
+  px = (ts_proxy*)ts_ptr(obj);
+  px->priv = bag;
+  ts_write_barrier(obj, bag);
+  ts_gc_unroot(1);
+  return bag;
+}
+static tsv* proxy_priv_lookup_proto(tsv obj, ts_key key){
+  tsv cur = ((ts_proxy*)ts_ptr(obj))->target;
+  int guard = 0;
+  while (guard++ < 64){
+    while (ts_is_proxy(cur) && guard++ < 64) cur = ((ts_proxy*)ts_ptr(cur))->target;
+    if (!ts_is_propbag(cur) || !kind_has_common_header(((ts_gc_header*)ts_ptr(cur))->kind)) return NULL;
+    ts_object* p = (ts_object*)ts_ptr(cur);
+    for (; p && guard++ < 128; ){
+      if (p->h.kind == TS_KIND_PROXY){ cur = ((ts_proxy*)p)->target; break; }
+      tsv* s = find_slot(p, key, 0);
+      if (s) return s;
+      p = ts_next_proto(p);
+    }
+    if (!p) return NULL;
+  }
+  return NULL;
+}
+static tsv proxy_priv_get(tsv obj, ts_key key){
+  tsv bag = proxy_priv_bag(obj, 0);
+  tsv* s = ts_is_obj(bag) ? find_slot((ts_object*)ts_ptr(bag), key, 0) : NULL;
+  if (!s) s = proxy_priv_lookup_proto(obj, key);
+  if (!s) return TS_UNDEFINED;
+  if (is_accessor(*s)){
+    ts_accessor* ac = (ts_accessor*)ts_ptr(*s);
+    if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
+    if (ac->g_this){ tsv a0 = obj; return ts_call(ac->getter, &a0, 1); }
+    return ts_call(ac->getter, NULL, 0);
+  }
+  return *s;
+}
+static void proxy_priv_set(tsv obj, ts_key key, tsv val){
+  ts_gc_root(&obj); ts_gc_root(&val);
+  tsv bag = proxy_priv_bag(obj, 1);
+  tsv* s = find_slot((ts_object*)ts_ptr(bag), key, 0);
+  if (!s){
+    tsv* ps = proxy_priv_lookup_proto(obj, key);
+    if (ps && is_accessor(*ps)){
+      invoke_setter((ts_accessor*)ts_ptr(*ps), obj, key, val);
+      ts_gc_unroot(2);
+      return;
+    }
+  } else if (is_accessor(*s)){
+    invoke_setter((ts_accessor*)ts_ptr(*s), obj, key, val);
+    ts_gc_unroot(2);
+    return;
+  }
+  ts_set(bag, key, val);
+  ts_gc_unroot(2);
+}
 static int private_present(tsv obj, ts_key key){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return 0;
-  if (g_has_proxies && ts_is_proxy(obj)) return 0;
+  if (g_has_proxies && ts_is_proxy(obj)){
+    tsv bag = proxy_priv_bag(obj, 0);
+    return ts_is_obj(bag) && ts_has_own(bag, key);
+  }
+  if (ts_is_obj(obj) && !ts_is_prim_cell(obj)) {
+    const char* nm = ts_field_name(key);
+    if (nm && strncmp(nm, "#brand\001", 7) == 0) {
+      ts_object* o = (ts_object*)ts_ptr(obj);
+      size_t off; int numeric;
+      if (class_field_lookup(o, key, &off, &numeric)) {
+        return !ts_is_undef(struct_field_get(o, off, numeric));
+      }
+      return find_slot(o, key, 0) != NULL;
+    }
+  }
   return ts_has_own(obj, key);
 }
 void ts_private_check(tsv obj, ts_key key){
@@ -21701,8 +21972,13 @@ void ts_private_check_cold(tsv obj, ts_key key){
 /* PrivateFieldAdd and PrivateMethodOrAccessorAdd on an object a base constructor gave: `cls` names the class of a
    brand, empty for a field. A class instance holds its fields from the allocation: only the property map tells. */
 void ts_private_add(tsv obj, ts_key key, const char* cls){
-  if (!ts_is_propbag(obj) || !kind_has_common_header(((ts_gc_header*)ts_ptr(obj))->kind)) return;
-  if (!find_slot((ts_object*)ts_ptr(obj), key, 0)) return;
+  if (g_has_proxies && ts_is_proxy(obj)){
+    tsv bag = proxy_priv_bag(obj, 0);
+    if (!ts_is_obj(bag) || !find_slot((ts_object*)ts_ptr(bag), key, 0)) return;
+  } else {
+    if (!ts_is_propbag(obj) || !kind_has_common_header(((ts_gc_header*)ts_ptr(obj))->kind)) return;
+    if (!find_slot((ts_object*)ts_ptr(obj), key, 0)) return;
+  }
   char buf[256];
   if (cls[0]) snprintf(buf, sizeof buf, "Cannot initialize private methods of class %s twice on the same object", cls);
   else {
@@ -21715,6 +21991,28 @@ void ts_private_add(tsv obj, ts_key key, const char* cls){
 }
 int ts_private_has(tsv obj, ts_key key){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) ts_throw_type_error_msg("Cannot use 'in' operator to search for a private name in a value that is not an object");
+  return private_present(obj, key);
+}
+tsv ts_private_eval_suffix(void){
+  static uint64_t seq = 0;
+  char buf[24];
+  int n = snprintf(buf, sizeof buf, "\001%llu", (unsigned long long)++seq);
+  return ts_new_string(buf, (uint32_t)n);
+}
+void ts_private_check_dyn(tsv obj, tsv keyv){
+  ts_key key;
+  if (!ts_key_from_value(keyv, &key)) ts_throw_type_error_msg("Cannot access private member on an object whose class did not declare it");
+  ts_private_check(obj, key);
+}
+void ts_private_add_dyn(tsv obj, tsv keyv, const char* cls){
+  ts_key key;
+  if (!ts_key_from_value(keyv, &key)) return;
+  ts_private_add(obj, key, cls);
+}
+int ts_private_has_dyn(tsv obj, tsv keyv){
+  if (!ts_is_obj(obj) && !ts_is_func(obj)) ts_throw_type_error_msg("Cannot use 'in' operator to search for a private name in a value that is not an object");
+  ts_key key;
+  if (!ts_key_from_value(keyv, &key)) return 0;
   return private_present(obj, key);
 }
 /* SetFunctionName's text for a property key: a symbol in brackets, its description (none: empty). */
@@ -21781,15 +22079,23 @@ void ts_register_primitive_ctors(tsv object, tsv number, tsv boolean){ g_ctor_ob
 void ts_register_symbol_ctor(tsv symbol){ g_ctor_symbol = symbol; }
 /* ---- dynamic classes (docs/dynamic_classes_design.md) ---- */
 static int ts_value_is_constructor(tsv v){
-  if (g_has_proxies && ts_is_proxy(v)) return ts_is_callable(v);
+  /* a Proxy has [[Construct]] when its target has (ProxyCreate), revoked or not: an arrow's or a generator's
+     Proxy is callable and no constructor */
+  if (g_has_proxies && ts_is_proxy(v)) return ts_value_is_constructor(((ts_proxy*)ts_ptr(v))->target);
   if (!ts_is_func(v)) return 0;
   ts_func* f = (ts_func*)ts_ptr(v);
   if (f->code == (void*)ts_bound_thunk) return ts_value_is_constructor(f->env[0]);
   return f->class_id != 0 || f->constructable || f->native_ctor || v == g_ctor_string || v == g_ctor_object || v == g_ctor_number || v == g_ctor_boolean || v == g_ctor_symbol;
 }
 static void dyn_throw_named(const char* before, tsv v, const char* after){
+  /* the message renders the value as V8 does, running no code of the program's: a Proxy as its target, a function
+     in the NativeFunction form, any other object as [object Object] (a ToString would call its traps and methods) */
+  while (g_has_proxies && ts_is_proxy(v)) v = ((ts_proxy*)ts_ptr(v))->target;
   ts_gc_root(&v);
-  tsv text = ts_is_symbol(v) ? ts_new_string("Symbol()", 8) : ts_to_string_v(v);
+  tsv text = ts_is_symbol(v) ? ts_new_string("Symbol()", 8)
+           : ts_is_func(v) ? ts_funcproto_toString(&v, 1)
+           : ts_is_obj(v) && !ts_is_prim_cell(v) ? ts_new_string("[object Object]", 15)
+           : ts_to_string_v(v);
   uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
   char buf[192];
   snprintf(buf, sizeof buf, "%s%.100s%s", before, u, after);
@@ -21860,8 +22166,10 @@ tsv ts_dyn_super(tsv active, tsv new_target, tsv args){
 /* A constructor's completion: an object wins; a derived class's other value is a TypeError, and it has
    to have called super(). */
 tsv ts_dyn_result(tsv v, tsv self, int derived){
-  if (ts_is_obj(v) || ts_is_func(v)) return v;
-  if (derived && !ts_is_undef(v)) ts_throw_type_error_msg("Derived constructors may only return object or undefined");
+  if ((ts_is_obj(v) && !ts_is_prim_cell(v)) || ts_is_func(v)) return v;   /* an Object (a Symbol's cell is none) */
+  /* a derived constructor's primitive is a TypeError of the construction, not of the `return` (a catch of the
+     constructor's own does not see it): the marker, which ts_construct throws for */
+  if (derived && !ts_is_undef(v)) return TS_DYN_BAD_RETURN;
   return ts_dyn_this_check(self);
 }
 /* `new` of Object, Number or Boolean: 1 and the object; their adapters are plain functions otherwise. */
@@ -22414,6 +22722,7 @@ static inline int sized_absent_cached_core(const ts_object* o, ts_key key);
 /* A Proxy's [[Get]] of a named key (the receiver is the proxy): out of line so the leaf read
    below tail-calls it without a frame of its own. */
 __attribute__((noinline)) static tsv ts_get_proxy_keyed(tsv pv, ts_key key){
+  if (key_is_private(key)) return proxy_priv_get(pv, key);
   return ts_proxy_get_v(pv, ts_key_to_value(key), pv);
 }
 /* A primitive receiver's read at a site with an absent record: the wrapper prototype's absent entry
@@ -23003,7 +23312,7 @@ static void elem_set_other(tsv obj, tsv keyv, tsv v){
     }
   }
   ts_key key;
-  if (ts_key_from_value(keyv, &key)) ts_throw_bad_write_receiver(obj, key);
+  if (ts_key_from_value(keyv, &key)) primitive_or_bad_write(obj, key, v);
 }
 tsv ts_array_get_key_i64(tsv arr, int64_t i){
   if ((uint64_t)i < TS_ARRAY_INDEX_LIMIT && elem_read_receiver(arr)) return ts_array_get(arr, (uint32_t)i);
@@ -23027,7 +23336,9 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
   TS_RT_STAT_PIC_SET_CALL();
   /* a Proxy receiver: its [[Set]] at once (as ts_set performs it) */
   if (g_has_proxies && TS_TOP16(obj) == TS_SEL_OBJECT && ((ts_gc_header*)ts_obj_ptr(obj))->kind == TS_KIND_PROXY){
-    ts_proxy_set_v(obj, ts_key_to_value(key), val, obj); return;
+    if (key_is_private(key)) proxy_priv_set(obj, key, val);
+    else ts_proxy_set_v(obj, ts_key_to_value(key), val, obj);
+    return;
   }
   /* a megamorphic site: a sized receiver's slot through the registry's cache
      (the frozen bit refused as the struct path refuses it) */
@@ -23141,7 +23452,10 @@ tsv ts_get_dyn_checked(tsv obj, tsv keyv){
 }
 tsv ts_get_dyn(tsv obj, tsv keyv){
   if (ts_is_null(obj) || ts_is_undef(obj)) return ts_get_dyn_checked(obj, keyv);   /* V8's TypeError (a symbol key read undefined) */
-  if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_get_v(obj, keyv, obj);
+  if (g_has_proxies && ts_is_proxy(obj)){
+    if (ts_is_str(keyv)){ ts_key key; if (ts_key_from_value(keyv, &key) && key_is_private(key)) return proxy_priv_get(obj, key); }
+    return ts_proxy_get_v(obj, keyv, obj);
+  }
   if (ts_is_str(keyv)){
     /* a string key reaches its id without an allocation (interning is the table's own memory): no root */
     ts_key key;
@@ -23194,7 +23508,10 @@ tsv ts_get_dyn_pic_checked(tsv obj, tsv keyv, ts_prop_ic* ic){
 
 /* obj[key] = v: dynamic property store using ToPropertyKey. */
 void ts_set_dyn(tsv obj, tsv keyv, tsv v){
-  if (g_has_proxies && ts_is_proxy(obj)){ ts_proxy_set_v(obj, keyv, v, obj); return; }
+  if (g_has_proxies && ts_is_proxy(obj)){
+    if (ts_is_str(keyv)){ ts_key key; if (ts_key_from_value(keyv, &key) && key_is_private(key)){ proxy_priv_set(obj, key, v); return; } }
+    ts_proxy_set_v(obj, keyv, v, obj); return;
+  }
   if (ts_is_str(keyv)){
     ts_gc_root(&obj); ts_gc_root(&v);
     ts_key key;
@@ -23518,8 +23835,9 @@ tsv ts_construct_begin_n(tsv ctorv, uint32_t min_slots){
      generation mostly dead turns this off for the rest of the run. */
   tsv inst = g_pretenure_ctors ? ts_new_object_n_pretenured(est) : ts_new_object_n(est);
   ts_object* io = (ts_object*)ts_obj_ptr(inst);
+  if (!proto_value_is_object(proto)) proto = ts_object_proto();
   obj_mark_proto(proto);
-  io->proto = ts_proto_ref(proto) ? proto : ts_object_proto();
+  io->proto = proto;
   if (g_pretenure_ctors) ts_write_barrier(inst, io->proto);
   ts_gc_unroot(1);
   return inst;
@@ -23563,7 +23881,7 @@ tsv ts_proxy_new(tsv target, tsv handler){
      answer with shape 0 (no cached layout) instead of bytes past its end. */
   size_t sz = sizeof(ts_proxy) < sizeof(ts_object) ? sizeof(ts_object) : sizeof(ts_proxy);
   ts_proxy* px = (ts_proxy*)gc_alloc(sz, TS_KIND_PROXY);
-  px->target = target; px->handler = handler; px->revoked = 0;
+  px->target = target; px->handler = handler; px->priv = TS_UNDEFINED; px->revoked = 0;
   tsv pv = ts_obj(px);
   ts_write_barrier(pv, target); ts_write_barrier(pv, handler);
   typed_slow_raise("a Proxy");
@@ -24758,9 +25076,31 @@ static void unhandled_remove(tsv pv){
   tsv last = g_unhandled[--g_unhandled_len];
   if (i < g_unhandled_len){ g_unhandled[i] = last; ts_promise_ptr(last)->unhandled_slot = i + 1; }
 }
+/* The entry module's evaluation promise (a top-level await): its rejection is the program's failure, reported whatever
+   the unhandled-rejection mode, as a module that threw is. */
+static tsv g_entry_promise = TS_UNDEFINED;
+void ts_entry_result(tsv r){
+  static int rooted;
+  if (!ts_is_promise(r)) return;
+  g_entry_promise = r;
+  ts_root_static_once(&g_entry_promise, &rooted);
+}
 static void unhandled_report(void){
   if (g_unhandled_len == 0) return;
-  tsv pv = g_unhandled[0];
+  /* TSAOT_UNHANDLED_REJECTIONS=none: Node's --unhandled-rejections=none, a rejection nothing handles is no failure (the
+     test262 runner's mode, where a case that leaves a promise rejected has not thrown) */
+  static int silent = -1;
+  if (silent < 0){ const char* e = getenv("TSAOT_UNHANDLED_REJECTIONS"); silent = e != NULL && strcmp(e, "none") == 0; }
+  int entry = -1;
+  if (silent){
+    for (int i = 0; i < g_unhandled_len; i++) if (g_unhandled[i] == g_entry_promise) entry = i;
+    if (entry < 0){
+      for (int i = 0; i < g_unhandled_len; i++){ ts_promise* p = ts_promise_ptr(g_unhandled[i]); if (p) p->unhandled_slot = 0; }
+      g_unhandled_len = 0;
+      return;
+    }
+  }
+  tsv pv = g_unhandled[entry < 0 ? 0 : entry];
   tsv value = TS_UNDEFINED;
   (void)promise_state_value_v(pv, &value);
   fflush(stdout);
@@ -24948,6 +25288,7 @@ _Static_assert(sizeof(ts_coro) % sizeof(tsv) == 0, "an adapter's first field fol
    inner settles and forwards the state to the outer promise `out_v`. This gives
    Promises/A+ semantics: a settled inner adopts one tick later (not synchronously),
    and a PENDING inner is chained (was previously left unadopted). */
+static void promise_attach_waiter_v(tsv pv, tsv cv);
 typedef struct { ts_coro c; tsv out_v; tsv inner_v; int registered; } ts_adopt;
 static tsv adopt_resume(tsv cv){
   ts_adopt* w=(ts_adopt*)ts_ptr(cv);
@@ -24955,7 +25296,7 @@ static tsv adopt_resume(tsv cv){
     w->registered=1;
     tsv inner=w->inner_v;
     ts_gc_root(&inner);
-    ts_await_register_v(inner,cv);
+    promise_attach_waiter_v(inner,cv);
     ts_gc_unroot(1);
     return TS_UNDEFINED;
   }
@@ -25094,9 +25435,30 @@ void ts_promise_resolve_v(tsv pv, tsv v){
 }
 void ts_promise_reject_v(tsv pv, tsv v){ ts_promise_settle_v(pv, v, 1); }
 
+/* ES PromiseResolve(%Promise%, x): if IsPromise(x), read x.constructor (may throw or
+   invoke a getter) and return x only when it is the intrinsic %Promise% constructor. */
+static int promise_has_intrinsic_ctor(tsv v){
+  static ts_key k_ctor = 0;
+  if (!k_ctor) k_ctor = ts_intern_field("constructor", 11);
+  ts_object* o = (ts_object*)ts_ptr(v);
+  if (o->proto == g_promise_proto_v && !find_slot(o, k_ctor, 0)){
+    if (!ts_proto_ref(g_promise_proto_v)) return 1;
+    tsv* ps = find_slot((ts_object*)ts_ptr(g_promise_proto_v), k_ctor, 0);
+    if (!ps) return 1;
+    if (!is_accessor(*ps) && ts_is_func(*ps) && ((ts_func*)ts_ptr(*ps))->native_ctor &&
+        ((ts_func*)ts_ptr(*ps))->name && strcmp(((ts_func*)ts_ptr(*ps))->name, "Promise") == 0)
+      return 1;
+  }
+  tsv ctor = ts_get(v, k_ctor);
+  return ts_is_func(ctor) && ((ts_func*)ts_ptr(ctor))->native_ctor &&
+         ((ts_func*)ts_ptr(ctor))->name && strcmp(((ts_func*)ts_ptr(ctor))->name, "Promise") == 0;
+}
 tsv ts_promise_resolved(tsv v){
-  if (ts_is_promise(v)) return v;
   ts_gc_root(&v);
+  if (ts_is_promise(v) && promise_has_intrinsic_ctor(v)){
+    ts_gc_unroot(1);
+    return v;
+  }
   tsv pv=ts_promise_new_v();
   ts_gc_root(&pv);
   ts_promise_resolve_v(pv, v);
@@ -25364,7 +25726,7 @@ tsv ts_promise_then(tsv pv, tsv on_f, tsv on_r){
   ts_then* w=(ts_then*)ts_ptr(wv);
   w->out_v=outv; w->cb0=on_f; w->cb1=on_r;
   ts_write_barrier(wv, outv); ts_write_barrier(wv, on_f); ts_write_barrier(wv, on_r);
-  ts_await_register_v(pv, wv);
+  promise_attach_waiter_v(pv, wv);
   ts_gc_unroot(5);
   return outv;
 }
@@ -25409,7 +25771,7 @@ tsv ts_promise_finally(tsv pv, tsv on_fin){
   ts_then* w=(ts_then*)ts_ptr(wv);
   w->out_v=outv; w->cb0=on_fin; w->cb1=TS_UNDEFINED;
   ts_write_barrier(wv, outv); ts_write_barrier(wv, on_fin);
-  ts_await_register_v(pv, wv);
+  promise_attach_waiter_v(pv, wv);
   ts_gc_unroot(4);
   return outv;
 }
@@ -25444,6 +25806,22 @@ tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps){
   ts_array_push(r, TS_UNDEFINED); ts_array_push(r, TS_UNDEFINED);
   ts_array_set(g_import_records, (uint32_t)ts_to_num(record), r);
   ts_gc_unroot(4);
+  return TS_UNDEFINED;
+}
+/* A module that cannot be linked (an early error of its own or of a module it imports, an import that resolves to no
+   binding): every import of it rejects with the SyntaxError, and none of it runs */
+tsv ts_import_failed(tsv record, tsv message){
+  static int rooted = 0;
+  ts_root_static_once(&g_import_records, &rooted);
+  ts_gc_root(&message);
+  if (ts_is_undef(g_import_records)) g_import_records = ts_new_array(0);
+  tsv e = ts_new_error(TS_ERR_SYNTAX, message); ts_gc_root(&e);
+  tsv r = ts_new_array(0); ts_gc_root(&r);
+  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, TS_UNDEFINED); ts_array_push(r, ts_new_string("", 0));
+  ts_array_push(r, ts_num(IS_FAILED));
+  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, e);
+  ts_array_set(g_import_records, (uint32_t)ts_to_num(record), r);
+  ts_gc_unroot(3);
   return TS_UNDEFINED;
 }
 static tsv import_next_dep(tsv* a, int n){ (void)n; return a[0]; }
@@ -25567,6 +25945,117 @@ tsv ts_import_bundled(tsv record, tsv options){
   ts_queue_microtask(ts_make_fn_t(import_job, env, 2, 0));
   ts_gc_unroot(2);
   return p;
+}
+/* A module namespace object, made by the generated code (TS_HDR_MODULE_NS) */
+tsv ts_mark_module_namespace(tsv obj){
+  if (ts_is_obj(obj) && !ts_is_prim_cell(obj)) ((ts_object*)ts_ptr(obj))->h.flags |= TS_HDR_MODULE_NS;
+  return obj;
+}
+/* A static member's computed key, in ClassDefinitionEvaluation: the class's own `prototype` is neither writable nor
+   configurable, and a static method, accessor or field of that name cannot be defined over it */
+tsv ts_class_static_key(tsv key){
+  if (ts_is_str(key)){
+    uint32_t n = 0; char* s = ts_string_cstr_copy(key, &n);
+    int proto = n == 9 && memcmp(s, "prototype", 9) == 0;
+    free(s);
+    if (proto) ts_throw_type_error_msg("Cannot redefine property: prototype");
+  }
+  return key;
+}
+#include <sys/stat.h>
+/* The ToString of an import call's specifier, made before anything is loaded (EvaluateImportCall): 1 with the string
+   in *text, or 0 with *rejected the promise rejected with what it threw */
+static int import_specifier_text(tsv spec, tsv* text, tsv* rejected){
+  ts_gc_root(&spec);
+  ts_handler* h = ts_eh_push();
+  if (ts_setjmp(h->buf) != 0){
+    ts_gc_set_root_depth(h->gc_root_len);
+    ts_frame_restore(h->frame_top);
+    ts_eh_pop();
+    tsv e = ts_current_exception(); ts_gc_root(&e);
+    *rejected = ts_promise_rejected(e);
+    ts_gc_unroot(2);
+    return 0;
+  }
+  *text = ts_to_string_template(spec);
+  ts_eh_pop();
+  ts_gc_unroot(1);
+  return 1;
+}
+/* The line of `lines` (one per line) that is `text`, counted from 0, or -1 */
+static long import_line_index(tsv text, tsv lines){
+  uint32_t tn = 0, ln = 0;
+  char* t = ts_string_cstr_copy(text, &tn);
+  char* all = ts_string_cstr_copy(lines, &ln);
+  long found = -1, i = 0;
+  for (char* p = all; p && found < 0; i++){
+    char* end = strchr(p, '\n');
+    size_t n = end ? (size_t)(end - p) : strlen(p);
+    if (n == tn && memcmp(p, t, n) == 0) found = i;
+    if (!end) break;
+    p = end + 1;
+  }
+  free(t); free(all);
+  return found;
+}
+/* import(specifier) through a value the program types as the specifier of a module it has (`const m = "./a.js";
+   import(m)`, a union of such strings): the value's ToString picks the module among `specs` (one per line), whose
+   records are `records` (comma-separated, in the same order); another string is a module the program does not have */
+tsv ts_import_select(tsv spec, tsv options, tsv specs, tsv records){
+  ts_gc_root(&options); ts_gc_root(&specs); ts_gc_root(&records);
+  tsv text = TS_UNDEFINED, r = TS_UNDEFINED; ts_gc_root(&text); ts_gc_root(&r);
+  if (import_specifier_text(spec, &text, &r)){
+    long i = import_line_index(text, specs);
+    long record = -1;
+    if (i >= 0){
+      uint32_t rn = 0; char* rs = ts_string_cstr_copy(records, &rn);
+      char* p = rs;
+      for (long k = 0; p && k < i; k++){ p = strchr(p, ','); if (p) p++; }
+      if (p && *p) record = strtol(p, NULL, 10);
+      free(rs);
+    }
+    r = record >= 0 ? ts_import_bundled(ts_num((double)record), options) : ts_import_unknown(text);
+  }
+  ts_gc_unroot(5);
+  return r;
+}
+/* import.source(specifier), the source phase: the specifier's ToString (a throw rejects with it), then a module the
+   program has is a JavaScript module, which has no source object (a SyntaxError, as V8 rejects), and another string
+   is a module that cannot be found. `known`: the specifiers that name the program's modules, one per line; `dir`: the
+   directory of the module that asks, where a relative specifier known only at run time is looked for (a file there is
+   a module, as Node finds it) */
+tsv ts_import_source(tsv spec, tsv known, tsv dir){
+  ts_gc_root(&known); ts_gc_root(&dir);
+  tsv text = TS_UNDEFINED, r = TS_UNDEFINED; ts_gc_root(&text); ts_gc_root(&r);
+  if (import_specifier_text(spec, &text, &r)){
+    int js = import_line_index(text, known) >= 0;
+    uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
+    if (!js && (strncmp(u, "./", 2) == 0 || strncmp(u, "../", 3) == 0)){
+      /* the file, or the TypeScript source a `.js` specifier names (the resolution the program was compiled with) */
+      static const char* const swaps[][2] = { { "", "" }, { ".js", ".ts" }, { ".js", ".tsx" }, { ".mjs", ".mts" }, { ".cjs", ".cts" },
+                                               { "", ".ts" }, { "", ".tsx" }, { "", ".js" } };
+      uint32_t dn = 0; char* d = ts_string_cstr_copy(dir, &dn);
+      size_t pn = (size_t)dn + 1 + n + 8;
+      char* path = (char*)malloc(pn);
+      for (size_t k = 0; !js && k < sizeof swaps / sizeof swaps[0]; k++){
+        size_t from = strlen(swaps[k][0]);
+        if (from > n || strcmp(u + n - from, swaps[k][0]) != 0) continue;
+        snprintf(path, pn, "%s/%.*s%s", d, (int)(n - from), u, swaps[k][1]);
+        struct stat st;
+        js = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+      }
+      free(path); free(d);
+    }
+    char buf[256];
+    int len = js ? snprintf(buf, sizeof buf, "Source phase import object is not defined for module '%.180s'", u)
+                 : snprintf(buf, sizeof buf, "Cannot find module '%.180s'", u);
+    free(u);
+    tsv err = ts_new_error(js ? TS_ERR_SYNTAX : TS_ERR_ERROR, ts_new_string(buf, (uint32_t)len)); ts_gc_root(&err);
+    r = ts_promise_rejected(err);
+    ts_gc_unroot(1);
+  }
+  ts_gc_unroot(4);
+  return r;
 }
 static void ts_queue_microtask(tsv cb){
   ts_gc_root(&cb);
@@ -25732,10 +26221,8 @@ tsv ts_promise_any(tsv arr){
   return outv;
 }
 
-/* register coroutine cv to resume when promise pv settles; if already settled,
-   enqueue immediately. The public runtime path uses the handle form so callers
-   don't keep raw coroutine pointers live across scheduler boundaries. */
-void ts_await_register_v(tsv pv, tsv cv){
+/* Attach coroutine cv directly to an existing promise pv (PerformPromiseThen). */
+static void promise_attach_waiter_v(tsv pv, tsv cv){
   if (!ts_is_coro_value(cv)) return;
   ts_gc_root(&pv); ts_gc_root(&cv);
   if (g_async_ctx_used){   /* the continuation carries the context it is registered under, for one resume */
@@ -25743,18 +26230,22 @@ void ts_await_register_v(tsv pv, tsv cv){
     rc->async_ctx = g_async_ctx; rc->ctx_captured = 1;
     ts_write_barrier(cv, g_async_ctx);
   }
-  if (!ts_is_promise(pv)){
-    /* Await uses PromiseResolve, so arbitrary thenables must be assimilated rather
-       than delivered as plain objects. Primitives/non-thenable objects become an
-       already-fulfilled promise and still resume through the microtask queue. */
-    pv=ts_promise_resolved(pv);
-  }
   unhandled_remove(pv);   /* (a `then` getter that throws has rejected the promise just made) */
   tsv value = TS_UNDEFINED;
   int state = promise_state_value_v(pv, &value);
   if (state==1){ coro_deliver_v(cv, value, 0); microq_push_v(cv); }
   else if (state==2){ coro_deliver_v(cv, value, 1); microq_push_v(cv); }
   else promise_add_waiter_v(pv, cv);
+  ts_gc_unroot(2);
+}
+/* register coroutine cv to resume when promise pv settles; if already settled,
+   enqueue immediately. Await runs PromiseResolve(%Promise%, pv), assimilating
+   thenables and checking pv.constructor on native promises. */
+void ts_await_register_v(tsv pv, tsv cv){
+  if (!ts_is_coro_value(cv)) return;
+  ts_gc_root(&pv); ts_gc_root(&cv);
+  pv = ts_promise_resolved(pv);
+  promise_attach_waiter_v(pv, cv);
   ts_gc_unroot(2);
 }
 
@@ -28816,7 +29307,8 @@ static void gen_fn_prototype_stored(ts_func* f, tsv val){
 }
 static tsv gen_instance_proto(uint32_t fnid, int async){
   tsv p = gen_slot_of(fnid, async)->proto;
-  return ts_proto_ref(p) ? p : g_generator_protos[async];
+  /* an Object, or the intrinsic default (a Symbol's cell has the object selector too) */
+  return ts_proto_ref(p) && !ts_is_prim_cell(p) ? p : g_generator_protos[async];
 }
 /* %GeneratorFunction.prototype%, %AsyncGeneratorFunction.prototype%, %AsyncFunction.prototype%. Their
    constructors build code from strings, so they throw. */
@@ -29156,7 +29648,27 @@ tsv ts_iter_acquire(tsv v, int async){
     ts_gc_unroot(2);
     return it;
   }
-  if (!ts_iter_object(v)) ts_throw_type_error_msg("value is not iterable");
+  if (!ts_iter_object(v)){
+    /* a number, a boolean, a Symbol or a BigInt: GetMethod reads the wrapper's prototype, to which a program may
+       give an iterator (`Boolean.prototype[Symbol.iterator] = function* () {}`); undefined and null have none */
+    if (!ts_is_undef(v) && !ts_is_null(v)){
+      ts_gc_root(&v);
+      tsv pf = async ? ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ASYNC_ITERATOR)) : TS_UNDEFINED;
+      int pasync = ts_is_callable(pf);
+      if (!pasync) pf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+      if (ts_is_callable(pf)){
+        ts_gc_root(&pf);
+        tsv a0 = v;
+        tsv it = ts_call_method(pf, &a0, 1);
+        ts_gc_unroot(2);
+        if (!ts_iter_object(it)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
+        g_iter_acquired_sync = !pasync;
+        return it;
+      }
+      ts_gc_unroot(1);
+    }
+    ts_throw_type_error_msg("value is not iterable");
+  }
   ts_gc_root(&v);
   tsv itf = TS_UNDEFINED;
   if (async) itf = ts_get(v, TS_KEY_WKSYM(TS_WKSYM_ASYNC_ITERATOR));

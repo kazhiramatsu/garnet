@@ -42,10 +42,13 @@ Three silent miscompiles and a loud one around iteration:
   the inline `ts_forof_next`, no iterator object), an array of code points
   for a string, and otherwise GetIterator (`[Symbol.iterator]()`, or the
   value when it is already an iterator); `ts_forof_next` returns the next
-  element or `TS_ITER_DONE`. A non-iterable value throws a TypeError. The
-  iterator is not closed on an abrupt exit (`KNOWN_GAPS.md`): the
-  try/finally that would do it allocates a handler and saves a jump buffer
-  at every loop entry. `TSAOT_FOROF_DYNAMIC=0` keeps the index loop.
+  element or `TS_ITER_DONE`. A non-iterable value throws a TypeError. A
+  `break`, a `continue` of an outer loop and a `return` that leave the loop
+  close the iterator where they jump (`emitLoopExitCloses`, `forof.close`, a
+  no-op for an array); a throw does not in a typed program (`KNOWN_GAPS.md`):
+  the try/finally that would do it allocates a handler and saves a jump buffer
+  at every loop entry. An untyped program takes that try/finally (Session 371).
+  `TSAOT_FOROF_DYNAMIC=0` keeps the index loop.
 - **Unions** whose non-nullish members fall into different kinds have no
   builtin receiver kind (`unionMixesKinds`; an interface derived from
   Array, Map or Set counts as that kind, so `NodeArray<Node> | Node[]`

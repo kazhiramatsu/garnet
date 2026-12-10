@@ -1216,7 +1216,7 @@ fn emit_program_with_string_plans(
         }
     }
     if let Some(mf) = entry_fn {
-        emit_entry_call(&mut s, mf);
+        emit_entry_call_noting(&mut s, mf);
     }
     // Drive the microtask/I/O event loop so async work (promises, fetch, awaits)
     // completes before the program exits, like a JS runtime.
@@ -4545,6 +4545,21 @@ fn emit_entry_call(s: &mut String, f: &Function) {
         );
     } else {
         let _ = writeln!(s, "  {}(0, 0);", cname(f));
+    }
+}
+/* The entry module's evaluation, its result handed to the runtime: a top-level await leaves a promise, whose rejection
+   is the program's failure whatever the unhandled-rejection mode (ts_entry_result). */
+fn emit_entry_call_noting(s: &mut String, f: &Function) {
+    let ncap = own_capture_count(f);
+    if ncap > 0 {
+        let _ = writeln!(
+            s,
+            "  {{ tsv _e[{0}]; for (int _i = 0; _i < {0}; _i++) _e[_i] = TS_UNDEFINED; g_ts_cur_env = _e; ts_entry_result({1}(0, 0)); }}",
+            ncap,
+            cname(f)
+        );
+    } else {
+        let _ = writeln!(s, "  ts_entry_result({}(0, 0));", cname(f));
     }
 }
 fn own_capture_count(f: &Function) -> usize {
@@ -12821,6 +12836,12 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
     }
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(body, &mut flat);
+    // In a function with a setjmp (a try), every stack cell is initialized where it is declared. LLVM's stack
+    // coloring takes a slot's lifetime to start at its first use, and the CFG has no edge for the longjmp: a cell
+    // first touched in a try body and one first touched in its catch body look disjoint and share a slot, so a
+    // closure made in the try and called after the catch ran the catch's (silent, -O1 and up, Session 371). An
+    // initializer is a use at the entry.
+    let init = if flat.iter().any(|inst| matches!(inst, Inst::TryCatch { .. })) { " = {0}" } else { "" };
     for inst in &flat {
         match inst {
             Inst::AllocClosure {
@@ -12829,9 +12850,9 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
                 site,
                 ..
             } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
-                let _ = writeln!(s, "  ts_func sfn{};", dst.0);
+                let _ = writeln!(s, "  ts_func sfn{}{};", dst.0, init);
                 if !captures.is_empty() {
-                    let _ = writeln!(s, "  tsv senv{}[{}];", dst.0, captures.len());
+                    let _ = writeln!(s, "  tsv senv{}[{}]{};", dst.0, captures.len(), init);
                 }
             }
             Inst::AllocObject {
@@ -12840,7 +12861,7 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
                 class_id: Some(c),
                 ..
             } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
-                let _ = writeln!(s, "  {} sobj{};", struct_name(c.0), dst.0);
+                let _ = writeln!(s, "  {} sobj{}{};", struct_name(c.0), dst.0, init);
             }
             _ => {}
         }
@@ -25649,7 +25670,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 // an object literal's `__proto__: v` member: the prototype when v is an object or null, else nothing
                 "object.literalProto" => (
                     format!(
-                        "((ts_is_obj({v}) || ts_is_func({v}) || ts_is_null({v})) ? {f}({o}, {v}) : {o})",
+                        // (a symbol or a BigInt has the object selector: a primitive, ignored as a number is)
+                        "(((ts_is_obj({v}) && !ts_is_prim_cell({v})) || ts_is_func({v}) || ts_is_null({v})) ? {f}({o}, {v}) : {o})",
                         o = v(0), v = v(1), f = user_set_proto_fn()
                     ),
                     false,
@@ -25709,7 +25731,10 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "proxy.new" => (format!("ts_proxy_new({}, {})", v(0), v(1)), false),
                 "import.unknown" => (format!("ts_import_unknown({})", v(0)), false),
                 "import.bundled" => (format!("ts_import_bundled({}, {})", v(0), v(1)), false),
+                "import.select" => (format!("ts_import_select({}, {}, {}, {})", v(0), v(1), v(2), v(3)), false),
+                "import.source" => (format!("ts_import_source({}, {}, {})", v(0), v(1), v(2)), false),
                 "import.register" => (format!("ts_import_register({}, {}, {}, {})", v(0), v(1), v(2), v(3)), false),
+                "import.failed" => (format!("ts_import_failed({}, {})", v(0), v(1)), false),
                 "proxy.revocable" => (format!("ts_proxy_revocable({}, {})", v(0), v(1)), false),
                 "symbol.new" => (format!("ts_symbol_new({})", v(0)), false),
                 "symbol.get" => (format!("ts_get_symkey({}, {})", v(0), v(1)), false),
@@ -25726,11 +25751,22 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "iter.checkResult" => (format!("(ts_iter_check_result({}), TS_UNDEFINED)", v(0)), false),
                 "object.coercible" => (format!("ts_recv_coercible({})", v(0)), false),
                 "key.normalize" => (format!("ts_property_key_value({})", v(0)), false),
+                // ToPropertyKey of a key an assignment reads and writes through (`o[k] += v`): an object's, once
+                "key.once" => (format!("ts_property_key_once({}, {})", v(0), v(1)), false),
+                "class.staticKey" => (format!("ts_class_static_key({})", v(0)), false),
+                "object.markNamespace" => (format!("ts_mark_module_namespace({})", v(0)), false),
                 _ if builtin.starts_with("class.proto:") => (format!("CLASS_PROTO[{}]", &builtin["class.proto:".len()..]), false),
                 "newtarget.ofThis" => (format!("ts_new_target_of({})", v(0)), false),
                 _ if builtin.starts_with("newtarget.take:") => (format!("ts_take_new_target((ts_code)FN_TABLE[{}])", &builtin["newtarget.take:".len()..]), false),
                 _ if builtin.starts_with("import.meta:") => (format!("ts_import_meta({}u, {})", &builtin["import.meta:".len()..], v(0)), false),
                 "function.keyName" => (format!("ts_fn_key_name({})", v(0)), false),
+                "private.evalSuffix" => ("ts_private_eval_suffix()".to_string(), false),
+                "private.checkDyn" => (format!("(ts_private_check_dyn({}, {}), TS_UNDEFINED)", v(0), v(1)), false),
+                _ if builtin.starts_with("private.addDyn:") => {
+                    let class = &builtin["private.addDyn:".len()..];
+                    (format!("(ts_private_add_dyn({}, {}, {}), TS_UNDEFINED)", v(0), v(1), c_string_lit(class)), false)
+                }
+                "private.hasDyn" => (format!("ts_bool(ts_private_has_dyn({}, {}))", v(0), v(1)), false),
                 _ if builtin.starts_with("private.check:") => (private_check_expr(&v(0), &builtin["private.check:".len()..]), false),
                 _ if builtin.starts_with("private.add:") => {
                     let rest = &builtin["private.add:".len()..];

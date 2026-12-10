@@ -63,18 +63,107 @@ export interface MethodInfo { name: string; kind: MKind; isGenerator?: boolean; 
  *  cannot hold. Not registered with the extractor: its instances are read and written by key. */
 export const dynamicClasses = new WeakSet<ts.Node>();
 const dynamicVerdicts = new WeakMap<ts.Node, boolean>();
+const dynamicInProgress = new WeakSet<ts.Node>();
 const ERROR_BASES = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"]);
 
 export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): boolean {
   const known = dynamicVerdicts.get(decl);
   if (known !== undefined) return known;
-  dynamicVerdicts.set(decl, false);   // a cycle of `extends` is reported elsewhere
+  if (dynamicInProgress.has(decl)) return true;   // cyclic extends (e.g. `class x extends x`): runtime TDZ ReferenceError
+  dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl) || hasArrowSuperCall(decl));
+  dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
   return verdict;
+}
+/** A derived class whose constructor calls `super()` inside an arrow function: needs the dynamic
+ *  constructor's shared `this`-binding cell so the arrow and constructor share [[thisBindingStatus]]. */
+function hasArrowSuperCall(decl: ts.ClassLikeDeclaration): boolean {
+  if (!decl.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return false;
+  const ctor = decl.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
+  if (!ctor?.body) return false;
+  let found = false;
+  const walk = (n: ts.Node, inArrow: boolean): void => {
+    if (found) return;
+    if (inArrow && ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword) { found = true; return; }
+    if (ts.isArrowFunction(n)) { ts.forEachChild(n, (c) => walk(c, true)); return; }
+    if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) ||
+        ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isConstructorDeclaration(n) ||
+        ts.isClassLike(n)) return;
+    ts.forEachChild(n, (c) => walk(c, inArrow));
+  };
+  walk(ctor.body, false);
+  return found;
+}
+/** A class with private members declared inside a function or loop: each evaluation of the class
+ *  must mint distinct private names and brand, plus fresh private method closures. */
+export function isMultiEvalPrivateClass(decl: ts.ClassLikeDeclaration): boolean {
+  let hasPrivate = false;
+  for (const m of decl.members) {
+    const nm = (m as { name?: ts.PropertyName }).name;
+    if (nm && ts.isPrivateIdentifier(nm)) { hasPrivate = true; break; }
+  }
+  if (!hasPrivate) return false;
+  for (let p: ts.Node | undefined = decl.parent; p; p = p.parent) {
+    if (ts.isFunctionLike(p) || ts.isClassStaticBlockDeclaration(p) ||
+        ts.isForStatement(p) || ts.isForInStatement(p) || ts.isForOfStatement(p) ||
+        ts.isWhileStatement(p) || ts.isDoStatement(p)) {
+      return true;
+    }
+  }
+  return false;
+}
+/** A class whose instance field initializer references a private field declared at or after it
+ *  (e.g. `y = this.#x; #x;` or `#x = this.#x;`): on a static sized struct all slots exist from
+ *  allocation, whereas a dynamic class defines fields in order so `ts_private_check` throws. */
+function hasForwardPrivateFieldInit(decl: ts.ClassLikeDeclaration): boolean {
+  const fields: ts.PropertyDeclaration[] = [];
+  for (const m of decl.members) {
+    if (!ts.isPropertyDeclaration(m)) continue;
+    const mods = ts.getModifiers(m);
+    if (mods?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword || mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
+    fields.push(m);
+  }
+  if (fields.length === 0) return false;
+  const remaining = new Set<string>();
+  for (const f of fields) if (ts.isPrivateIdentifier(f.name)) remaining.add(f.name.text);
+  if (remaining.size === 0) return false;
+  for (const f of fields) {
+    if (f.initializer) {
+      let hit = false;
+      const walk = (n: ts.Node): void => {
+        if (hit || ts.isClassLike(n)) return;
+        if (ts.isPrivateIdentifier(n) && remaining.has(n.text)) { hit = true; return; }
+        ts.forEachChild(n, walk);
+      };
+      walk(f.initializer);
+      if (hit) return true;
+    }
+    if (ts.isPrivateIdentifier(f.name)) remaining.delete(f.name.text);
+  }
+  return false;
+}
+/** A class with a dynamic computed prototype member followed by another prototype member: static
+ *  prototype setup defines named methods before computed ones, scrambling `getOwnPropertyNames`. */
+function hasInterleavedComputedProtoMember(decl: ts.ClassLikeDeclaration): boolean {
+  let sawDynamicComputed = false;
+  for (const m of decl.members) {
+    const nm = (m as { name?: ts.PropertyName }).name;
+    if (nm && ts.isPrivateIdentifier(nm)) return false;
+  }
+  for (const m of decl.members) {
+    if (ts.isConstructorDeclaration(m) || ts.isClassStaticBlockDeclaration(m)) continue;
+    const mods = ts.canHaveModifiers(m) ? ts.getModifiers(m) : undefined;
+    if (mods?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword)) continue;
+    if (!(ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m))) continue;
+    if (!m.name || ts.isPrivateIdentifier(m.name)) continue;
+    if (ts.isComputedPropertyName(m.name) && memberKeyName(m.name) === undefined) sawDynamicComputed = true;
+    else if (sawDynamicComputed) return true;
+  }
+  return false;
 }
 function heritageIsDynamic(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): boolean {
   const ext = decl.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);

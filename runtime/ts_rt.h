@@ -401,6 +401,10 @@ typedef struct ts_gc_header {
 #define TS_HDR_LATER_EVAL 32u
 /* This young cell is already in the finalization log for this cycle. */
 #define TS_HDR_YOUNG_LOGGED 64u
+/* A module namespace object (docs/module_linking_design.md): its exports read as data properties of the live
+   bindings ({ value, writable: true, enumerable: true, configurable: false }), and a definition answers as the
+   specification's exotic object does (true only for a compatible descriptor). */
+#define TS_HDR_MODULE_NS 128u
 /* 8 bytes (docs/cell_header_design.md; docs/gc_v2_design.md §4.4): a heap
    reference is the address, so the cell carries no handle and no list link,
    and its size is its size class's (or its large run's), so it carries no
@@ -1750,11 +1754,14 @@ typedef struct ts_func {
                             a constructor; construction falls back to
                             Object.prototype). Known gap: a bound function is
                             constructable in V8 but not marked here. */
-  uint8_t ctor_pending;  /* 1 while the fresh prototype's own `constructor`
+  uint8_t ctor_pending : 1;  /* 1 while the fresh prototype's own `constructor`
                             data property has not been materialized yet. The
                             runtime defines it on the first observation of
                             fn.prototype (get, construct, descriptor). Occupies
                             former padding, so the cell layout is unchanged. */
+  /* 1 while the own `prototype` holds undefined (`fn.prototype = undefined`): prototype_prop's TS_UNDEFINED
+     otherwise means the function has none. Same byte as ctor_pending. */
+  uint8_t proto_undef : 1;
   uint8_t proto_lazy : 1; /* 1 while the function owns a `.prototype` whose
                             object has not been created yet (prototype_prop is
                             still TS_UNDEFINED). Created, together with its
@@ -2541,6 +2548,10 @@ TS_RT_COLD_CALL void ts_private_check_cold(tsv obj, ts_key key);
 #endif
 void ts_private_add(tsv obj, ts_key key, const char* cls);
 int ts_private_has(tsv obj, ts_key key);
+tsv ts_private_eval_suffix(void);
+void ts_private_check_dyn(tsv obj, tsv keyv);
+void ts_private_add_dyn(tsv obj, tsv keyv, const char* cls);
+int ts_private_has_dyn(tsv obj, tsv keyv);
 tsv ts_fn_name_from_key(tsv fn, tsv key, const char* prefix);
 tsv ts_new_target_of(tsv self);
 tsv ts_take_new_target(ts_code code);
@@ -4449,6 +4460,15 @@ static inline void ts_array_set_inline_f64(tsv arr, double d, tsv v){
    iterator; ts_forof_next returns the next element or TS_ITER_DONE (a marker
    no user value can be: selector 0xFFFE is internal, like the array hole). */
 #define TS_ITER_DONE TS_BOX(TS_SEL_SHORTSTR, 0x444F4E45u)
+/* ToPropertyKey of a key an assignment reads and writes through (`o[k] += v`, `o[k]++`): an object's conversion runs
+   the program's code, so it is made once, at the read; a primitive's is left where it is. */
+void ts_entry_result(tsv r);   /* the entry module's evaluation result (a top-level await's promise) */
+tsv ts_property_key_value(tsv v);
+tsv ts_property_key_once_slow(tsv base, tsv k);   /* the base's RequireObjectCoercible first: GetValue's ToObject */
+static inline tsv ts_property_key_once(tsv base, tsv k){ return (ts_is_obj(k) && !ts_is_prim_cell(k)) || ts_is_func(k) ? ts_property_key_once_slow(base, k) : k; }
+/* What a derived dynamic class's constructor answers for a `return` of a primitive other than undefined: the
+   construction throws the TypeError once the constructor has completed (ts_construct), past its own catches. */
+#define TS_DYN_BAD_RETURN TS_BOX(TS_SEL_SHORTSTR, 0x44524554u)
 /* String accumulators (docs/string_accumulators_design.md): a private buffer
    string a local appends into; each function also accepts an ordinary string. */
 tsv ts_sb_new(tsv init);
@@ -4650,6 +4670,7 @@ typedef struct ts_proxy {
   uint32_t cls, shape;
   tsv handler;
   uint8_t revoked;
+  tsv priv;
 } ts_proxy;
 _Static_assert(TS_CELL_ZERO_WORDS(ts_proxy), "a Proxy answers the class and shape words with zero");
 tsv ts_proxy_new(tsv target, tsv handler);
@@ -4657,7 +4678,12 @@ tsv ts_proxy_revocable(tsv target, tsv handler);
 tsv ts_proxy_ctor_value(void);
 tsv ts_import_unknown(tsv spec);
 tsv ts_import_bundled(tsv record, tsv options);
+tsv ts_import_select(tsv spec, tsv options, tsv specs, tsv records);
+tsv ts_import_source(tsv spec, tsv known, tsv dir);
+tsv ts_class_static_key(tsv key);
+tsv ts_mark_module_namespace(tsv obj);
 tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps);
+tsv ts_import_failed(tsv record, tsv message);
 tsv ts_proxy_revoke_thunk(tsv* args, int n);
 /* Promise + coroutine frame (async/await) */
 typedef struct ts_promise {

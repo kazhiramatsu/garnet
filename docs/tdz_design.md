@@ -37,7 +37,9 @@ exactly what it had. A closure can only name a binding from inside the binding's
 following that scope's names is enough: the work is close to linear.
 
 The pass does not see across modules. A function of a module in an import cycle that another module calls during
-evaluation reads the binding unchecked (the top-level reads of a cycle are `isCyclicCrossModuleTdzUse`'s).
+evaluation reads the binding unchecked (the top-level reads of a cycle are `isCyclicCrossModuleTdzUse`'s). One cycle it
+does follow (Session 371): an import of the module's own binding back through another module (`import { B } from "./m"`
+where m has `export { A as B } from` this module) is a mention of that binding, from a closure too.
 
 A binding declared in one clause of a `switch` and named in another is a dead-zone binding too, captured or not:
 the jump can pass over the declaration.

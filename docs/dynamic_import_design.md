@@ -32,11 +32,30 @@ every later import, a top-level await leaves a promise as the module's result. T
 namespace, through the ordinary resolution, so a module exporting `then` is a thenable.
 
 A specifier the program cannot know (`import(x)`) has its ToString run and rejects, naming the module; a literal that names no module of
-the program rejects at run time as before. `const s = "./m"; import(s)` reaches a module the program has for another reason; one it
-does not have stays a compile-time reject, as a compiled program cannot load it and the compiler can say so.
+the program rejects at run time as before.
+
+**A value as the specifier** (Session 371). The modules a value can name are bundled as a literal's are, lazily: the string literals
+its type allows (`const s = "./m"; import(s)`, `import(cond ? "./a" : "./b")`, a union) and the relative specifiers its module spells as
+strings (`import(table[lang])` over `{ en: "./en.js" }`, a specifier the module builds from one it spells), and the strings the
+argument's concatenations can make (`import(dir + name)`, `import(x += ".js")`, a template; each name read as its declaration's
+initializer, at most 32 strings: `concatenatedStrings`), as a bundler takes the files such an import can reach from what the source says. TypeScript does not take them as imports, so the program is built again with
+the files as roots (`dynamicImportRoots`, a few rounds while it grows). The call is `ts_import_select(value, options, specifiers,
+records)`: the value's ToString (a throw rejects) picks the record of the specifier it equals, and a string that names none rejects as an
+unknown one does. The type is not trusted for the choice, a lying one rejects instead of importing the wrong module.
+`import.source(x)` (source phase imports) evaluates nothing: the ToString rejects when it throws, a module of the program (or a file a
+relative specifier names at run time, looked for beside the importing module's source) has no source object, a SyntaxError as V8
+rejects a JavaScript module, and another is not found.
+
+**A lazy module that cannot be linked** (Session 371, `docs/module_linking_design.md`): its early errors, its syntax errors and the link
+errors of its imports fail its record (`ts_import_failed`), and every lazy module importing it statically: each `import()` of one rejects
+with the SyntaxError, and none of them is compiled or runs. So does a static import of a relative specifier no file answers (the
+host's load fails: `unloadableImports`, an `import defer` too), with an Error "Cannot find module".
 
 ## Gaps
 
 - The order against other work is not Node's: Node reads the file first, so its evaluation comes after later macrotasks.
-- An early error in a lazy module is a compile-time error of the program, not a rejection.
-- The string forms `import(cond ? "./a" : "./b")` are not followed: the modules are not in the program.
+- A syntax error in a lazy module is a compile-time error in the single-file driver, which checks every file's syntax before the
+  module graph is known (the conformance runner's batch rejects the import).
+- A specifier made at run time that names a module the importing module does not spell, nor its argument's concatenations of what it
+  spells make (`import("./m" + suffix)` with `suffix` a parameter, a variable assigned elsewhere), rejects: nothing the program can know
+  brings the module in.
