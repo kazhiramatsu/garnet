@@ -11,9 +11,10 @@ Those 266, and the 102 cases outside the module directories the old harness coun
 **166 do not pass**. Below, every one of them by cause. "Silent" marks a wrong value or a program that should have
 been refused and ran; the size is a guess (S: a check or a rewrite, M: one mechanism, L: a design).
 
-**Status, end of 2026-12-01 (Session 371 (2), `docs/TODO.md`).** Done: A3, A6, A7, A8 (2 of 3), B5 and B6 (the
+**Status, end of 2026-12-01 (Session 371 (2), `docs/TODO.md`).** Done: A3, A6, A7, A8 (2 of 3), B2, B3 (before-init cases; the
+2 factory-class cases belong to B1), B5 and B6 (the
 static constructor's cases, the dynamic class's return checks), B7, B8, B9, B10, B11, C1, C2, C4, D1-D4, E1 (the `for` head's
-dead zone, `await using` not evaluated, `delete C.name`), F1, F2, F3, F4, F5, F6. Left: A1 (classes) / A2, A4, A5, B1-B4, B5/B6 through arrows
+dead zone, `await using` not evaluated, `delete C.name`), F1, F2, F3, F4, F5, F6. Left: A1 (classes) / A2, A4, A5, B1, B4, B5/B6 through arrows
 (super() or `this` in an arrow of a derived constructor, super() in a finally), C3, G1. The cases
 V8 fails too and garnet passes now count as passes (`summary.py`); what is left of them is in the TODO entry.
 

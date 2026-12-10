@@ -15666,6 +15666,9 @@ class Exporter {
    *  receivers at all (closedReceivers). */
   private privateReceiverProven(recv: ts.Expression, m: PrivateMember): boolean {
     if (m.isStatic) return false;
+    // A derived class installs its private method/accessor brand only when super() returns; a method
+    // called from the base constructor or base field initializer sees `this` before the brand is set.
+    if (m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined) return false;
     let cur = this.classOfExpr(recv);
     if (cur === undefined) return false;
     while (cur !== undefined && cur !== m.classId) cur = this.parentIdOf(cur);
@@ -15677,8 +15680,10 @@ class Exporter {
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
   private checkPrivate(ctx: FnCtx, recvExpr: ts.Expression, recv: number, m: PrivateMember, text: string): void {
     if (this.privateReceiverProven(recvExpr, m)) return;
-    // an instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance)
-    const cls = m.isStatic || m.classId < 0 ? "" : `:${m.classId}`;
+    // an instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance;
+    // a derived class's brand must also check that super() has installed the brand slot, not only the class index)
+    const derivedBrand = m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined;
+    const cls = m.isStatic || m.classId < 0 || derivedBrand ? "" : `:${m.classId}`;
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `private.check:${this.internField(m.brand ?? text)}${cls}`, args: [recv] });
   }
   private lowerPrivateRead(ctx: FnCtx, access: ts.PropertyAccessExpression, recv: number): number {

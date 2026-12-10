@@ -21443,6 +21443,17 @@ tsv ts_property_key_value(tsv v){
 static int private_present(tsv obj, ts_key key){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return 0;
   if (g_has_proxies && ts_is_proxy(obj)) return 0;
+  if (ts_is_obj(obj) && !ts_is_prim_cell(obj)) {
+    const char* nm = ts_field_name(key);
+    if (nm && strncmp(nm, "#brand\001", 7) == 0) {
+      ts_object* o = (ts_object*)ts_ptr(obj);
+      size_t off; int numeric;
+      if (class_field_lookup(o, key, &off, &numeric)) {
+        return !ts_is_undef(struct_field_get(o, off, numeric));
+      }
+      return find_slot(o, key, 0) != NULL;
+    }
+  }
   return ts_has_own(obj, key);
 }
 void ts_private_check(tsv obj, ts_key key){

@@ -73,11 +73,41 @@ export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeCh
   dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl));
   dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
   return verdict;
+}
+/** A class whose instance field initializer references a private field declared at or after it
+ *  (e.g. `y = this.#x; #x;` or `#x = this.#x;`): on a static sized struct all slots exist from
+ *  allocation, whereas a dynamic class defines fields in order so `ts_private_check` throws. */
+function hasForwardPrivateFieldInit(decl: ts.ClassLikeDeclaration): boolean {
+  const fields: ts.PropertyDeclaration[] = [];
+  for (const m of decl.members) {
+    if (!ts.isPropertyDeclaration(m)) continue;
+    const mods = ts.getModifiers(m);
+    if (mods?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword || mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
+    fields.push(m);
+  }
+  if (fields.length === 0) return false;
+  const remaining = new Set<string>();
+  for (const f of fields) if (ts.isPrivateIdentifier(f.name)) remaining.add(f.name.text);
+  if (remaining.size === 0) return false;
+  for (const f of fields) {
+    if (f.initializer) {
+      let hit = false;
+      const walk = (n: ts.Node): void => {
+        if (hit || ts.isClassLike(n)) return;
+        if (ts.isPrivateIdentifier(n) && remaining.has(n.text)) { hit = true; return; }
+        ts.forEachChild(n, walk);
+      };
+      walk(f.initializer);
+      if (hit) return true;
+    }
+    if (ts.isPrivateIdentifier(f.name)) remaining.delete(f.name.text);
+  }
+  return false;
 }
 /** A class with a dynamic computed prototype member followed by another prototype member: static
  *  prototype setup defines named methods before computed ones, scrambling `getOwnPropertyNames`. */
