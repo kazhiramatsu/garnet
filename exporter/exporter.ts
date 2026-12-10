@@ -1471,6 +1471,8 @@ class Exporter {
   classExprNameGlobals = new Map<number, number>();
   /** The class whose computed keys are being evaluated: its name is in the TDZ there. */
   classInKeys: number | undefined = undefined;
+  /** The dynamic class whose `extends` heritage expression is being evaluated: its own name is in TDZ in that function. */
+  tdzClassHeritage: { sym: ts.Symbol; ctx: FnCtx } | undefined = undefined;
   /** class id -> its declaration node (for generic class specialization/cloning). */
   classNodeOfId = new Map<number, ts.ClassLikeDeclaration>();
   /** Cache of class specializations: "classId|tag" -> specialized class id. */
@@ -9332,8 +9334,9 @@ class Exporter {
       this.unsupported(node, `specialized callback '${node.text}' used as a value where its captures are unavailable`);
       sym = target;
     }
-    if (this.classInKeys !== undefined && sym && this.classSymToId.get(sym) === this.classInKeys) {
-      // a computed key reads the class's name before the class exists
+    if ((this.classInKeys !== undefined && sym && this.classSymToId.get(sym) === this.classInKeys) ||
+        (this.tdzClassHeritage !== undefined && this.tdzClassHeritage.ctx === ctx && sym === this.tdzClassHeritage.sym)) {
+      // a computed key or extends heritage expression reads the class's name before the class exists
       const undef = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "Const", dst: undef, value: { kind: "Undef" } });
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `binding.check:${node.text}`, args: [undef] });
@@ -15447,7 +15450,11 @@ class Exporter {
       ctx.cellAccess.set(selfSym, selfCell);
     }
     let base: number | undefined;
+    const classNameSym = node.name ? this.symbolOf(node.name) : undefined;
+    const prevHeritage = this.tdzClassHeritage;
+    if (classNameSym) this.tdzClassHeritage = { sym: classNameSym, ctx };
     if (ext) base = ext.kind === ts.SyntaxKind.NullKeyword ? undefined : this.lowerExpr(ctx, ext);
+    this.tdzClassHeritage = prevHeritage;
     if (ext && base === undefined) { base = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: base, value: { kind: "Null" } }); }
     const protoHome = this.newHomeCell(ctx, node);
     const staticHome = this.newHomeCell(ctx, node);
@@ -15896,7 +15903,15 @@ class Exporter {
       if (ts.isFunctionLike(n) && !ts.isArrowFunction(n)) return;
       if (ts.isClassLike(n)) return;
       if (ts.isPropertyAccessExpression(n) && !lengthToo && !inArrow && n.name.text === "length" &&
-          ts.isIdentifier(n.expression) && n.expression.text === "arguments") return;
+          ts.isIdentifier(n.expression) && n.expression.text === "arguments") {
+        let e: ts.Node = n;
+        while (ts.isParenthesizedExpression(e.parent)) e = e.parent;
+        const q = e.parent;
+        const mutated = ts.isDeleteExpression(q) ||
+          (ts.isBinaryExpression(q) && q.left === e && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          ((ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q)) && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
+        if (!mutated) return;
+      }
       if (ts.isIdentifier(n) && n.text === "arguments" && this.isVarRef(n) && !this.symbolOf(n)?.declarations?.length) { found = true; return; }
       ts.forEachChild(n, (c) => visit(c, inArrow || ts.isArrowFunction(n)));
     };

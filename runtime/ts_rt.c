@@ -8803,7 +8803,7 @@ tsv ts_arguments_object(tsv arr){
   uint32_t n = ts_array_len(arr);
   for (uint32_t i = 0; i < n; i++) ts_define_data(o, array_index_key(i), ts_array_get(arr, i), 1, 1, 1);
   ts_define_data(o, ts_intern_field("length", 6), ts_num((double)n), 0, 1, 1);
-  ts_define_data(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR), ts_get(g_array_proto_v, ts_intern_field("values", 6)), 0, 1, 1);
+  ts_define_data(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR), ts_get(g_array_proto_v, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)), 0, 1, 1);
   tsv thrower = ts_throw_type_error_value();
   ts_define_accessor_attr(o, ts_intern_field("callee", 6), thrower, thrower, 0, 0, 0, 0);
   ts_define_data(o, ts_intern_field("__arguments", 11), ts_bool(1), 0, 0, 0);

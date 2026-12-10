@@ -63,18 +63,40 @@ export interface MethodInfo { name: string; kind: MKind; isGenerator?: boolean; 
  *  cannot hold. Not registered with the extractor: its instances are read and written by key. */
 export const dynamicClasses = new WeakSet<ts.Node>();
 const dynamicVerdicts = new WeakMap<ts.Node, boolean>();
+const dynamicInProgress = new WeakSet<ts.Node>();
 const ERROR_BASES = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"]);
 
 export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): boolean {
   const known = dynamicVerdicts.get(decl);
   if (known !== undefined) return known;
-  dynamicVerdicts.set(decl, false);   // a cycle of `extends` is reported elsewhere
+  if (dynamicInProgress.has(decl)) return true;   // cyclic extends (e.g. `class x extends x`): runtime TDZ ReferenceError
+  dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl));
+  dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
   return verdict;
+}
+/** A class with a dynamic computed prototype member followed by another prototype member: static
+ *  prototype setup defines named methods before computed ones, scrambling `getOwnPropertyNames`. */
+function hasInterleavedComputedProtoMember(decl: ts.ClassLikeDeclaration): boolean {
+  let sawDynamicComputed = false;
+  for (const m of decl.members) {
+    const nm = (m as { name?: ts.PropertyName }).name;
+    if (nm && ts.isPrivateIdentifier(nm)) return false;
+  }
+  for (const m of decl.members) {
+    if (ts.isConstructorDeclaration(m) || ts.isClassStaticBlockDeclaration(m)) continue;
+    const mods = ts.canHaveModifiers(m) ? ts.getModifiers(m) : undefined;
+    if (mods?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword)) continue;
+    if (!(ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m))) continue;
+    if (!m.name || ts.isPrivateIdentifier(m.name)) continue;
+    if (ts.isComputedPropertyName(m.name) && memberKeyName(m.name) === undefined) sawDynamicComputed = true;
+    else if (sawDynamicComputed) return true;
+  }
+  return false;
 }
 function heritageIsDynamic(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): boolean {
   const ext = decl.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
