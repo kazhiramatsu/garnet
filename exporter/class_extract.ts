@@ -73,11 +73,30 @@ export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeCh
   dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl) || hasArrowSuperCall(decl));
   dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
   return verdict;
+}
+/** A derived class whose constructor calls `super()` inside an arrow function: needs the dynamic
+ *  constructor's shared `this`-binding cell so the arrow and constructor share [[thisBindingStatus]]. */
+function hasArrowSuperCall(decl: ts.ClassLikeDeclaration): boolean {
+  if (!decl.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return false;
+  const ctor = decl.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
+  if (!ctor?.body) return false;
+  let found = false;
+  const walk = (n: ts.Node, inArrow: boolean): void => {
+    if (found) return;
+    if (inArrow && ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword) { found = true; return; }
+    if (ts.isArrowFunction(n)) { ts.forEachChild(n, (c) => walk(c, true)); return; }
+    if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) ||
+        ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isConstructorDeclaration(n) ||
+        ts.isClassLike(n)) return;
+    ts.forEachChild(n, (c) => walk(c, inArrow));
+  };
+  walk(ctor.body, false);
+  return found;
 }
 /** A class with private members declared inside a function or loop: each evaluation of the class
  *  must mint distinct private names and brand, plus fresh private method closures. */

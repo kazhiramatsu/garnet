@@ -1050,7 +1050,15 @@ interface FnCtx {
   isAsync?: boolean;
   isGenerator?: boolean;
   /** A dynamic class's constructor: the class, the active function, whether `this` waits for super(). */
-  dynCtor?: { classNode: ts.ClassLikeDeclaration; active: number; derived: boolean };
+  dynCtor?: {
+    classNode: ts.ClassLikeDeclaration;
+    active: number;
+    derived: boolean;
+    thisCell?: number;
+    retVal?: number;
+    exitLoopIndex?: number;
+    isArrow?: boolean;
+  };
   /** A derived class's constructor, lowered up to its first super(). */
   thisBeforeSuper?: boolean;
   // A named function expression binds its name only inside its own body:
@@ -1288,6 +1296,16 @@ class Exporter {
   get lexicalThisSym(): ts.Symbol {
     if (!this._lexicalThisSym) this._lexicalThisSym = { name: "<this>", flags: 0 } as unknown as ts.Symbol;
     return this._lexicalThisSym;
+  }
+  _lexicalDynActiveSym?: ts.Symbol;
+  get lexicalDynActiveSym(): ts.Symbol {
+    if (!this._lexicalDynActiveSym) this._lexicalDynActiveSym = { name: "<dynActive>", flags: 0 } as unknown as ts.Symbol;
+    return this._lexicalDynActiveSym;
+  }
+  _lexicalDynNtSym?: ts.Symbol;
+  get lexicalDynNtSym(): ts.Symbol {
+    if (!this._lexicalDynNtSym) this._lexicalDynNtSym = { name: "<dynNewTarget>", flags: 0 } as unknown as ts.Symbol;
+    return this._lexicalDynNtSym;
   }
   staticMethodFunc = new Map<string, number>(); // `${classId}:static:${name}` -> fnId
   staticGetterFunc = new Map<string, number>(); // `${classId}:static:${name}` -> fnId (static get)
@@ -6987,7 +7005,7 @@ class Exporter {
     if (node.kind === ts.SyntaxKind.ThisKeyword && ctx.dynCtor?.derived) {
       // no `this` before super() has returned
       const dst = this.newLocal(ctx, "reference");
-      ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "dynclass.thisCheck", args: [ctx.thisLocal!] });
+      ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "dynclass.thisCheck", args: [this.dynCtorThis(ctx)] });
       return dst;
     }
     if (node.kind === ts.SyntaxKind.ThisKeyword) {
@@ -15600,6 +15618,55 @@ class Exporter {
     }
     return F;
   }
+  private ctorHasArrowThisOrSuper(classNode: ts.ClassLikeDeclaration): boolean {
+    const ctor = classNode.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
+    if (!ctor?.body) return false;
+    let found = false;
+    const walk = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isArrowFunction(n)) {
+        if (this.arrowUsesThis(n)) { found = true; return; }
+      }
+      if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) ||
+          ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isConstructorDeclaration(n) ||
+          ts.isClassLike(n)) return;
+      ts.forEachChild(n, walk);
+    };
+    walk(ctor.body);
+    return found;
+  }
+  private arrowEnclosingDerivedDynClass(node: ts.ArrowFunction): ts.ClassLikeDeclaration | undefined {
+    for (let p: ts.Node | undefined = node.parent; p; p = p.parent) {
+      if (ts.isArrowFunction(p)) continue;
+      if (ts.isConstructorDeclaration(p) && p.parent && dynamicClasses.has(p.parent)) {
+        const cls = p.parent as ts.ClassLikeDeclaration;
+        if (cls.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return cls;
+      }
+      if (isFunctionLike(p) || ts.isClassLike(p)) return undefined;
+    }
+    return undefined;
+  }
+  private arrowUsesSuperCall(node: ts.ArrowFunction): boolean {
+    let found = false;
+    const visit = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword) { found = true; return; }
+      if (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) ||
+          ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isConstructorDeclaration(n)) return;
+      ts.forEachChild(n, visit);
+    };
+    if (node.body) visit(node.body);
+    return found;
+  }
+  private dynCtorThis(ctx: FnCtx): number {
+    const dc = ctx.dynCtor;
+    if (dc?.thisCell !== undefined) {
+      const t = this.newLocal(ctx, "reference", "this");
+      ctx.body.push({ kind: "LoadField", dst: t, obj: dc.thisCell, field: this.VALUE });
+      return t;
+    }
+    return ctx.thisLocal!;
+  }
   /** A dynamic class's constructor, on entry: what `new` left (nothing: the class was called), and `this`. */
   private emitDynamicCtorEntry(ctx: FnCtx, classNode: ts.ClassLikeDeclaration): void {
     const derived = classNode.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword) ?? false;
@@ -15609,10 +15676,22 @@ class Exporter {
     const active = this.newLocal(ctx, "reference", "activeFunction");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: active, builtin: "dynclass.active", args: [] });
     ctx.newTargetLocal = nt;
-    ctx.dynCtor = { classNode, active, derived };
     ctx.thisLocal = this.newLocal(ctx, "reference", "this");
     if (derived) ctx.body.push({ kind: "Const", dst: ctx.thisLocal, value: { kind: "Undef" } });
     else ctx.body.push({ kind: "CallBuiltinStatic", dst: ctx.thisLocal, builtin: "dynclass.this", args: [nt] });
+    let thisCell: number | undefined;
+    if (derived && this.ctorHasArrowThisOrSuper(classNode)) {
+      thisCell = this.newHomeCell(ctx, classNode);
+      ctx.body.push({ kind: "StoreField", obj: thisCell, field: this.VALUE, src: ctx.thisLocal });
+      ctx.cellAccess.set(this.lexicalThisSym, thisCell);
+      const activeCell = this.newHomeCell(ctx, classNode);
+      ctx.body.push({ kind: "StoreField", obj: activeCell, field: this.VALUE, src: active });
+      ctx.cellAccess.set(this.lexicalDynActiveSym, activeCell);
+      const ntCell = this.newHomeCell(ctx, classNode);
+      ctx.body.push({ kind: "StoreField", obj: ntCell, field: this.VALUE, src: nt });
+      ctx.cellAccess.set(this.lexicalDynNtSym, ntCell);
+    }
+    ctx.dynCtor = { classNode, active, derived, thisCell };
   }
   /** Every argument of the running constructor, as an array. */
   private dynamicAllArguments(ctx: FnCtx): number {
@@ -15636,15 +15715,16 @@ class Exporter {
     const dc = ctx.dynCtor!;
     const made = this.newLocal(ctx, "reference");
     ctx.body.push({ kind: "CallBuiltinStatic", dst: made, builtin: "dynclass.super", args: [dc.active, ctx.newTargetLocal!, args] });
-    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.bindCheck", args: [ctx.thisLocal!] });
-    ctx.body.push({ kind: "Copy", dst: ctx.thisLocal!, src: made });
-    this.emitDynamicInits(ctx);
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.bindCheck", args: [this.dynCtorThis(ctx)] });
+    if (dc.thisCell !== undefined) ctx.body.push({ kind: "StoreField", obj: dc.thisCell, field: this.VALUE, src: made });
+    if (ctx.thisLocal !== undefined) ctx.body.push({ kind: "Copy", dst: ctx.thisLocal, src: made });
+    this.emitDynamicInits(ctx, made);
     return made;
   }
   /** The instance elements of a dynamic class on `this`: the brand, the parameter properties, the fields. */
-  private emitDynamicInits(ctx: FnCtx): void {
+  private emitDynamicInits(ctx: FnCtx, selfOverride?: number): void {
     const dc = ctx.dynCtor!;
-    const self = ctx.thisLocal!;
+    const self = selfOverride ?? ctx.thisLocal!;
     const brand = privateBrand(dc.classNode);
     const defineOn = (key: number, v: number, enumerable: number): void => {
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `object.defineData:${enumerable}:1:1`, args: [self, key, v] });
@@ -15660,7 +15740,7 @@ class Exporter {
       defineOn(dynBrand ?? this.constString(ctx, brand), yes, 0);
     }
     const ctor = this.dynamicCtorNode(dc.classNode);
-    if (!this.synthDynamicCtors.has(ctor)) this.emitParameterProperties(ctx, ctor, self);
+    if (!dc.isArrow && !this.synthDynamicCtors.has(ctor)) this.emitParameterProperties(ctx, ctor, self);
     const derived = dc.derived;
     dc.derived = false;   // `this` is bound from here on
     this.withThisValue(ctx, self, () => {
@@ -15699,7 +15779,7 @@ class Exporter {
   private emitDynamicReturn(ctx: FnCtx, v: number): void {
     const dc = ctx.dynCtor!;
     const r = this.newLocal(ctx, "reference");
-    ctx.body.push({ kind: "CallBuiltinStatic", dst: r, builtin: `dynclass.result:${dc.derived ? 1 : 0}`, args: [v, ctx.thisLocal!] });
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: r, builtin: `dynclass.result:${dc.derived ? 1 : 0}`, args: [v, this.dynCtorThis(ctx)] });
     ctx.body.push({ kind: "Return", src: r });
   }
   /** The class member a private name resolves to (the names are unique: private_names.ts). */
@@ -16093,7 +16173,7 @@ class Exporter {
    *  checker refuses `this`, a program it does not check throws. */
   private checkThisBound(ctx: FnCtx): void {
     if (ctx.thisBeforeSuper) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
-    else if (ctx.dynCtor?.derived) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [ctx.thisLocal!] });
+    else if (ctx.dynCtor?.derived) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.dynCtorThis(ctx)] });
   }
   /** A derived constructor that completes before any super() call was lowered (its end, a `return;`): `this` is
    *  unbound, a ReferenceError. A super() made by an arrow of the constructor is no lowering of this one: unknown here. */
@@ -16295,6 +16375,10 @@ class Exporter {
     }
     if (this.objectSuperOwner(node as ts.Node)) {
       captures.push({ binding: this.bindingIdOf(this.lexicalHomeSym), cell: ctx.cellAccess.get(this.lexicalHomeSym)! });
+    }
+    if (ts.isArrowFunction(node) && this.arrowUsesSuperCall(node as ts.ArrowFunction) && this.arrowEnclosingDerivedDynClass(node as ts.ArrowFunction) !== undefined) {
+      captures.push({ binding: this.bindingIdOf(this.lexicalDynActiveSym), cell: ctx.cellAccess.get(this.lexicalDynActiveSym)! });
+      captures.push({ binding: this.bindingIdOf(this.lexicalDynNtSym), cell: ctx.cellAccess.get(this.lexicalDynNtSym)! });
     }
     const site = this.site++;
     const dst = this.newLocal(ctx, "reference", hint);
@@ -16587,12 +16671,18 @@ class Exporter {
       }
     } else if (ts.isExpressionStatement(stmt)) {
       this.lowerExpr(ctx, stmt.expression);
-    } else if (ts.isReturnStatement(stmt) && ctx.dynCtor) {
+    } else if (ts.isReturnStatement(stmt) && ctx.dynCtor && !ctx.dynCtor.isArrow) {
       let v: number;
       if (stmt.expression) v = this.lowerExpr(ctx, stmt.expression);
       else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
       this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
-      this.emitDynamicReturn(ctx, v);
+      if (ctx.dynCtor.retVal !== undefined && ctx.dynCtor.exitLoopIndex !== undefined) {
+        ctx.body.push({ kind: "Copy", dst: ctx.dynCtor.retVal, src: v });
+        const up = (ctx.loopStack?.length ?? 1) - 1 - ctx.dynCtor.exitLoopIndex;
+        ctx.body.push(up > 0 ? { kind: "Break", up } : { kind: "Break" });
+      } else {
+        this.emitDynamicReturn(ctx, v);
+      }
     } else if (ts.isReturnStatement(stmt)) {
       if (ctx.thisBeforeSuper && !stmt.expression) this.checkDerivedReturn(ctx, stmt);
       if (stmt.expression) {
@@ -17720,7 +17810,9 @@ class Exporter {
     const arrowThis = ts.isArrowFunction(node) && this.arrowUsesThis(node as ts.ArrowFunction);
     const arrowArguments = ts.isArrowFunction(node) && this.arrowCapturesArguments(node as ts.ArrowFunction);
     const objectHome = this.objectSuperOwner(node as ts.Node);
-    const hasCaptures = freeVars.length > 0 || arrowThis || arrowArguments || objectHome;
+    const arrowDerivedDynCls = ts.isArrowFunction(node) ? this.arrowEnclosingDerivedDynClass(node as ts.ArrowFunction) : undefined;
+    const arrowDynSuper = arrowDerivedDynCls !== undefined && this.arrowUsesSuperCall(node as ts.ArrowFunction);
+    const hasCaptures = freeVars.length > 0 || arrowThis || arrowArguments || objectHome || arrowDynSuper;
     if (arrowThis) {
       const home = this.arrowHomeClass(node as ts.ArrowFunction);
       if (home?.isStatic) ctx.staticClass = home.classId;
@@ -17773,10 +17865,28 @@ class Exporter {
         ctx.params.push(lid);
         this.markCellParam(ctx, lid);
       }
+      if (arrowDynSuper) {
+        const activeCell = this.newLocal(ctx, "reference", "cell_dynActive", this.bindingIdOf(this.lexicalDynActiveSym));
+        ctx.cellAccess.set(this.lexicalDynActiveSym, activeCell);
+        ctx.params.push(activeCell);
+        this.markCellParam(ctx, activeCell);
+        const ntCell = this.newLocal(ctx, "reference", "cell_dynNt", this.bindingIdOf(this.lexicalDynNtSym));
+        ctx.cellAccess.set(this.lexicalDynNtSym, ntCell);
+        ctx.params.push(ntCell);
+        this.markCellParam(ctx, ntCell);
+        const active = this.newLocal(ctx, "reference", "activeFunction");
+        ctx.body.push({ kind: "LoadField", dst: active, obj: activeCell, field: this.VALUE });
+        const nt = this.newLocal(ctx, "reference", "newTarget");
+        ctx.body.push({ kind: "LoadField", dst: nt, obj: ntCell, field: this.VALUE });
+        ctx.newTargetLocal = nt;
+        ctx.dynCtor = { classNode: arrowDerivedDynCls!, active, derived: true, thisCell: ctx.cellAccess.get(this.lexicalThisSym), isArrow: true };
+      } else if (arrowThis && arrowDerivedDynCls !== undefined) {
+        ctx.dynCtor = { classNode: arrowDerivedDynCls, active: -1, derived: true, thisCell: ctx.cellAccess.get(this.lexicalThisSym), isArrow: true };
+      }
     };
     if (hasCaptures) { emitCells(); emitThis(); }   // [cells..., this]
     else { emitThis(); }                            // [this] (no cells)
-    ctx.captureCount = hasCaptures ? captureSlots.length + (arrowThis ? 1 : 0) + (arrowArguments ? 1 : 0) + (objectHome ? 1 : 0) : 0;
+    ctx.captureCount = hasCaptures ? captureSlots.length + (arrowThis ? 1 : 0) + (arrowArguments ? 1 : 0) + (objectHome ? 1 : 0) + (arrowDynSuper ? 2 : 0) : 0;
     if (!ts.isArrowFunction(node)) ctx.argumentsOffset = ctx.params.length;
     const dynClass = ts.isConstructorDeclaration(node as ts.Node) && (node as ts.Node).parent && dynamicClasses.has((node as ts.Node).parent)
       ? (node as ts.Node).parent as ts.ClassLikeDeclaration : undefined;
@@ -17984,21 +18094,33 @@ class Exporter {
       // yield* (generator delegation) is now supported via lowering to an explicit
       // driving loop in lowerExpr; no rejection here.
       if (ts.isBlock(node.body)) {
-        this.lowerStmt(ctx, node.body);
-        if (ctx.deferredCtorInits !== undefined && !ctx.deferredCtorInits.emitted) {
-          this.unsupported(node, "a derived class's constructor whose super() call is not a statement of its own body (its field initializers and parameter properties run when super() returns)");
-        }
-        // A reachable end of the body is an implicit `return undefined`. Make
-        // it explicit so the analyzer sees the undefined result: a function
-        // whose explicit returns are all numeric but whose end is reachable
-        // must not get a numeric direct-call clone (it would read the
-        // fall-through as 0).
-        if (this.statementsCompleteNormally(node.body.statements)) {
-          if (ctx.dynCtor) {
-            const u = this.newLocal(ctx, "reference");
-            ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
-            this.emitDynamicReturn(ctx, u);
-          } else {
+        if (ctx.dynCtor && !ctx.dynCtor.isArrow) {
+          const retVal = this.newLocal(ctx, "reference", "__ctorRet");
+          ctx.body.push({ kind: "Const", dst: retVal, value: { kind: "Undef" } });
+          ctx.dynCtor.retVal = retVal;
+          const prevLabel = ctx.pendingLabel;
+          ctx.pendingLabel = "__ctorExit";
+          const loopBody = this.captureLoopBody(ctx, "block", () => {
+            ctx.dynCtor!.exitLoopIndex = (ctx.loopStack?.length ?? 1) - 1;
+            this.lowerStmt(ctx, node.body as ts.Block);
+            ctx.body.push({ kind: "Break" });
+          });
+          ctx.pendingLabel = prevLabel;
+          const condTrue = this.newLocal(ctx, "primitive");
+          ctx.body.push({ kind: "Const", dst: condTrue, value: { kind: "Num", value: 1 } });
+          ctx.body.push({ kind: "Loop", cond: condTrue, condBody: [], body: loopBody });
+          this.emitDynamicReturn(ctx, retVal);
+        } else {
+          this.lowerStmt(ctx, node.body);
+          if (ctx.deferredCtorInits !== undefined && !ctx.deferredCtorInits.emitted) {
+            this.unsupported(node, "a derived class's constructor whose super() call is not a statement of its own body (its field initializers and parameter properties run when super() returns)");
+          }
+          // A reachable end of the body is an implicit `return undefined`. Make
+          // it explicit so the analyzer sees the undefined result: a function
+          // whose explicit returns are all numeric but whose end is reachable
+          // must not get a numeric direct-call clone (it would read the
+          // fall-through as 0).
+          if (this.statementsCompleteNormally(node.body.statements)) {
             this.checkDerivedReturn(ctx, node);
             ctx.body.push({ kind: "Return" });
           }
