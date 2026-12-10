@@ -10225,6 +10225,7 @@ static tsv ts_new_map_impl(int weak){
   m->index=NULL; m->index_cap=0; m->tombs=0;
   m->direct=NULL; m->direct_cap=0;
   m->weak=(uint8_t)(weak != 0);
+  m->bloom=0;
   m->iteration_order=NULL; m->next_iteration_order=1;
   return ts_obj(m);
 }
@@ -10236,6 +10237,7 @@ static tsv ts_new_set_impl(int weak){
   s->elems=NULL; s->hashes=NULL; s->len=0; s->cap=0;
   s->index=NULL; s->index_cap=0; s->tombs=0;
   s->weak=(uint8_t)(weak != 0);
+  s->bloom=0;
   s->iteration_order=NULL; s->next_iteration_order=1;
   return ts_obj(s);
 }
@@ -10485,9 +10487,12 @@ static inline long map_direct_find(const ts_map* m, tsv k){
 static inline long map_find(ts_map* m, tsv k){
   RT_STAT_INC(map_find_calls);
   if (m->direct) return map_direct_find(m, k);
+  if (!m->len) return -1;
   uint32_t h = sv0_hash(k);
   if (m->index){ RT_STAT_INC(map_indexed); return mapset_probe(m->index, m->index_cap, m->keys, k, h, NULL); }
   RT_STAT_INC(map_linear);
+  uint32_t b = ts_mapset_bloom32(h);
+  if ((m->bloom & b) != b) return -1;
   return mapset_scan(m->keys, m->hashes, m->len, k, h);
 }
 static void map_grow(ts_map* m){
@@ -10538,13 +10543,16 @@ static inline void map_write_barrier(ts_map* m, uint32_t index, tsv value){
 static tsv map_set_hashed(ts_map* m, tsv mv, tsv k, tsv v){
   uint32_t slot = 0;
   uint32_t h = sv0_hash(k);
+  uint32_t b = ts_mapset_bloom32(h);
   long i;
   if (m->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot); }
+  else if (!m->len || (m->bloom & b) != b){ i = -1; }
   else { RT_STAT_INC(map_find_calls); i = mapset_scan(m->keys, m->hashes, m->len, k, h); }
   if (i >= 0){ m->vals[i] = v; map_write_barrier(m, (uint32_t)i, v); return mv; }   /* update existing, keep order */
   map_grow(m);
   if (m->iteration_order) m->iteration_order[m->len] = m->next_iteration_order++;
   m->keys[m->len]=k; m->vals[m->len]=v; m->hashes[m->len]=h; m->len++;
+  m->bloom |= b;
   if (m->index){
     /* reuse the probe's slot (tomb or empty); maintain slack afterwards */
     m->index[slot] = TS_MAPSET_SLOT(m->len - 1u, h, m->index_cap - 1u);
@@ -10576,7 +10584,9 @@ static tsv map_set_unchecked(tsv mv, tsv k, tsv v){
       }
       map_grow(m);
       if (m->iteration_order) m->iteration_order[m->len] = m->next_iteration_order++;
-      m->keys[m->len] = k; m->vals[m->len] = v; m->hashes[m->len] = sv0_hash(k); m->len++;
+      uint32_t dh = sv0_hash(k);
+      m->keys[m->len] = k; m->vals[m->len] = v; m->hashes[m->len] = dh; m->len++;
+      m->bloom |= ts_mapset_bloom32(dh);
       m->direct[u] = m->len;
       map_write_barrier(m, m->len - 1u, k); map_write_barrier(m, m->len - 1u, v);
       return mv;
@@ -10690,7 +10700,7 @@ void ts_map_clear(tsv mv){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))){ ts_collection_method_dynamic(mv, "clear", NULL, 0); return; }
   TS_PUBLISHED_CHECK(mv, "Map");
   if (ts_is_map(mv)){
-    ts_map* m=ts_obj_ptr(mv); m->len=0; m->tombs=0;
+    ts_map* m=ts_obj_ptr(mv); m->len=0; m->tombs=0; m->bloom=0;
     if (m->index) memset(m->index, 0, sizeof(uint32_t)*m->index_cap);
     if (m->direct) memset(m->direct, 0, sizeof(uint32_t)*m->direct_cap);
   }
@@ -11108,8 +11118,11 @@ void ts_map_foreach(tsv mv, tsv cb){
 
 static long set_find(ts_set_t* s, tsv v){
   RT_STAT_INC(map_find_calls);
+  if (!s->len) return -1;
   uint32_t h = sv0_hash(v);
   if (s->index) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
+  uint32_t b = ts_mapset_bloom32(h);
+  if ((s->bloom & b) != b) return -1;
   return mapset_scan(s->elems, s->hashes, s->len, v, h);
 }
 static void set_grow(ts_set_t* s){
@@ -11141,13 +11154,16 @@ static tsv set_add_unchecked(tsv sv, tsv v){
   uint32_t slot = 0;
   if (v == TS_MAPSET_NEG_ZERO) v = ts_num(0);   /* a -0 element is stored as +0 */
   uint32_t h = sv0_hash(v);
+  uint32_t b = ts_mapset_bloom32(h);
   long i;
   if (s->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot); }
+  else if (!s->len || (s->bloom & b) != b){ i = -1; }
   else { RT_STAT_INC(map_find_calls); i = mapset_scan(s->elems, s->hashes, s->len, v, h); }
   if (i >= 0) return sv;                   /* dedup */
   set_grow(s);
   if (s->iteration_order) s->iteration_order[s->len] = s->next_iteration_order++;
   s->elems[s->len]=v; s->hashes[s->len]=h; s->len++;
+  s->bloom |= b;
   if (s->index) s->index[slot] = TS_MAPSET_SLOT(s->len - 1u, h, s->index_cap - 1u);
   mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
   ts_write_barrier(sv, v); return sv;
@@ -11193,7 +11209,7 @@ void ts_set_clear(tsv sv){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))){ ts_collection_method_dynamic(sv, "clear", NULL, 0); return; }
   TS_PUBLISHED_CHECK(sv, "Set");
   if (ts_is_set(sv)){
-    ts_set_t* s=ts_obj_ptr(sv); s->len=0; s->tombs=0;
+    ts_set_t* s=ts_obj_ptr(sv); s->len=0; s->tombs=0; s->bloom=0;
     if (s->index) memset(s->index, 0, sizeof(uint32_t)*s->index_cap);
   }
 }

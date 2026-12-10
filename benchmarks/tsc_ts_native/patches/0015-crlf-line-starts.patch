@@ -1,0 +1,42 @@
+Use indexOf (memchr) fast path for CRLF/CR line breaks in computeLineStarts
+
+diff --git a/packages/tsc-ts/src/compiler/scanner.ts b/packages/tsc-ts/src/compiler/scanner.ts
+--- a/packages/tsc-ts/src/compiler/scanner.ts
++++ b/packages/tsc-ts/src/compiler/scanner.ts
+@@ -2908,10 +2908,33 @@
+ 
+ /** Start positions of each line, split at CR, LF, CRLF, LS and PS. */
+ export function computeLineStarts(text: string): number[] {
+-  // Most texts break lines at LF only, which a search finds fastest.
+-  if (text.indexOf('\r') < 0 && text.indexOf('\u2028') < 0 && text.indexOf('\u2029') < 0) {
++  // Most texts break lines at LF or CRLF only, which indexOf (memchr) finds fastest.
++  if (text.indexOf('\u2028') < 0 && text.indexOf('\u2029') < 0) {
+     const starts = [0];
+-    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
++    let r = text.indexOf('\r');
++    if (r < 0) {
++      for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
++      return starts;
++    }
++    let n = text.indexOf('\n');
++    while (r >= 0 || n >= 0) {
++      if (r >= 0 && (n < 0 || r < n)) {
++        if (r + 1 === n) {
++          const next = n + 1;
++          starts.push(next);
++          r = text.indexOf('\r', next);
++          n = text.indexOf('\n', next);
++        } else {
++          const next = r + 1;
++          starts.push(next);
++          r = text.indexOf('\r', next);
++        }
++      } else {
++        const next = n + 1;
++        starts.push(next);
++        n = text.indexOf('\n', next);
++      }
++    }
+     return starts;
+   }
+   const result: number[] = [];

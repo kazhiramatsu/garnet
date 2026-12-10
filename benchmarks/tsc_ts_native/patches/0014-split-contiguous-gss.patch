@@ -1,0 +1,628 @@
+Take contiguous statement chunks via GSS, flatten giant functions into StatementSplit, prioritize large statements, and parallelize grammar checks
+
+diff --git a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -595,6 +595,8 @@
+   splitHost: SplitHost | undefined = undefined;
+   /** The statements this checker shares, once it has started to. */
+   split: StatementSplit | undefined = undefined;
++  /** Function body whose statements are flattened into `split` (`checker-split.ts`). */
++  splitSkipBody: Node | undefined = undefined;
+   /** Binding patterns whose implied type is being computed as a contextual type. */
+   readonly contextualBindingPatterns: Node[] = [];
+   /** The binding pattern or assignment pattern that implied each type. */
+
+diff --git a/packages/tsc-ts/src/compiler/checker-functions.ts b/packages/tsc-ts/src/compiler/checker-functions.ts
+--- a/packages/tsc-ts/src/compiler/checker-functions.ts
++++ b/packages/tsc-ts/src/compiler/checker-functions.ts
+@@ -426,7 +426,7 @@
+       sharesStatements(c, body, statements)
+     )
+       checkSharedStatements(c, body, statements);
+-    else for (const s of statements) checkSourceElement(c, s);
++    else if (c.splitSkipBody !== body) for (const s of statements) checkSourceElement(c, s);
+     if (node.kind !== SyntaxKind.Constructor && node.kind !== SyntaxKind.SetAccessor)
+       checkAllCodePathsInNonVoidFunctionReturnOrThrow(c, node, returnType);
+   } else {
+
+diff --git a/packages/tsc-ts/src/compiler/checker-grammar.ts b/packages/tsc-ts/src/compiler/checker-grammar.ts
+--- a/packages/tsc-ts/src/compiler/checker-grammar.ts
++++ b/packages/tsc-ts/src/compiler/checker-grammar.ts
+@@ -136,10 +136,18 @@
+ import type { ScriptTarget as LanguageTarget } from './types.js';
+ import { SyntaxKind } from './syntax-kind.js';
+ import { findMismatchedAugmentsTag } from './checker-jsdoc.js';
++import type { StatementSplit } from './checker-split.js';
+ 
+ /** Runs the grammar checks of every node of `file`. */
+ export function checkGrammarSourceFile(c: Checker, file: SourceFile): void {
+   const g = new GrammarChecker(c, file);
++  const split = c.split;
++  if (split !== undefined && split.file === file && split.grammarShared) {
++    g.skipContainers = split.skipContainers;
++    g.skipBlock = split.container.kind === SyntaxKind.Block;
++    g.skipAll = split.grammarCheckedPreFork;
++    if (!g.skipAll) g.skipSplit = split;
++  }
+   if ((file.flags & NodeFlags.Ambient) !== 0) checkGrammarTopLevelElementsForRequiredDeclareModifier(g, file);
+   file.forEachChild(g);
+ }
+@@ -200,6 +208,11 @@
+   readonly legacyDecorators: boolean;
+   /** Blocks and statements that already reported a statement in an ambient context. */
+   readonly reportedAmbientStatements = new Set<number>();
++  /** Containers whose statements were already grammar-checked in parallel (`checker-split.ts`). */
++  skipContainers: readonly Node[] | undefined = undefined;
++  skipBlock = false;
++  skipAll = false;
++  skipSplit: StatementSplit | undefined = undefined;
+   private scanner: Scanner | undefined = undefined;
+ 
+   constructor(c: Checker, file: SourceFile) {
+@@ -213,6 +226,21 @@
+   }
+ 
+   visitNode(node: Node): boolean {
++    const skip = this.skipContainers;
++    if (skip !== undefined) {
++      if (this.skipAll && this.skipBlock && skip.indexOf(node) >= 0) {
++        checkGrammarNode(this, node);
++        return false;
++      }
++      if (node.kind !== SyntaxKind.EndOfFile && node.parent !== undefined && skip.indexOf(node.parent) >= 0) {
++        if (this.skipAll) return false;
++        const split = this.skipSplit;
++        if (split !== undefined) {
++          const k = split.statementAround(node);
++          if (k >= 0 && split.grammarDone[k] === 1) return false;
++        }
++      }
++    }
+     if (checkGrammarNode(this, node)) node.forEachChild(this);
+     return false;
+   }
+
+diff --git a/packages/tsc-ts/src/compiler/checker-split.ts b/packages/tsc-ts/src/compiler/checker-split.ts
+--- a/packages/tsc-ts/src/compiler/checker-split.ts
++++ b/packages/tsc-ts/src/compiler/checker-split.ts
+@@ -39,10 +39,11 @@
+ // (`sharesStatements`, and the thread's conditions in parallel-check.ts): unused identifiers, emit
+ // and declaration diagnostics, imported helpers, and the names the emit of private identifiers
+ // reserves.
+-import { type Node, type SourceFile, getBody, getLocals, getStatements } from './ast.js';
++import { type Node, NodeFlags, type SourceFile, getBody, getLocals, getStatements, getSymbol } from './ast.js';
+ import { getSourceFileOfNode } from './binder-utilities.js';
+ import type { Checker } from './checker.js';
+ import { checkUnusedRenamedBindingElements } from './checker-declarations.js';
++import { GrammarChecker } from './checker-grammar.js';
+ import { produceDeferredCollisionChecks } from './checker-generated-code.js';
+ import { produceDeferredIterationErrors } from './checker-iteration.js';
+ import {
+@@ -51,6 +52,7 @@
+   checkSourceElement,
+   continuesUnreachableRun,
+ } from './checker-source-file.js';
++import { getFunctionFlags } from './checker-utilities.js';
+ import { ScriptTarget } from './options.js';
+ import type { Symbol } from './symbol.js';
+ import { SyntaxKind } from './syntax-kind.js';
+@@ -66,6 +68,8 @@
+   readonly only: string;
+   /** Whether a processor is idle. Called between the statements of a container. */
+   idle(): boolean;
++  /** Number of idle processors currently available to fork. */
++  idleCount(): number;
+   /**
+    * Takes an idle processor and starts fork `index` of this thread, which runs `checkForkShare(index)`;
+    * false when no processor is left to take.
+@@ -73,17 +77,63 @@
+   fork(index: number): boolean;
+ }
+ 
++/** Guided self-scheduling divisor (TSC_TS_SPLIT_GSS_DIV, default 4; 0 for stride-1). */
++const gssDiv = (() => {
++  const raw = process.env.TSC_TS_SPLIT_GSS_DIV;
++  if (raw === undefined) return 4;
++  const n = Number(raw);
++  return n >= 0 ? n : 4;
++})();
++
++/** Giant function declarations flattened into their body statements when sharing (TSC_TS_SPLIT_FLATTEN_BYTES, default 150000; 0 disables). */
++const flattenBytes = (() => {
++  const raw = process.env.TSC_TS_SPLIT_FLATTEN_BYTES;
++  if (raw === undefined) return 150_000;
++  const n = Number(raw);
++  return n >= 0 ? n : 150_000;
++})();
++
++/** Huge hoisted functions deferred out of c0's solo pre-fork phase so idle cores never wait behind them. */
++const deferHugeBytes = 80_000;
++/** Large statements prioritized at the front of the fork queue so none overhangs the tail. */
++const largePriorityBytes = 50_000;
++
++function isDeferrableHugeFunction(node: Node): boolean {
++  if (node.kind !== SyntaxKind.FunctionDeclaration || node.end - node.pos < deferHugeBytes || getBody(node) === undefined)
++    return false;
++  const sym = getSymbol(node);
++  return sym === undefined || sym.declarations.length <= 1;
++}
++
++function canFlattenFunction(c: Checker, node: Node): Node | undefined {
++  if (flattenBytes <= 0 || node.kind !== SyntaxKind.FunctionDeclaration || node.end - node.pos < flattenBytes)
++    return undefined;
++  if (c.withinUnreachableCode || getFunctionFlags(node) !== 0) return undefined;
++  const sym = getSymbol(node);
++  if (sym !== undefined && sym.declarations.length > 1) return undefined;
++  const body = getBody(node);
++  if (body === undefined || body.kind !== SyntaxKind.Block || (body.flags & NodeFlags.Ambient) !== 0)
++    return undefined;
++  const stmts = getStatements(body);
++  if (stmts === undefined || stmts.nodes.length < 2) return undefined;
++  if (c.languageVersion <= ScriptTarget.ES2021 && declaresReservedName(c, body)) return undefined;
++  return body;
++}
++
+ /** The statements of a container that a checker shares with its forks. */
+ export class StatementSplit {
+   /**
+-   * In shared memory: [0] the next statement to take, then who took each statement (0 no one yet, 1
+-   * the checker, n + 1 its fork n).
++   * In shared memory: [0] the next contiguous statement cursor, [1] active process count,
++   * [2] next priority-large index, then [3 + k] who took statement k (0 no one yet, 1 the
++   * checker, n + 1 its fork n).
+    */
+   readonly board: Int32Array;
+   /** This process: 0 the checker, n its fork n. */
+   self = 0;
+   /** The forks started. */
+   forks = 0;
++  /** Flattened statements shared across processes (strictly sorted by source pos). */
++  readonly statements: readonly Node[];
+   /** Whether this process took each statement. */
+   mine: Uint8Array;
+   /**
+@@ -95,24 +145,130 @@
+   readonly withinUnreachableCode: boolean;
+   /** Where the shared statements start in the file's text. */
+   readonly sharedFrom: number;
++  /** Statements already checked by c0 before forking (`1`), to be grammar-checked in `checkPreForkWork`. */
++  readonly preChecked: Uint8Array;
++  /** Giant functions whose bodies were flattened into `statements`. */
++  readonly flattenedFns: readonly Node[];
++  /** Body blocks of `flattenedFns`. */
++  readonly flattenedBodies: readonly Node[];
++  /** All containers whose statements are grammar-checked via `StatementSplit` (`container` + `flattenedBodies`). */
++  readonly skipContainers: readonly Node[];
++  /** Indices of large unchecked statements (`>= largePriorityBytes`) prioritized first for forks, largest-first. */
++  readonly large: readonly number[];
++  /** Suffix sum of byte sizes of `large`. */
++  readonly largeRem: Int32Array;
++  /** Flag (`1`) for statements handled via `preChecked` or `large` rather than the contiguous cursor. */
++  readonly skipContig: Uint8Array;
++  /** Suffix sum of byte sizes of unchecked contiguous statements (`skipContig[i] === 0`). */
++  readonly contigRem: Int32Array;
++  /** Whether grammar checks for the shared statements run in parallel per statement. */
++  readonly grammarShared: boolean;
++  /** Whether the checker already grammar-checked all pre-fork statements and flattened function headers. */
++  grammarCheckedPreFork = false;
++  /** Statements grammar-checked during `takeStatements` (used only when `grammarCheckedPreFork` is false). */
++  readonly grammarDone: Uint8Array;
++  grammar: GrammarChecker | undefined = undefined;
+ 
+   constructor(
+     readonly c: Checker,
+     readonly host: SplitHost,
+     readonly file: SourceFile,
+     readonly container: Node,
+-    readonly statements: readonly Node[],
++    origStatements: readonly Node[],
+     start: number,
++    deferredLarge: readonly number[],
+   ) {
+-    this.board = new Int32Array(new SharedArrayBuffer(4 * (1 + statements.length)));
+-    this.board[0] = start;
+-    this.mine = new Uint8Array(statements.length);
+-    for (let k = 0; k < start; k++) {
+-      this.board[1 + k] = 1;
+-      this.mine[k] = 1;
++    const flat: Node[] = [];
++    const preList: number[] = [];
++    const flattenedFns: Node[] = [];
++    const flattenedBodies: Node[] = [];
++    const deferSet = deferredLarge.length > 0 ? new Set<number>(deferredLarge) : undefined;
++    for (let i = 0; i < origStatements.length; i++) {
++      const stmt = origStatements[i]!;
++      const isPre = i < start && (deferSet === undefined || !deferSet.has(i));
++      if (!isPre) {
++        const body = canFlattenFunction(c, stmt);
++        if (body !== undefined) {
++          c.splitSkipBody = body;
++          checkSourceElement(c, stmt);
++          c.splitSkipBody = undefined;
++          flattenedFns.push(stmt);
++          flattenedBodies.push(body);
++          const inner = getStatements(body)!.nodes;
++          for (let j = 0; j < inner.length; j++) {
++            flat.push(inner[j]!);
++            preList.push(0);
++          }
++          continue;
++        }
++      }
++      flat.push(stmt);
++      preList.push(isPre ? 1 : 0);
+     }
++    this.statements = flat;
++    this.flattenedFns = flattenedFns;
++    this.flattenedBodies = flattenedBodies;
++    const skipContainers: Node[] = [container];
++    for (const b of flattenedBodies) skipContainers.push(b);
++    this.skipContainers = skipContainers;
++
++    const len = flat.length;
++    const preChecked = new Uint8Array(len);
++    const skipContig = new Uint8Array(len);
++    const large: number[] = [];
++    let sharedFrom = container.end;
++    for (let k = 0; k < len; k++) {
++      if (preList[k] === 1) {
++        preChecked[k] = 1;
++        skipContig[k] = 1;
++      } else {
++        const s = flat[k]!;
++        if (s.pos < sharedFrom) sharedFrom = s.pos;
++        if (s.end - s.pos >= largePriorityBytes) {
++          skipContig[k] = 1;
++          large.push(k);
++        }
++      }
++    }
++    large.sort((a, b) => {
++      const sa = flat[a]!;
++      const sb = flat[b]!;
++      const diff = sb.end - sb.pos - (sa.end - sa.pos);
++      return diff !== 0 ? diff : a - b;
++    });
++    const largeRem = new Int32Array(large.length + 1);
++    for (let i = large.length - 1; i >= 0; i--) {
++      const s = flat[large[i]!]!;
++      largeRem[i] = largeRem[i + 1]! + (s.end - s.pos);
++    }
++    const contigRem = new Int32Array(len + 1);
++    let firstContig = len;
++    for (let i = len - 1; i >= 0; i--) {
++      const add = skipContig[i] === 0 ? flat[i]!.end - flat[i]!.pos : 0;
++      if (skipContig[i] === 0) firstContig = i;
++      contigRem[i] = contigRem[i + 1]! + add;
++    }
++    this.preChecked = preChecked;
++    this.large = large;
++    this.largeRem = largeRem;
++    this.skipContig = skipContig;
++    this.contigRem = contigRem;
++    this.board = new Int32Array(new SharedArrayBuffer(4 * (3 + len)));
++    this.board[0] = firstContig;
++    this.board[1] = 1;
++    this.board[2] = 0;
++    this.mine = new Uint8Array(len);
++    for (let k = 0; k < len; k++) {
++      if (preChecked[k] === 1) {
++        this.board[3 + k] = 1;
++        this.mine[k] = 1;
++      }
++    }
+     this.withinUnreachableCode = c.withinUnreachableCode;
+-    this.sharedFrom = statements[start]!.pos;
++    this.sharedFrom = sharedFrom;
++    this.grammarShared = (container.flags & NodeFlags.Ambient) === 0 && !file.isDeclarationFile;
++    this.grammarDone = new Uint8Array(this.grammarShared ? len : 0);
++    if (this.grammarShared) this.grammar = new GrammarChecker(c, file);
+   }
+ 
+   /** The first declaration of `symbol` of `kind` among the shared statements, if it has one there. */
+@@ -204,8 +360,16 @@
+ }
+ 
+ /** Whether a fork is worth starting for the statements of `container` from `k` on. */
+-function worthSharing(c: Checker, host: SplitHost, container: Node, statements: readonly Node[], k: number): boolean {
+-  if (container.end - statements[k]!.pos < 2 * host.forkText) return false;
++function worthSharing(
++  c: Checker,
++  host: SplitHost,
++  container: Node,
++  statements: readonly Node[],
++  k: number,
++  extraBytes: number,
++): boolean {
++  const rem = (k < statements.length ? container.end - statements[k]!.pos : 0) + extraBytes;
++  if (rem < 2 * host.forkText) return false;
+   // A function whose own statements can be shared is shared from inside, once the checker is there.
+   if (container.kind === SyntaxKind.SourceFile)
+     for (let i = k; i < statements.length; i++) if (isSharedFunction(c, statements[i]!)) return false;
+@@ -218,20 +382,34 @@
+  */
+ export function checkSharedStatements(c: Checker, container: Node, statements: readonly Node[]): void {
+   const host = c.splitHost!;
++  const deferredLarge: number[] = [];
++  let deferredBytes = 0;
++  const deferHuge = container.kind === SyntaxKind.Block;
+   let k = 0;
+   for (; k < statements.length; k++) {
+     // One container a checker: a function among these statements may have shared its own.
+     if (c.splitHost === undefined) {
++      for (const j of deferredLarge) checkSourceElement(c, statements[j]!);
+       for (; k < statements.length; k++) checkSourceElement(c, statements[k]!);
+       return;
+     }
+-    if (host.idle() && worthSharing(c, host, container, statements, k)) break;
+-    checkSourceElement(c, statements[k]!);
++    if (host.idle() && worthSharing(c, host, container, statements, k, deferredBytes)) break;
++    const stmt = statements[k]!;
++    if (deferHuge && !c.withinUnreachableCode && isDeferrableHugeFunction(stmt)) {
++      deferredLarge.push(k);
++      deferredBytes += stmt.end - stmt.pos;
++      continue;
++    }
++    checkSourceElement(c, stmt);
+   }
+-  if (k === statements.length) return;
++  if (k === statements.length && deferredLarge.length === 0) return;
++  if (k === statements.length && (!host.idle() || !worthSharing(c, host, container, statements, k, deferredBytes))) {
++    for (const j of deferredLarge) checkSourceElement(c, statements[j]!);
++    return;
++  }
+   // Its forks report once this checker has checked its files, so it shares no other container.
+   c.splitHost = undefined;
+-  const split = new StatementSplit(c, host, getSourceFileOfNode(container), container, statements, k);
++  const split = new StatementSplit(c, host, getSourceFileOfNode(container), container, statements, k, deferredLarge);
+   c.split = split;
+   active = split;
+   takeStatements(split);
+@@ -241,6 +419,9 @@
+ /** Takes statements until none is left. The checker starts a fork for each processor that is idle meanwhile. */
+ function takeStatements(split: StatementSplit): void {
+   const statements = split.statements;
++  const large = split.large;
++  const skipContig = split.skipContig;
++  const contigRem = split.contigRem;
+   const board = split.board;
+   for (;;) {
+     if (split.self === 0) {
+@@ -249,20 +430,142 @@
+       // What the checker queued before its first fork is its own to check, and the forks take the
+       // statements meanwhile: checked now, not when the statements have run out and the forks wait.
+       if (forks === 0 && split.forks > 0) {
+-        mark(`statements shared from ${Atomics.load(board, 0)} of ${statements.length}`);
+-        checkDeferredNodes(split.c, split.file);
++        mark(
++          `statements shared from ${Atomics.load(board, 0)} of ${statements.length} (large ${large.length}, flat ${split.flattenedFns.length})`,
++        );
++        checkPreForkWork(split);
+       }
+     }
+-    const k = Atomics.add(board, 0, 1);
+-    if (k >= statements.length) return;
+-    Atomics.store(board, 1 + k, split.self + 1);
+-    split.mine[k] = 1;
+-    checkTakenStatement(split.c, statements, k);
+-    checkOwnDeferred(split, k);
++    // Forks prioritize large statements first so none overhangs the tail; c0 leaves them to forks
++    // while contiguous work remains so c0 stays responsive to spawn newly idle forks.
++    if (
++      Atomics.load(board, 2) < large.length &&
++      (split.self !== 0 || split.forks === 0 || Atomics.load(board, 0) >= statements.length)
++    ) {
++      const li = Atomics.add(board, 2, 1);
++      if (li < large.length) {
++        const k = large[li]!;
++        Atomics.store(board, 3 + k, split.self + 1);
++        split.mine[k] = 1;
++        checkTakenStatement(split.c, statements, k);
++        checkOwnDeferred(split, k);
++        if (split.grammarShared) {
++          split.grammarDone[k] = 1;
++          split.grammar!.visitNode(statements[k]!);
++          checkOwnDeferred(split, k);
++        }
++        continue;
++      }
++    }
++    let lo = 0;
++    let hi = 0;
++    const procs = Math.max(2, Atomics.load(board, 1));
++    for (;;) {
++      const cur = Atomics.load(board, 0);
++      if (cur >= statements.length) {
++        if (Atomics.load(board, 2) < large.length) break;
++        return;
++      }
++      let end = cur;
++      if (gssDiv > 0) {
++        const rem = contigRem[cur]!;
++        const budget = Math.floor(rem / (gssDiv * procs));
++        let takenBytes = 0;
++        while (end < statements.length) {
++          if (skipContig[end] === 0) {
++            const sz = statements[end]!.end - statements[end]!.pos;
++            if (takenBytes > 0 && takenBytes + sz > budget) break;
++            takenBytes += sz;
++          }
++          end++;
++          if (takenBytes >= budget && takenBytes > 0) break;
++        }
++        if (end === cur) end = cur + 1;
++      } else {
++        end = cur + 1;
++      }
++      if (Atomics.compareExchange(board, 0, cur, end) === cur) {
++        lo = cur;
++        hi = end;
++        break;
++      }
++    }
++    if (lo === hi) continue;
++    for (let k = lo; k < hi; k++) {
++      if (skipContig[k] === 1) continue;
++      Atomics.store(board, 3 + k, split.self + 1);
++      split.mine[k] = 1;
++    }
++    for (let k = lo; k < hi; k++) {
++      if (skipContig[k] === 1) continue;
++      if (split.self === 0) startForks(split);
++      checkTakenStatement(split.c, statements, k);
++      checkOwnDeferred(split, k);
++      if (split.grammarShared) {
++        split.grammarDone[k] = 1;
++        split.grammar!.visitNode(statements[k]!);
++        checkOwnDeferred(split, k);
++      }
++    }
+   }
+ }
+ 
+ /**
++ * Drains the checker's pre-fork deferred nodes and grammar-checks its pre-fork statements and
++ * flattened function headers while forks are already running, polling `startForks` along the way.
++ */
++function checkPreForkWork(split: StatementSplit): void {
++  const c = split.c;
++  const nodes = c.nodeLinks(split.file).deferredNodes;
++  if (nodes !== undefined) {
++    for (let i = 0; i < nodes.length; i++) {
++      startForks(split);
++      checkDeferredNode(c, nodes[i]!);
++    }
++    nodes.length = 0;
++  }
++  if (split.grammarShared) {
++    split.grammarCheckedPreFork = true;
++    const g = split.grammar!;
++    const statements = split.statements;
++    const preChecked = split.preChecked;
++    for (let i = 0; i < statements.length; i++) {
++      if (preChecked[i] !== 1) continue;
++      if ((i & 15) === 0) startForks(split);
++      g.visitNode(statements[i]!);
++    }
++    if (split.flattenedFns.length > 0) {
++      g.skipContainers = split.flattenedBodies;
++      g.skipBlock = true;
++      g.skipAll = true;
++      for (const fn of split.flattenedFns) {
++        startForks(split);
++        g.visitNode(fn);
++      }
++      g.skipContainers = undefined;
++      g.skipBlock = false;
++      g.skipAll = false;
++    }
++    if (nodes !== undefined && nodes.length > 0) {
++      const waiting = split.waiting;
++      for (let i = 0; i < nodes.length; i++) {
++        startForks(split);
++        const node = nodes[i]!;
++        const j = split.statementAround(node);
++        if (j < 0 || split.mine[j] === 1) checkDeferredNode(c, node);
++        else {
++          while (waiting.length <= j) waiting.push(undefined);
++          const list = waiting[j];
++          if (list === undefined) waiting[j] = [node];
++          else list.push(node);
++        }
++      }
++      nodes.length = 0;
++    }
++  }
++}
++
++/**
+  * Checks the deferred nodes that are this process's after it took statement `k`: those the statement
+  * queued, those of the statement that were reached before it was taken, and for the checker those
+  * outside the container's statements. The nodes of other statements wait for theirs (`waiting`).
+@@ -298,6 +601,7 @@
+   // it count as reported wherever they are checked.
+   if (
+     k > 0 &&
++    statements[k - 1]!.parent === statement.parent &&
+     !c.withinUnreachableCode &&
+     c.compilerOptions.allowUnreachableCode !== true &&
+     continuesUnreachableRun(c, statements[k - 1]!, statement)
+@@ -310,13 +614,26 @@
+ function startForks(split: StatementSplit): void {
+   const host = split.host;
+   const statements = split.statements;
++  const large = split.large;
++  const largeRem = split.largeRem;
++  const contigRem = split.contigRem;
++  const before = split.forks;
+   for (;;) {
+     const next = Atomics.load(split.board, 0);
+-    if (next >= statements.length) return;
+-    const left = split.container.end - statements[next]!.pos;
+-    if (left < (split.forks + 2) * host.forkText || !host.idle() || !host.fork(split.forks + 1)) return;
++    const nextLarge = Atomics.load(split.board, 2);
++    if (next >= statements.length && nextLarge >= large.length) break;
++    const left =
++      (next < statements.length ? contigRem[next]! : 0) +
++      (nextLarge < large.length ? largeRem[nextLarge]! : 0);
++    if (left < (split.forks + 2) * host.forkText || !host.idle()) break;
++    const maxForText = host.forkText > 0 ? Math.floor(left / host.forkText) - 1 : split.forks + 1;
++    const want = Math.min(maxForText, split.forks + Math.max(1, host.idleCount()));
++    const planned = 1 + Math.max(split.forks + 1, want);
++    if (Atomics.load(split.board, 1) < planned) Atomics.store(split.board, 1, planned);
++    if (!host.fork(split.forks + 1)) break;
+     split.forks++;
+   }
++  if (split.forks > before) Atomics.store(split.board, 1, 1 + split.forks);
+ }
+ 
+ /**
+@@ -328,6 +645,7 @@
+   const c = split.c;
+   split.self = index;
+   split.mine = new Uint8Array(split.statements.length);
++  if (split.grammarShared) split.grammar = new GrammarChecker(c, split.file);
+   // What the checker queued before this fork is the checker's.
+   const links = c.nodeLinks(split.file);
+   if (links.deferredNodes !== undefined) links.deferredNodes = [];
+@@ -370,13 +688,18 @@
+   const saveWithinUnreachableCode = c.withinUnreachableCode;
+   c.withinUnreachableCode = split.withinUnreachableCode;
+   for (let k = 0; k < statements.length; k++) {
+-    const taker = Atomics.load(board, 1 + k);
++    const taker = Atomics.load(board, 3 + k);
+     if (taker !== index + 1 && taker !== 0) continue;
+-    Atomics.store(board, 1 + k, 1);
++    Atomics.store(board, 3 + k, 1);
+     split.mine[k] = 1;
+     checkTakenStatement(c, statements, k);
+     // with the nodes of the statement that the checker reached while the fork had it
+     checkOwnDeferred(split, k);
++    if (split.grammarShared) {
++      split.grammarDone[k] = 1;
++      split.grammar!.visitNode(statements[k]!);
++      checkOwnDeferred(split, k);
++    }
+   }
+   c.withinUnreachableCode = saveWithinUnreachableCode;
+   checkDeferredNodes(c, file);
+
+diff --git a/packages/tsc-ts/src/compiler/parallel-check.ts b/packages/tsc-ts/src/compiler/parallel-check.ts
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts
+@@ -1028,6 +1028,14 @@
+     }
+     const idle = this.schedule.length - 3;
+     return Atomics.load(this.schedule, idle) > Atomics.load(this.schedule, idle + 1);
++  }
++
++  idleCount(): number {
++    if (this.exhausted) return 0;
++    if (this.forced > 0) return this.forcedAfter === 0 ? this.forced : 0;
++    const idle = this.schedule.length - 3;
++    const diff = Atomics.load(this.schedule, idle) - Atomics.load(this.schedule, idle + 1);
++    return diff > 0 ? diff : 0;
+   }
+ 
+   fork(index: number): boolean {

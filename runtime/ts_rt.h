@@ -1708,6 +1708,7 @@ typedef struct ts_map {
   /* Reuse alignment padding for the same dirty-card span as arrays. */
   uint8_t gc_dirty_all;
   uint16_t gc_dirty_first, gc_dirty_end;
+  uint32_t bloom;    /* 32-bit 2-bit bloom filter for linear-mode misses (occupies former padding) */
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
   uint64_t next_iteration_order;
 } ts_map;
@@ -1734,6 +1735,7 @@ typedef struct ts_set_t {
   uint32_t index_cap;
   uint32_t tombs;
   uint8_t weak;      /* WeakSet: elements are weak keys */
+  uint32_t bloom;    /* 32-bit 2-bit bloom filter for linear-mode misses (occupies former padding) */
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
   uint64_t next_iteration_order;
 } ts_set_t;
@@ -4166,17 +4168,27 @@ TS_RT_ALWAYS_INLINE void ts_mapset_probe_inline(const uint32_t* index, uint32_t 
     slot = (slot + 1u) & mask;
   }
 }
+/* 32-bit 2-bit bloom mask for linear-mode Map/Set fast-miss rejection (len < 8). */
+static inline uint32_t ts_mapset_bloom32(uint32_t h){
+  return (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
+}
 /* Map.get / Map.has with a key the program types as a string: the indexed
-   map's probe in line with the string hash; a receiver that is not a Map, a
-   map still in linear mode or a WeakMap, or a key that is not a string after
-   all, takes the general entry. */
+   map's probe in line with the string hash, and for linear maps (len < 8)
+   empty and bloom-filter misses in line; a bloom hit or non-Map/WeakMap
+   takes the general entry. */
 TS_RT_ALWAYS_INLINE int ts_map_probe_str(tsv mv, tsv k, long* out){
   if (TS_RT_UNLIKELY(!ts_is_obj(mv))) return 0;
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
-  if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak || !m->index)) return 0;
+  if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak)) return 0;
   if (TS_RT_UNLIKELY(!ts_is_str(k))) return 0;
-  ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, ts_str_hash_fast(k), 0, out);
-  return 1;
+  if (m->index){
+    ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, ts_str_hash_fast(k), 0, out);
+    return 1;
+  }
+  if (m->direct || !m->len){ *out = -1; return 1; }
+  uint32_t b = ts_mapset_bloom32(ts_str_hash_fast(k));
+  if ((m->bloom & b) != b){ *out = -1; return 1; }
+  return 0;
 }
 /* The same with a key the program types as an object, array or function: an
    identity probe (SameValueZero on references is identity). A key that is not
@@ -4185,10 +4197,16 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_str(tsv mv, tsv k, long* out){
 TS_RT_ALWAYS_INLINE int ts_map_probe_ref(tsv mv, tsv k, long* out){
   if (TS_RT_UNLIKELY(!ts_is_obj(mv))) return 0;
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
-  if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak || !m->index)) return 0;
+  if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak)) return 0;
   if (TS_RT_UNLIKELY(!(ts_is_obj(k) || ts_is_func(k)))) return 0;
-  ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, ts_ref_hash(k), 1, out);
-  return 1;
+  if (m->index){
+    ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, ts_ref_hash(k), 1, out);
+    return 1;
+  }
+  if (m->direct || !m->len){ *out = -1; return 1; }
+  uint32_t b = ts_mapset_bloom32(ts_ref_hash(k));
+  if ((m->bloom & b) != b){ *out = -1; return 1; }
+  return 0;
 }
 TS_RT_ALWAYS_INLINE tsv ts_map_get_str(tsv mv, tsv k){
   long i;
@@ -4235,22 +4253,34 @@ TS_RT_ALWAYS_INLINE int ts_weakmap_has_ref(tsv mv, tsv k){
   return ts_weakmap_has(mv, k);
 }
 /* Set.has with a key the program types as a string or as a reference: the
-   indexed set's probe in line, as for Maps. */
+   indexed set's probe in line, and linear-mode empty/bloom misses in line. */
 TS_RT_ALWAYS_INLINE int ts_set_probe_str(tsv sv, tsv k, long* out){
   if (TS_RT_UNLIKELY(!ts_is_obj(sv))) return 0;
   ts_set_t* s = (ts_set_t*)ts_obj_ptr(sv);
-  if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || s->weak || !s->index)) return 0;
+  if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || s->weak)) return 0;
   if (TS_RT_UNLIKELY(!ts_is_str(k))) return 0;
-  ts_mapset_probe_inline(s->index, s->index_cap, s->elems, k, ts_str_hash_fast(k), 0, out);
-  return 1;
+  if (s->index){
+    ts_mapset_probe_inline(s->index, s->index_cap, s->elems, k, ts_str_hash_fast(k), 0, out);
+    return 1;
+  }
+  if (!s->len){ *out = -1; return 1; }
+  uint32_t b = ts_mapset_bloom32(ts_str_hash_fast(k));
+  if ((s->bloom & b) != b){ *out = -1; return 1; }
+  return 0;
 }
 TS_RT_ALWAYS_INLINE int ts_set_probe_ref(tsv sv, tsv k, long* out){
   if (TS_RT_UNLIKELY(!ts_is_obj(sv))) return 0;
   ts_set_t* s = (ts_set_t*)ts_obj_ptr(sv);
-  if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || s->weak || !s->index)) return 0;
+  if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || s->weak)) return 0;
   if (TS_RT_UNLIKELY(!(ts_is_obj(k) || ts_is_func(k)))) return 0;
-  ts_mapset_probe_inline(s->index, s->index_cap, s->elems, k, ts_ref_hash(k), 1, out);
-  return 1;
+  if (s->index){
+    ts_mapset_probe_inline(s->index, s->index_cap, s->elems, k, ts_ref_hash(k), 1, out);
+    return 1;
+  }
+  if (!s->len){ *out = -1; return 1; }
+  uint32_t b = ts_mapset_bloom32(ts_ref_hash(k));
+  if ((s->bloom & b) != b){ *out = -1; return 1; }
+  return 0;
 }
 TS_RT_ALWAYS_INLINE int ts_set_has_str(tsv sv, tsv k){
   long i;
@@ -4277,7 +4307,12 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_num(tsv mv, double d, long* out){
     }
     TS_RT_STAT_MAPPROBE(1); *out = -1; return 1;
   }
-  if (TS_RT_UNLIKELY(!m->index)) return 0;
+  if (TS_RT_UNLIKELY(!m->index)){
+    if (!m->len){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
+    uint32_t b = ts_mapset_bloom32(sv0_hash_num_d(d));
+    if ((m->bloom & b) != b){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
+    return 0;
+  }
   tsv k = ts_num(d == 0 ? 0.0 : d);
   uint32_t h = sv0_hash_num_d(d);
   uint32_t mask = m->index_cap - 1u, slot = h & mask;

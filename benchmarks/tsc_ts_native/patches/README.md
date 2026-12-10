@@ -22,6 +22,10 @@ reason and the measurement. A patch that no longer applies stops the build and n
 | `0009-deferred-after-statement` | where a container's statements are shared with forks, a process checks the deferred nodes of a statement right after it, not all of its own when the statements have run out |
 | `0010-enum-members` | two enum members of different values are unrelated under every relation, answered before the rules for simple types (a delta from tsrs: `../deltas`) |
 | `0011-parse-in-a-scope` | a parse thread reads, parses and binds a file inside a scope of the host's (garnet's arena, docs/arena_design.md: kept untraced, published when it ends, so the batch's publish walks no tree) |
+| `0012-type-of-symbol-fast-path` | cached `symbolTypes` lookup at the entry of `getTypeOfSymbol` |
+| `0013-type-facts-union-bit` | `NonNullableUnion` `ObjectFlags` bit answers union nullability facts without walking constituents |
+| `0014-split-contiguous-gss` | `StatementSplit` takes contiguous chunks via guided self-scheduling (`TSC_TS_SPLIT_GSS_DIV`, default 4), flattens giant `FunctionDeclaration` bodies (`>= 150 KB`, e.g. `createNodeBuilder` and `checkTypeRelatedTo`), prioritizes `>= 50 KB` statements for forks, and runs `GrammarChecker` per statement in parallel |
+| `0015-crlf-line-starts` | `computeLineStarts` uses `indexOf` (`memchr`) for CRLF/CR line breaks instead of the character-by-character `charCodeAt` loop |
 
 `0008` to `0011` (Session 367, the seventh slice), each against the one before, the TypeScript 6.0.3
 compiler project, type check only, plain builds:
