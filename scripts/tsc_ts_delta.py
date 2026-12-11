@@ -32,17 +32,34 @@ Where things are (environment):
     TSC_TS_PROJECT      the TypeScript checkout whose src/compiler is compiled (build/typescript_603/source)
     TSC_TS_LIB_DIR      the lib directory (build/tsc-ts/node_modules/@scriptc/cli-*/dist/lib/typescript/lib)
     TSC_TS_CORPUS       TypeScript's tests/cases (the corpus; without it the corpus steps are skipped)
+    TSC_TS_DELTA_ENTRY  another base's entry directory (benchmarks/tsc_ts_native/upstream: upstream's current
+                        sources). Its garnet/ and tsconfig.json are what a build takes, its patches/ and
+                        deltas/catalog.json what `land` and `status` read and write; the working copy is then
+                        build/tsc-ts-up-garnet, the home build/tsc_ts_delta_up, and every run has TSC_TS_CACHE=0
+                        (those sources keep a record of a project's runs).
+    TSC_TS_DELTA_PROJECTS  other projects to compare the reports and the one-thread instructions on, as
+                        name=tsconfig separated by commas (a delta that the compiler project does not exercise:
+                        zod's members, vue's unions)
 """
 import argparse, bisect, collections, glob, hashlib, json, os, re, shutil, statistics, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOME = os.environ.get('TSC_TS_DELTA_HOME') or os.path.join(ROOT, 'build', 'tsc_ts_delta')
-WORK = os.environ.get('TSC_TS_WORK') or os.path.join(ROOT, 'build', 'tsc-ts-garnet')
+# Another base's entry (TSC_TS_DELTA_ENTRY), or the benchmark's own.
+ENTRY = os.environ.get('TSC_TS_DELTA_ENTRY', '')
+if ENTRY and not os.path.isabs(ENTRY):
+    ENTRY = os.path.join(ROOT, ENTRY)
+BASE = ENTRY or os.path.join(ROOT, 'benchmarks', 'tsc_ts_native')
+HOME = os.environ.get('TSC_TS_DELTA_HOME') or os.path.join(ROOT, 'build', 'tsc_ts_delta_up' if ENTRY else 'tsc_ts_delta')
+WORK = os.environ.get('TSC_TS_WORK') or os.path.join(ROOT, 'build', 'tsc-ts-up-garnet' if ENTRY else 'tsc-ts-garnet')
 PROJECT = os.environ.get('TSC_TS_PROJECT') or os.path.join(ROOT, 'build', 'typescript_603', 'source')
 CORPUS = os.environ.get('TSC_TS_CORPUS', '')
-DELTAS = os.path.join(ROOT, 'benchmarks', 'tsc_ts_native', 'deltas')
-PATCHES = os.path.join(ROOT, 'benchmarks', 'tsc_ts_native', 'patches')
+DELTAS = os.path.join(BASE, 'deltas')
+PATCHES = os.path.join(BASE, 'patches')
 CATALOG = os.path.join(DELTAS, 'catalog.json')
+# What every run of a build has in its environment.
+RUN_ENV = {'TSC_TS_CACHE': '0'} if ENTRY else {}
+# Other projects (TSC_TS_DELTA_PROJECTS): (name, tsconfig).
+PROJECTS = [tuple(x.split('=', 1)) for x in os.environ.get('TSC_TS_DELTA_PROJECTS', '').split(',') if '=' in x]
 COMMON = ('-p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false '
           '--emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --noEmit').split()
 # The option sets whose reports are compared: none reported, 2,229 and 1,510 lines on TypeScript 6.0.3.
@@ -202,7 +219,8 @@ def garnet_key():
     are used as built: build them before an evaluation that follows a change to them.)"""
     global _garnet_key
     if _garnet_key is None:
-        paths = ['runtime', 'analyzer/src', 'exporter', 'lib', 'benchmarks/tsc_ts_native/garnet', 'benchmarks/tsc_ts_native/tsconfig.json',
+        base = os.path.relpath(BASE, ROOT)
+        paths = ['runtime', 'analyzer/src', 'exporter', 'lib', f'{base}/garnet', f'{base}/tsconfig.json',
                  'scripts/build_tsc_ts_native.sh']
         names = subprocess.run(['git', '-C', ROOT, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--'] + paths,
                                capture_output=True).stdout.split(b'\0')
@@ -238,6 +256,8 @@ def build(sha):
     t0 = time.time()
     env = {'TSAOT_TSC_TS_PATCHES': '0', 'TSAOT_PGO': 'off', 'TSAOT_UNITS_JOBS': '3',
            'TSAOT_NATIVE_CC': os.environ.get('TSC_TS_DELTA_CC', 'cc -O2 -gline-tables-only -fomit-frame-pointer')}
+    if ENTRY:
+        env['TSAOT_TSC_TS_ENTRY'] = ENTRY
     rc, so, se = run([os.path.join(ROOT, 'scripts', 'build_tsc_ts_native.sh'), src, partial], 1800, env=env, cwd=ROOT)
     if rc != 0 or not os.access(os.path.join(partial, 'tsc-ts'), os.X_OK):
         log = os.path.join(HOME, f'build-{sha}.log')
@@ -250,12 +270,48 @@ def build(sha):
 
 
 def compile_project(binary, extra, one_thread, env=None, seconds=120):
-    e = {'TSC_TS_LIB_DIR': lib_dir()}
+    e = {'TSC_TS_LIB_DIR': lib_dir()} | RUN_ENV
     if one_thread:
         e['TSAOT_CPUS'] = '1'
     if env:
         e.update(env)
     return run([binary] + COMMON + extra + (['--singleThreaded'] if one_thread else []), seconds, env=e, cwd=PROJECT)
+
+
+def other_project(binary, tsconfig, one_thread, timed_run=False, seconds=300):
+    """One of the other projects (TSC_TS_DELTA_PROJECTS): (exit status, stdout, stderr), under /usr/bin/time -l when timed."""
+    e = {'TSC_TS_LIB_DIR': lib_dir()} | RUN_ENV
+    if one_thread:
+        e['TSAOT_CPUS'] = '1'
+    cmd = [binary, '-p', tsconfig, '--noEmit', '--pretty', 'false'] + (['--singleThreaded'] if one_thread else [])
+    return run((['/usr/bin/time', '-l'] if timed_run else []) + cmd, seconds, env=e, cwd=ROOT)
+
+
+def other_projects(a, b, rounds):
+    """The other projects: what each build reports (one thread and the default run) and its instructions on one thread."""
+    found = {}
+    for name, tsconfig in PROJECTS:
+        same = True
+        for one in (True, False):
+            texts = []
+            for binary in (a, b):
+                rc, so, se = other_project(binary, tsconfig, one)
+                if rc not in (0, 1, 2):
+                    die(f'{binary} {name}: exit {rc}: {se.strip()[-300:]}')
+                texts.append(f'exit {rc}\n{so}')
+            same = same and texts[0] == texts[1]
+        counts = {'a': [], 'b': []}
+        for _ in range(rounds):
+            for k, binary in (('a', a), ('b', b)):
+                rc, so, se = other_project(binary, tsconfig, True, timed_run=True)
+                insn = re.search(r'(\d+)\s+instructions retired', se)
+                if not insn:
+                    die(f'no counts from {binary} on {name}')
+                counts[k].append(int(insn.group(1)))
+        ia, ib = min(counts['a']), min(counts['b'])
+        found[name] = {'same': same, 'instructions': {'a': ia, 'b': ib}, 'instructions_ratio': ib / ia}
+        print(f'  {name}: reports {"identical" if same else "DIFFER"}, one thread {ia / 1e9:.3f} -> {ib / 1e9:.3f} G ({100 * (ib / ia - 1):+.2f}%)', file=sys.stderr, flush=True)
+    return found
 
 
 def reports(binary):
@@ -274,7 +330,7 @@ def reports(binary):
 
 def timed(binary, extra, one_thread, env=None):
     """One run under /usr/bin/time -l: (instructions, cycles, real seconds, stderr)."""
-    e = {'TSC_TS_LIB_DIR': lib_dir()}
+    e = {'TSC_TS_LIB_DIR': lib_dir()} | RUN_ENV
     if one_thread:
         e['TSAOT_CPUS'] = '1'
     if env:
@@ -324,6 +380,15 @@ def wall_clock(a, b, rounds):
 def corpus_run(label, a, b, extra, seconds):
     """One comparison over the corpus (scripts/tsc_ts_corpus_diff.py): its summary, parsed."""
     cmd = ['python3', os.path.join(ROOT, 'scripts', 'tsc_ts_corpus_diff.py'), a, b, '--root', CORPUS, '--jobs', '3', '--show', '20'] + extra
+    if RUN_ENV:
+        # (the corpus tool takes each side's environment as KEY=VALUE separated by commas)
+        both = ','.join(f'{k}={v}' for k, v in RUN_ENV.items())
+        for side in ('--env-a', '--env-b'):
+            if side in cmd:
+                i = cmd.index(side)
+                cmd[i + 1] = cmd[i + 1] + ',' + both
+            else:
+                cmd += [side, both]
     t0 = time.time()
     rc, so, se = run(cmd, seconds, env={'TSC_TS_LIB_DIR': lib_dir()}, cwd=ROOT)
     m = re.search(r'cases (\d+): identical (\d+), differ (\d+)', so)
@@ -346,6 +411,15 @@ def corpus_checks(base, cand, depth, structural):
         return []
     limit = ['--limit', '400'] if depth == 'quick' else []
     found = [corpus_run('one-thread', base, cand, limit, 3600)]
+    if ENTRY:
+        # upstream's sources with the entry's patches: two checkers against the parent's two, and where the
+        # change is to how the checkers share work, the candidate alone against itself with every container's
+        # statements shared (shared-statements.ts)
+        if depth == 'full' or structural:
+            found.append(corpus_run('two-checkers', base, cand, limit + ['--checkers', '2'], 5400))
+        if structural:
+            found.append(corpus_run('statements-shared', cand, cand, limit + ['--checkers', '2', '--env-b', 'TSC_TS_SHARE_STATEMENTS=1'], 5400))
+        return found
     if structural:
         forced = 'TSC_TS_TIMELINE=1,TSC_TS_SPLIT_BODY=0,TSC_TS_SPLIT_MIN=0,TSC_TS_SPLIT_FILE=tests/cases'
         modes = [('forks-3-at-2-fail-2', f'{forced},TSC_TS_SPLIT_FORKS=3,TSC_TS_SPLIT_AT=2,TSC_TS_SPLIT_FAIL=2', 'TSC_TS_SPLIT=0,TSC_TS_SKELETON=0', 'fork start')]
@@ -384,17 +458,21 @@ def cmd_eval(args):
         record['default_run'] = run_ | {'instructions_ratio': run_['b']['instructions'] / run_['a']['instructions'], 'cycles_ratio': run_['b']['cycles'] / run_['a']['cycles']}
         if args.wall:
             record['wall'] = wall_clock(a, b, args.wall)
+        record['projects'] = other_projects(a, b, 2) if PROJECTS else {}
+        same = same and all(v['same'] for v in record['projects'].values())
         record['corpus'] = corpus_checks(a, b, args.corpus if same else 'none', structural)
     corpus_ok = all(c['differ'] == 0 and c['exit'] == 0 for c in record['corpus'])
     record['exact'] = same and corpus_ok
     record['corpus_depth'] = args.corpus if CORPUS and same else 'none'
     r1, r2 = record['one_thread']['instructions_ratio'], record['default_run']['instructions_ratio']
+    # every instruction ratio the verdict reads: the compiler project's two and the other projects' one thread
+    ratios = [r1, r2] + [v['instructions_ratio'] for v in record['projects'].values()]
     if not record['exact']:
         verdict = 'NOT EXACT'
-    elif min(r1, r2) <= 1 - KEEP and max(r1, r2) <= 1 + KEEP:
+    elif min(ratios) <= 1 - KEEP and max(ratios) <= 1 + KEEP:
         verdict = 'keep'
-    elif max(r1, r2) > 1 + KEEP:
-        verdict = 'worse' if min(r1, r2) > 1 - KEEP else 'mixed'
+    elif max(ratios) > 1 + KEEP:
+        verdict = 'worse' if min(ratios) > 1 - KEEP else 'mixed'
     else:
         verdict = 'neutral'
     record['verdict'] = verdict
@@ -408,6 +486,8 @@ def cmd_eval(args):
     if args.wall:
         w = record['wall']
         print(f'wall (load {w["load"]:.1f}): min {w["a"]["min_ms"]} -> {w["b"]["min_ms"]} ms, median {w["a"]["median_ms"]} -> {w["b"]["median_ms"]} ms')
+    for name, v in record['projects'].items():
+        print(f'{name}: one thread {v["instructions"]["a"] / 1e9:.3f} -> {v["instructions"]["b"] / 1e9:.3f} G ({pct(v["instructions_ratio"])}), reports {"identical" if v["same"] else "DIFFER"}')
     print(f'reports {"identical" if same else "DIFFER"}; corpus ({record["corpus_depth"]}): ' +
           (', '.join(f'{c["label"]} {c["identical"]}/{c["cases"]}' for c in record['corpus']) or 'not run'))
     print(f'verdict: {verdict}   ({path})')

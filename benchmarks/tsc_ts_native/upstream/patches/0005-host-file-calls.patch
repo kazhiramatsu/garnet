@@ -2,117 +2,252 @@ The host's file calls where it has faster ones, and a directory's entries for th
 
 A file system call through `node:fs` makes objects for its answer (a `Stats`, a `Dirent` for each entry,
 the names sorted here), and module resolution and the config's patterns make thousands of them. Where the
-host has its own (garnet's `__garnet_node`), `NodeSystem` asks it instead: a file's text
+host has its own (garnet's `__garnet_node`), `NodeSystem` asks it instead, inside the `try` that held the
+`node:fs` call (the host refuses a path with a null byte as `node:fs` does): a file's text
 (`readFileUtf8`), what a path is (`statKind`), a directory's files and directories by name with its links
-resolved (`readdirEntries`), a real path, a file's size for the parse queue; and for one compile, not a
+resolved (`readdirEntries`, which leaves a directory with a name that is not UTF-8 to `node:fs`, whose
+decoding the order follows), a real path, a file's size for the parse queue; and for one compile, not a
 watch or a build, the host caches these for this thread and the parse threads together
-(`enableVfsCache`). The walk of the config's patterns has the host read the subdirectories it is about to
-enter ahead, together (`prefetchDirs`), and enters them in the same order. And `CachedFileSystem` answers
+(`enableVfsCache`; the text and the real path only where asked with `cached`, never for `node:fs`). The
+walk of the config's patterns has the host read the subdirectories it is about to enter ahead, together
+(`prefetchDirs`), and enters them in the same order. Under Node nothing changes.
+
+And `CachedFileSystem`, where it is made for one compile of the command line (`entriesAnswer`), answers
 whether a path is a file or a directory from its directory's entries where those are cached: a directory
-read for the patterns answers for every file module resolution then asks for in it. Under Node nothing
-changes. (The file-system parts of the patches 0018 and 0019 of the benchmark's earlier base, on upstream's
-8c3ea91.)
+read for the patterns answers for every file module resolution then asks for in it. A name the directory
+lists is there. A name it does not list is absent only where no file system finds it under another
+spelling: a plain ASCII name (no `~` of a short name, no `:`, wildcard, backslash or control character,
+no period or space at its end) among names that are all ASCII and of which none differs from it only in
+its letters' case; every other name is asked of the system, and so is everything in a directory without
+entries (one that cannot be read has none). A build keeps asking the system (a later project imports
+what an earlier one wrote into a directory listed before), as do a watch, the API's hosts and a file
+system whose names fold. (The file-system parts of the patches 0018 and 0019 of the benchmark's earlier
+base, on upstream's 8c3ea91; as first written here a listing answered for every name, and an import
+whose case differs from its file's, a name in another normal form, a directory that can be entered and
+not read and a build's own outputs were reported as TS2307, a null byte in `files` was an uncaught
+TypeError. `scripts/tsc_ts_fs_same.py` in garnet is the gate for those.)
 
-Plain builds under garnet. By the timeline, zod's parse threads start 14 ms in where it was 22 to 25 and
-its checkers at 139 ms where it was 142 to 149; playwright's checkers at 91 ms where it was 100 to 115. The
-main thread's instructions: zod 1.137 -> 0.802 G, playwright 0.510 -> 0.476 G; the parse threads' -3 to
--4%. Eleven alternating rounds on a loaded machine, minimum / median ms: zod 560.3 / 583.5 -> 521.5 /
-557.1, playwright 341.3 / 351.7 -> 318.5 / 349.6, vue 348.3 / 386.9 -> 339.5 / 383.3; hono and the
-compiler project as before.
+Plain builds under garnet, against the commit before. zod's parse threads start 13 ms in where it was 24,
+its program is built at 108 ms where it was 130, and it ends at 475 ms where it was 520 (five runs each,
+the timeline). One thread's instructions: zod -1.46%, hono -0.51%, vue -0.28%, playwright -0.28%, the
+compiler project +0.37% (the collector's timing: with its thresholds raised the two are equal).
 
-What the compiler reports is unchanged: the five projects four ways.
+What the compiler reports is unchanged: the five projects four ways, and the file-system cases of
+`tsc_ts_fs_same.py` (23 of its 24 trees, 43 runs: this file system refuses a name that is not UTF-8)
+against upstream's sources unpatched.
 
 diff --git a/packages/tsc-ts/src/compiler/file-system.ts b/packages/tsc-ts/src/compiler/file-system.ts
-index 54f9d1a..311cb14 100644
+index 54f9d1a..6c97202 100644
 --- a/packages/tsc-ts/src/compiler/file-system.ts
 +++ b/packages/tsc-ts/src/compiler/file-system.ts
-@@ -41,6 +41,9 @@ class FileSystemCaches {
+@@ -41,6 +41,84 @@ class FileSystemCaches {
    readonly directories = new Map<string, boolean>();
    readonly entries = new Map<string, DirectoryEntries>();
    readonly realpaths = new Map<string, string>();
-+  /** The file names and the directory names of a directory whose entries are cached, built on first use. */
-+  readonly entryFiles = new Map<string, Set<string>>();
-+  readonly entryDirs = new Map<string, Set<string>>();
++  /** The file names and the directory names of a directory whose entries are cached, made on first use. */
++  readonly entryFiles = new Map<string, EntryNames>();
++  readonly entryDirs = new Map<string, EntryNames>();
++}
++
++/** The names of one kind, files or directories, among a directory's entries, as `CachedFileSystem` asks them. */
++class EntryNames {
++  /** The names as the directory lists them. */
++  readonly listed: ReadonlySet<string>;
++  /**
++   * The names in lower case, where every one is ASCII (`listed` itself where none has an upper-case
++   * letter); undefined where one is not: a file system may find such a name under spellings this does
++   * not know (another normal form, a letter's other case in its tables, a compatibility form).
++   */
++  readonly folded: ReadonlySet<string> | undefined;
++
++  constructor(names: readonly string[]) {
++    const listed = new Set<string>();
++    let ascii = true;
++    let upper = false;
++    for (const name of names) {
++      listed.add(name);
++      for (let i = 0; ascii && i < name.length; i++) {
++        const ch = name.charCodeAt(i);
++        if (ch >= 0x80) ascii = false;
++        else if (ch >= 0x41 && ch <= 0x5a) upper = true;
++      }
++    }
++    this.listed = listed;
++    if (!ascii) this.folded = undefined;
++    else if (!upper) this.folded = listed;
++    else {
++      const folded = new Set<string>();
++      for (const name of names) folded.add(name.toLowerCase());
++      this.folded = folded;
++    }
++  }
++}
++
++const enum PlainName {
++  No,
++  /** Plain, without an upper-case letter. */
++  Lower,
++  /** Plain, with an upper-case letter. */
++  Upper,
++}
++
++/**
++ * Whether a file system finds `name` only under that spelling or its letters' other case: ASCII, without
++ * a character some file system reads for something else (the `~` of a short name, the `:` of a stream, a
++ * wildcard, a backslash, a control character), and not ending in a period or a space, which some drop.
++ */
++function plainName(name: string): PlainName {
++  const last = name.charCodeAt(name.length - 1);
++  if (last === 0x2e || last === 0x20) return PlainName.No;
++  let plain = PlainName.Lower;
++  for (let i = 0; i < name.length; i++) {
++    const ch = name.charCodeAt(i);
++    if (ch >= 0x61 && ch <= 0x7a) continue;
++    if (ch >= 0x41 && ch <= 0x5a) {
++      plain = PlainName.Upper;
++      continue;
++    }
++    if (
++      ch < 0x20 ||
++      ch >= 0x7e || // `~`, DEL and everything past ASCII
++      ch === 0x22 || // "
++      ch === 0x2a || // *
++      ch === 0x3a || // :
++      ch === 0x3c || // <
++      ch === 0x3e || // >
++      ch === 0x3f || // ?
++      ch === 0x5c || // backslash
++      ch === 0x7c // |
++    )
++      return PlainName.No;
++  }
++  return plain;
  }
  
  // What each file system shared with other threads (and so immutable) did not know yet when it was
-@@ -76,6 +79,32 @@ export class CachedFileSystem extends FileSystem {
+@@ -55,9 +133,23 @@ const threadCaches = new Map<CachedFileSystem, FileSystemCaches>();
+ export class CachedFileSystem extends FileSystem {
+   private readonly caches = new FileSystemCaches();
+   private shared = false;
++  /** Whether a directory's cached entries answer for the files and directories asked of it (`entriesAnswer`). */
++  private readonly entriesAnswer: boolean;
+ 
+-  constructor(private readonly inner: FileSystem) {
++  /**
++   * With `entriesAnswer`, a directory whose entries are cached answers whether a path in it is a file or a
++   * directory, without a call to the system for each. That is for a compilation that makes nothing where
++   * it then looks (one compile of the command line, whose outputs are written after its files are
++   * resolved): a build's later project asks for what an earlier one wrote into a directory listed before,
++   * and a host with files of its own (an editor's) knows of files no directory lists. It needs the paths
++   * as they are asked, so a file system whose names fold is asked as before.
++   */
++  constructor(
++    private readonly inner: FileSystem,
++    entriesAnswer: boolean = false,
++  ) {
+     super(inner.useCaseSensitiveFileNames);
++    this.entriesAnswer = entriesAnswer && inner.useCaseSensitiveFileNames;
+   }
+ 
+   prepareForSharing(): void {
+@@ -76,6 +168,37 @@ export class CachedFileSystem extends FileSystem {
      return caches;
    }
  
 +  /**
-+   * Whether `key` is a file (or with `wantDir` a directory) by the entries of its directory, where those are
-+   * cached; undefined where they are not. A directory read for the config's patterns answers for every
-+   * file module resolution then asks for in it, without a call to the system for each.
++   * Whether `key` is a file (with `wantDir`, a directory) by the entries of its directory, where those are
++   * cached; undefined where the system is to be asked. A name the directory lists is there. A name it
++   * does not list is absent only where no file system finds it under another spelling: a plain name
++   * (`plainName`) among names that are all ASCII, none of which differs from it only in its letters' case
++   * (a file system that folds case finds that one). A directory without entries answers nothing: one
++   * that could not be read has none either, and what is in it is still found by its path.
 +   */
 +  private lookupInCachedParent(key: string, own: FileSystemCaches, wantDir: boolean): boolean | undefined {
 +    const slash = key.lastIndexOf('/');
 +    if (slash <= 0 || slash >= key.length - 1) return undefined;
-+    const base = key.slice(slash + 1);
-+    if (base === '.' || base === '..') return undefined;
 +    const dirKey = key.slice(0, slash);
 +    const parentEntries = this.caches.entries.get(dirKey) ?? own.entries.get(dirKey);
 +    if (parentEntries === undefined) return undefined;
-+    const names = wantDir ? parentEntries.directories : parentEntries.files;
-+    if (names.length === 0) return false;
-+    const sets = wantDir ? own.entryDirs : own.entryFiles;
-+    let set = (wantDir ? this.caches.entryDirs : this.caches.entryFiles).get(dirKey) ?? sets.get(dirKey);
-+    if (set === undefined) {
-+      set = new Set<string>();
-+      const caseSensitive = this.useCaseSensitiveFileNames;
-+      for (const name of names) set.add(caseSensitive ? name : getCanonicalFileName(name, false));
-+      sets.set(dirKey, set);
++    if (parentEntries.files.length === 0 && parentEntries.directories.length === 0) return undefined;
++    const made = wantDir ? own.entryDirs : own.entryFiles;
++    let names = (wantDir ? this.caches.entryDirs : this.caches.entryFiles).get(dirKey) ?? made.get(dirKey);
++    if (names === undefined) {
++      names = new EntryNames(wantDir ? parentEntries.directories : parentEntries.files);
++      made.set(dirKey, names);
 +    }
-+    return set.has(base);
++    const base = key.slice(slash + 1);
++    if (names.listed.has(base)) return true;
++    const folded = names.folded;
++    if (folded === undefined) return undefined;
++    const plain = plainName(base);
++    if (plain === PlainName.No) return undefined;
++    if (plain === PlainName.Lower) return folded !== names.listed && folded.has(base) ? undefined : false;
++    return folded.has(base.toLowerCase()) ? undefined : false;
 +  }
 +
    fileExists(path: string): boolean {
      const key = this.key(path);
      let exists = this.caches.files.get(key);
-@@ -83,7 +112,8 @@ export class CachedFileSystem extends FileSystem {
+@@ -83,7 +206,8 @@ export class CachedFileSystem extends FileSystem {
      const own = this.ownCaches();
      exists = own.files.get(key);
      if (exists === undefined) {
 -      exists = this.inner.fileExists(path);
-+      const fromParent = this.lookupInCachedParent(key, own, false);
++      const fromParent = this.entriesAnswer ? this.lookupInCachedParent(key, own, false) : undefined;
 +      exists = fromParent !== undefined ? fromParent : this.inner.fileExists(path);
        own.files.set(key, exists);
      }
      return exists;
-@@ -96,7 +126,8 @@ export class CachedFileSystem extends FileSystem {
+@@ -96,7 +220,8 @@ export class CachedFileSystem extends FileSystem {
      const own = this.ownCaches();
      exists = own.directories.get(key);
      if (exists === undefined) {
 -      exists = this.inner.directoryExists(path);
-+      const fromParent = this.lookupInCachedParent(key, own, true);
++      const fromParent = this.entriesAnswer ? this.lookupInCachedParent(key, own, true) : undefined;
 +      exists = fromParent !== undefined ? fromParent : this.inner.directoryExists(path);
        own.directories.set(key, exists);
      }
      return exists;
 diff --git a/packages/tsc-ts/src/compiler/parallel-parse.ts b/packages/tsc-ts/src/compiler/parallel-parse.ts
-index f6cb3cd..c355382 100644
+index f6cb3cd..9a1d97e 100644
 --- a/packages/tsc-ts/src/compiler/parallel-parse.ts
 +++ b/packages/tsc-ts/src/compiler/parallel-parse.ts
-@@ -224,8 +224,14 @@ export function takePreparedFile(
+@@ -224,9 +224,15 @@ export function takePreparedFile(
    return prepared.file;
  }
  
-+/** The host's own answer, where it has one that makes no object for it (garnet). */
++/** The host's own answer (the size `stat` reports, 0 where it fails), where it has one that makes no object for it (garnet). */
 +const hostFileSize: ((path: string) => number) | undefined = (
 +  globalThis as { __garnet_node?: { fileSize?: (path: string) => number } }
 +).__garnet_node?.fileSize;
 +
  /** The size of the file `fileName` in bytes, or 0. */
  export function fileSize(fileName: string): number {
-+  if (hostFileSize !== undefined) return hostFileSize(fileName);
    try {
++    if (hostFileSize !== undefined) return hostFileSize(fileName);
      return statSync(fileName).size;
    } catch {
+     return 0;
+diff --git a/packages/tsc-ts/src/compiler/tsc-cli.ts b/packages/tsc-ts/src/compiler/tsc-cli.ts
+index 0a8aac5..f44439b 100644
+--- a/packages/tsc-ts/src/compiler/tsc-cli.ts
++++ b/packages/tsc-ts/src/compiler/tsc-cli.ts
+@@ -367,7 +367,9 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
+     }
+   }
+ 
+-  const fs = new CachedFileSystem(new SystemFileSystem(sys));
++  // One compile, which writes nothing before its files are resolved: a directory read for the config's
++  // patterns answers for the files module resolution then asks for in it.
++  const fs = new CachedFileSystem(new SystemFileSystem(sys), true);
+   const configStart = performance.now();
+   mark('config start');
+   const errors: Diagnostic[] = [];
 diff --git a/packages/tsc-ts/src/compiler/vfs-match.ts b/packages/tsc-ts/src/compiler/vfs-match.ts
-index 3a20c86..4210c79 100644
+index 3a20c86..5ea70ac 100644
 --- a/packages/tsc-ts/src/compiler/vfs-match.ts
 +++ b/packages/tsc-ts/src/compiler/vfs-match.ts
-@@ -50,6 +50,15 @@ function hasWildcard(text: string): boolean {
+@@ -50,6 +50,24 @@ function hasWildcard(text: string): boolean {
    return false;
  }
  
@@ -121,20 +256,29 @@ index 3a20c86..4210c79 100644
 + * file calls answer from (garnet's `__garnet_node.prefetchDirs`): the walk below then reads them from memory,
 + * in the same order.
 + */
-+const prefetchDirectories: ((directories: string[]) => void) | undefined = (
++const hostPrefetch: ((directories: string[]) => void) | undefined = (
 +  globalThis as { __garnet_node?: { prefetchDirs?: (directories: string[]) => void } }
 +).__garnet_node?.prefetchDirs;
++
++/** A directory the host refuses to read ahead (a name it cannot pass on) is read by the walk, which answers for it. */
++function prefetchDirectories(directories: string[]): void {
++  try {
++    hostPrefetch!(directories);
++  } catch {
++    // Read by the walk.
++  }
++}
 +
  /** Files under `path` with one of `extensions` matched by `includes` and not `excludes`, grouped by the first matching include. */
  export function readDirectory(
    fs: FileSystem,
-@@ -72,7 +81,13 @@ export function readDirectory(
+@@ -72,7 +90,13 @@ export function readDirectory(
      extensions,
      onMatch,
    );
 -  for (const basePath of getBasePaths(path, includes, caseSensitive)) {
 +  const basePaths = getBasePaths(path, includes, caseSensitive);
-+  if (prefetchDirectories !== undefined && basePaths.length >= 4) {
++  if (hostPrefetch !== undefined && basePaths.length >= 4) {
 +    const roots: string[] = [];
 +    for (const basePath of basePaths) roots.push(combinePaths(currentDirectory, basePath));
 +    prefetchDirectories(roots);
@@ -143,13 +287,13 @@ index 3a20c86..4210c79 100644
      visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '');
    }
    const results = visitor.results;
-@@ -653,7 +668,26 @@ class GlobVisitor {
+@@ -653,7 +677,26 @@ class GlobVisitor {
        if (depth === 0) return;
      }
  
 -    for (const directory of entries.directories) {
 +    const directories = entries.directories;
-+    if (prefetchDirectories !== undefined && directories.length >= 4) {
++    if (hostPrefetch !== undefined && directories.length >= 4) {
 +      // The subdirectories the walk enters, read ahead together, then entered in the same order.
 +      const matched: string[] = [];
 +      const matchedPaths: string[] = [];
@@ -172,10 +316,10 @@ index 3a20c86..4210c79 100644
        // Real paths of plain subdirectories follow from the parent's; symlinks need a lookup.
        const symlinks = entries.symlinks;
 diff --git a/packages/tsc-ts/src/drivers/node-system.ts b/packages/tsc-ts/src/drivers/node-system.ts
-index 755eca2..e127165 100644
+index 755eca2..f1701da 100644
 --- a/packages/tsc-ts/src/drivers/node-system.ts
 +++ b/packages/tsc-ts/src/drivers/node-system.ts
-@@ -49,6 +49,24 @@ const enum EntryKind {
+@@ -49,6 +49,26 @@ const enum EntryKind {
    Symlink,
  }
  
@@ -187,9 +331,11 @@ index 755eca2..e127165 100644
 +interface HostFiles {
 +  statKind?: (path: string, follow?: boolean) => number;
 +  fileSize?: (path: string) => number;
-+  readFileUtf8?: (path: string) => string | undefined;
-+  readdirEntries?: (path: string) => [string[], string[], string[] | undefined] | undefined;
-+  realpath?: (path: string) => string | undefined;
++  /** With `cached`, from the host's cache and into it; without (`node:fs`), from the disk. */
++  readFileUtf8?: (path: string, cached?: boolean) => string | undefined;
++  /** undefined where the directory cannot be read; null where the host leaves it to `node:fs` (a name that is not UTF-8). */
++  readdirEntries?: (path: string) => [string[], string[], string[] | undefined] | null | undefined;
++  realpath?: (path: string, cached?: boolean) => string | undefined;
 +  enableVfsCache?: () => boolean;
 +  disableVfsCache?: () => void;
 +}
@@ -200,58 +346,66 @@ index 755eca2..e127165 100644
  const bundledPrefix = 'bundled:///libs/';
  
  class NodeSystem extends System {
-@@ -97,6 +115,7 @@ class NodeSystem extends System {
- 
+@@ -98,6 +118,7 @@ class NodeSystem extends System {
    readFile(path: string): string | undefined {
      if (isNetworkPath(path)) return undefined;
-+    if (hostFiles !== undefined && hostFiles.readFileUtf8 !== undefined) return hostFiles.readFileUtf8(this.toOsPath(path));
      try {
++      if (hostFiles !== undefined && hostFiles.readFileUtf8 !== undefined) return hostFiles.readFileUtf8(this.toOsPath(path), true);
        return readFileSync(this.toOsPath(path), 'utf8');
      } catch {
-@@ -124,6 +143,7 @@ class NodeSystem extends System {
- 
+       return undefined;
+@@ -125,6 +146,7 @@ class NodeSystem extends System {
    fileExists(path: string): boolean {
      if (isNetworkPath(path)) return false;
-+    if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 1;
      try {
++      if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 1;
        return statSync(this.toOsPath(path)).isFile();
      } catch {
-@@ -142,6 +162,7 @@ class NodeSystem extends System {
- 
+       return false;
+@@ -143,6 +165,7 @@ class NodeSystem extends System {
    directoryExists(path: string): boolean {
      if (isNetworkPath(path)) return false;
-+    if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 2;
      try {
++      if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 2;
        return statSync(this.toOsPath(path)).isDirectory();
      } catch {
-@@ -155,6 +176,13 @@ class NodeSystem extends System {
+       return false;
+@@ -155,6 +178,21 @@ class NodeSystem extends System {
      const symlinks = new Set<string>();
      let entries: Dirent[];
      if (isNetworkPath(path)) return new DirectoryEntries(files, directories, symlinks);
 +    if (hostFiles !== undefined && hostFiles.readdirEntries !== undefined) {
 +      // The files and the directories by name, a link among what it leads to, and the links' names.
-+      const packed = hostFiles.readdirEntries(this.toOsPath(path));
++      let packed: [string[], string[], string[] | undefined] | null | undefined;
++      try {
++        packed = hostFiles.readdirEntries(this.toOsPath(path));
++      } catch {
++        packed = undefined;
++      }
 +      if (packed === undefined) return new DirectoryEntries(files, directories, symlinks);
-+      const links = packed[2];
-+      return new DirectoryEntries(packed[0]!, packed[1]!, links !== undefined ? new Set<string>(links) : noSymlinks);
++      if (packed !== null) {
++        const links = packed[2];
++        return new DirectoryEntries(packed[0]!, packed[1]!, links !== undefined ? new Set<string>(links) : noSymlinks);
++      }
++      // A directory the host leaves to the entries below.
 +    }
      try {
        entries = readdirSync(this.toOsPath(path), { withFileTypes: true });
      } catch {
-@@ -200,6 +228,12 @@ class NodeSystem extends System {
- 
+@@ -201,6 +239,12 @@ class NodeSystem extends System {
    realpath(path: string): string {
      if (isNetworkPath(path)) return path;
-+    if (hostFiles !== undefined && hostFiles.realpath !== undefined) {
-+      const found = hostFiles.realpath(path);
-+      if (found === undefined) return path;
-+      const real = normalizePath(found);
-+      return isNetworkPath(real) ? path : real;
-+    }
      try {
++      if (hostFiles !== undefined && hostFiles.realpath !== undefined) {
++        const found = hostFiles.realpath(path, true);
++        if (found === undefined) return path;
++        const real = normalizePath(found);
++        return isNetworkPath(real) ? path : real;
++      }
        // A local path may resolve to a network location (a mapped network drive): keep the original.
        const real = normalizePath(realpathSync(path));
-@@ -312,6 +346,13 @@ export const watching = -1;
+       return isNetworkPath(real) ? path : real;
+@@ -312,6 +356,13 @@ export const watching = -1;
  
  /** Runs the tsc command line `args` and returns the exit status, or `watching`. */
  export function runTsc(args: readonly string[], libraryPath: string): number {
@@ -265,7 +419,7 @@ index 755eca2..e127165 100644
    const sys = tscSystem(libraryPath);
    return runCommandLineResult(sys, executeCommandLine(sys, args));
  }
-@@ -392,6 +433,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
+@@ -392,6 +443,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
      return watching;
    }
    if (result.kind === 'build') {
@@ -273,7 +427,7 @@ index 755eca2..e127165 100644
      if (result.commandLine.compilerOptions.watch === true) {
        if (!superviseWatch()) watchBuild(sys, result.commandLine);
        return watching;
-@@ -403,6 +445,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
+@@ -403,6 +455,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
      });
      return status ?? watching;
    }

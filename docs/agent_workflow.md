@@ -575,6 +575,27 @@ what the checkers of other files read: both commands are in the patches' README.
 changes what a parse thread hands the main thread, or what a checker thread does before its first
 file, goes through both.
 
+**What the corpus and the projects do not have** (Session 372 (7): nine patches passed both and
+were wrong outside them: wrong diagnostics, none at all with status 0, another number of checkers,
+parse threads that died). A corpus case is one well-formed
+tree with one file, and the projects are checked by threads that all start and all finish. Since
+upstream's base (`benchmarks/tsc_ts_native/upstream`, its README) a patch also goes through:
+
+- `scripts/tsc_ts_fs_same.py <upstream's build> <patched build> --lib <libs>` when it touches a file
+  call: 24 trees that differ in their file system only (an import in another case or normal form, a
+  directory entered and not read, null bytes, links, the order of the root files, three builds).
+- `scripts/tsc_ts_threads_same.py <upstream's build> <patched build> --lib <libs>` when it changes
+  how the threads start, end or share: shared statements in an incremental program and a build, a
+  checker killed in mid-run, an error in every file (the parse threads that died are counted), the
+  number of checkers, and each with workers that cannot be forked (`TSAOT_WORKER_FORK_FAIL`).
+- `scripts/tsc_ts_up_same.sh`, which also compares one thread's counts of types, instantiations and
+  symbols: a shortcut that skips making one is not a change of the default mode.
+- `scripts/tsc_ts_corpus_diff.py A B --root benchmarks/tsc_ts_native/tests/cases --dirs checker` when
+  it keeps something read off a type's members: the programs in which a kept answer was wrong.
+- A reviewer that did not write it (an agent, read-only, the two builds at hand), told to find where
+  the patch is not exact and to show it. Each of the three reviews of that session took an hour or
+  two and found every defect; what a review shows becomes a case of one of the gates above first.
+
 The wall clock of a default run at millisecond resolution is the timeline's own
 (`TSC_TS_TIMELINE=1`: `@<ms> main exit`, milliseconds since the executable was loaded):
 `/usr/bin/time` rounds to 10 ms, which is the size of most changes to the parse phase. Take the

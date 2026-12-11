@@ -1,0 +1,31 @@
+getTypeOfSymbol asks for the symbol's cached type before it tells the symbol's kind
+
+Each of the nine kinds `getTypeOfSymbol` tells apart (a deferred type, an instantiated, a mapped, a
+reverse-mapped symbol, an accessor, a variable or property, a function, class, enum or module, an enum
+member, an alias) starts by returning the type `symbolTypes` has for the symbol, and most calls are
+for a symbol whose type is there. It is asked for once, after the checker threads' sharing and before
+the flags are read, for a symbol that has its id: a symbol without one has no type yet and gets its id
+where it did, so ids are given in the same order. (The patch 0012 of the benchmark's earlier base.)
+
+One thread's instructions, plain builds under garnet: the compiler project -0.25% (-0.15% over the default
+run's processes), vue -0.22%, zod -0.14%, playwright -0.10%, hono +0.07%. The reports of the five projects
+are the same.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-symbol-types.ts b/packages/tsc-ts/src/compiler/checker-symbol-types.ts
+index a5cd8c0..7e237e8 100644
+--- a/packages/tsc-ts/src/compiler/checker-symbol-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbol-types.ts
+@@ -149,6 +149,13 @@ export function getTypeOfSymbol(c: Checker, symbol: Symbol): Type {
+     if (sharing.computing === symbol) sharing.computing = undefined;
+     else return threadTypeOfSymbol(c, symbol);
+   }
++  // Every kind below starts by returning the type `symbolTypes` has for the symbol: asked here once, for
++  // a symbol that has its id (one without an id has no type yet, and gets its id where it did).
++  const id = symbol.id;
++  if (id !== 0) {
++    const cached = c.symbolTypes.get(id);
++    if (cached !== undefined) return cached;
++  }
+   const checkFlags = symbol.checkFlags;
+   if ((checkFlags & CheckFlags.DeferredType) !== 0) return getTypeOfSymbolWithDeferredType(c, symbol);
+   if ((checkFlags & CheckFlags.Instantiated) !== 0) return getTypeOfInstantiatedSymbol(c, symbol);

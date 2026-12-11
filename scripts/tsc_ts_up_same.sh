@@ -1,6 +1,8 @@
 #!/bin/bash
 # same.sh <binA> <binB> [env...]: the diagnostics of the five projects, as printed (exit status too), on fixed ranges,
-# on the shared queue and on one thread
+# on the shared queue, on one thread and with four checkers; and what one thread's check made (the files, lines,
+# identifiers, symbols, types and instantiations of --extendedDiagnostics): a patch that skips or adds a type, an
+# instantiation or a symbol moves those counts, and every later id, before it moves a diagnostic.
 A=$1; Bn=$2; shift 2
 L71=/Users/hiramatsu/dev/tsc-rs/target/claude-tools/perf11/tsrs-src-7.1.0-beta.tsrs3/crates/tsrs_vfs/libs
 B=/Users/hiramatsu/dev/bench-corpora
@@ -13,6 +15,10 @@ for spec in "compiler|/Users/hiramatsu/dev/garnet/build/typescript_603/source/sr
     a=$(env TSC_TS_CACHE=0 TSC_TS_LIB_DIR=$L71 $ev "$@" $A -p $p $x --noEmit --pretty false $fl 2>&1; echo "exit $?")
     b=$(env TSC_TS_CACHE=0 TSC_TS_LIB_DIR=$L71 $ev "$@" $Bn -p $p $x --noEmit --pretty false $fl 2>&1; echo "exit $?")
     if [ "$a" == "$b" ]; then printf "%s/%s same (%d lines)  " $n $mn "$(echo "$a" | wc -l)"; else printf "%s/%s DIFFER  " $n $mn; fail=1; fi
-  done; echo
+  done
+  counts() { env TSC_TS_CACHE=0 TSC_TS_LIB_DIR=$L71 "${@:2}" "$1" -p $p $x --noEmit --pretty false --singleThreaded --extendedDiagnostics 2>&1 | grep -aE '^(Files|Lines|Identifiers|Symbols|Types|Instantiations):' | tr -s ' ' | tr '\n' ' '; }
+  a=$(counts $A "$@"); b=$(counts $Bn "$@")
+  if [ -n "$a" ] && [ "$a" == "$b" ]; then printf "%s/counts same  " $n; else printf "%s/counts DIFFER\n    %s\n    %s\n" $n "$a" "$b"; fail=1; fi
+  echo
 done
 exit $fail

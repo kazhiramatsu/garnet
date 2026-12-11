@@ -45,10 +45,13 @@ followed by `git diff <commit>~1 <commit> -- packages/tsc-ts/src`.
 | patch | what |
 |---|---|
 | `0001-workers-started-together` | the parse threads, then the checker threads, are made unstarted and started at once (one fork of the caller, `docs/fork_workers_design.md`) |
-| `0002-fixed-ranges-with-help` | a check starts on the fixed ranges, a checker whose range is empty taking the end of another's; a round of the shared queue ends at its first instantiation limit instead of at its end (below) |
-| `0003-parse-in-a-scope` | a parse thread reads, parses, binds and grammar-checks a file inside a scope of the host's (garnet's arena, `docs/arena_design.md`: kept untraced, published when it ends, so a file's publish walks no tree) |
-| `0004-shared-statements` | the statements of a container of 200,000 characters or more (a file, a top-level function's body) are taken from a cursor in shared memory by the file's checker and by the checkers that have no file left; the file is clean or checked again whole |
-| `0005-host-file-calls` | the host's own file calls where it has them (a text, a path's kind, a directory's entries sorted with its links resolved, its cache shared by the threads of one compile, directories read ahead for the config's patterns), and a file's existence answered from its directory's cached entries |
+| `0002-fixed-ranges-with-help` | a check starts on the fixed ranges, a checker whose range is empty taking the end of another's; a round of the shared queue ends at its first instantiation limit instead of at its end (below). The number of checkers is decided as upstream decides it, and under Node a check is upstream's |
+| `0003-parse-in-a-scope` | a parse thread reads, parses, binds and grammar-checks a file inside a scope of the host's (garnet's arena, `docs/arena_design.md`: kept untraced, published when it ends, so a file's publish walks no tree); what the work makes for itself on first use and keeps between files is forgotten with the scope |
+| `0004-shared-statements` | the statements of a container of 200,000 characters or more (a file, a top-level function's body) are taken from a cursor in shared memory by the file's checker and by the checkers that have no file left; the file is clean or checked again whole. Not in an incremental program, a build or a watch, nor where the checkers share results |
+| `0005-host-file-calls` | the host's own file calls where it has them (a text, a path's kind, a directory's entries sorted with its links resolved, its cache shared by the threads of one compile, directories read ahead for the config's patterns), and for one compile of the command line a file's existence answered from its directory's cached entries where no file system could answer otherwise (below) |
+| `0006-enum-members` | two enum members of different values are unrelated under every relation, answered before the rules for simple types (from tsrs; the compiler project -0.92% of one thread's instructions) |
+| `0007-type-of-symbol-cached` | `getTypeOfSymbol` asks for the symbol's cached type before it tells the symbol's kind (from tsrs; -0.1 to -0.25%) |
+| `0008-name-lookup-kinds` | a name's lookup steps over the ancestors of the 310 kinds at which it does nothing (from the earlier base's `0016`; -0.3 to -0.7%) |
 
 ### `0002`: a program with an instantiation limit is checked once
 
@@ -69,12 +72,89 @@ have such a limit: every run checked them twice.
   run to its end, `TSC_TS_CHECK_DYNAMIC=0` is the fixed ranges alone as before; `TSC_TS_CHECK_HELPED=taken`
   starts the round as if a checker had taken another's files (a test of the second round).
 
+### `0005`: what a directory's entries may answer
+
+A directory read for the config's patterns knows its files, and module resolution asks for thousands of
+paths in it, most of them absent (`x.ts`, `x.tsx`, `x.d.ts`, `x/package.json`, ...). Answering those from
+the entries is most of what the patch saves on the main thread, and it is the system's answer only where
+the entries are the whole truth about a name. As first written a listing answered for every name, and the
+gates of the time (the five projects, the corpus) had no tree in which that is wrong. It is wrong for:
+
+- **A name the system finds under another spelling.** APFS and HFS+ fold case and normal form, so
+  `import "./Foo"` finds `foo.ts` (and is reported for its casing, TS1149) and an NFC name finds the NFD
+  file: the listing said TS2307. Now a name is absent by the listing only if it is plain ASCII (no `~` of a
+  short name, no `:`, wildcard, backslash or control character, no period or space at its end), every
+  listed name of its kind is ASCII (U+212A is `K` to a normalizing file system), and none differs from it
+  only in its letters' case. Everything else is asked of the system.
+- **A directory that cannot be read** lists nothing and can still be entered: an empty listing answers
+  nothing.
+- **What the compiler itself makes.** A build's later project imports what an earlier one wrote into a
+  directory that was listed before (`tsc -b a b` with `b` importing `../a/dist/index`): only the file system
+  of one compile of the command line answers from entries (`new CachedFileSystem(inner, true)`), which
+  writes nothing before its files are resolved. A build, a watch and the API's hosts ask the system.
+- And the host's calls stand inside the `try` that held the `node:fs` call (a path with a null byte
+  throws from both: `"files": ["a\u0000.ts"]` was an uncaught TypeError), its cache answers `readFileUtf8`
+  and `realpath` only where asked with `cached` (never `node:fs`: the record of a project's runs is read,
+  written and read again), and a directory with a name that is not UTF-8 is left to `node:fs`, whose
+  decoder its order follows.
+
+### What a review found in `0001` to `0004` (Session 372 (7))
+
+The four passed the corpus and the five projects four ways. A reviewer that had not written them, told to
+find where "nothing the compiler reports changes" is false, broke them in an hour, three ways with status 0
+and nothing printed for a program with an error. What each was, and what it is now:
+
+- **`0004`, a global diagnostic of a shared container** (an incremental program, a build, a watch report the
+  global diagnostics found while a file is checked as the file's: a helper's is not the file's checker's).
+  A module of 240 K characters with a generator and `lib: ["es5"]`: TS2318 was not reported. No board there
+  now, nor where the checkers share results or resolve the library roots first (`forbidden`: a checker that
+  took another's results for a file's declarations does not check that file).
+- **`0004`, a helper that dies** has taken statements it never checked, and its diagnostics come with its
+  result: the file was "clean". A round in which a thread failed checks every file with a board whole, and
+  the board's own word (a checker found a diagnostic in the file) is read as well as the results'.
+- **`0001`, a worker the system has no process for** (garnet's `Worker.startTogether`: the starter forks the
+  workers) ended as an exit with code 1 and no 'error': tsc-ts waits for a message or an 'error', and the
+  compile ended with status 0 and nothing printed, or waited for good; a message to that worker ended the
+  parent with SIGPIPE. Upstream, one fork at a time, throws. Now such a worker is an 'error' (the main
+  thread parses and checks its files), a batch whose starter or whose pipes the system refuses is started
+  one worker at a time, and a message to a worker that is gone is dropped (`tests/worker_start_gate.sh`).
+- **`0002`, the number of checkers** was decided from the fixed ranges' plan where upstream decides it from
+  the queue's: a program bound by one library had 8 checkers where upstream has 10. And no checker retired
+  at the memory limit, and Node ran the new schedule too. All three as upstream now.
+- **`0003`, a scanner made inside a file's scope** (the one that finds a diagnostic's range, made on first
+  use and kept) was frozen with the scope, and the parse thread ended at the next file's error: a project
+  with an error in every file lost five of nine parse threads. The reports were the same, the files parsed
+  on the main thread.
+
+One difference stays, and is upstream's own: a program in which the fixed ranges make an instantiation
+limit that some assignment of the queue does not is reported with the limit here, and by upstream in the
+runs whose queue made one.
+
 ## Checking a patch
 
 A patch must leave every output as it was:
 - `scripts/tsc_ts_up_same.sh <upstream's build> <the patched build> [KEY=VALUE ...]`: the five projects, on
   the fixed ranges, as a check starts, with four checkers and on one thread: what is printed, and the exit
-  status.
+  status; and the counts of one thread's check (files, lines, identifiers, symbols, types, instantiations):
+  a change that skips or adds a type moves them, and every later id, before it moves a diagnostic.
 - `scripts/tsc_ts_corpus_diff.py <upstream's build> <the patched build> --root <TypeScript>/tests/cases
-  --checkers 2` with `TSC_TS_LIB_DIR` and `TSC_TS_CACHE=0`: TypeScript's own test cases, for a patch that
-  changes who checks what.
+  --dirs compiler,conformance` with `TSC_TS_LIB_DIR` and `TSC_TS_CACHE=0`, on one thread and with
+  `--checkers 2`: TypeScript's own test cases (12,444 of them, four to five minutes a mode). And the same
+  build against itself with `--env-b TSC_TS_SHARE_STATEMENTS=1` for a patch that changes who checks what,
+  and `--root benchmarks/tsc_ts_native/tests/cases --dirs checker` for one that keeps something read off
+  a type's members.
+- `scripts/tsc_ts_threads_same.py <upstream's build> <the patched build> --lib <libraries>`: what the review
+  above broke the patches with, each made fresh: a huge module whose statements are shared, in an
+  incremental program and in a build; the same with a checker killed while they are shared; a project with
+  an error in every file (the files parsed on the main thread are counted); a program bound by one library
+  (the `Checkers:` line); and each with workers that cannot be forked (`TSAOT_WORKER_FORK_FAIL`), where the
+  patched build must print what upstream prints undisturbed. For a patch that changes how the threads
+  start, end or share. The build before the corrections differs in 7 of its 21 runs.
+- `scripts/tsc_ts_fs_same.py <upstream's build> <the patched build> --lib <libraries>`: 24 small trees that
+  differ in their file system only (an import in another case or normal form, names that are not plain, a
+  null byte in an import, in `files` and in `include`, a directory entered and not read, links to a file, a
+  directory, nothing and around, the order of the root files, packages and type roots, three builds whose
+  later project imports what an earlier one wrote), each with the default threads and on one, for a patch
+  that touches a file call (a name that is not UTF-8 is skipped where the file system refuses it, as APFS
+  does). The projects and the corpus are ordinary trees: they passed `0005` as first written, which this
+  reports in 20 of its 43 runs.

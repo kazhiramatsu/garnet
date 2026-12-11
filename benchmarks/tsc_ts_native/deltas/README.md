@@ -43,6 +43,12 @@ One delta is one commit of the tsc-ts working copy and one patch of `../patches`
    records why not, with the record's numbers when there is one. Either way the entry says what was found,
    so nobody measures it again.
 
+7. **Review** (since Session 372 (7)). Before a patch that is not a pure early return lands, an agent that
+   did not write it reads it against the sources with one instruction: find where "nothing the compiler
+   reports changes" is false in a case the corpus does not have, and show it on the two builds. What it
+   shows becomes a case of a gate (`scripts/tsc_ts_fs_same.py`, `scripts/tsc_ts_threads_same.py`,
+   `../tests/cases/checker`) before the correction is written.
+
 After a batch has landed, the gates of the patches' README (the full corpus on the build made from the
 patches, the fixtures, the benchmark) and a wall clock comparison on a quiet machine close the slice.
 
@@ -51,9 +57,24 @@ patches, the fixtures, the benchmark) and a wall clock comparison on a quiet mac
 - **Exactness is the corpus and the compiler project's reports, byte for byte, against the parent.** The
   parent's parent is the chain back to the unpatched sources. An argument in a comment is necessary and
   not sufficient: tsrs's member-order port passed every project and failed one conformance case.
+- **And what the corpus does not reach** (Session 372 (7): six patches that passed the corpus and the
+  projects reported wrong diagnostics outside them, `../patches/README.md`, "Retired"). The corpus is one
+  file a case in an ordinary tree, and the projects are well-formed programs:
+  - a change to a file call is compared on trees that differ in their file system only
+    (`scripts/tsc_ts_fs_same.py`: another case or normal form, a directory that cannot be read, a build's own
+    outputs, null bytes, links);
+  - a change that skips or adds a type, an instantiation or a symbol is not a delta of the default mode:
+    `scripts/tsc_ts_up_same.sh` compares those counts on one thread (every later id moves with them);
+  - a cache of something read off a type's members (its weakness, its properties' order, its members'
+    positions) is asked while the members are still being made, and is made again for a class whose
+    computed names go through its own instantiations: `../tests/cases/checker` has the programs that told
+    three such caches apart from the computation, and a new cache gets its own case there;
+  - a reviewer that did not write the change, told to find where it is not exact, read these six in an hour
+    or two each and found every one of the defects; the gates had found none.
 - **Speed is instructions**, on one thread and summed over the default run (the main process, the parse
   workers, the checkers and their forks, each by its own counter). One process's count repeats within
-  0.1%; the wall clock follows the machine's load and is taken only with `--wall N`, for a quiet machine.
+  0.1% in one evaluation and within 0.3% between evaluations (the collector's timing moves with what else
+  the machine does: a difference under 0.3% on one project alone is not a result); the wall clock follows the machine's load and is taken only with `--wall N`, for a quiet machine.
   A structural change (who checks what, and when) can move the wall clock without moving the instructions,
   and the other way: such a delta is not landed on the instruction count alone.
 - A delta that needs the other port's history (tsrs's `--fast` caches are off under tsgo's history) is

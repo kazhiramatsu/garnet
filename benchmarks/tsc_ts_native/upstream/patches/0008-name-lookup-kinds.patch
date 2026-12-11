@@ -1,0 +1,101 @@
+A name's lookup steps over the ancestors it does nothing at
+
+`NameResolver.resolve` walks from an identifier up to its file, and at each ancestor asks for its
+locals, whether it is a deferred context, runs a switch over its kind and asks whether it is a
+self-reference location. Most ancestors are expressions and statements at which every one of those
+answers no: for 41 of the 351 kinds one of them reads the node (the 28 that hold locals, the other
+cases of the switch, the type query of the deferred contexts, the two assertions of `as const`), and a
+table by kind says which. An ancestor of another kind is stepped over as the loop's end steps over it.
+(From the patch 0016 of the benchmark's earlier base; the kinds are read off these sources.)
+
+One thread's instructions, plain builds under garnet: the compiler project -0.67% (-0.77% over the default
+run's processes), zod -0.55%, hono -0.39%, playwright -0.34%, vue -0.30%. The reports of the five projects
+are the same.
+
+diff --git a/packages/tsc-ts/src/compiler/name-resolver.ts b/packages/tsc-ts/src/compiler/name-resolver.ts
+index 792e1e0..71cc310 100644
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts
+@@ -160,6 +160,12 @@ export class NameResolver {
+     const nameIsConst = name === 'const';
+     let current = location;
+     loop: while (current !== undefined) {
++      // An ancestor of a kind nothing below reads (an expression, mostly) is only stepped over.
++      while (resolveStopsAt[current.kind] === 0) {
++        lastLocation = current;
++        current = current.parent;
++        if (current === undefined) break loop;
++      }
+       // `const` in `as const` is the expression's constant type, not a lookup.
+       if (nameIsConst && isConstAssertion(current)) return undefined;
+       // From the name of a namespace or enum, skip its own scope: its locals could conflict.
+@@ -581,6 +587,69 @@ class ScopeChangeFinder extends NodeVisitor {
+ const noArgs: readonly string[] = [];
+ const emptyTable: SymbolTable = new Map<string, Symbol>();
+ 
++/**
++ * The kinds at which a step of `NameResolver.resolve` does something, by what reads the kind there; at
++ * an ancestor of any other kind the step finds no locals, is no deferred context, no case of the switch
++ * and no self-reference location, and only moves on.
++ */
++function resolveStops(): Uint8Array {
++  const kinds: SyntaxKind[] = [
++    // `getLocals`: the kinds that hold locals (every function-like kind and the conditional type among them).
++    SyntaxKind.ForStatement,
++    SyntaxKind.ForInStatement,
++    SyntaxKind.ForOfStatement,
++    SyntaxKind.CaseBlock,
++    SyntaxKind.CatchClause,
++    SyntaxKind.Block,
++    SyntaxKind.FunctionDeclaration,
++    SyntaxKind.ClassDeclaration,
++    SyntaxKind.ClassExpression,
++    SyntaxKind.TypeAliasDeclaration,
++    SyntaxKind.JSTypeAliasDeclaration,
++    SyntaxKind.CallSignature,
++    SyntaxKind.ConstructSignature,
++    SyntaxKind.Constructor,
++    SyntaxKind.GetAccessor,
++    SyntaxKind.SetAccessor,
++    SyntaxKind.IndexSignature,
++    SyntaxKind.MethodSignature,
++    SyntaxKind.MethodDeclaration,
++    SyntaxKind.ClassStaticBlockDeclaration,
++    SyntaxKind.ArrowFunction,
++    SyntaxKind.FunctionExpression,
++    SyntaxKind.ConditionalType,
++    SyntaxKind.MappedType,
++    SyntaxKind.FunctionType,
++    SyntaxKind.ConstructorType,
++    SyntaxKind.SourceFile,
++    SyntaxKind.ModuleDeclaration,
++    // The cases of `resolve`'s switch that hold no locals (the module and the enum are also what a name is
++    // skipped from; the property declaration is also a deferred context).
++    SyntaxKind.EnumDeclaration,
++    SyntaxKind.PropertyDeclaration,
++    SyntaxKind.InterfaceDeclaration,
++    SyntaxKind.ExpressionWithTypeArguments,
++    SyntaxKind.ComputedPropertyName,
++    SyntaxKind.Decorator,
++    SyntaxKind.Parameter,
++    SyntaxKind.BindingElement,
++    SyntaxKind.InferType,
++    SyntaxKind.ExportSpecifier,
++    // `isDeferredContext`, beside the function-like kinds and the property declaration.
++    SyntaxKind.TypeQuery,
++    // `isConstAssertion`.
++    SyntaxKind.AsExpression,
++    SyntaxKind.TypeAssertionExpression,
++    // `isSelfReferenceLocation` reads the parameter, the function, class, interface, enum and module
++    // declarations and the type aliases: all above.
++  ];
++  const table = new Uint8Array(SyntaxKind.Count);
++  for (const kind of kinds) table[kind] = 1;
++  return table;
++}
++
++const resolveStopsAt: Uint8Array = resolveStops();
++
+ /** Whether class fields are emitted as standard `[[Define]]` fields. */
+ function getEmitStandardClassFields(options: CompilerOptions): boolean {
+   return getUseDefineForClassFields(options) && getEmitScriptTarget(options) >= ScriptTarget.ES2022;

@@ -9,6 +9,13 @@ TSC_TS_ARENA=0 for none under any host); the publish of the file is then the sco
 own copy of the loader's `ExternalModuleIndicatorOptions`, made with it: the one object a file refers to
 that the loader made before. (The patch 0011 of the benchmark's earlier base, on upstream's 8c3ea91.)
 
+What the work makes for itself on first use and keeps between files (the scanner that finds a
+diagnostic's range, the parser of lazily read JSDoc) is the scope's as well, and is forgotten when the
+scope ends (`forgetRangeScannerFile`, `forgetLazyJSDocFile`): kept, it was frozen with the scope, and the
+thread ended with a TypeError at the next file that needed it. A project with an error in every file lost
+five of its nine parse threads that way; what it reported was the same, its files were parsed on the main
+thread.
+
 Plain builds under garnet, the parse threads' own instructions (medians of five runs): the compiler
 project 3.136 -> 2.567 G (-18%), vue 4.109 -> 3.473, hono 1.504 -> 1.293, zod 8.245 -> 7.215, playwright
 6.716 -> 5.728 (-13 to -16%); the checkers' and the main thread's are the same. Nine alternating rounds,
@@ -38,27 +45,32 @@ index cc2cfe8..f6cb3cd 100644
  
  export const parallelParse = new ParallelParse();
 diff --git a/packages/tsc-ts/src/compiler/parse-thread.ts b/packages/tsc-ts/src/compiler/parse-thread.ts
-index dd23665..1420ba4 100644
+index dd23665..fb3129d 100644
 --- a/packages/tsc-ts/src/compiler/parse-thread.ts
 +++ b/packages/tsc-ts/src/compiler/parse-thread.ts
-@@ -4,7 +4,7 @@
+@@ -4,8 +4,9 @@
   * returns their bound source files, published, with the files they add.
   */
  import { publish } from '@scriptc/threads';
 -import { type ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
 +import { ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
  import { bindSourceFile } from './binder.js';
++import { forgetRangeScannerFile } from './binder-utilities.js';
  import { checkGrammarSourceFileInParseThread } from './checker-grammar.js';
  import { useThreadTextCaches } from './diagnostics.js';
-@@ -20,6 +20,7 @@ import {
+ import { CompilerHost, FileLoader } from './file-loader.js';
+@@ -20,8 +21,9 @@ import {
    PackageJsonLookups,
    PreparedBatch,
    PreparedFile,
 +  parallelParse,
  } from './parallel-parse.js';
- import { parseSourceFile } from './parser.js';
+-import { parseSourceFile } from './parser.js';
++import { forgetLazyJSDocFile, parseSourceFile } from './parser.js';
  import { mark, markAt, timeline } from './timeline.js';
-@@ -50,6 +51,35 @@ class PreparingHost extends CompilerHost {
+ import type { ParsedCommandLine } from './tsconfig.js';
+ 
+@@ -50,6 +52,43 @@ class PreparingHost extends CompilerHost {
      fileName: string,
      path: string,
      externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
@@ -69,7 +81,15 @@ index dd23665..1420ba4 100644
 +    const file =
 +      scope === undefined
 +        ? this.parsed(fileName, path, externalModuleIndicatorOptions, false)
-+        : scope(() => this.parsed(fileName, path, externalModuleIndicatorOptions, true));
++        : scope(() => {
++            const made = this.parsed(fileName, path, externalModuleIndicatorOptions, true);
++            // What the work makes for itself on first use and keeps between files (the scanner that finds a
++            // diagnostic's range, the parser of lazily read JSDoc) is the scope's too, and nothing of a
++            // scope is written once it has ended: the next file makes its own.
++            forgetRangeScannerFile();
++            forgetLazyJSDocFile();
++            return made;
++          });
 +    if (file === undefined) return undefined;
 +    const version = this.computesVersions ? computeHash(file.text) : '';
 +    this.prepared.push(
@@ -94,7 +114,7 @@ index dd23665..1420ba4 100644
    ): SourceFile | undefined {
      const t0 = timeline ? performance.now() : 0;
      const text = this.fs.readFile(fileName);
-@@ -58,7 +88,14 @@ class PreparingHost extends CompilerHost {
+@@ -58,7 +97,14 @@ class PreparingHost extends CompilerHost {
      const file = parseSourceFile(
        fileName,
        text,
@@ -110,7 +130,7 @@ index dd23665..1420ba4 100644
      );
      const t2 = timeline ? performance.now() : 0;
      bindSourceFile(file);
-@@ -69,8 +106,9 @@ class PreparingHost extends CompilerHost {
+@@ -69,8 +115,9 @@ class PreparingHost extends CompilerHost {
      if (this.grammarChecks && metadata !== undefined && !(this.options.skipLibCheck === true && file.isDeclarationFile))
        checkGrammarSourceFileInParseThread(file, this.options, metadata);
      // Published now, while its nodes are in cache: the chunk's publish (`ParseThread.load`) then skips
@@ -122,7 +142,7 @@ index dd23665..1420ba4 100644
      if (timeline) {
        const t3 = performance.now();
        this.readMs += t1 - t0;
-@@ -82,17 +120,6 @@ class PreparingHost extends CompilerHost {
+@@ -82,17 +129,6 @@ class PreparingHost extends CompilerHost {
            `file read ${(t1 - t0).toFixed(1)} parse ${(t2 - t1).toFixed(1)} bind ${(t3 - t2).toFixed(1)} ${text.length} ${fileName}`,
          );
      }
