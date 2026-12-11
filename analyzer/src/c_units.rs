@@ -300,6 +300,12 @@ fn classify(text: String) -> Result<Item, String> {
     }
     if let Some(k) = body_start(t) {
         let name = declared_name(&t[..k]).ok_or_else(|| format!("no function name: {}", first_line(t)))?;
+        // (the name is what precedes the first parenthesis: an attribute written out before the
+        // function's name is taken for it, every such function for the same one, and the program the
+        // units make starts and does nothing; a macro without parentheses is what the emitter writes)
+        if name == "__attribute__" {
+            return Err(format!("an attribute before a function's name, read as the name: {}", first_line(t)));
+        }
         // the body keeps the whitespace before its brace: sig + body is the original text
         let head = t[..k].trim_end();
         let sig = head.strip_prefix("static ").unwrap_or(head).to_string();
