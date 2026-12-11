@@ -37,7 +37,12 @@ function work(job: Job): void {
   const seen: number[] = [];
   port.on("message", (m: number) => {
     if (m === 0) {
-      if (job.kind === "waits") return;   // stays until it is terminated
+      if (job.kind === "waits") {
+        // says that it runs, and stays until it is terminated
+        const waiting: Answer = { index: job.index, sum: -1, seen };
+        port.postMessage(waiting);
+        return;
+      }
       const answer: Answer = { index: job.index, sum: sum(job.from, job.to), seen };
       port.postMessage(answer);
       port.close();
@@ -61,7 +66,12 @@ function main(): void {
     const options = { workerData: job, start: false };
     const w = new Worker(new URL(import.meta.url), options);
     running++;
-    w.on("message", (a: Answer) => lines.push(`a ${a.index} sum ${a.sum} seen ${a.seen.join(",")}`));
+    w.on("message", (a: Answer) => {
+      lines.push(`a ${a.index} sum ${a.sum} seen ${a.seen.join(",")}`);
+      // (terminated once it has answered: a timer could fire before a slow machine has started it,
+      // and a worker ended before it ran exits with another code under Node)
+      if (a.sum === -1) void w.terminate();
+    });
     w.on("error", (e: Error) => lines.push(`e ${i} ${e.message}`));
     w.on("exit", (code: number) => { lines.push(`x ${i} exit ${code}`); done(); });
     // posted before the worker runs
@@ -71,7 +81,6 @@ function main(): void {
   }
   Worker.startTogether?.(workers);
   for (const w of workers) w.postMessage(0);   // the work goes out once they run
-  setTimeout(() => { void workers[5]!.terminate(); }, 50);
 }
 
 function second(): void {

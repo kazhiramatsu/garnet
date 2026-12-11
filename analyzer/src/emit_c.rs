@@ -6751,6 +6751,11 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
         .collect();
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
+    // a local that holds a number whatever happens: typed as one, never a constant of another kind,
+    // and not one of the values that may be `undefined`
+    let mut non_numeric: BTreeSet<u32> = BTreeSet::new();
+    collect_non_numeric_consts(&f.body, &mut non_numeric);
+    let definite_number = |id: u32| prim.contains(&id) && !maybe_undef.contains(&id) && !non_numeric.contains(&id);
     let mut nb: BTreeSet<u32> = BTreeSet::new();
     let mut obs = |id: u32, nb: &mut BTreeSet<u32>| {
         if maybe_undef.contains(&id) {
@@ -6774,8 +6779,20 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
                         obs(rhs.0, &mut nb);
                     }
                 }
+                "==" | "!=" | "===" | "!==" => {
+                    // Against a number that is one for certain, `undefined` and NaN answer alike:
+                    // unequal to it, whatever it is (NaN included). Against a value that may be
+                    // `undefined` itself, or one that is no number, the comparison observes
+                    // (`undefined === undefined`).
+                    if !definite_number(rhs.0) {
+                        obs(lhs.0, &mut nb);
+                    }
+                    if !definite_number(lhs.0) {
+                        obs(rhs.0, &mut nb);
+                    }
+                }
                 _ => {
-                    // == != === !== and anything else: observing.
+                    // anything else: observing.
                     obs(lhs.0, &mut nb);
                     obs(rhs.0, &mut nb);
                 }
@@ -9426,11 +9443,15 @@ fn methods_by_name(program: &Program) -> BTreeMap<u32, Vec<u32>> {
 /// What is left unseen is a method or a function reached through a computed key or a reflection, which
 /// the generic entry checks (`ts_param_i64`).
 fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
-    // (a function without a direct entry has one entry for the calls that are seen and the others)
+    // (a function without a direct entry has one entry for the calls that are seen and the others; an
+    // exported function is one like any other: its module's namespace object, where the program makes
+    // one, stores its value, which is a use of the value. TSAOT_EXPORTS_INDIRECT=1 keeps the exports
+    // out of the facts, as they were before Session 372, for a measurement.)
+    let exports_indirect = std::env::var("TSAOT_EXPORTS_INDIRECT").as_deref() == Ok("1");
     let mut indirect: BTreeSet<u32> = program
         .functions
         .iter()
-        .filter(|f| f.is_exported || !direct_entry_enabled() || !direct_entry_eligible(f))
+        .filter(|f| (exports_indirect && f.is_exported) || !direct_entry_enabled() || !direct_entry_eligible(f))
         .map(|f| f.id.0)
         .collect();
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
