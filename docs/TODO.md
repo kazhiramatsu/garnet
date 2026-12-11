@@ -14664,3 +14664,17 @@ directory's entries (`getattrlistbulk`); it is 6 ms of the phase at most.
 Waiting on a decision (asked): helping the fixed ranges that meet no instantiation limit (vue about 200 ms
 from 270, zod about 300 from 435, by the checkers' finish times), which makes the output rest on an
 assumption upstream makes of a whole round only.
+
+Lined up against tsrs after (5) and (6) (`tsc_ts_vs_tsrs.py`, minimum of 9, a quiet machine; ms; tsrs / before
+this session's work on one thread / now, and now over tsrs):
+
+| | one thread | four checkers | every core |
+|---|---|---|---|
+| compiler | 302 / 608 / 576 (1.90) | 141 / 200 / 192 (1.36) | 118 / 176 / 171 (1.45) |
+| vue | 483 / 1,032 / 961 (1.99) | 185 / 358 / 332 (1.79) | 117 / 288 / 256 (2.19) |
+| hono | 102 / 211 / 202 (1.98) | 58 / 81 / 78 (1.34) | 41 / 84 / 80 (1.93) |
+| zod | 772 / 1,557 / 1,478 (1.91) | 297 / 506 / 472 (1.59) | 193 / 449 / 421 (2.19) |
+| playwright | 477 / 1,004 / 966 (2.03) | 197 / 341 / 328 (1.67) | 134 / 284 / 267 (2.00) |
+
+One thread's instructions: compiler 10.19 -> 9.28 G (tsrs 4.90), vue 18.96 -> 16.54 G (8.72), zod 25.46 ->
+23.07 G (13.25), playwright 15.97 -> 14.85 G (7.53), hono 3.54 -> 3.37 G (1.73). `build/up` is this build.
