@@ -81,8 +81,9 @@ bodies do not run in a program whose computed calls pass what the written ones d
 
 ## Left
 
-- A parameter of an exported function has no fact (`is_exported` seeds `infer_indirect_funcs`, from before the
-  whole-program build): with the rule above nothing needs it, and it is the next slice.
+- (Done in the next commit: a parameter of an exported function has facts. `is_exported` seeded
+  `infer_indirect_funcs` from before the whole-program build; with the rule above nothing needs it.
+  `TSAOT_EXPORTS_INDIRECT=1` restores it for a measurement.)
 - A constructor has no fact. A call by name could count the receiver's class (the table's candidates only)
   where the receiver is a stable class, as a resolved call does.
 - The join starts from nothing known and runs eight rounds: a parameter passed along a recursion, or along

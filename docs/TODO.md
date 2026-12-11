@@ -14577,3 +14577,61 @@ Next: the single thread (parse 2.7 to 3.1 times tsrs: the scanner's identifiers 
 work), the work the checkers repeat (a helper's cold start on a shared container among it), a file without its
 function bodies for the checkers to start before checker.ts is parsed (the earlier `0006`; with `0004` every
 helper needs the file in full).
+
+### Session 372 (5): one thread. A class made unstable by an empty Map, parameter facts made sound, an element read compared unboxed
+
+The check of one thread is 1.75 times tsrs's and its profile is flat (the largest function 2.8%), so the
+work was on what the generated code does at every such site. Tools: `scripts/prof_merge.py` (the workers'
+profiles added up), `scripts/prof_fn.py` (a function's instructions with their samples), `prof_window.py`
+over several runs.
+
+- **`Type` was an unstable class** (exporter, `class_extract.ts`). `this.enumLiterals = enumLiterals = new
+  Map()` in checker-type-factory.ts is an expression of type `Map<any, any>` flowing into
+  `Map<string | number, Type>`: the structural flow took the `any` for a value, and `Type` with its 22
+  subclasses lost their struct reads. A read of `type.flags` was an object test, a class interval test,
+  a load, a conversion to double (the guard's failing side returns any value) and, at every bitwise use,
+  a conversion back (`fjcvtzs`, which the C compiler cannot fold: 1,866 such sites). An assignment used
+  as a value whose right side is a container constructed empty now brings what its targets hold and
+  nothing else (`emptyAssignmentSources`; `new Map()` alone was already exempt). One thread, instructions:
+  compiler 10.19 -> 9.31 G (-8.6%), vue 18.96 -> 16.70 G (-11.9%), zod 25.47 -> 23.29 G (-8.5%), playwright
+  15.98 -> 14.94 G (-6.5%), hono 3.56 -> 3.39 G (-4.6%); cycles -4.5 to -6%. `TSAOT_STRUCTURAL_LOG=1` names
+  the line that makes a class unstable: read it for the classes a program's hot code is about. Left
+  unstable in tsc-ts: `Program`, `PathIndexes`, `CheckerResult`, `PreparedBatch` (casts of what crosses a
+  worker's boundary: real).
+- **A parameter's fact did not count every call** (`docs/param_facts_design.md`): found while reading why
+  `hasSyntacticModifier(node, flags)` takes a double. Silent on `main`: `[1, 3.5].map(work)` with `work`
+  called directly with integers elsewhere answered `0,6` for `0,6.5`; a method called through an
+  interface, read as a value, by a computed key, a setter stored through `any` likewise. Now a typed call
+  site's arguments are in the join (a call by name contributes to every class method of the name) and every
+  other entry tests its arguments, entering the function's wide entry (the body emitted with no fact)
+  when one does not fit. tsc-ts: 733 wide entries, the binary +3.3%, the instructions +0.2 to +0.3%.
+  With it the exported functions have facts (they had none, from before the whole-program build): 1,320
+  direct entries with an integer parameter where 959 had one, for no measurable change of the
+  instructions (the conversions that mattered were the field reads above).
+- **An element read compared with a certain number stays unboxed** (`needs_box_numeric_locals`): `const k =
+  keys[i]!; if (k === key)` over a `Float64Array` compared boxed values through `ts_eq_num` (the read may
+  be `undefined`, and `===` was an observing use). `undefined` and NaN are both unequal to a number.
+  `Relation.get` was 6.7% of vue's heaviest checker. Instructions -0.2 to -1.3%.
+
+Measured and left: the frozen test of a typed store costs 1.2 to 1.6% of the instructions (12,542 sites;
+`TSAOT_FROZEN_STORES=0`, a measurement build). Removing it soundly needs which classes a published graph
+or an arena can hold, and the scanner's and the parser's own objects are in the arena.
+
+Every core, minimum of 9 alternating rounds (ms; before / after): compiler 190 / 185, vue 291 / 270, hono
+86 / 83, zod 461 / 435, playwright 282 / 274. One thread: compiler 630 / 600, vue 1,050 / 990, zod 1,600 /
+1,530, playwright 1,030 / 990.
+
+Where the rest is:
+- vue and zod with every core are their heaviest fixed range (vue: one checker ends at 214 ms, the first
+  at 70; its relation table has 376 K entries where the others have 6 to 55 K). A round with an
+  instantiation limit stays on fixed ranges without help, as upstream's does, because a helper's result
+  for a file equals its owner's only where neither meets a limit, and what a cold checker would have met
+  cannot be known from a warm one (the depth is the stack's: every lazy cache shortens it). Helping the
+  ranges that meet no limit would take vue to about 200 ms and zod to about 300; it rests on "a file that
+  meets no limit in one checker meets none in another", which upstream assumes of a round without a
+  limit and not of a range. Not done: a decision about what the output may depend on.
+- One thread, the check: kind-switch accessors (`getLocals`, `getText`, `getName`, ...: about 4%, a jump
+  table and a class test each), the link tables (5.8%), allocation and the young collections (8 to 9%),
+  calls (the prologues and epilogues are 15% of the samples: `isSimpleTypeRelatedTo` saves ten registers
+  before its first test, its worker inlined into it by the one-call-site rule).
+- The parse (2.9 times tsrs): the scanner's identifiers (a quarter), spread thin after that.
