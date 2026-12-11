@@ -14687,3 +14687,163 @@ this session's work on one thread / now, and now over tsrs):
 
 One thread's instructions: compiler 10.19 -> 9.28 G (tsrs 4.90), vue 18.96 -> 16.54 G (8.72), zod 25.46 ->
 23.07 G (13.25), playwright 15.97 -> 14.85 G (7.53), hono 3.54 -> 3.37 G (1.73). `build/up` is this build.
+
+### Session 372 (7): the tsc-ts patches read again by reviewers that did not write them (Kaz: "are they really good"): wrong diagnostics in three of the earlier base's and in four of upstream's, corrected; what paid, carried over
+
+Kaz pointed at the twenty patches of `benchmarks/tsc_ts_native/patches` (0014 to 0020 added on 2026-12-10 and 11
+by other sessions, with garnet's side in `171a7a7`, `8d0f5f5`, `8b2a9ab`, `37a3796`, `9632574`, `000ac40`) and
+asked whether they are really good; then: apply what is worth applying, and write it again where that makes it
+better. Three things were done: each patch measured alone; each read by a reviewer that had not written it (three
+agents, read-only, told to find where "nothing the compiler reports changes" is false outside the corpus; the
+third on upstream's `0001` to `0004`, which are this session's own); and what both left standing carried to
+upstream's base. **Every defect below passed the corpus (6,537 cases, one thread and two checkers) and the five
+projects four ways.** The reviewers found them in one to two hours each.
+
+**Each patch of the earlier base alone** (`c002e8e` with the first N patches, plain builds `build/rv-pNN`; one
+thread's instructions against the stack before it, %):
+
+| patch | compiler | vue | hono | zod | playwright |
+|---|---|---|---|---|---|
+| `0014` contiguous chunks | +0.2 | +0.1 | -0.1 | -0.2 | +0.1 |
+| `0015` CR LF line starts | -1.2 | 0 | 0 | 0 | 0 |
+| `0016` checker fast paths | -1.5 | -5.8 | -3.1 | -3.4 | -2.4 |
+| `0017` `--fast`, not given | +0.2 | +0.1 | -0.2 | +0.1 | +0.3 |
+| `0018` file calls, one and two type arguments | -5.2 | +2.3 | -3.1 | -0.9 | -0.5 |
+| `0019` the shared cache of file calls | 0 | -2.8 | +0.2 | -1.2 | 0 |
+| `0020` flat caches, member plans | +1.2 | +1.0 | +1.2 | -0.7 | -1.5 |
+
+`--fast` on the twenty: -0.7 to -3.0% more. Every core, ms (minimum of 9), 0013 / 0019 / 0020 / 0020 with
+`--fast`: compiler 158 / 152 / 155 / 157, vue 241 / 227 / 235 / 230, hono 80 / 76 / 79 / 79, zod 423 / 381 /
+386 / 378, playwright 278 / 269 / 268 / 269. `0020` in two halves: the flat `TypeListCache` +0.0 to +0.7% on every
+project, the member plans -1.5 and -2.0% on zod and playwright and +1.1 and +0.8% on the compiler project and vue.
+
+**What was wrong in the earlier base's** (each shown on the native builds):
+
+- `0016`, errors lost. `isWeakType`'s answer was kept from a moment when a type has its own members and not yet
+  its bases' (`interface C<T> extends Opt, Marker<T extends C<T> ? 1 : 2> {}`: the TS2559 of `const c: C<number>
+  = s` gone). The unmatched properties of a lazily instantiated target were read through the class's member
+  positions, which a computed name that goes through an instantiation of its own interface leaves stale: a
+  missing property accepted, or an uncaught TypeError. `Types` of `--extendedDiagnostics` changed.
+- `0018` and `0019`, TS2307 for files the system finds, on one thread and in a build: a directory's cached
+  entries answered for every name (an import in another case or normal form, a directory entered and not
+  read, a build's own outputs); a null byte in `files` was an uncaught TypeError; the host's cache answered
+  every `readFileSync` of a `.json` and every `realpathSync` of the process.
+- `0020`: the order of a type's properties in a message followed the instantiation checked first.
+- `0014` and `0017` gain nothing measurable (and upstream's sources make the members `--lazyMembers` avoids).
+- Sound: `0015`; of `0016` the name lookup's table of kinds, the literal pairs, the pending states cache; of
+  `0018` the one- and two-argument lookups; `0020`'s flat caches (slower, not wrong).
+
+`0014` and `0016` to `0020` are now in `patches/retired/`, not applied (`patches/README.md` says why, patch by
+patch); `0015` stays; the build's profile training no longer passes `--fast`.
+Built with what stays (`build/rv-keep`): the five projects in three modes, the five checker cases and the
+corpus (one thread and two checkers) are those of the build of `0001` to `0013`; one thread's instructions
+-1.16% on the compiler project (`0015`) and unchanged on the four others, where the twenty had -4 to -6%.
+
+**What was wrong in upstream's base, `0001` to `0005`** (this session's; `build/up-s372-6` is that build):
+
+- `0005`: the file-system part of `0018` and `0019` as it was, and here the main thread resolves, so the
+  TS2307 cases were wrong in the default run too.
+- `0004`: in an incremental program, a build or a watch, a global diagnostic that only a helper found was
+  dropped (TS2318 for a generator under `lib: ["es5"]` in a module of 240 K characters: status 0, nothing
+  printed); a helper that died had taken statements nobody then checked, and the file was "clean".
+- `0001` with garnet's `Worker.startTogether`: a worker the starter could not fork ended as an exit with code
+  1 and no 'error'; tsc-ts waits for a message or an 'error', so under a process limit the compile ended with
+  status 0 and nothing printed, or hung (upstream throws); a batch's pipes that could not all be made aborted;
+  `terminate()` could signal a pid the starter had reaped.
+- `0002`: the number of checkers came from the fixed ranges' plan (8 where upstream has 10 for a program bound
+  by one library), no checker retired at the memory limit, Node ran the new schedule.
+- `0003`: a scanner made inside a file's scope was frozen with it, and a parse thread died at the next file's
+  error (a project with an error in every file: five of nine threads; the reports the same).
+
+**The corrections.**
+- `0005`: `CachedFileSystem` answers from a directory's entries only where made for one compile of the command
+  line, a listed name is there, an unlisted name is absent only if it is plain ASCII among names that are all
+  ASCII and of which none differs from it only in case, a directory without entries answers nothing; the
+  host's calls are inside the `try` again; `readFileUtf8` and `realpath` take a `cached` argument that
+  `node:fs` never passes; a directory with a name that is not UTF-8 is read as upstream reads it.
+- `0004`: no board in an incremental program, a build or a watch, nor where the checkers share results; a
+  round in which a thread failed checks every file with a board whole; the board's own word is read.
+- `0002`: the count from upstream's plan, retirement as on the queue, a check under Node upstream's.
+- `0003`: what a file's work makes for itself on first use is forgotten with its scope.
+- `runtime/ts_rt.c`: a worker without a process or a pipe is an 'error' and an 'exit' with 1; a batch that
+  cannot be started as one is started one worker at a time; a message to a worker that is gone is dropped
+  (macOS raises SIGPIPE for the process, where blocking it in the thread does not hold it: `F_SETNOSIGPIPE` on
+  the parent's end); `terminate()` signals nothing that has ended; a status nobody has is an 'error'.
+- `runtime/node_host.c`: the cache's cursor moves only where the bytes fit, a slot being written is waited for
+  a bounded time, a caller never takes the slot of its key for its own answer, only a failure that is the
+  path's own is kept, a cached real path is decoded as an uncached one, `fileSize` is `statSync(path).size`.
+
+**Gates added**, each of which the builds before the corrections fail:
+- `scripts/tsc_ts_fs_same.py`: 24 trees that differ in their file system only (20 of 43 runs differed).
+- `scripts/tsc_ts_threads_same.py`: a shared module in an incremental program and a build, a checker killed
+  while statements are shared, an error in every file, a program bound by one library, each with workers that
+  cannot be forked (`TSAOT_WORKER_FORK_FAIL`): 7 of 21 runs differed.
+- `scripts/tsc_ts_up_same.sh` also compares one thread's counts of files, lines, identifiers, symbols, types
+  and instantiations.
+- `benchmarks/tsc_ts_native/tests/cases/checker`: the five programs that showed `0016` and `0020`.
+- `tests/worker_start_gate.sh` (in `ci_fast.sh`): 12 cases of workers the system has no process or pipe for.
+- `tests/conformance/exhaustive/node/fs_host_cache_is_not_node_fs.ts`: with the host's cache on, a file
+  written and read back is read from the disk.
+
+**Carried to upstream's base** (each a commit of the working copy against the one before, `tsc_ts_delta.py
+eval`; one thread's instructions, %; the first three are patches `0006` to `0008`):
+
+| | from | compiler | vue | zod | hono | playwright | |
+|---|---|---|---|---|---|---|---|
+| two enum members of different values | tsrs, `0010` | -0.92 | +0.11 | +0.03 | +0.15 | +0.08 | kept |
+| `getTypeOfSymbol`'s cached type first | tsrs, `0012` | -0.25 | -0.22 | -0.14 | +0.07 | -0.10 | kept |
+| the name lookup's table of kinds | `0016` | -0.67 | -0.30 | -0.55 | -0.39 | -0.34 | kept |
+| CR LF line starts | `0015` | -0.01 | 0 | 0 | 0 | 0 | not kept: line starts are made on first use here |
+| a reference of one or two type arguments | `0018` | +0.04 | -0.09 | -0.33 | +0.06 | +0.01 | not kept: upstream's own list took it |
+| the relation slot's product | `0018` | 0 | 0 | +0.08 | +0.04 | 0 | not kept: cycles within the noise |
+| two literals that are no enum members | `0016` | +0.16 | -0.08 | +0.03 | +0.16 | +0.14 | not kept: worse |
+
+One process's count repeats within 0.1% in one evaluation and within 0.3% between evaluations (the collector's
+timing moves with the machine): a difference under 0.3% on one project alone is not a result. Not carried at
+all: `0014`, `0017`, `0020`, and of `0016` the weak-type cache, the lazy unmatched properties and the early
+return of `getApplicableIndexInfoForName`. Upstream has by now, in its own form: the instantiation cache's
+list, the alias tested before its arguments, one `getContextualType` for a mutable location, the inference
+context as its own mapper, the last member states.
+
+**Now against before and tsrs** (`build/up` from the eight patch files, `build/up-s372-6` yesterday's; the
+gates of both sides, below). One thread's instructions: the compiler project 9.254 -> 9.089 G (-1.78%; tsrs
+4.90), zod 22.975 -> 22.867 (-0.47%; 13.21), playwright 14.800 -> 14.747 (-0.35%; 7.51), vue 16.490 -> 16.439
+(-0.31%; 8.71), hono 3.357 -> 3.350 (-0.23%; 1.73). Lined up (`tsc_ts_vs_tsrs.py`, minimum of 9, ms; tsrs /
+before / now, and now over tsrs):
+
+| | one thread | four checkers | every core |
+|---|---|---|---|
+| compiler | 305 / 580 / 571 (1.87) | 140 / 190 / 189 (1.35) | 118 / 165 / 164 (1.40) |
+| vue | 483 / 955 / 950 (1.97) | 185 / 327 / 330 (1.78) | 121 / 257 / 254 (2.11) |
+| hono | 102 / 201 / 200 (1.96) | 60 / 77 / 79 (1.32) | 42 / 79 / 79 (1.89) |
+| zod | 764 / 1,452 / 1,445 (1.89) | 303 / 469 / 472 (1.56) | 193 / 412 / 412 (2.13) |
+| playwright | 476 / 951 / 952 (2.00) | 198 / 322 / 323 (1.63) | 136 / 256 / 269 (1.98) |
+
+The default run over fifteen alternating rounds, minimum / median ms, before -> now: the compiler project
+177.8 / 180.7 -> 175.0 / 179.3, vue 248.4 / 255.4 -> 250.8 / 257.9, playwright 256.9 / 269.6 -> 256.1 / 273.3,
+zod 416.4 / 427.7 -> 419.5 / 424.2, hono 76.2 / 79.2 -> 74.8 / 79.4: the corrections cost nothing that shows.
+The distance to tsrs is where it was (1.9 to 2.0 on one thread): what is left of the earlier base's patches
+that is both exact and a gain was a point or two, and the rest of the distance is the cost of each
+operation, as Session 372 (6) found.
+
+**Gates.** tsc-ts, `build/up` against `build/up-plain` (upstream's sources unpatched): the five projects four
+ways and one thread's counts, the same with every round started as if a checker had taken another's files
+and with every container's statements shared; the 43 file-system runs; the 21 thread runs; the five checker
+cases; TypeScript's `compiler` and `conformance` cases (12,444) on one thread and with two checkers; the
+`compiler` cases with every container shared against none (6,537 identical, 356 checked again whole). garnet:
+unit, conf all 909/909, bench (one string kernel 1 ms over its budget right after the conformance run, 104
+of 105 ms alone), ci (the worker gate in it).
+
+Remaining:
+- garnet's side of the other sessions' work (`171a7a7` Map/Set filter, `8d0f5f5` module captures and Map/Set
+  writes, `000ac40` the cage's commit and fresh blocks) was not read again here.
+- A checker's retirement at the memory limit on the fixed ranges with help is written and not run (Linux
+  only: this machine has no `/proc`), and nothing here ran under Node.
+- The member plans of `0020` (-1.5 and -2.0% on zod and playwright): a plan must be checked against the
+  declarations it was made from before it is replayed. Not written.
+- `tsc_ts_corpus_diff.py` compiles a case as one file: a reviewer split the `// @filename` units (2,025
+  multi-file cases) and ran `conformance` too. Nothing more was found that way; the gate here now runs
+  `conformance` as well (12,444 cases), still one file a case.
+- A review by an agent that did not write the change is now part of landing a tsc-ts patch
+  (`benchmarks/tsc_ts_native/deltas/README.md`): the three reviews cost about 2 M tokens and found every
+  defect above.
