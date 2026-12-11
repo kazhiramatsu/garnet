@@ -4483,6 +4483,13 @@ static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
   if (TS_RT_LIKELY(a->o.h.gen != TS_GEN_OLD)) return;
   uint32_t card = u >> TS_CONTAINER_CARD_SHIFT;
   if ((a->o.h.flags & TS_HDR_REMEMBERED) && (a->gc_dirty_all || (card >= a->gc_dirty_first && card < a->gc_dirty_end))) return;
+  /* a value that is no young cell is nothing to remember (a number, undefined, an old cell): the test the
+     out-of-line half starts with, made here, as a field's barrier makes it (ts_write_barrier_hdr). Most
+     stores into an old array that reach this line are such: the call returned at once (1.1% of tsc-ts's
+     check in the call and its return, Session 372). */
+  if (!ts_is_heap_ref(v)) return;
+  uint64_t vp = ts_payload(v);
+  if (!vp || ((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
   ts_array_remember(a, u, v);
 }
 static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){

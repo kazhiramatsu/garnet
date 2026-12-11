@@ -14635,3 +14635,32 @@ Where the rest is:
   calls (the prologues and epilogues are 15% of the samples: `isSimpleTypeRelatedTo` saves ten registers
   before its first test, its worker inlined into it by the one-call-site rule).
 - The parse (2.9 times tsrs): the scanner's identifiers (a quarter), spread thin after that.
+
+### Session 372 (6): the array store barrier's value test in line; what did not pay
+
+- **An old array's store tests the value before the out-of-line half** (`ts_array_remember_inline`, ts_rt.h):
+  a store into an old array whose card is clean called `ts_array_remember`, which returned at once for a
+  value that is no young cell (a number, `undefined`, an old cell), as most are: 1.1% of tsc-ts's check was
+  in the call and its return. The test is the one the callee starts with, as a field's barrier has it in
+  line. One thread, instructions -0.45 to -0.8%, cycles -0.3 to -1.1% (five rounds, five projects).
+- The unit split refuses a function whose attribute is read as its name (`static __attribute__((noinline))
+  tsv fn_1_f_d(...)` is named `__attribute__` by `declared_name`: every such function was taken for one, the
+  units linked, and the program started and did nothing).
+
+Tried and not kept (one thread, the five projects):
+- A large function with one call site in a small one kept out of line (`isSimpleTypeRelatedTo` and its
+  worker: the C compiler inlines a static function with one call site whatever its size, and the small
+  function then saves the large one's registers before its first test): 149 such functions at caller <= 40
+  and callee >= 100 instructions, the instructions within 0.1%, the cycles within the noise.
+- `-O3` for the generated code: the instructions within 0.05%.
+- `TSAOT_FROZEN_STORES=0` (a measurement, unsound): 1.2 to 1.6%, see (5).
+
+Where zod's parse phase is (94 ms for 2,371 files on nine threads, each thread 82% busy): 20% of the
+threads' time is file-system calls (`open` 10.7%: 8 to 10 microseconds a file, as for any compiler; `stat`
+6.6%, half of it the size of each file a thread found, which the main thread wants so that large files go
+out first, half the existence of paths whose directory is not in the cache). The sizes could come with the
+directory's entries (`getattrlistbulk`); it is 6 ms of the phase at most.
+
+Waiting on a decision (asked): helping the fixed ranges that meet no instantiation limit (vue about 200 ms
+from 270, zod about 300 from 435, by the checkers' finish times), which makes the output rest on an
+assumption upstream makes of a whole round only.
