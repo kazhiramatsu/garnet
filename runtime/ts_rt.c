@@ -283,7 +283,7 @@ extern void __asan_poison_memory_region(const void *addr, size_t size);
 #define GC_BLOCK_BITMAP_WORDS (GC_BLOCK_GRANULES / 64u)
 #define GC_PAYLOAD_SMALL_MAX ((size_t)32768u)
 #define GC_PAYLOAD_NCLASS 64
-#define GC_CAGE_COMMIT_BLOCKS 16u   /* the frontier commits 1 MiB at a time */
+#define GC_CAGE_COMMIT_BLOCKS 128u  /* the frontier commits 8 MiB at a time */
 enum { GC_BLK_FREE = 0, GC_BLK_PAYLOAD = 1, GC_BLK_LARGE = 2, GC_BLK_LARGE_CONT = 3, GC_BLK_CELL = 4, GC_BLK_LARGE_CELL = 5,
        GC_BLK_REGION = 6 };   /* a shared worker's region, in the parent: never allocated into, swept or scanned */
 /* ---- Shared regions (docs/published_graphs_design.md, "Sharing by fork") ----
@@ -604,9 +604,11 @@ static char* gc_space_refill_z(gc_pclass* classes, uint8_t state, unsigned cls, 
   }
   uint32_t bi = gc_block_take();
   gc_block* b = &g_blocks[bi];
-  memset(b, 0, sizeof(*b));
+  if (!g_block_take_fresh){
+    memset(b, 0, sizeof(*b));
+    memset(gc_block_bitmap(bi), 0, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS);
+  }
   b->state = state; b->cls = (uint8_t)cls; b->epoch = g_payload_epoch;
-  memset(gc_block_bitmap(bi), 0, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS);
   /* new blocks join the head of the class list; the scan continues there */
   b->next = c->head; c->head = bi + 1u; c->scan = bi + 1u;
   uint32_t ncells = (uint32_t)(GC_BLOCK_BYTES / size);

@@ -1,0 +1,786 @@
+diff --git a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+index 1204fac..6eba3d0 100644
+--- a/packages/tsc-ts/src/compiler/checker-members.ts
++++ b/packages/tsc-ts/src/compiler/checker-members.ts
+@@ -18,9 +18,11 @@ import {
+   type InterfaceType,
+   type IntersectionType,
+   type MappedType,
++  BaseMergePlan,
+   MemberNames,
+   ObjectFlags,
+   type ObjectType,
++  OwnMemberPlan,
+   type Signature,
+   SignatureFlags,
+   SignatureKind,
+@@ -515,6 +517,44 @@ export class PendingInstantiatedMembers extends PendingMembers {
+       this.orderedProperties = ordered;
+       return ordered;
+     }
++    if (this.baseCount === 1 && this.owner !== undefined && this.sourceTable !== undefined) {
++      const base = this.firstBase;
++      let baseProps: Symbol[];
++      if (base !== undefined) {
++        const bp = base.pendingMembers;
++        if (
++          bp !== undefined &&
++          bp.materializedProperties === undefined &&
++          !(bp as PendingInstantiatedMembers).resolving &&
++          (bp as PendingInstantiatedMembers).sourceTable !== undefined
++        )
++          baseProps = (bp as PendingInstantiatedMembers).lazyPropertiesInOrder(base);
++        else baseProps = base.properties;
++      } else {
++        baseProps = this.firstBaseProperties!;
++      }
++      const owner = this.owner;
++      let byBase = owner.orderedWithBase1;
++      if (byBase !== undefined) {
++        const cached = byBase.get(baseProps);
++        if (cached !== undefined) {
++          this.orderedProperties = cached;
++          return cached;
++        }
++      }
++      const members = new Map<string, Symbol>();
++      let i = 0;
++      for (const [id, sym] of this.sourceTable) {
++        if (this.state(i) !== MemberState.Skipped) members.set(id, sym);
++        i++;
++      }
++      addInheritedMembers(members, baseProps);
++      ordered = getNamedMembers(this.c, members, t.symbol);
++      if (byBase === undefined) owner.orderedWithBase1 = byBase = new Map<Symbol[], Symbol[]>();
++      byBase.set(baseProps, ordered);
++      this.orderedProperties = ordered;
++      return ordered;
++    }
+     const members = new Map<string, Symbol>();
+     let i = 0;
+     for (const [id, sym] of this.sourceTable!) {
+@@ -574,17 +614,129 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   materialize(t: StructuredType): void {
+     const c = this.c;
+     t.pendingMembers = undefined;
+-    const members = this.ownTable();
+-    this.instantiated = undefined;
++    const owner = this.owner;
+     if (!this.hasBases) {
++      if (owner !== undefined && this.sourceTable !== undefined) {
++        let plan = owner.ownMemberPlan;
++        if (plan === undefined) {
++          const ordered =
++            owner.orderedDeclaredProperties ??
++            (owner.orderedDeclaredProperties = getNamedMembers(c, this.sourceTable, t.symbol));
++          const syms = ordered;
++          const n = syms.length;
++          const positions: number[] = new Array(n);
++          const namesArr: string[] = new Array(n);
++          const posByName = new Map<string, number>();
++          for (let k = 0; k < n; k++) {
++            const sym = syms[k]!;
++            const nm = sym.name;
++            positions[k] = this.positions.get(nm)!;
++            namesArr[k] = nm;
++            posByName.set(nm, k);
++          }
++          const tableOrder: number[] = [];
++          let i = 0;
++          for (const [id] of this.sourceTable) {
++            if (this.state(i) !== MemberState.Skipped) tableOrder.push(posByName.get(id)!);
++            i++;
++          }
++          if (tableOrder.length === n) {
++            const names = new MemberNames(namesArr, posByName, tableOrder);
++            plan = new OwnMemberPlan(syms, positions, names);
++            owner.ownMemberPlan = plan;
++            owner.lastMemberNames = names;
++          }
++        }
++        if (plan !== undefined) {
++          const syms = plan.syms;
++          const positions = plan.positions;
++          const n = syms.length;
++          const properties: Symbol[] = new Array(n);
++          for (let k = 0; k < n; k++) properties[k] = this.memberAt(positions[k]!, syms[k]!);
++          this.instantiated = undefined;
++          t.membersValue = undefined;
++          t.propertiesValue = properties;
++          t.pendingMembers = new PropertyMembers(properties, plan.names);
++          return;
++        }
++      }
++      const members = this.ownTable();
++      this.instantiated = undefined;
+       t.membersValue = members;
+       t.propertiesValue = getNamedMembers(c, members, t.symbol);
+       this.keepTableOnDemand(t, members);
+       return;
+     }
++    // Fast path for 1-base generic class/interface instantiations (e.g. ZodString extends ZodType):
++    // reuse precomputed sorted merge plan keyed by base MemberNames (zero Map / zero compareSymbols).
++    const resolving = this.resolving;
++    if (!resolving && this.baseCount === 1 && owner !== undefined && this.sourceTable !== undefined) {
++      const base = this.firstBase;
++      const baseProps = base !== undefined ? base.properties : this.firstBaseProperties!;
++      const basePending = base !== undefined ? base.pendingMembers : undefined;
++      const baseNames = basePending instanceof PropertyMembers ? basePending.names : undefined;
++      if (baseNames !== undefined) {
++        const baseTarget: Type = (base as TypeReference).target ?? base!;
++        const plan = owner.baseMergePlans?.get(baseNames);
++        if (plan !== undefined && plan.baseTarget === baseTarget && baseProps.length === baseNames.names.length) {
++          const srcIdx = plan.srcIdx;
++          const ownSyms = plan.ownSyms;
++          const n = srcIdx.length;
++          const properties: Symbol[] = new Array(n);
++          for (let k = 0; k < n; k++) {
++            const si = srcIdx[k]!;
++            properties[k] = si >= 0 ? this.memberAt(si, ownSyms[k]!) : baseProps[-si - 1]!;
++          }
++          this.instantiated = undefined;
++          t.membersValue = undefined;
++          t.propertiesValue = properties;
++          t.pendingMembers = new PropertyMembers(properties, plan.names);
++          return;
++        }
++        // Build normally on first sight and record the reusable merge plan if every entry is clean.
++        const members = this.ownTable();
++        this.instantiated = undefined;
++        addInheritedMembers(members, baseProps);
++        const properties = getNamedMembers(c, members, t.symbol);
++        t.membersValue = members;
++        t.propertiesValue = properties;
++        this.keepTableOnDemand(t, members);
++        const resultPending = t.pendingMembers as PendingMembers | undefined;
++        if (resultPending instanceof PropertyMembers && resultPending.names !== undefined) {
++          const n = properties.length;
++          const srcIdx: number[] = new Array(n);
++          const ownSyms: (Symbol | undefined)[] = new Array(n);
++          let ok = true;
++          for (let k = 0; k < n; k++) {
++            const p = properties[k]!;
++            const ownPos = this.positions.get(p.name);
++            if (ownPos !== undefined && this.state(ownPos) !== MemberState.Skipped) {
++              srcIdx[k] = ownPos;
++              ownSyms[k] = this.sourceTable.get(p.name)!;
++            } else {
++              const bIdx = baseNames.positions.get(p.name);
++              if (bIdx !== undefined && baseProps[bIdx] === p) {
++                srcIdx[k] = -(bIdx + 1);
++                ownSyms[k] = undefined;
++              } else {
++                ok = false;
++                break;
++              }
++            }
++          }
++          if (ok) {
++            let plans = owner.baseMergePlans;
++            if (plans === undefined) owner.baseMergePlans = plans = new Map<MemberNames, BaseMergePlan>();
++            plans.set(baseNames, new BaseMergePlan(baseTarget, baseNames, resultPending.names, srcIdx, ownSyms));
++          }
++        }
++        return;
++      }
++    }
++    const members = this.ownTable();
++    this.instantiated = undefined;
+     // While the bases are resolved, tsgo's `properties` holds the own members and its table
+     // grows by each base as it is resolved; the rest of resolution continues eagerly.
+-    const resolving = this.resolving;
+     const ownProperties = resolving ? getNamedMembers(c, members, t.symbol) : undefined;
+     for (let i = 0; i < this.baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
+     t.membersValue = members;
+diff --git a/packages/tsc-ts/src/compiler/checker-type-operators.ts b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+index 39d5cb3..b1a8195 100644
+--- a/packages/tsc-ts/src/compiler/checker-type-operators.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+@@ -1287,11 +1287,85 @@ export function getSimplifiedType(c: Checker, t: Type, writing: boolean): Type {
+ }
+ 
+ /** Simplifies `T extends U ? T : never` and `T extends U ? never : T` when the outcome is known. */
++function actualTypeVariableWithoutInterning(t: Type): Type | undefined {
++  if ((t.flags & TypeFlags.Substitution) !== 0)
++    return actualTypeVariableWithoutInterning((t as SubstitutionType).baseType);
++  if ((t.flags & TypeFlags.IndexedAccess) !== 0) {
++    const access = t as IndexedAccessType;
++    if (
++      (access.objectType.flags & TypeFlags.Substitution) !== 0 ||
++      (access.indexType.flags & TypeFlags.Substitution) !== 0
++    )
++      return undefined;
++  }
++  return t;
++}
++
++function getTrueTypeFromConditionalTypeRaw(c: Checker, t: ConditionalType, rawTrue: Type | undefined): Type {
++  const side = sideOf(c, t);
++  if (side.resolvedTrueType !== undefined) return side.resolvedTrueType;
++  if (rawTrue !== undefined) {
++    const trueType = instantiateType(c, rawTrue, t.mapper);
++    side.resolvedTrueType = trueType;
++    return trueType;
++  }
++  return getTrueTypeFromConditionalType(c, t);
++}
++
+ function getSimplifiedConditionalType(c: Checker, t: ConditionalType, writing: boolean): Type {
+   const checkType = t.checkType;
+   const extendsType = t.extendsType;
+-  const trueType = getTrueTypeFromConditionalType(c, t);
+-  const falseType = getFalseTypeFromConditionalType(c, t);
++  let trueType: Type;
++  let falseType: Type;
++  if (c.lazyMembers) {
++    const side = sideOf(c, t);
++    const resolvedTrue = side.resolvedTrueType;
++    const resolvedFalse = side.resolvedFalseType;
++    if (resolvedTrue !== undefined && resolvedFalse !== undefined) {
++      trueType = resolvedTrue;
++      falseType = resolvedFalse;
++    } else {
++      const actualCheck = actualTypeVariableWithoutInterning(checkType);
++      if (actualCheck === undefined) {
++        trueType = getTrueTypeFromConditionalType(c, t);
++        falseType = getFalseTypeFromConditionalType(c, t);
++      } else {
++        const nodes = conditionalNode(t.root);
++        let rawTrue: Type | undefined = undefined;
++        if ((actualCheck.flags & TypeFlags.Object) === 0) {
++          let trueIsObject: boolean;
++          if (resolvedTrue !== undefined) {
++            trueIsObject = (resolvedTrue.flags & TypeFlags.Object) !== 0;
++          } else {
++            const raw = getTypeFromTypeNode(c, nodes.trueType);
++            rawTrue = raw;
++            trueIsObject =
++              (raw.flags & TypeFlags.Object) !== 0 &&
++              (raw.objectFlags & (ObjectFlags.Anonymous | ObjectFlags.ClassOrInterface)) !== 0 &&
++              (raw.objectFlags & ObjectFlags.ReverseMapped) === 0;
++          }
++          if (trueIsObject) {
++            if (resolvedFalse === undefined) getTypeFromTypeNode(c, nodes.falseType);
++            return t;
++          }
++        }
++        if (resolvedFalse === undefined && skipTypeParentheses(nodes.falseType).kind === SyntaxKind.NeverKeyword) {
++          trueType = getTrueTypeFromConditionalTypeRaw(c, t, rawTrue);
++          falseType = getFalseTypeFromConditionalType(c, t);
++        } else {
++          falseType = getFalseTypeFromConditionalType(c, t);
++          if ((falseType.flags & TypeFlags.Never) === 0) {
++            const actualFalse = actualTypeVariableWithoutInterning(falseType);
++            if (actualFalse !== undefined && actualFalse !== actualCheck) return t;
++          }
++          trueType = getTrueTypeFromConditionalTypeRaw(c, t, rawTrue);
++        }
++      }
++    }
++  } else {
++    trueType = getTrueTypeFromConditionalType(c, t);
++    falseType = getFalseTypeFromConditionalType(c, t);
++  }
+   if (
+     (falseType.flags & TypeFlags.Never) !== 0 &&
+     getActualTypeVariable(c, trueType) === getActualTypeVariable(c, checkType)
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+index 4c2a783..f0b8681 100644
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -409,12 +409,14 @@ function sameAliasParts(a: TypeAlias | undefined, b: TypeAlias | undefined): boo
+  * parts (`typeListHash`); entries keep their parts, so a match is exact and keys sharing a hash chain.
+  * Like tsgo's hashed type list keys. A list must not change after it keys an entry.
+  *
+- * Entries are numbered in the order they are added: `heads` maps a hash to its first entry, and the
+- * lists and values of the entries are kept in arrays by number. Aliases, tags and the chains of
+- * entries that share a hash get arrays once an entry needs them.
++ * Small caches (<= 8 entries) scan a flat `hashes` array linearly with zero hash-table allocation;
++ * larger caches upgrade once to an open-addressed `(Float64Array, Int32Array)` table (avoiding JS Map).
+  */
+ export class TypeListCache<V> {
+-  private heads: Map<number, number>;
++  private hashes: number[];
++  private tableKeys: Float64Array | undefined;
++  private tableHeads: Int32Array | undefined;
++  private uniqueHashes: number;
+   private lists: (readonly Type[])[];
+   private values: V[];
+   private aliases: (TypeAlias | undefined)[] | undefined;
+@@ -423,7 +425,10 @@ export class TypeListCache<V> {
+   private nexts: number[] | undefined;
+ 
+   constructor() {
+-    this.heads = new Map<number, number>();
++    this.hashes = [];
++    this.tableKeys = undefined;
++    this.tableHeads = undefined;
++    this.uniqueHashes = 0;
+     this.lists = [];
+     this.values = [];
+     this.aliases = undefined;
+@@ -431,16 +436,115 @@ export class TypeListCache<V> {
+     this.nexts = undefined;
+   }
+ 
++  private lookupHead(hash: number): number {
++    const keys = this.tableKeys!;
++    const heads = this.tableHeads!;
++    const mask = heads.length - 1;
++    let slot = (hash | 0) & mask;
++    for (;;) {
++      const head = heads[slot]!;
++      if (head < 0) return -1;
++      if (keys[slot]! === hash) return head;
++      slot = (slot + 1) & mask;
++    }
++  }
++
++  private insertHead(hash: number, entry: number): void {
++    let keys = this.tableKeys!;
++    let heads = this.tableHeads!;
++    if ((this.uniqueHashes + 1) * 10 >= heads.length * 6) {
++      const newCap = heads.length * 2;
++      const newKeys = new Float64Array(newCap);
++      const newHeads = new Int32Array(newCap);
++      newHeads.fill(-1);
++      const nmask = newCap - 1;
++      for (let i = 0; i < heads.length; i++) {
++        const h = heads[i]!;
++        if (h < 0) continue;
++        const k = keys[i]!;
++        let s = (k | 0) & nmask;
++        while (newHeads[s]! >= 0) s = (s + 1) & nmask;
++        newKeys[s] = k;
++        newHeads[s] = h;
++      }
++      this.tableKeys = keys = newKeys;
++      this.tableHeads = heads = newHeads;
++    }
++    const mask = heads.length - 1;
++    let slot = (hash | 0) & mask;
++    while (heads[slot]! >= 0) slot = (slot + 1) & mask;
++    keys[slot] = hash;
++    heads[slot] = entry;
++    this.uniqueHashes++;
++  }
++
++  private buildTable(): void {
++    const cap = 32;
++    const keys = new Float64Array(cap);
++    const heads = new Int32Array(cap);
++    heads.fill(-1);
++    const mask = cap - 1;
++    const hashes = this.hashes;
++    let nexts = this.nexts;
++    let unique = 0;
++    for (let i = 0; i < hashes.length; i++) {
++      const h = hashes[i]!;
++      let slot = (h | 0) & mask;
++      let existing = -1;
++      for (;;) {
++        const cur = heads[slot]!;
++        if (cur < 0) break;
++        if (keys[slot]! === h) {
++          existing = cur;
++          break;
++        }
++        slot = (slot + 1) & mask;
++      }
++      if (existing < 0) {
++        keys[slot] = h;
++        heads[slot] = i;
++        unique++;
++      } else {
++        if (nexts === undefined) {
++          nexts = [];
++          for (let j = 0; j < hashes.length; j++) nexts.push(-1);
++          this.nexts = nexts;
++        }
++        nexts[i] = nexts[existing]!;
++        nexts[existing] = i;
++      }
++    }
++    this.tableKeys = keys;
++    this.tableHeads = heads;
++    this.uniqueHashes = unique;
++  }
++
+   get(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): V | undefined {
+     const entry = this.find(hash, types, alias, tag);
+     return entry >= 0 ? this.values[entry] : undefined;
+   }
+ 
+   get1(hash: number, t0: Type, alias: TypeAlias | undefined, tag: number): V | undefined {
+-    const head = this.heads.get(hash);
+-    if (head === undefined) return undefined;
+     const tags = this.tags;
+     const aliases = this.aliases;
++    if (this.tableKeys === undefined) {
++      const hashes = this.hashes;
++      const len = hashes.length;
++      for (let i = 0; i < len; i++) {
++        if (hashes[i]! !== hash) continue;
++        const list = this.lists[i]!;
++        if (
++          list.length === 1 &&
++          list[0]! === t0 &&
++          (tags !== undefined ? tags[i]! : 0) === tag &&
++          sameAliasParts(aliases !== undefined ? aliases[i] : undefined, alias)
++        )
++          return this.values[i];
++      }
++      return undefined;
++    }
++    const head = this.lookupHead(hash);
++    if (head < 0) return undefined;
+     const nexts = this.nexts;
+     for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1) {
+       const list = this.lists[entry]!;
+@@ -456,10 +560,27 @@ export class TypeListCache<V> {
+   }
+ 
+   get2(hash: number, t0: Type, t1: Type, alias: TypeAlias | undefined, tag: number): V | undefined {
+-    const head = this.heads.get(hash);
+-    if (head === undefined) return undefined;
+     const tags = this.tags;
+     const aliases = this.aliases;
++    if (this.tableKeys === undefined) {
++      const hashes = this.hashes;
++      const len = hashes.length;
++      for (let i = 0; i < len; i++) {
++        if (hashes[i]! !== hash) continue;
++        const list = this.lists[i]!;
++        if (
++          list.length === 2 &&
++          list[0]! === t0 &&
++          list[1]! === t1 &&
++          (tags !== undefined ? tags[i]! : 0) === tag &&
++          sameAliasParts(aliases !== undefined ? aliases[i] : undefined, alias)
++        )
++          return this.values[i];
++      }
++      return undefined;
++    }
++    const head = this.lookupHead(hash);
++    if (head < 0) return undefined;
+     const nexts = this.nexts;
+     for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1) {
+       const list = this.lists[entry]!;
+@@ -476,17 +597,33 @@ export class TypeListCache<V> {
+   }
+ 
+   set(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number, value: V): void {
+-    const head = this.heads.get(hash);
+-    if (head !== undefined) {
+-      const entry = this.findFrom(head, types, alias, tag);
+-      if (entry >= 0) {
+-        this.values[entry] = value;
++    let head = -1;
++    if (this.tableKeys === undefined) {
++      const existing = this.findLinear(hash, types, alias, tag);
++      if (existing >= 0) {
++        this.values[existing] = value;
+         return;
+       }
++      if (this.lists.length >= 8) {
++        this.buildTable();
++        head = this.lookupHead(hash);
++      }
++    } else {
++      head = this.lookupHead(hash);
++      if (head >= 0) {
++        const entry = this.findFrom(head, types, alias, tag);
++        if (entry >= 0) {
++          this.values[entry] = value;
++          return;
++        }
++      }
+     }
+     const entry = this.lists.length;
+     this.lists.push(types);
+     this.values.push(value);
++    if (this.tableKeys === undefined) {
++      this.hashes.push(hash);
++    }
+     const aliases = this.aliases;
+     if (aliases !== undefined) aliases.push(alias);
+     else if (alias !== undefined) {
+@@ -503,13 +640,13 @@ export class TypeListCache<V> {
+       created.push(tag);
+       this.tags = created;
+     }
++    if (this.tableKeys === undefined) return;
+     let nexts = this.nexts;
+     if (nexts !== undefined) nexts.push(-1);
+-    if (head === undefined) {
+-      this.heads.set(hash, entry);
++    if (head < 0) {
++      this.insertHead(hash, entry);
+       return;
+     }
+-    // A second entry with this hash: chain it after the first.
+     if (nexts === undefined) {
+       nexts = [];
+       for (let i = 0; i <= entry; i++) nexts.push(-1);
+@@ -520,7 +657,10 @@ export class TypeListCache<V> {
+   }
+ 
+   clear(): void {
+-    this.heads = new Map<number, number>();
++    this.hashes = [];
++    this.tableKeys = undefined;
++    this.tableHeads = undefined;
++    this.uniqueHashes = 0;
+     this.lists = [];
+     this.values = [];
+     this.aliases = undefined;
+@@ -528,10 +668,28 @@ export class TypeListCache<V> {
+     this.nexts = undefined;
+   }
+ 
++  private findLinear(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
++    const hashes = this.hashes;
++    const len = hashes.length;
++    const tags = this.tags;
++    const aliases = this.aliases;
++    for (let i = 0; i < len; i++) {
++      if (hashes[i]! !== hash) continue;
++      if (
++        (tags !== undefined ? tags[i]! : 0) === tag &&
++        sameTypeListParts(this.lists[i]!, types) &&
++        sameAliasParts(aliases !== undefined ? aliases[i] : undefined, alias)
++      )
++        return i;
++    }
++    return -1;
++  }
++
+   /** The number of the entry with these parts, or -1. */
+   private find(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
+-    const head = this.heads.get(hash);
+-    return head !== undefined ? this.findFrom(head, types, alias, tag) : -1;
++    if (this.tableKeys === undefined) return this.findLinear(hash, types, alias, tag);
++    const head = this.lookupHead(hash);
++    return head >= 0 ? this.findFrom(head, types, alias, tag) : -1;
+   }
+ 
+   private findFrom(head: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
+@@ -551,51 +709,137 @@ export class TypeListCache<V> {
+ 
+ /**
+  * The references to a generic class, interface or tuple type, by the hash of their type arguments
+- * (`createTypeReference`). A reference is its own entry: a lookup compares its type arguments. A
+- * reference whose hash another reference has is kept in `collisions`.
++ * (`createTypeReference`). Small caches (<= 8 entries) scan linearly with zero hash table; larger
++ * caches use a flat open-addressed `(Float64Array, Int32Array)` table.
+  */
+ export class ReferenceCache {
+-  private readonly references = new Map<number, TypeReference>();
+-  private collisions: TypeListCache<TypeReference> | undefined = undefined;
++  private hashes: number[] = [];
++  private refs: TypeReference[] = [];
++  private tableKeys: Float64Array | undefined = undefined;
++  private tableSlots: Int32Array | undefined = undefined;
++
++  private buildTable(cap: number): void {
++    const keys = new Float64Array(cap);
++    const slots = new Int32Array(cap);
++    slots.fill(-1);
++    const mask = cap - 1;
++    const hashes = this.hashes;
++    for (let i = 0; i < hashes.length; i++) {
++      const h = hashes[i]!;
++      let s = (h | 0) & mask;
++      while (slots[s]! >= 0) s = (s + 1) & mask;
++      keys[s] = h;
++      slots[s] = i;
++    }
++    this.tableKeys = keys;
++    this.tableSlots = slots;
++  }
+ 
+   get(hash: number, typeArguments: readonly Type[]): TypeReference | undefined {
+-    const reference = this.references.get(hash);
+-    if (reference === undefined) return undefined;
+-    if (sameTypeListParts(reference.resolvedTypeArguments!, typeArguments)) return reference;
+-    const collisions = this.collisions;
+-    return collisions !== undefined ? collisions.get(hash, typeArguments, undefined, 0) : undefined;
++    const refs = this.refs;
++    if (this.tableKeys === undefined) {
++      const hashes = this.hashes;
++      const len = hashes.length;
++      for (let i = 0; i < len; i++) {
++        if (hashes[i]! !== hash) continue;
++        const r = refs[i]!;
++        if (sameTypeListParts(r.resolvedTypeArguments!, typeArguments)) return r;
++      }
++      return undefined;
++    }
++    const keys = this.tableKeys;
++    const slots = this.tableSlots!;
++    const mask = slots.length - 1;
++    let s = (hash | 0) & mask;
++    for (;;) {
++      const idx = slots[s]!;
++      if (idx < 0) return undefined;
++      if (keys[s]! === hash) {
++        const r = refs[idx]!;
++        if (sameTypeListParts(r.resolvedTypeArguments!, typeArguments)) return r;
++      }
++      s = (s + 1) & mask;
++    }
+   }
+ 
+   get1(hash: number, t0: Type): TypeReference | undefined {
+-    const reference = this.references.get(hash);
+-    if (reference === undefined) return undefined;
+-    const args = reference.resolvedTypeArguments!;
+-    if (args.length === 1 && args[0]! === t0) return reference;
+-    const collisions = this.collisions;
+-    return collisions !== undefined ? collisions.get1(hash, t0, undefined, 0) : undefined;
++    const refs = this.refs;
++    if (this.tableKeys === undefined) {
++      const hashes = this.hashes;
++      const len = hashes.length;
++      for (let i = 0; i < len; i++) {
++        if (hashes[i]! !== hash) continue;
++        const r = refs[i]!;
++        const args = r.resolvedTypeArguments!;
++        if (args.length === 1 && args[0]! === t0) return r;
++      }
++      return undefined;
++    }
++    const keys = this.tableKeys;
++    const slots = this.tableSlots!;
++    const mask = slots.length - 1;
++    let s = (hash | 0) & mask;
++    for (;;) {
++      const idx = slots[s]!;
++      if (idx < 0) return undefined;
++      if (keys[s]! === hash) {
++        const r = refs[idx]!;
++        const args = r.resolvedTypeArguments!;
++        if (args.length === 1 && args[0]! === t0) return r;
++      }
++      s = (s + 1) & mask;
++    }
+   }
+ 
+   get2(hash: number, t0: Type, t1: Type): TypeReference | undefined {
+-    const reference = this.references.get(hash);
+-    if (reference === undefined) return undefined;
+-    const args = reference.resolvedTypeArguments!;
+-    if (args.length === 2 && args[0]! === t0 && args[1]! === t1) return reference;
+-    const collisions = this.collisions;
+-    return collisions !== undefined ? collisions.get2(hash, t0, t1, undefined, 0) : undefined;
++    const refs = this.refs;
++    if (this.tableKeys === undefined) {
++      const hashes = this.hashes;
++      const len = hashes.length;
++      for (let i = 0; i < len; i++) {
++        if (hashes[i]! !== hash) continue;
++        const r = refs[i]!;
++        const args = r.resolvedTypeArguments!;
++        if (args.length === 2 && args[0]! === t0 && args[1]! === t1) return r;
++      }
++      return undefined;
++    }
++    const keys = this.tableKeys;
++    const slots = this.tableSlots!;
++    const mask = slots.length - 1;
++    let s = (hash | 0) & mask;
++    for (;;) {
++      const idx = slots[s]!;
++      if (idx < 0) return undefined;
++      if (keys[s]! === hash) {
++        const r = refs[idx]!;
++        const args = r.resolvedTypeArguments!;
++        if (args.length === 2 && args[0]! === t0 && args[1]! === t1) return r;
++      }
++      s = (s + 1) & mask;
++    }
+   }
+ 
+   /** Adds `reference`, whose type arguments `get` did not find. */
+   add(hash: number, reference: TypeReference): void {
+-    if (this.references.get(hash) === undefined) {
+-      this.references.set(hash, reference);
++    const idx = this.refs.length;
++    this.hashes.push(hash);
++    this.refs.push(reference);
++    if (this.tableKeys === undefined) {
++      if (idx + 1 > 8) this.buildTable(32);
+       return;
+     }
+-    let collisions = this.collisions;
+-    if (collisions === undefined) {
+-      collisions = new TypeListCache<TypeReference>();
+-      this.collisions = collisions;
++    const slots = this.tableSlots!;
++    if ((idx + 1) * 10 >= slots.length * 6) {
++      this.buildTable(slots.length * 2);
++      return;
+     }
+-    collisions.set(hash, reference.resolvedTypeArguments!, undefined, 0, reference);
++    const keys = this.tableKeys;
++    const mask = slots.length - 1;
++    let s = (hash | 0) & mask;
++    while (slots[s]! >= 0) s = (s + 1) & mask;
++    keys[s] = hash;
++    slots[s] = idx;
+   }
+ }
+ 
+@@ -1054,6 +1298,28 @@ export class PendingStatesCache {
+  * instantiations of one source that have the same names in the same order: most instantiations of
+  * a class or interface have the members of their source and of the same bases.
+  */
++/** Precomputed sorted materialization plan for a 1-base generic class/interface instantiation. */
++export class BaseMergePlan {
++  constructor(
++    readonly baseTarget: Type,
++    readonly baseNames: MemberNames,
++    readonly names: MemberNames,
++    /** >= 0: position in owner's sourceTable; < 0: -(baseIdx + 1) in baseProps. */
++    readonly srcIdx: number[],
++    /** Non-undefined for own slots (srcIdx[k] >= 0). */
++    readonly ownSyms: (Symbol | undefined)[],
++  ) {}
++}
++
++/** Precomputed sorted materialization plan for a 0-base generic class/interface instantiation. */
++export class OwnMemberPlan {
++  constructor(
++    readonly syms: Symbol[],
++    readonly positions: number[],
++    readonly names: MemberNames,
++  ) {}
++}
++
+ export class MemberNames {
+   /** The names of the properties, in order. */
+   readonly names: string[];
+@@ -1189,6 +1455,12 @@ export class InterfaceType extends TypeReference {
+   cachedThisOnlyPendingStates: PendingStatesCache | undefined;
+   /** Cached `getNamedMembers` order of `declaredMembers` (uninstantiated, for L10). */
+   orderedDeclaredProperties: Symbol[] | undefined;
++  /** Precomputed sorted materialization plan for 0-base instantiations of this class/interface. */
++  ownMemberPlan: OwnMemberPlan | undefined;
++  /** Cached uninstantiated `lazyPropertiesInOrder` for 1-base instantiations, keyed by baseProps. */
++  orderedWithBase1: Map<Symbol[], Symbol[]> | undefined;
++  /** Precomputed sorted materialization plans for 1-base instantiations, keyed by base MemberNames. */
++  baseMergePlans: Map<MemberNames, BaseMergePlan> | undefined;
+   /** The references to a generic class, interface or tuple type, by their type arguments. */
+   references: ReferenceCache | undefined;
+   /** The checker that created the type, for `getBaseTypes()`. */
+@@ -1204,6 +1476,9 @@ export class InterfaceType extends TypeReference {
+     this.cachedPendingStates = undefined;
+     this.cachedThisOnlyPendingStates = undefined;
+     this.orderedDeclaredProperties = undefined;
++    this.ownMemberPlan = undefined;
++    this.orderedWithBase1 = undefined;
++    this.baseMergePlans = undefined;
+     this.allTypeParameters = emptyTypes;
+     this.outerTypeParameterCount = 0;
+     this.thisType = undefined;
