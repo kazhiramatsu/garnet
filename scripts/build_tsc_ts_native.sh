@@ -7,7 +7,10 @@
 # and the copy takes the patches of benchmarks/tsc_ts_native/patches in the
 # order of their names (changes to how fast the compiler runs, none to what it
 # reports; the README there). TSAOT_TSC_TS_PATCHES=0 builds the sources as
-# they are.
+# they are. TSAOT_TSC_TS_ENTRY=<dir> takes the garnet entry and its tsconfig
+# from <dir>/garnet and <dir>/tsconfig.json instead: another revision of tsc-ts
+# has another entry (benchmarks/tsc_ts_native/upstream is the one for
+# upstream's current sources, built without the patches).
 # The build is profile-guided (docs/pgo_design.md): an instrumented build is
 # trained on the TypeScript compiler project (build/typescript_603) and the
 # profile, written to <work>/default.pgo, guides the final build. TSAOT_PGO=off
@@ -26,15 +29,18 @@ mkdir -p "${2:-$ROOT/build/tsc_ts_native}"
 WORK="$(cd "${2:-$ROOT/build/tsc_ts_native}" && pwd)"
 SOURCE="$WORK/source"
 python3 - "$PKG" "$SOURCE" "$ROOT" <<'PY'
-import pathlib, shutil, sys
+import os, pathlib, shutil, sys
 pkg, source, repo = map(pathlib.Path, sys.argv[1:])
 if source.exists():
     raise SystemExit(f"Refusing to overwrite an existing source copy: {source}")
 source.mkdir(parents=True)
 shutil.copytree(pkg / "src", source / "src")
 shutil.copy2(pkg / "package.json", source / "package.json")   # "type": "module"
-shutil.copytree(repo / "benchmarks/tsc_ts_native/garnet", source / "garnet")
-shutil.copy2(repo / "benchmarks/tsc_ts_native/tsconfig.json", source / "tsconfig.json")
+# The garnet entry and its tsconfig: the benchmark's, or with TSAOT_TSC_TS_ENTRY a directory that
+# holds a garnet/ and a tsconfig.json of its own (another tsc-ts revision's entry).
+entry = pathlib.Path(os.environ.get("TSAOT_TSC_TS_ENTRY") or repo / "benchmarks/tsc_ts_native")
+shutil.copytree(entry / "garnet", source / "garnet")
+shutil.copy2(entry / "tsconfig.json", source / "tsconfig.json")
 PY
 # The patches, applied to the copy (a patch names packages/tsc-ts/src/..., the
 # copy's src/...; no backup files, also when a hunk applies at an offset: the

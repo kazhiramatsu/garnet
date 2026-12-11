@@ -2069,6 +2069,12 @@ class Exporter {
       if ((ts.isForInStatement(loop) || ts.isForOfStatement(loop)) && node.pos >= loop.expression.pos && node.end <= loop.expression.end) return true;
     }
     if (this.enclosingFunction(node) !== this.enclosingFunction(decl)) return false;
+    // An instance field's initializer runs when an instance is made, as a method's body does, not where the
+    // class stands: `class C { x = k } const k = 1; new C()` reads an initialized k. The position says
+    // nothing; the dead-zone analysis decides (`tdzScope`: the code a class's name holds, and the bindings
+    // such an initializer reads: `fieldInitializerReads`).
+    const field = this.instanceFieldOf(node);
+    if (field !== undefined && (decl.pos < field.pos || decl.end > field.end)) return false;
 
     // node and decl are in the SAME file (guarded above), so use that file's
     // positions — not this.sf, which during bundling is just the entry module.
@@ -2185,17 +2191,22 @@ class Exporter {
    *  module finished initializing, like a function body (a static field's initializer runs with the
    *  class definition). */
   inInstanceFieldInitializer(node: ts.Node): boolean {
+    return this.instanceFieldOf(node) !== undefined;
+  }
+  /** The instance field whose initializer `node` is written in, with no function between them. */
+  instanceFieldOf(node: ts.Node): ts.PropertyDeclaration | undefined {
     let child: ts.Node = node;
     let p: ts.Node | undefined = node.parent;
     while (p && !ts.isSourceFile(p)) {
       if (ts.isPropertyDeclaration(p)) {
         return p.initializer === child &&
-          !(ts.canHaveModifiers(p) && (ts.getModifiers(p) ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword));
+          !(ts.canHaveModifiers(p) && (ts.getModifiers(p) ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) ? p : undefined;
       }
+      if (isFunctionLike(p)) return undefined;
       child = p;
       p = p.parent;
     }
-    return false;
+    return undefined;
   }
   /** The environment's value an identifier names (an ambient declaration): the
    *  global object's property, a ReferenceError when it is not there, except as
@@ -3641,6 +3652,16 @@ class Exporter {
         const cid = cs ? this.classSymToId.get(cs) : undefined;
         const cn = cid !== undefined ? this.ctorNodeOfClassId(cid) : undefined;
         if (cn && (cn as unknown as ts.Node) !== (F as unknown as ts.Node)) ctorRefs.push(cn);
+        // A class without a constructor runs its field initializers where it is constructed (inline at the
+        // `new`), so F reads the function locals they read: a closure that constructs such a class of its
+        // enclosing function holds their cells (it read an unset local: `x + 1` was 1, silently).
+        else if (cid !== undefined && cn === undefined) {
+          for (const s of this.implicitCtorLocalRefs(cid, ctorRefs, F as unknown as ts.Node)) {
+            if (decl.has(s)) continue;
+            const owner = this.symbolOwnerFunction(s);
+            if (owner && owner !== F) res.add(s);
+          }
+        }
       }
       // `super.m` whose static resolution does not stand (a dynamic class on
       // the path, docs/conformance_fixes.md "super calls through a dynamic
@@ -3995,8 +4016,40 @@ class Exporter {
   private readonly elideClassTdz = process.env.TSAOT_CLASS_TDZ_ELIDE !== "0" && process.env.TSAOT_TDZ !== "0";
   private analyzedClassBindings = new Set<ts.Symbol>();
   private classTdzBindings = new Set<ts.Symbol>();
+  /** The `let`, `const` and `using` bindings an instance field's initializer reads from the function the class
+   *  is written in (a module's top level among them). Such a read runs when an instance is made, and is no
+   *  capture of a function: the dead-zone analysis takes these bindings as it takes the captured ones, so a
+   *  construction before the declaration is the ReferenceError and one after it costs nothing. */
+  private fieldInitReads = new Set<ts.Symbol>();
+  private computeFieldInitReads(): void {
+    const reads = (n: ts.Node, field: ts.PropertyDeclaration): void => {
+      if (isFunctionLike(n)) return;
+      if (ts.isIdentifier(n)) {
+        const p = n.parent;
+        if (ts.isPropertyAccessExpression(p) && p.name === n) return;
+        const s = this.symbolOf(n);
+        const d = s ? ((s.valueDeclaration ?? s.declarations?.[0]) as ts.Node | undefined) : undefined;
+        if (!s || !d || !(ts.isVariableDeclaration(d) || ts.isBindingElement(d))) return;
+        if (!(ts.getCombinedNodeFlags(d) & ts.NodeFlags.BlockScoped)) return;
+        if (d.getSourceFile() !== n.getSourceFile() || this.enclosingFunction(d) !== this.enclosingFunction(n)) return;
+        if (d.pos >= field.pos && d.end <= field.end) return;
+        this.fieldInitReads.add(s);
+        return;
+      }
+      if (ts.isTypeNode(n)) return;
+      n.forEachChild((c) => reads(c, field));
+    };
+    const classes = (n: ts.Node): void => {
+      if (ts.isClassLike(n)) for (const m of n.members) {
+        if (ts.isPropertyDeclaration(m) && m.initializer && !this.isStaticMember(m)) reads(m.initializer, m);
+      }
+      n.forEachChild(classes);
+    };
+    for (const m of this.modules) classes(m);
+  }
   private computeTdzBindings(): void {
     if (process.env.TSAOT_TDZ === "0") return;
+    this.computeFieldInitReads();
     const scopes = (n: ts.Node): void => {
       if (ts.isSourceFile(n) || ts.isBlock(n) || ts.isModuleBlock(n)) this.tdzScope(n.statements);
       else if (ts.isCaseBlock(n)) this.tdzSwitch(n);
@@ -4103,7 +4156,7 @@ class Exporter {
           || this.constBuiltinAliases.has(s) || this.constProtoMethodAliases.has(s))) {
         this.analyzedClassBindings.add(s);
         lexical.add(s);
-      } else if (this.cellBindings.has(s)) lexical.add(s);
+      } else if (this.cellBindings.has(s) || this.fieldInitReads.has(s)) lexical.add(s);
     }
     if (lexical.size === 0) return;
     const unwrap = (e: ts.Expression): ts.Expression => {
@@ -4221,7 +4274,7 @@ class Exporter {
         }
         for (const s of this.lexicalNames(it)) if (reached.has(s) && lexical.has(s)) {
           if (this.analyzedClassBindings.has(s)) this.classTdzBindings.add(s);
-          if (this.cellBindings.has(s)) { this.tdzBindings.add(s); this.cellOnlySyms.add(s); }
+          if (this.cellBindings.has(s) || this.fieldInitReads.has(s)) { this.tdzBindings.add(s); this.cellBindings.add(s); this.cellOnlySyms.add(s); }
         }
         continue;
       }
@@ -11874,6 +11927,36 @@ class Exporter {
    *  (801-812), filtered to function-local owners (module-scope reads go via GLOBALS)
    *  and sorted by bindingId so the synth ctor prologue and the value-site capture
    *  list agree on env order. */
+  /** The function locals the instance field initializers of a class without a constructor read, up its
+   *  parents without one; the first parent constructor on the way is a constructor the caller calls
+   *  (`ctorRefs`). No fixpoint of its own: `freeVarsInner` calls it in the middle of a round. */
+  implicitCtorLocalRefs(classId: number, ctorRefs: ts.ConstructorDeclaration[], caller: ts.Node): ts.Symbol[] {
+    const res = new Set<ts.Symbol>();
+    const seen = new Set<number>();
+    let cur: number | undefined = classId;
+    while (cur !== undefined && !seen.has(cur)) {
+      seen.add(cur);
+      const cnode = this.classNodeOfId.get(cur);
+      if (cnode) for (const m of cnode.members) {
+        if (this.isStaticMember(m)) continue;
+        if (ts.isPropertyDeclaration(m) && m.initializer)
+          for (const s of this.exprOuterRefs(m.initializer)) res.add(s);
+      }
+      const parent: number | undefined = this.parentIdOf(cur);
+      if (parent === undefined) break;
+      const pctor = this.ctorNodeOfClassId(parent);
+      if (pctor) {
+        if ((pctor as unknown as ts.Node) !== caller) ctorRefs.push(pctor);
+        break;
+      }
+      cur = parent;
+    }
+    return [...res].filter((s) => {
+      if (this.funcSymbols.has(s)) return false;
+      const owner = this.symbolOwnerFunction(s);
+      return !!(owner && owner !== (this.moduleInitNode as unknown as ts.Node));
+    });
+  }
   synthCtorFreeVars(classId: number): ts.Symbol[] {
     const res = new Set<ts.Symbol>();
     let cur: number | undefined = classId;

@@ -61,12 +61,31 @@ A module's dead-zone binding has its cell published in GLOBALS (`moduleCellGloba
 call of a module-level `const f = () => ...` threads the module's record alone and the callers' free variables do not include
 what the callee captures (`constFnSymbols`), so a caller could not supply a cell (hono's `decodeURIComponent_`, a reject).
 
+## Instance field initializers (Session 372)
+
+`class A { v = x + 1; } const x = 1; new A()` reads an initialized x: the initializer runs when an instance is made,
+as a method's body does. The positional check (`isLexicalTdzUse`) took it for code that runs where the class stands
+and threw the ReferenceError at every construction (tsc-ts at its current revision has such a class, `RunConfig`'s
+`shareWindowMs = shareWindow`). It now leaves a use inside an instance field's initializer (`instanceFieldOf`: no
+function between the use and the field, the declaration outside the field) to the dead-zone analysis, which already
+follows a class's instance initializers as code its name holds. What the analysis did not have is the bindings: it
+took captured bindings only, and a binding read by an initializer of a class in the binding's own function (a
+module's constant, which is folded) is no capture. `computeFieldInitReads` collects them, `tdzScope` takes them as it
+takes the captured ones, and one that is reached before its declaration becomes a cell with the hole: a construction
+before the declaration is the ReferenceError, and a binding that is not reached keeps what it had (tsc-ts as patched
+for the benchmark: the same IR, byte for byte).
+
+Found on the way, silent and older: a class without a constructor runs its initializers inline where it is
+constructed, and a closure that constructs such a class of its enclosing function did not hold the locals the
+initializers read (`function f() { const x = 10; class A { v = x + 1 } return (() => new A().v)(); }` was 1). The
+free variables of a function now include them (`implicitCtorLocalRefs`, up the parents without a constructor, the
+first parent constructor as a constructor it calls). Fixture `classes/field_init_dead_zone`.
+
 ## Left
 
-An instance field's initializer that reads a binding of its scope declared after the class (`class A { v = x + 1; }
-const x = 1; new A()`) always throws the ReferenceError: the positional check (`isLexicalTdzUse`) takes the initializer for
-code that runs where the class stands, and the dead-zone analysis covers captured bindings only, so a module constant read
-there (and folded) has nothing else to catch an early construction. Older than Session 363; V8 gives 2.
+A class whose instance field initializer constructs the class itself (`class N { child = depth-- > 0 ? new N() : null }`)
+does not link (the initializers of a class without a constructor are inlined at the `new`, and this one has no end):
+loud, older than Session 372.
 
 A class binding keeps the `undefined` test of `binding.check`: `new K()` and `instanceof` throw the ReferenceError;
 reading the value by other means gives undefined (a TypeError where it is used, not a ReferenceError).

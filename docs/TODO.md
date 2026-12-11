@@ -14358,3 +14358,59 @@ further 16 to 24% over the instructions (the efficiency cores, memory). No work 
 bound of item 1 above: 20% of vue's check, 35% of playwright's, 30% of zod's. Item 1's direction (helpers forked
 from warmed checkers, or checkers that exchange what they resolved) is open with Kaz: either is a change to
 tsc-ts's checker that tsgo does not have.
+
+**Memory by checker count** (Kaz: the trouble with a checker per thread is that allocation is per thread too, so
+the collector's load and the memory grow with it). The checkers' own counters (`TSAOT_FORK_TRACE=1`), 2 / 4 / 10
+checkers: heap blocks vue 805 / 887 / 1,067 MB, playwright 627 / 741 / 1,014, zod 1,325 / 1,553 / 1,935, hono 184 /
+238 / 393; page faults vue 77 K / 95 K / 139 K, playwright 84 K / 116 K / 191 K, zod 120 K / 151 K / 213 K; system
+time vue 48 / 66 / 140 ms, playwright 50 / 74 / 176, zod 75 / 108 / 244 (7-9% of the checkers' time with two, 10-12%
+with ten, hono 18%); resident sets summed 1.2 / 1.5 / 2.1 GB (vue) to 1.9 / 2.3 / 3.3 GB (zod). Young collections are
+two a checker (five in zod) whatever the count: the collector's time is small in a checker (`gc_young_cell_slow`
+0.7% of ten checkers' samples) because A1 gave each one a young budget its run fits in, so what a checker per thread
+costs here is memory, faults and the kernel's time, not collections.
+
+**What upstream did about it since `c002e8e`** (`git -C build/tsc-ts fetch`: 465 commits, 0.2.0, TypeScript
+7.1.1-rc; our base is from 2026-10-20):
+- Already in our base, unused: `side-state.ts` (`7dd438e`, 10-15). A type or signature with `ObjectFlags.SideState`
+  keeps everything computed after its creation in holders of its checker, by id, so the object is never written
+  again ("No type has side state yet"; `TSC_TS_SIDE_STATE=1` gives every type side state as a test).
+- `shared-results.ts` (`3d5200c`, 10-30, `TSC_TS_SHARE=1`): the checker that takes a file posts the results of its
+  declarations (a variable's or property's type, a declared signature's return type) as records in
+  `SharedArrayBuffer` logs, and another checker translates the records through its own caches instead of computing
+  them. One owner a file, the others merge: what Kaz described. Each checker still makes its own type objects.
+  Upstream's numbers: 27% on one project at 16 checkers, a few percent elsewhere; on by itself from 12 checkers.
+- The library pre-phase (`d363507`, 12-05): every checker resolves a slice of the declaration files that files of
+  two checkers import, posts, and waits at a barrier before it checks. From 4.5 M characters of such roots.
+- The same diagnostics at every checker count (`c8217b4`, `091271c`): sorted and merged, the program checked again
+  on fixed ranges when an instantiation limit is reported.
+
+**Upstream's current sources under garnet** (`benchmarks/tsc_ts_native/upstream`, `TSAOT_TSC_TS_ENTRY`; no patch,
+no profile). They build as they are; the run stopped at a ReferenceError of garnet's (below). One thread against A4
+(profile-guided, 20 patches), G instructions: compiler 10.84 / 8.58, vue 19.10 / 15.10, zod 25.77 / 19.93, playwright
+16.00 / 13.09, hono 3.56 / 2.97 (+20 to 29%; peak memory 9 to 15% lower). Ten checkers, median ms on a loaded machine
+(a4 / upstream / upstream on fixed ranges / tsrs): hono 92 / 110 / 115 / 66, vue 277 / 667 / 387 / 228, playwright
+322 / 382 / 382 / 252, zod 459 / 1,053 / 630 / 438, compiler 191 / 342 / 336 / 187. vue and zod report TS5115 and are
+checked twice; the compiler project has no statement forks. Neither sharing nor the pre-phase runs on these five:
+the pre-phase is skipped (roots of 0 to 4.3 M characters), and with `TSC_TS_SHARE=1` vue's run stops sharing after
+300 ms ("0 ms saved for 4 ms spent, 0/28 posted results taken").
+
+**The diagnostics differ by version, and A4's by checker count**: vue with one or four checkers reports TS2345
+(`vModel.ts(446,37)`), with ten nothing (tsgo itself: reported with 1, 2 and 4, not with 10); upstream reports it at
+every count. tsrs (7.1.0-beta) and upstream (7.1.1-rc) report TS5115 (vue 1, zod 4 and 5) and TS2550 (playwright),
+which 7.0.2 does not have: A4 31 diagnostics on zod, tsrs 35, upstream 36.
+
+**Fixed in garnet on the way** (exporter; `docs/tdz_design.md`, "Instance field initializers"; fixture
+`classes/field_init_dead_zone`):
+- An instance field's initializer that read a binding declared after its class threw the ReferenceError at every
+  construction (the item "Left" since Session 363; upstream's `RunConfig` has one).
+- Silent, older: a closure that constructs a class without a constructor of its enclosing function did not hold the
+  locals the class's initializers read (`x + 1` was 1 for 11).
+- Gates: ir-parity 5,585 of 5,585 existing files identical (the snapshot taken again with the fixture), the patched
+  tsc-ts's `program.json` and `labels.json` byte for byte the same (no A/B to run), ci, bench.
+- Left, loud: a class whose initializer constructs the class itself does not link.
+
+Next: the direction of item 1 with Kaz. What the measurements say for it: upstream's records-and-translate saves
+computing and not allocating, and pays on none of the five projects; what a fork has and threads do not is that
+what the parent resolved before the fork is every checker's at no cost, allocated once (with side state, never
+copied). The open numbers are how much of ten checkers' repeated work is declarations two or more checkers reach,
+and what resolving them once costs.
