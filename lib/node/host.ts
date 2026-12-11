@@ -17,6 +17,10 @@ export interface GarnetNodeHost {
   fileSize(path: string): number;
   fstat(fd: number): number[] | undefined;
   readdir(path: string): [string[], number[]] | undefined;
+  readdirEntries(path: string): [string[], string[], string[] | undefined] | undefined;
+  enableVfsCache(): boolean;
+  disableVfsCache(): void;
+  prefetchDirs(dirs: string[]): void;
   mkdir(path: string, recursive: boolean, mode?: number): boolean;
   rmdir(path: string): boolean;
   unlink(path: string): boolean;

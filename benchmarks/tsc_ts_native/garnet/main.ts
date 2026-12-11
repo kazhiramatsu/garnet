@@ -75,7 +75,7 @@ function spawnThread(data: ThreadData, together = false): Worker {
       // Scale young budget with program size so heavy generic/.d.ts projects (vue, zod, playwright)
       // avoid mid-check minor GCs and old-gen write-barrier overhead on every checker worker,
       // while capping safely within physical memory.
-      const baseMb = Math.min(384, Math.max(checkerYoungMb, Math.ceil(totalChars / 60000)));
+      const baseMb = Math.min(512, Math.max(checkerYoungMb, Math.ceil(totalChars / 40000)));
       const perCpuCapMb = Math.max(checkerYoungMb, Math.floor(totalmem() / (1024 * 1024 * Math.max(1, availableParallelism()) * 2)));
       checkerBudgetMb = Math.min(perCpuCapMb, baseMb + Math.ceil((chars * fullFileBytesPerChar) / (1024 * 1024)));
     }

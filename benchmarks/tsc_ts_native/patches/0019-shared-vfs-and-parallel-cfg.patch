@@ -1,0 +1,131 @@
+diff --git a/packages/tsc-ts/src/compiler/vfs-match.ts b/packages/tsc-ts/src/compiler/vfs-match.ts
+index 95a2be2..9310a18 100644
+--- a/packages/tsc-ts/src/compiler/vfs-match.ts
++++ b/packages/tsc-ts/src/compiler/vfs-match.ts
+@@ -49,6 +49,10 @@ function hasWildcard(text: string): boolean {
+   return false;
+ }
+ 
++const garnetPrefetchDirs: ((dirs: string[]) => void) | undefined = (
++  globalThis as { __garnet_node?: { prefetchDirs?: (dirs: string[]) => void } }
++).__garnet_node?.prefetchDirs;
++
+ /** Files under `path` with one of `extensions` matched by `includes` and not `excludes`, grouped by the first matching include. */
+ export function readDirectory(
+   fs: FileSystem,
+@@ -71,7 +75,13 @@ export function readDirectory(
+     extensions,
+     onMatch,
+   );
+-  for (const basePath of getBasePaths(path, includes, caseSensitive)) {
++  const basePaths = getBasePaths(path, includes, caseSensitive);
++  if (garnetPrefetchDirs !== undefined && basePaths.length >= 4) {
++    const absRoots: string[] = [];
++    for (let i = 0; i < basePaths.length; i++) absRoots.push(combinePaths(currentDirectory, basePaths[i]!));
++    garnetPrefetchDirs(absRoots);
++  }
++  for (const basePath of basePaths) {
+     visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '');
+   }
+   const results = visitor.results;
+@@ -582,7 +592,27 @@ class GlobVisitor {
+       if (depth === 0) return;
+     }
+ 
+-    for (const directory of entries.directories) {
++    const dirs = entries.directories;
++    if (garnetPrefetchDirs !== undefined && dirs.length >= 4) {
++      const matched: string[] = [];
++      const matchedAbs: string[] = [];
++      for (let i = 0; i < dirs.length; i++) {
++        const directory = dirs[i]!;
++        if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
++        matched.push(directory);
++        matchedAbs.push(absolutePrefix + directory);
++      }
++      if (matchedAbs.length >= 4) garnetPrefetchDirs(matchedAbs);
++      const symlinks = entries.symlinks;
++      for (let i = 0; i < matched.length; i++) {
++        const directory = matched[i]!;
++        const childRealPath = symlinks !== undefined && !symlinks.has(directory) ? combinePaths(realPath, directory) : '';
++        this.visit(pathPrefix + directory, matchedAbs[i]!, depth, childRealPath);
++      }
++      return;
++    }
++
++    for (const directory of dirs) {
+       if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
+       // Real paths of plain subdirectories follow from the parent's; symlinks need a lookup.
+       const symlinks = entries.symlinks;
+diff --git a/packages/tsc-ts/src/drivers/node-system.ts b/packages/tsc-ts/src/drivers/node-system.ts
+index 87cce52..d5b7b39 100644
+--- a/packages/tsc-ts/src/drivers/node-system.ts
++++ b/packages/tsc-ts/src/drivers/node-system.ts
+@@ -44,10 +44,15 @@ interface GarnetFsHost {
+   statKind?: (path: string, follow?: boolean) => number;
+   readFileUtf8?: (path: string) => string | undefined;
+   readdir?: (path: string) => [string[], number[]] | undefined;
++  readdirEntries?: (path: string) => [string[], string[], string[] | undefined] | undefined;
+   realpath?: (path: string) => string | undefined;
++  enableVfsCache?: () => boolean;
++  disableVfsCache?: () => void;
+ }
+ 
+ const garnetHost: GarnetFsHost | undefined = (globalThis as { __garnet_node?: GarnetFsHost }).__garnet_node;
++const emptySymlinks: ReadonlySet<string> = new Set<string>();
++const emptyDirectoryEntriesWithSymlinks = new DirectoryEntries([], [], emptySymlinks);
+ 
+ const bundledPrefix = 'bundled:///libs/';
+ 
+@@ -130,10 +135,16 @@ class NodeSystem extends System {
+   }
+ 
+   getAccessibleEntries(path: string): DirectoryEntries {
++    const osPath = this.toOsPath(path);
++    if (garnetHost !== undefined && garnetHost.readdirEntries !== undefined) {
++      const packed = garnetHost.readdirEntries(osPath);
++      if (packed === undefined) return emptyDirectoryEntriesWithSymlinks;
++      const syms = packed[2];
++      return new DirectoryEntries(packed[0]!, packed[1]!, syms !== undefined ? new Set<string>(syms) : emptySymlinks);
++    }
+     const files: string[] = [];
+     const directories: string[] = [];
+     const symlinks = new Set<string>();
+-    const osPath = this.toOsPath(path);
+     if (garnetHost !== undefined && garnetHost.readdir !== undefined) {
+       const raw = garnetHost.readdir(osPath);
+       if (raw === undefined) return new DirectoryEntries(files, directories, symlinks);
+@@ -305,6 +316,17 @@ export const watching = -1;
+ 
+ /** Runs the tsc command line `args` and returns the exit status, or `watching`. */
+ export function runTsc(args: readonly string[], libraryPath: string): number {
++  if (garnetHost !== undefined && garnetHost.enableVfsCache !== undefined) {
++    let allowCache = true;
++    for (let i = 0; i < args.length; i++) {
++      const a = args[i]!;
++      if (a === '-w' || a === '--watch' || a === '-b' || a === '--build') {
++        allowCache = false;
++        break;
++      }
++    }
++    if (allowCache) garnetHost.enableVfsCache();
++  }
+   const sys = tscSystem(libraryPath);
+   return runCommandLineResult(sys, executeCommandLine(sys, args));
+ }
+@@ -363,6 +385,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
+     return watching;
+   }
+   if (result.kind === 'build') {
++    if (garnetHost !== undefined && garnetHost.disableVfsCache !== undefined) garnetHost.disableVfsCache();
+     if (result.commandLine.compilerOptions.watch === true) {
+       if (!superviseWatch()) watchBuild(sys, result.commandLine);
+       return watching;
+@@ -374,6 +397,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
+     });
+     return status ?? watching;
+   }
++  if (garnetHost !== undefined && garnetHost.disableVfsCache !== undefined) garnetHost.disableVfsCache();
+   if (!superviseWatch()) watch(sys, result.config, result.commandLine);
+   return watching;
+ }

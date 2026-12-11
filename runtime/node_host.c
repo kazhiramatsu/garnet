@@ -36,6 +36,154 @@ static struct timespec nh_start;
 static int nh_argc;
 static char** nh_argv;
 
+/* ---- Shared cross-process lock-free VFS cache (opt-in via enableVfsCache) ----
+   Backed by MAP_SHARED|MAP_ANON so main + forked parse workers share statKind,
+   realpath, C-sorted readdirEntries, and small .json reads with zero syscalls on
+   hits and zero lock contention. Disabled by default (only enabled for single-shot
+   non-watch compilations). */
+enum {
+  NH_VFS_STAT_F = 1,
+  NH_VFS_STAT_L = 2,
+  NH_VFS_REALPATH = 3,
+  NH_VFS_READDIR = 4,
+  NH_VFS_FILE_SM = 5
+};
+#define NH_VFS_SLOTS       131072u
+#define NH_VFS_SLOT_MASK   (NH_VFS_SLOTS - 1u)
+#define NH_VFS_PROBE_MAX   64u
+#define NH_VFS_TOTAL_BYTES (64u << 20)
+#define NH_VFS_MISSING     0xFFFFFFFFu
+
+typedef struct {
+  uint32_t state;    /* atomic: 0=empty, 1=writing, 2=published */
+  uint32_t op_klen;  /* (op << 24) | (klen & 0xFFFFFFu) */
+  uint64_t hash;
+  uint32_t key_off;
+  uint32_t val_off;
+  uint32_t val_len;
+  uint32_t _pad;
+} nh_vfs_slot;
+
+typedef struct {
+  uint32_t arena_pos; /* atomic bump cursor inside mapped region */
+  uint32_t arena_end;
+  uint32_t _pad0, _pad1;
+  nh_vfs_slot slots[NH_VFS_SLOTS];
+} nh_vfs_region;
+
+static nh_vfs_region* g_vfs = NULL;
+static int g_vfs_enabled = 0;
+
+static uint64_t nh_vfs_hash(uint8_t op, const char* key, uint32_t klen){
+  uint64_t h = 14695981039346656037ULL ^ (uint64_t)op * 0x9e3779b97f4a7c15ULL;
+  for (uint32_t i = 0; i < klen; i++){
+    h ^= (uint8_t)key[i];
+    h *= 1099511628211ULL;
+  }
+  h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+  return h ^ (h >> 31);
+}
+static uint32_t nh_vfs_alloc(uint32_t bytes){
+  if (!g_vfs || bytes == 0) return 0;
+  uint32_t aligned = (bytes + 7u) & ~7u;
+  uint32_t pos = __atomic_fetch_add(&g_vfs->arena_pos, aligned, __ATOMIC_RELAXED);
+  if (pos > g_vfs->arena_end || aligned > g_vfs->arena_end - pos) return 0;
+  return pos;
+}
+static const nh_vfs_slot* nh_vfs_find(uint8_t op, const char* key, uint32_t klen, uint64_t h){
+  if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return NULL;
+  uint32_t op_klen = ((uint32_t)op << 24) | klen;
+  const char* base = (const char*)g_vfs;
+  uint32_t idx = (uint32_t)h & NH_VFS_SLOT_MASK;
+  for (uint32_t step = 0; step < NH_VFS_PROBE_MAX; step++){
+    nh_vfs_slot* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
+    uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (st == 0u) return NULL;
+    while (st == 1u) st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return s;
+  }
+  return NULL;
+}
+static const nh_vfs_slot* nh_vfs_put(uint8_t op, const char* key, uint32_t klen, uint64_t h,
+                                     const void* val, uint32_t vlen, uint32_t immediate_len){
+  if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return NULL;
+  uint32_t op_klen = ((uint32_t)op << 24) | klen;
+  uint32_t key_off = nh_vfs_alloc(klen);
+  if (!key_off) return NULL;
+  char* base = (char*)g_vfs;
+  memcpy(base + key_off, key, klen);
+  uint32_t val_off = 0, out_len = immediate_len;
+  if (val && vlen > 0){
+    val_off = nh_vfs_alloc(vlen);
+    if (!val_off) return NULL;
+    memcpy(base + val_off, val, vlen);
+    out_len = vlen;
+  }
+  uint32_t idx = (uint32_t)h & NH_VFS_SLOT_MASK;
+  for (uint32_t step = 0; step < NH_VFS_PROBE_MAX; step++){
+    nh_vfs_slot* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
+    uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (st == 0u){
+      uint32_t expect = 0u;
+      if (__atomic_compare_exchange_n(&s->state, &expect, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)){
+        s->op_klen = op_klen;
+        s->hash = h;
+        s->key_off = key_off;
+        s->val_off = val_off;
+        s->val_len = out_len;
+        __atomic_store_n(&s->state, 2u, __ATOMIC_RELEASE);
+        return s;
+      }
+      st = expect;
+    }
+    while (st == 1u) st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return s;
+  }
+  return NULL;
+}
+static tsv nh_enable_vfs_cache(tsv* a, int n){
+  (void)a; (void)n;
+  if (!g_vfs){
+    void* mem = mmap(NULL, NH_VFS_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) return ts_bool(0);
+    nh_vfs_region* r = (nh_vfs_region*)mem;
+    uint32_t hdr = (uint32_t)((sizeof(nh_vfs_region) + 7u) & ~7u);
+    r->arena_pos = hdr;
+    r->arena_end = NH_VFS_TOTAL_BYTES;
+    g_vfs = r;
+  }
+  g_vfs_enabled = 1;
+  return ts_bool(1);
+}
+static tsv nh_disable_vfs_cache(tsv* a, int n){
+  (void)a; (void)n;
+  g_vfs_enabled = 0;
+  return TS_UNDEFINED;
+}
+static int nh_is_json_path(const char* p, uint32_t len){
+  return len >= 5u && p[len - 5] == '.' && p[len - 4] == 'j' && p[len - 3] == 's' && p[len - 2] == 'o' && p[len - 1] == 'n';
+}
+static int nh_stat_kind_raw(const char* path, uint32_t plen, int follow){
+  uint8_t op = follow ? NH_VFS_STAT_F : NH_VFS_STAT_L;
+  uint64_t h = 0;
+  if (g_vfs_enabled){
+    h = nh_vfs_hash(op, path, plen);
+    const nh_vfs_slot* s = nh_vfs_find(op, path, plen, h);
+    if (s) return (int)s->val_len;
+  }
+  struct stat st;
+  int rc = follow ? stat(path, &st) : lstat(path, &st);
+  int kind = 0;
+  if (!rc){
+    kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 :
+           S_ISFIFO(st.st_mode) ? 4 : S_ISSOCK(st.st_mode) ? 5 : S_ISCHR(st.st_mode) ? 6 :
+           S_ISBLK(st.st_mode) ? 7 : 0;
+  }
+  if (g_vfs_enabled) nh_vfs_put(op, path, plen, h, NULL, 0, (uint32_t)kind);
+  return kind;
+}
+
 static tsv nh_arg(tsv* a, int n, int i){ return i < n ? a[i] : TS_UNDEFINED; }
 static uint32_t nh_elem_size(uint8_t elem){
   switch (elem){
@@ -172,12 +320,35 @@ static tsv nh_read_file(tsv* a, int n){
 static tsv nh_read_file_utf8(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
-  int fd = open(path, O_RDONLY | O_CLOEXEC); free(owned);
-  if (fd < 0) return nh_fail(TS_UNDEFINED);
+  int cache_json = 0; uint32_t plen = 0; uint64_t vh = 0;
+  if (g_vfs_enabled){
+    plen = (uint32_t)strlen(path);
+    if (nh_is_json_path(path, plen)){
+      cache_json = 1;
+      vh = nh_vfs_hash(NH_VFS_FILE_SM, path, plen);
+      const nh_vfs_slot* s = nh_vfs_find(NH_VFS_FILE_SM, path, plen, vh);
+      if (s){
+        free(owned);
+        if (s->val_len == NH_VFS_MISSING){ nh_last_errno = ENOENT; return TS_UNDEFINED; }
+        if (s->val_len == 0u) return ts_new_string("", 0);
+        return ts_decode_utf8_bytes((const uint8_t*)g_vfs + s->val_off, s->val_len, 0);
+      }
+    }
+  }
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0){
+    int e = errno;
+    if (cache_json && (e == ENOENT || e == ENOTDIR))
+      nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+    free(owned);
+    nh_last_errno = e;
+    return TS_UNDEFINED;
+  }
   struct stat st;
-  if (fstat(fd, &st)){ nh_last_errno = errno; close(fd); return TS_UNDEFINED; }
-  if (S_ISDIR(st.st_mode)){ nh_last_errno = EISDIR; close(fd); return TS_UNDEFINED; }
+  if (fstat(fd, &st)){ nh_last_errno = errno; free(owned); close(fd); return TS_UNDEFINED; }
+  if (S_ISDIR(st.st_mode)){ nh_last_errno = EISDIR; free(owned); close(fd); return TS_UNDEFINED; }
   if (!S_ISREG(st.st_mode)){
+    free(owned);
     size_t cap = 4096, len = 0; char* buf = (char*)malloc(cap);
     for (;;){
       if (len == cap){ cap *= 2; buf = (char*)realloc(buf, cap); }
@@ -192,9 +363,12 @@ static tsv nh_read_file_utf8(tsv* a, int n){
     free(buf);
     return s;
   }
-  if ((unsigned long long)st.st_size > UINT32_MAX){ nh_last_errno = EFBIG; close(fd); return TS_UNDEFINED; }
+  if ((unsigned long long)st.st_size > UINT32_MAX){ nh_last_errno = EFBIG; free(owned); close(fd); return TS_UNDEFINED; }
   size_t sz = (size_t)st.st_size;
-  if (sz == 0){ close(fd); return ts_new_string("", 0); }
+  if (sz == 0){
+    if (cache_json) nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, NULL, 0, 0);
+    free(owned); close(fd); return ts_new_string("", 0);
+  }
   char sbuf[32768];
   char* buf = sz <= sizeof sbuf ? sbuf : (char*)malloc(sz);
   size_t got = 0;
@@ -204,6 +378,7 @@ static tsv nh_read_file_utf8(tsv* a, int n){
       if (errno == EINTR) continue;
       nh_last_errno = errno;
       if (buf != sbuf) free(buf);
+      free(owned);
       close(fd);
       return TS_UNDEFINED;
     }
@@ -211,6 +386,9 @@ static tsv nh_read_file_utf8(tsv* a, int n){
     got += (size_t)r;
   }
   close(fd);
+  if (cache_json && got <= 65536u)
+    nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, buf, (uint32_t)got, (uint32_t)got);
+  free(owned);
   tsv out = ts_decode_utf8_bytes((const uint8_t*)buf, (uint32_t)got, 0);
   if (buf != sbuf) free(buf);
   return out;
@@ -329,11 +507,9 @@ static tsv nh_stat(tsv* a, int n){
 static tsv nh_stat_kind(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
-  struct stat st;
-  int rc = (n < 2 || ts_truthy(a[1])) ? stat(path, &st) : lstat(path, &st);
+  int follow = (n < 2 || ts_truthy(a[1])) ? 1 : 0;
+  int kind = nh_stat_kind_raw(path, (uint32_t)strlen(path), follow);
   free(owned);
-  if (rc) return ts_num(0.0);
-  int kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : S_ISFIFO(st.st_mode) ? 4 : S_ISSOCK(st.st_mode) ? 5 : S_ISCHR(st.st_mode) ? 6 : S_ISBLK(st.st_mode) ? 7 : 0;
   return ts_num((double)kind);
 }
 /* fileSize(path) -> regular file size in bytes, or 0 if missing/non-regular (zero alloc, no throw). */
@@ -383,6 +559,229 @@ static tsv nh_readdir(tsv* a, int n){
   ts_gc_unroot(2);
   return out;
 }
+typedef struct { char* name; uint16_t len; uint8_t is_sym; } nh_ent_item;
+static int nh_ent_cmp(const void* a, const void* b){
+  return strcmp(((const nh_ent_item*)a)->name, ((const nh_ent_item*)b)->name);
+}
+/* Pure C (thread-safe, no GC): read, classify, symlink-resolve, UTF-8 byte-sort, pack, and
+   cache directory entries in g_vfs. Returns 1 on success (packed buffer in *out_buf / *out_len
+   owned by caller if *out_owned == 1, or pointing into g_vfs if *out_owned == 0), 0 if unreadable. */
+static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
+                                   const uint8_t** out_buf, uint32_t* out_len, int* out_owned){
+  *out_buf = NULL; *out_len = 0; *out_owned = 0;
+  uint64_t vh = 0;
+  if (g_vfs_enabled){
+    vh = nh_vfs_hash(NH_VFS_READDIR, path, plen);
+    const nh_vfs_slot* s = nh_vfs_find(NH_VFS_READDIR, path, plen, vh);
+    if (s){
+      if (s->val_len == NH_VFS_MISSING) return 0;
+      *out_buf = (const uint8_t*)g_vfs + s->val_off;
+      *out_len = s->val_len;
+      return 1;
+    }
+  }
+  DIR* dir = opendir(path);
+  if (!dir){
+    if (g_vfs_enabled) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+    return 0;
+  }
+  nh_ent_item* files = NULL; uint32_t nf = 0, cf = 0;
+  nh_ent_item* dirs = NULL;  uint32_t nd = 0, cd = 0;
+  nh_ent_item* syms = NULL;  uint32_t ns = 0, cs = 0;
+  uint32_t total_name_bytes = 0;
+  char fbuf[1536];
+  struct dirent* e;
+  while ((e = readdir(dir))){
+    const char* nm = e->d_name;
+    if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+    int kind = 0; int is_sym = 0;
+    if (e->d_type == DT_REG) kind = 1;
+    else if (e->d_type == DT_DIR) kind = 2;
+    else if (e->d_type == DT_LNK){
+      is_sym = 1;
+      size_t nlen = strlen(nm);
+      size_t flen = (size_t)plen + 1 + nlen;
+      char* full = flen < sizeof fbuf ? fbuf : (char*)malloc(flen + 1);
+      memcpy(full, path, plen); full[plen] = '/'; memcpy(full + plen + 1, nm, nlen + 1);
+      kind = nh_stat_kind_raw(full, (uint32_t)flen, 1);
+      if (full != fbuf) free(full);
+    } else if (e->d_type == DT_UNKNOWN){
+      size_t nlen = strlen(nm);
+      size_t flen = (size_t)plen + 1 + nlen;
+      char* full = flen < sizeof fbuf ? fbuf : (char*)malloc(flen + 1);
+      memcpy(full, path, plen); full[plen] = '/'; memcpy(full + plen + 1, nm, nlen + 1);
+      int lk = nh_stat_kind_raw(full, (uint32_t)flen, 0);
+      if (lk == 3){ is_sym = 1; kind = nh_stat_kind_raw(full, (uint32_t)flen, 1); }
+      else kind = lk;
+      if (full != fbuf) free(full);
+    }
+    if (kind != 1 && kind != 2) continue;
+    size_t nlen = strlen(nm);
+    if (nlen > 0xFFFFu) continue;
+    char* copy = (char*)malloc(nlen + 1);
+    memcpy(copy, nm, nlen + 1);
+    nh_ent_item it = { copy, (uint16_t)nlen, (uint8_t)is_sym };
+    if (kind == 1){
+      if (nf == cf){ cf = cf ? cf * 2 : 16; files = (nh_ent_item*)realloc(files, sizeof *files * cf); }
+      files[nf++] = it;
+      total_name_bytes += 2u + (uint32_t)nlen;
+    } else {
+      if (nd == cd){ cd = cd ? cd * 2 : 16; dirs = (nh_ent_item*)realloc(dirs, sizeof *dirs * cd); }
+      dirs[nd++] = it;
+      total_name_bytes += 2u + (uint32_t)nlen;
+    }
+    if (is_sym){
+      if (ns == cs){ cs = cs ? cs * 2 : 8; syms = (nh_ent_item*)realloc(syms, sizeof *syms * cs); }
+      syms[ns++] = it;
+      total_name_bytes += 2u + (uint32_t)nlen;
+    }
+  }
+  closedir(dir);
+  if (nf > 1) qsort(files, nf, sizeof *files, nh_ent_cmp);
+  if (nd > 1) qsort(dirs, nd, sizeof *dirs, nh_ent_cmp);
+  uint32_t packed_len = 12u + total_name_bytes;
+  uint8_t* packed = (uint8_t*)malloc(packed_len);
+  uint32_t hdr[3] = { nf, nd, ns };
+  memcpy(packed, hdr, 12);
+  uint8_t* p = packed + 12;
+  for (uint32_t i = 0; i < nf; i++){
+    uint16_t l = files[i].len; memcpy(p, &l, 2); p += 2;
+    memcpy(p, files[i].name, l); p += l;
+  }
+  for (uint32_t i = 0; i < nd; i++){
+    uint16_t l = dirs[i].len; memcpy(p, &l, 2); p += 2;
+    memcpy(p, dirs[i].name, l); p += l;
+  }
+  for (uint32_t i = 0; i < ns; i++){
+    uint16_t l = syms[i].len; memcpy(p, &l, 2); p += 2;
+    memcpy(p, syms[i].name, l); p += l;
+  }
+  for (uint32_t i = 0; i < nf; i++) free(files[i].name);
+  for (uint32_t i = 0; i < nd; i++) free(dirs[i].name);
+  free(files); free(dirs); free(syms);
+  if (g_vfs_enabled){
+    const nh_vfs_slot* s = nh_vfs_put(NH_VFS_READDIR, path, plen, vh, packed, packed_len, packed_len);
+    if (s){
+      free(packed);
+      *out_buf = (const uint8_t*)g_vfs + s->val_off;
+      *out_len = s->val_len;
+      *out_owned = 0;
+      return 1;
+    }
+  }
+  *out_buf = packed;
+  *out_len = packed_len;
+  *out_owned = 1;
+  return 1;
+}
+/* readdirEntries(path) -> [files, dirs, symlinks | undefined] (UTF-8 sorted in C, symlinks resolved, cached in g_vfs). */
+static tsv nh_readdir_entries(tsv* a, int n){
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  uint32_t plen = (uint32_t)strlen(path);
+  while (plen > 1u && path[plen - 1u] == '/') plen--;
+  const uint8_t* buf = NULL; uint32_t blen = 0; int buf_owned = 0;
+  int ok = nh_readdir_fetch_packed(path, plen, &buf, &blen, &buf_owned);
+  free(owned);
+  if (!ok) return TS_UNDEFINED;
+  uint32_t hdr[3]; memcpy(hdr, buf, 12);
+  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2];
+  const uint8_t* p = buf + 12;
+  tsv files = ts_new_array_compact(nf); ts_gc_root(&files);
+  tsv dirs = ts_new_array_compact(nd);  ts_gc_root(&dirs);
+  tsv syms = ns ? ts_new_array_compact(ns) : TS_UNDEFINED; ts_gc_root(&syms);
+  for (uint32_t i = 0; i < nf; i++){
+    uint16_t l; memcpy(&l, p, 2); p += 2;
+    tsv s = ts_decode_utf8_bytes(p, l, 0);
+    ts_array_set(files, (double)i, s);
+    p += l;
+  }
+  for (uint32_t i = 0; i < nd; i++){
+    uint16_t l; memcpy(&l, p, 2); p += 2;
+    tsv s = ts_decode_utf8_bytes(p, l, 0);
+    ts_array_set(dirs, (double)i, s);
+    p += l;
+  }
+  for (uint32_t i = 0; i < ns; i++){
+    uint16_t l; memcpy(&l, p, 2); p += 2;
+    tsv s = ts_decode_utf8_bytes(p, l, 0);
+    ts_array_set(syms, (double)i, s);
+    p += l;
+  }
+  if (buf_owned) free((void*)buf);
+  tsv out = ts_new_array_lit4(3, files, dirs, syms, TS_UNDEFINED);
+  ts_gc_unroot(3);
+  return out;
+}
+/* Parallel C pthread batch directory prefetch into g_vfs (flat list of exact directories
+   selected by the caller's glob matcher: zero wasted I/O on excluded dirs, zero JS/GC calls
+   in worker threads, and all threads pthread_join before returning for fork() safety). */
+typedef struct {
+  char** paths;
+  uint32_t* lens;
+  uint32_t count;
+  uint32_t cursor; /* atomic */
+} nh_pfb_batch;
+
+static void* nh_pfb_worker(void* arg){
+  nh_pfb_batch* b = (nh_pfb_batch*)arg;
+  for (;;){
+    uint32_t i = __atomic_fetch_add(&b->cursor, 1u, __ATOMIC_RELAXED);
+    if (i >= b->count) return NULL;
+    const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
+    if (nh_readdir_fetch_packed(b->paths[i], b->lens[i], &buf, &blen, &owned) && owned)
+      free((void*)buf);
+  }
+}
+static tsv nh_prefetch_dirs(tsv* a, int n){
+  if (!g_vfs_enabled || n < 1 || !ts_is_array(a[0])) return TS_UNDEFINED;
+  ts_array* arr = (ts_array*)ts_ptr(a[0]);
+  uint32_t len = arr->len;
+  if (len < 4u) return TS_UNDEFINED;
+  char** paths = (char**)malloc(sizeof(char*) * len);
+  uint32_t* lens = (uint32_t*)malloc(sizeof(uint32_t) * len);
+  uint32_t cnt = 0;
+  for (uint32_t i = 0; i < len; i++){
+    tsv item = arr->data[i];
+    if (!ts_is_str(item)) continue;
+    char pbuf[1024]; char* owned = NULL;
+    const char* path = nh_path_buf(item, pbuf, sizeof pbuf, &owned);
+    uint32_t plen = (uint32_t)strlen(path);
+    while (plen > 1u && path[plen - 1u] == '/') plen--;
+    /* Skip paths already in g_vfs */
+    uint64_t vh = nh_vfs_hash(NH_VFS_READDIR, path, plen);
+    if (!nh_vfs_find(NH_VFS_READDIR, path, plen, vh)){
+      char* copy = (char*)malloc(plen + 1);
+      memcpy(copy, path, plen); copy[plen] = '\0';
+      paths[cnt] = copy; lens[cnt] = plen; cnt++;
+    }
+    free(owned);
+  }
+  if (cnt >= 4u){
+    nh_pfb_batch batch = { paths, lens, cnt, 0u };
+    int nthreads = cnt < 6u ? (int)cnt : 6;
+    pthread_t th[6]; int started[6] = {0};
+    pthread_attr_t attr; pthread_attr_init(&attr);
+#ifdef __APPLE__
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    for (int i = 0; i < nthreads; i++)
+      started[i] = (pthread_create(&th[i], &attr, nh_pfb_worker, &batch) == 0);
+    pthread_attr_destroy(&attr);
+    int any = 0;
+    for (int i = 0; i < nthreads; i++) if (started[i]){ any = 1; pthread_join(th[i], NULL); }
+    if (!any) nh_pfb_worker(&batch);
+  } else {
+    for (uint32_t i = 0; i < cnt; i++){
+      const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
+      if (nh_readdir_fetch_packed(paths[i], lens[i], &buf, &blen, &owned) && owned)
+        free((void*)buf);
+    }
+  }
+  for (uint32_t i = 0; i < cnt; i++) free(paths[i]);
+  free(paths); free(lens);
+  return TS_UNDEFINED;
+}
 static int nh_mkdir_p(char* path, mode_t mode){
   struct stat st;
   if (!stat(path, &st)) return S_ISDIR(st.st_mode) ? 0 : (errno = EEXIST, -1);
@@ -427,8 +826,24 @@ static tsv nh_readlink(tsv* a, int n){
 static tsv nh_realpath(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* p = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  uint32_t plen = 0; uint64_t vh = 0;
+  if (g_vfs_enabled){
+    plen = (uint32_t)strlen(p);
+    vh = nh_vfs_hash(NH_VFS_REALPATH, p, plen);
+    const nh_vfs_slot* s = nh_vfs_find(NH_VFS_REALPATH, p, plen, vh);
+    if (s){
+      free(owned);
+      if (s->val_len == NH_VFS_MISSING){ nh_last_errno = ENOENT; return TS_UNDEFINED; }
+      return ts_decode_utf8_bytes((const uint8_t*)g_vfs + s->val_off, s->val_len, 0);
+    }
+  }
   char out[PATH_MAX];
-  char* r = realpath(p, out); free(owned);
+  char* r = realpath(p, out);
+  if (g_vfs_enabled){
+    if (r){ uint32_t rlen = (uint32_t)strlen(out); nh_vfs_put(NH_VFS_REALPATH, p, plen, vh, out, rlen, rlen); }
+    else nh_vfs_put(NH_VFS_REALPATH, p, plen, vh, NULL, 0, NH_VFS_MISSING);
+  }
+  free(owned);
   return r ? nh_string(out) : nh_fail(TS_UNDEFINED);
 }
 static tsv nh_chmod(tsv* a, int n){ char* p = nh_path_of(nh_arg(a, n, 0)); int rc = chmod(p, (mode_t)nh_num(a, n, 1, 0)); free(p); return rc ? nh_fail(ts_bool(0)) : ts_bool(1); }
@@ -1617,6 +2032,10 @@ static void ts_garnet_node_global_init(tsv global){
   nh_method(host, "fileSize", nh_file_size, 1);
   nh_method(host, "fstat", nh_fstat, 1);
   nh_method(host, "readdir", nh_readdir, 1);
+  nh_method(host, "readdirEntries", nh_readdir_entries, 1);
+  nh_method(host, "enableVfsCache", nh_enable_vfs_cache, 0);
+  nh_method(host, "disableVfsCache", nh_disable_vfs_cache, 0);
+  nh_method(host, "prefetchDirs", nh_prefetch_dirs, 1);
   nh_method(host, "mkdir", nh_mkdir, 3);
   nh_method(host, "rmdir", nh_rmdir, 1);
   nh_method(host, "unlink", nh_unlink, 1);
