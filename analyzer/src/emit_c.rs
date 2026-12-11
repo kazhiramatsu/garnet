@@ -517,6 +517,25 @@ fn emit_program_with_string_plans(
             let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), cname(f));
         }
     }
+    // The wide entries (docs/param_facts_design.md): the functions that have one, what a wide body
+    // calls and under which names.
+    let (wide_funcs_set, wide_sigs) = wide_entry_sigs(program, &fclass, &param_facts_by_func, &direct_sigs);
+    let mut wide_fn_names = fn_names.clone();
+    let mut wide_entries: BTreeMap<u32, String> = BTreeMap::new();
+    for f in &program.functions {
+        if wide_funcs_set.contains(&f.id.0) {
+            let name = cname(&wide_clone(f));
+            if needs_generic(f.id.0) {
+                let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), name);
+                wide_entries.insert(f.id.0, name.clone());
+            }
+            wide_fn_names.insert(f.id.0, name);
+        }
+    }
+    WIDE_ENTRIES.with(|w| *w.borrow_mut() = wide_entries);
+    if std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1") {
+        eprintln!("[param-facts] {} functions have a wide entry", wide_funcs_set.len());
+    }
     let known_methods = known_method_candidates(program);
     // The lowered body determines the direct entry's attribute. Put its declaration
     // here once all bodies have been emitted, before the tables that reference it.
@@ -1002,6 +1021,9 @@ fn emit_program_with_string_plans(
     emit_global_setup(&mut s, needs_fetch, needs_typed_array_globals, program_needs_uri_fn_values(program));
 
     let empty_param_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
+    let no_i64_fast: BTreeMap<u32, I64FuncInfo> = BTreeMap::new();
+    let no_f64_fast: BTreeMap<u32, F64FuncInfo> = BTreeMap::new();
+    let no_known_methods = KnownCallees::default();
     for f in &program.functions {
         let f_string_metrics = string_metric_plan.functions.get(&f.id.0);
         let f_string_materializations = string_materialization_plan.functions.get(&f.id.0);
@@ -1073,6 +1095,36 @@ fn emit_program_with_string_plans(
         if let Some(sig) = direct_sigs.get(&f.id.0) {
             let storage = direct_entry_storage(f);
             let _ = writeln!(direct_prototypes, "{}{} {}{} {}_d({});", keeps_calls(f), storage, attr, sig.c_ret(), cname(f), sig.c_params());
+        }
+        if wide_funcs_set.contains(&f.id.0) {
+            // The wide entry: the body again with no fact of its parameters, calling the wide entries
+            // of the functions that have one and nothing that takes an argument on trust (no numeric
+            // entry, no method table, no known callee: a call by name is the lookup).
+            let w = wide_clone(f);
+            WIDE_BODY.with(|b| b.set(true));
+            let attr = emit_function(
+                &mut s,
+                leaf_attributes,
+                &w,
+                &strat,
+                &classes,
+                &fclass,
+                &wide_fn_names,
+                &wksym,
+                &functions_by_id,
+                &empty_param_facts,
+                &no_i64_fast,
+                &no_f64_fast,
+                &wide_sigs,
+                &no_known_methods,
+                &static_strings,
+                None,
+                None,
+                typed_keys_by_func.get(&f.id.0),
+            );
+            WIDE_BODY.with(|b| b.set(false));
+            let sig = &wide_sigs[&f.id.0];
+            let _ = writeln!(direct_prototypes, "{}{} {}{} {}_d({});", keeps_calls(f), direct_entry_storage(f), attr, sig.c_ret(), cname(&w), sig.c_params());
         }
     }
     s.insert_str(direct_prototypes_at, &direct_prototypes);
@@ -5952,6 +6004,80 @@ fn bool_returns_recursive() -> bool {
     })
 }
 
+/// The functions with a wide entry and the signatures a wide body sees (docs/param_facts_design.md).
+/// A function has one when it has a fact and something enters it with arguments the fact does not
+/// cover: its generic entry (a call through a value, by a computed key, by a reflection), or a wide
+/// body that calls it. The wide entry is the function classified with no fact of its own and, for the
+/// calls in it, the wide entries of the functions that have one. `sigs` is `direct_sigs` with those
+/// functions' entries replaced: what the emission of a wide body is given.
+fn wide_entry_sigs(
+    program: &Program,
+    fclass: &BTreeMap<u32, u32>,
+    param_facts_by_func: &BTreeMap<u32, BTreeMap<u32, NumFact>>,
+    direct_sigs: &BTreeMap<u32, DirectSig>,
+) -> (BTreeSet<u32>, BTreeMap<u32, DirectSig>) {
+    let mut wide: BTreeSet<u32> = BTreeSet::new();
+    if !wide_entries_enabled() {
+        return (wide, direct_sigs.clone());
+    }
+    let has_fact = |f: &Function| {
+        param_facts_by_func
+            .get(&f.id.0)
+            .is_some_and(|m| f.params.iter().any(|p| m.get(&p.0).is_some_and(|fact| *fact != NumFact::unknown())))
+    };
+    let narrowed: BTreeMap<u32, &Function> = program
+        .functions
+        .iter()
+        .filter(|f| direct_sigs.contains_key(&f.id.0) && has_fact(f))
+        .map(|f| (f.id.0, f))
+        .collect();
+    let mut work: Vec<u32> = narrowed
+        .iter()
+        .filter(|(id, _)| direct_sigs[*id].needs_generic)
+        .map(|(id, _)| *id)
+        .collect();
+    while let Some(id) = work.pop() {
+        if !wide.insert(id) {
+            continue;
+        }
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&narrowed[&id].body, &mut flat);
+        for inst in flat {
+            let (Inst::Call { callee, .. } | Inst::CallSpread { callee, .. }) = inst else { continue };
+            let targets: Vec<u32> = match callee {
+                CalleeRef::Direct { func } => vec![func.0],
+                CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                _ => Vec::new(),
+            };
+            work.extend(targets.into_iter().filter(|g| narrowed.contains_key(g) && !wide.contains(g)));
+        }
+    }
+    WIDE_FUNCS.with(|w| *w.borrow_mut() = std::rc::Rc::new(wide.clone()));
+    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+    let empty: BTreeMap<u32, NumFact> = BTreeMap::new();
+    let mut sigs = direct_sigs.clone();
+    WIDE_BODY.with(|w| w.set(true));
+    for &id in &wide {
+        let f = narrowed[&id];
+        let mut local_class = local_class_map(f);
+        if let Some(&c) = fclass.get(&id) {
+            if let Some(p0) = f.params.first() {
+                local_class.insert(p0.0, c);
+            }
+        }
+        let unboxed = unboxed_candidates(f, &local_class);
+        let numeric = infer_numeric_analysis(&f.body, &unboxed, &empty, &empty, &int32_field_loads(&f.body, &local_class, &classes));
+        let kinds = f.params.iter().map(|p| param_kind(p.0, &numeric.int_local, &unboxed)).collect();
+        let ret = direct_return_kind(f, &unboxed, &numeric.int_local);
+        let narrow = &direct_sigs[&id];
+        // (a raw boolean is the body's, whatever its parameters are: the callers of both entries read it)
+        assert_eq!(ret == RetKind::Bool, narrow.ret == RetKind::Bool, "raw boolean return of the wide entry of function {}", id);
+        sigs.insert(id, DirectSig { kinds, ret, dead_caps: narrow.dead_caps.clone(), needs_generic: narrow.needs_generic });
+    }
+    WIDE_BODY.with(|w| w.set(false));
+    (wide, sigs)
+}
+
 fn param_kind(id: u32, int_local: &BTreeSet<u32>, unboxed: &BTreeSet<u32>) -> ParamKind {
     if int_local.contains(&id) {
         ParamKind::I64
@@ -5962,10 +6088,42 @@ fn param_kind(id: u32, int_local: &BTreeSet<u32>, unboxed: &BTreeSet<u32>) -> Pa
     }
 }
 
+/// The bounds a parameter's fact puts on the integer it holds, as `ts_param_i64` takes them: the
+/// least and the greatest value, and whether zero is excluded.
+fn param_fact_bounds(fact: Option<&NumFact>) -> (i64, i64, bool) {
+    const SAFE: i64 = 9_007_199_254_740_992;
+    let Some(fact) = fact else { return (-SAFE, SAFE, false) };
+    if let Some(k) = fact.const_i64 {
+        return (k, k, false);
+    }
+    let mut lo = fact.min_i64.unwrap_or(-SAFE).max(-SAFE);
+    let hi = fact.max_i64.unwrap_or(SAFE).min(SAFE);
+    if fact.nonneg {
+        lo = lo.max(0);
+    }
+    (lo, hi, !fact.maybe_zero)
+}
+
+/// An integer parameter read at a generic entry (docs/param_facts_design.md). The parameter is an
+/// integer because every call the program writes gives it one: a call by a computed key or through a
+/// reflection is not among them and enters here with anything, so the value is held to the fact, an
+/// integer within its bounds, or the call is a TypeError that names the function. `value` is the
+/// argument when there is one; without one the parameter is 0 as every number parameter without an
+/// argument is, where the fact has 0.
+fn param_i64_read(f: &Function, index: usize, fact: Option<&NumFact>, value: Option<&str>) -> String {
+    let (lo, hi, nonzero) = param_fact_bounds(fact);
+    let name = c_string_lit(f.debug_name.as_deref().or(f.name.as_deref()).unwrap_or(""));
+    match value {
+        Some(v) => format!("ts_param_i64({v}, {lo}LL, {hi}LL, {}, {name}, {index})", i32::from(nonzero)),
+        None if lo <= 0 && hi >= 0 && !nonzero => "0".to_string(),
+        None => format!("(ts_throw_param_fact(TS_UNDEFINED, {name}, {index}), 0LL)"),
+    }
+}
+
 /// The generic `(args, nargs)` entry of a function with a direct entry: read
 /// the environment register and the argument array once and forward. A
 /// missing argument keeps the value the generic prologue left in place.
-fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: usize, classes: &BTreeMap<u32, &ClassDef>) {
+fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: usize, classes: &BTreeMap<u32, &ClassDef>, param_facts: &BTreeMap<u32, NumFact>) {
     let _ = writeln!(s, "static tsv {}(tsv* args, int nargs){{", cname(f));
     s.push_str(&src_comment(f));
     s.push_str("  (void)args; (void)nargs;\n");
@@ -5973,22 +6131,52 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
     if (0..ncap).any(|i| !sig.is_dead_cap(i)) {
         s.push_str("  tsv* _env = g_ts_cur_env;\n");
     }
+    // A parameter with a fact (docs/param_facts_design.md): the calls the fact was joined from enter
+    // the direct entry, and this one is entered by the others, with any argument. An argument that is
+    // the integer the fact says goes on to the direct entry; any other, or none, enters the wide
+    // entry, the function compiled for any argument. (The environment register is as the caller
+    // left it: the tests read values only.)
+    let wide_entry = WIDE_ENTRIES.with(|w| w.borrow().get(&f.id.0).cloned());
+    if let Some(wide_entry) = &wide_entry {
+        let mut fits: Vec<String> = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            if sig.is_dead_cap(i) {
+                continue;
+            }
+            let Some(fact) = param_facts.get(&p.0).filter(|fact| **fact != NumFact::unknown()) else { continue };
+            let (lo, hi, nonzero) = param_fact_bounds(Some(fact));
+            let value = if i < ncap { format!("_env[{}]", i) } else { format!("args[{}]", i - ncap) };
+            let test = format!("ts_param_i64_fits({value}, {lo}LL, {hi}LL, {})", i32::from(nonzero));
+            fits.push(if i < ncap { test } else { format!("nargs > {} && {test}", i - ncap) });
+        }
+        if !fits.is_empty() {
+            let _ = writeln!(s, "  if (TS_RT_UNLIKELY(!({}))) return {}(args, nargs);", fits.join(" && "), wide_entry);
+        }
+    }
     let parts: Vec<String> = sig.live_params()
         .map(|(i, k)| {
+            let fact = f.params.get(i).and_then(|p| param_facts.get(&p.0));
+            // (with a wide entry the argument was tested above; without one the function has no fact,
+            // and an integer parameter of it is held to one here)
+            let i64_read = |value: String| -> String {
+                if wide_entry.is_some() { format!("(long long)ts_to_num({value})") } else { param_i64_read(f, i.saturating_sub(ncap), fact, Some(&value)) }
+            };
             if i < ncap {
                 match k {
                     ParamKind::Boxed => format!("_env[{}]", i),
                     ParamKind::F64 => format!("ts_to_num(_env[{}])", i),
-                    ParamKind::I64 => format!("(long long)ts_to_num(_env[{}])", i),
+                    ParamKind::I64 => i64_read(format!("_env[{}]", i)),
                 }
             } else {
                 let j = i - ncap;
                 match k {
                     ParamKind::Boxed => format!("(nargs > {0} ? args[{0}] : TS_UNDEFINED)", j),
                     ParamKind::F64 => format!("(nargs > {0} ? ts_to_num(args[{0}]) : 0.0)", j),
-                    ParamKind::I64 => {
-                        format!("(nargs > {0} ? (long long)ts_to_num(args[{0}]) : 0)", j)
-                    }
+                    ParamKind::I64 => format!(
+                        "(nargs > {j} ? {} : {})",
+                        i64_read(format!("args[{}]", j)),
+                        param_i64_read(f, j, fact, None)
+                    ),
                 }
             }
         })
@@ -8614,8 +8802,17 @@ fn infer_numeric_analysis(
 ) -> NumericAnalysis {
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(body, &mut flat);
-    // the functions that return an integer at every call (`INT_RETURNS`)
-    let proven_returns = INT_RETURNS.read().unwrap();
+    // the functions that return an integer at every call (`INT_RETURNS`); in a wide body a call of a
+    // function with a wide entry enters that one, whose returns are what any argument gives
+    let proven_all = INT_RETURNS.read().unwrap();
+    let proven_wide: BTreeSet<u32>;
+    let proven_returns: &BTreeSet<u32> = if wide_body() {
+        let wide = wide_funcs();
+        proven_wide = proven_all.iter().copied().filter(|g| !wide.contains(g)).collect();
+        &proven_wide
+    } else {
+        &proven_all
+    };
     let mut loop_nonneg_subs = BTreeSet::new();
     collect_loop_nonneg_subs(body, &mut loop_nonneg_subs);
     // the instructions defining each local (a local defined only by bitwise operators holds an
@@ -9045,7 +9242,7 @@ fn infer_numeric_analysis(
                     ..
                 } => {
                     let args_int = recv.iter().chain(args.iter()).all(|a| get(&facts, a.0).i64_safe);
-                    Some((d.0, call_return_fact(func.0, args_int, return_facts, &proven_returns)))
+                    Some((d.0, call_return_fact(func.0, args_int, return_facts, proven_returns)))
                 }
                 Inst::Call {
                     dst: Some(d),
@@ -9057,9 +9254,9 @@ fn infer_numeric_analysis(
                     let args_int = recv.iter().chain(args.iter()).all(|a| get(&facts, a.0).i64_safe);
                     let mut it = funcs.iter();
                     let f = if let Some(first) = it.next() {
-                        let mut acc = call_return_fact(first.0, args_int, return_facts, &proven_returns);
+                        let mut acc = call_return_fact(first.0, args_int, return_facts, proven_returns);
                         for func in it {
-                            acc = acc.join(&call_return_fact(func.0, args_int, return_facts, &proven_returns));
+                            acc = acc.join(&call_return_fact(func.0, args_int, return_facts, proven_returns));
                         }
                         acc
                     } else {
@@ -9195,13 +9392,101 @@ fn infer_numeric_analysis(
     }
 }
 
+/// The names the runtime calls on an object by itself (a conversion, the iteration and the promise
+/// protocols, JSON): a class's method of one of them is entered with whatever the runtime passes.
+fn runtime_called_method(name: &str) -> bool {
+    matches!(name, "toString" | "toLocaleString" | "valueOf" | "toJSON" | "next" | "return" | "throw" | "then")
+}
+
+/// The class methods a call by name can enter (`x.m(...)` on a receiver the program does not resolve:
+/// the table of the receiver's class, a known callee, the prototype lookup), by the name's id.
+fn methods_by_name(program: &Program) -> BTreeMap<u32, Vec<u32>> {
+    let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        for m in &c.own_methods {
+            if matches!(m.kind, MethodKind::Method) {
+                out.entry(m.name.0).or_default().push(m.func.0);
+            }
+        }
+    }
+    out
+}
+
+/// The functions something other than a call the program resolves can enter: a parameter's fact
+/// (`infer_program_param_facts`) is the join of the arguments of the calls that are seen, so a function
+/// with a call that is not seen has none (docs/param_facts_design.md).
+/// - A function value that leaves the instructions which only pass it on (a copy, a global): an
+///   argument, a stored value, an element, a builtin's operand, a returned or thrown value. Whoever
+///   holds it calls it with its own arguments.
+/// - A class's constructor (`x.constructor`, `Reflect.construct`), its accessors (a store or a read
+///   through a receiver of any type), the methods the runtime calls by itself and the methods that
+///   have no string name (a symbol's).
+/// - A method read as a value: `x.m` not called, through its class (`LoadMethodValue`) or by name
+///   through a receiver that has no such field (an interface, `any`, a destructuring).
+/// What is left unseen is a method or a function reached through a computed key or a reflection, which
+/// the generic entry checks (`ts_param_i64`).
 fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
+    // (a function without a direct entry has one entry for the calls that are seen and the others)
     let mut indirect: BTreeSet<u32> = program
         .functions
         .iter()
-        .filter(|f| f.is_exported)
+        .filter(|f| f.is_exported || !direct_entry_enabled() || !direct_entry_eligible(f))
         .map(|f| f.id.0)
         .collect();
+    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+    let by_name = methods_by_name(program);
+    // a method's functions by its string name, for a read through a field key
+    let mut by_prop: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        for m in &c.own_methods {
+            match m.kind {
+                MethodKind::Getter | MethodKind::Setter => {
+                    indirect.insert(m.func.0);
+                }
+                MethodKind::Method => match m.prop_name.as_deref() {
+                    Some(name) => {
+                        if runtime_called_method(name) {
+                            indirect.insert(m.func.0);
+                        }
+                        by_prop.entry(name).or_default().push(m.func.0);
+                    }
+                    // (a private method has no string name either: it is called by name in its class
+                    // only, and stays out of the facts, which costs nothing that is measured)
+                    None => {
+                        indirect.insert(m.func.0);
+                    }
+                },
+            }
+        }
+    }
+    for f in &program.functions {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let mut local_class: Option<BTreeMap<u32, u32>> = None;
+        for inst in flat {
+            match inst {
+                Inst::AllocClassValue { ctor, .. } => {
+                    indirect.insert(ctor.0);
+                }
+                Inst::LoadMethodValue { method, .. } => {
+                    if let Some(fs) = by_name.get(method) {
+                        indirect.extend(fs.iter().copied());
+                    }
+                }
+                Inst::LoadField { obj, field, cls, .. } => {
+                    let Some(fs) = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()).and_then(|n| by_prop.get(n)) else { continue };
+                    // a field of the receiver's class is read from its struct: the name is the field's
+                    let lc = local_class.get_or_insert_with(|| local_class_map(f));
+                    let known = lc.get(&obj.0).copied().or(if *cls == 0 { None } else { Some(*cls - 1) });
+                    if known.is_some_and(|c| struct_direct_offset(c, field.0, &classes).is_some()) {
+                        continue;
+                    }
+                    indirect.extend(fs.iter().copied());
+                }
+                _ => {}
+            }
+        }
+    }
     let mut global_funcs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
 
     fn add_all(dst: &mut BTreeSet<u32>, src: &BTreeSet<u32>) -> bool {
@@ -9229,11 +9514,22 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
         let mut changed = false;
         for inst in body {
             match inst {
-                Inst::AllocClosure { dst, func, .. } => {
+                Inst::AllocClosure { dst, func, captures, .. } => {
+                    // (a function value the new closure captures is the closure's to call)
+                    for c in captures {
+                        if mark_escape(c.cell, local_funcs, indirect) {
+                            changed = true;
+                        }
+                    }
                     let e = local_funcs.entry(dst.0).or_default();
                     e.insert(func.0);
                 }
-                Inst::AllocClassValue { dst, ctor, .. } => {
+                Inst::AllocClassValue { dst, ctor, captures, .. } => {
+                    for c in captures {
+                        if mark_escape(c.cell, local_funcs, indirect) {
+                            changed = true;
+                        }
+                    }
                     let e = local_funcs.entry(dst.0).or_default();
                     e.insert(ctor.0);
                 }
@@ -9329,19 +9625,6 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
                         }
                     }
                 }
-                Inst::Return { src: Some(s) }
-                | Inst::Throw { src: s }
-                | Inst::StoreElem { src: s, .. }
-                | Inst::StoreField { src: s, .. }
-                | Inst::StoreFieldDynamic { src: s, .. }
-                | Inst::ArrayPush { src: s, .. }
-                | Inst::StoreProtoMethod { src: s, .. }
-                | Inst::StoreMethod { src: s, .. }
-                | Inst::Print { src: s } => {
-                    if mark_escape(*s, local_funcs, indirect) {
-                        changed = true;
-                    }
-                }
                 Inst::Loop {
                     cond_body, body, ..
                 } => {
@@ -9364,6 +9647,12 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
                         changed = true;
                     }
                 }
+                // an operand read for itself: a comparison, `typeof`, a property of the function
+                Inst::BinOp { .. }
+                | Inst::UnOp { .. }
+                | Inst::LoadField { .. }
+                | Inst::HasField { .. }
+                | Inst::GetProto { .. } => {}
                 Inst::TryCatch {
                     try_body,
                     catch_body,
@@ -9380,18 +9669,34 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
                         changed = true;
                     }
                 }
-                _ => {}
+                // anything else that reads the local hands the value on: a stored value, an element, a
+                // builtin's operand (`xs.map(f)`, `Reflect.apply(f, ...)`), a returned, thrown, yielded
+                // or awaited value, the callee of a `new`
+                other => {
+                    any_used_local_shallow(other, &mut |x| {
+                        if mark_escape(LocalId(x), local_funcs, indirect) {
+                            changed = true;
+                        }
+                        false
+                    });
+                }
             }
         }
         changed
     }
 
+    // (a function's sets are kept between the rounds: a local read before the copy that fills it, in a
+    // loop, has its functions at the next round)
+    let mut local_funcs: Vec<BTreeMap<u32, BTreeSet<u32>>> = vec![BTreeMap::new(); program.functions.len()];
     let mut changed = true;
     while changed {
         changed = false;
-        for f in &program.functions {
-            let mut local_funcs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-            if scan(&f.body, &mut local_funcs, &mut global_funcs, &mut indirect) {
+        for (i, f) in program.functions.iter().enumerate() {
+            let before: usize = local_funcs[i].values().map(|s| s.len()).sum();
+            if scan(&f.body, &mut local_funcs[i], &mut global_funcs, &mut indirect) {
+                changed = true;
+            }
+            if local_funcs[i].values().map(|s| s.len()).sum::<usize>() != before {
                 changed = true;
             }
         }
@@ -9418,7 +9723,22 @@ fn infer_program_param_facts(
         .map(|f| (f.id.0, f.params.iter().map(|p| p.0).collect()))
         .collect();
 
-    // Only resolved calls to non-indirect functions with parameters can
+    // A parameter's fact is the join of the arguments of every call that can enter the function with
+    // them (docs/param_facts_design.md): a call the program resolves (one function, a set), and a call
+    // by name, which enters whichever class's method of the name the receiver has, through the table
+    // of the receiver's class, a known callee or the prototype lookup. A call with a spread gives no
+    // fact. A function a value call can enter is in `indirect` and has none.
+    let by_name = methods_by_name(program);
+    let no_targets: Vec<u32> = Vec::new();
+    let targets_of = |callee: &CalleeRef| -> Vec<u32> {
+        match callee {
+            CalleeRef::Direct { func } => vec![func.0],
+            CalleeRef::Set { funcs } => funcs.iter().map(|f| f.0).collect(),
+            CalleeRef::Method { method, .. } => by_name.get(&method.0).unwrap_or(&no_targets).clone(),
+            _ => Vec::new(),
+        }
+    };
+    // Only calls to non-indirect functions with parameters can
     // contribute a parameter fact. Avoid solving unrelated callers.
     let eligible = |target: u32| {
         !indirect.contains(&target)
@@ -9433,14 +9753,7 @@ fn infer_program_param_facts(
             let mut flat = Vec::new();
             flatten_inst(&f.body, &mut flat);
             flat.iter().any(|inst| match inst {
-                Inst::Call {
-                    callee: CalleeRef::Direct { func },
-                    ..
-                } => eligible(func.0),
-                Inst::Call {
-                    callee: CalleeRef::Set { funcs },
-                    ..
-                } => funcs.iter().any(|func| eligible(func.0)),
+                Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } => targets_of(callee).into_iter().any(eligible),
                 _ => false,
             })
         })
@@ -9489,6 +9802,19 @@ fn infer_program_param_facts(
                 // one that grew leaves the entry less exact, not wrong)
                 let mut relied: Vec<u32> = Vec::new();
                 for inst in flat {
+                    if let Inst::CallSpread { callee, .. } = inst {
+                        // the arguments of a spread are counted when the call runs
+                        for target in targets_of(callee) {
+                            if indirect.contains(&target) {
+                                continue;
+                            }
+                            if let Some(params) = fn_params.get(&target) {
+                                for idx in 0..params.len() {
+                                    out.push((target, idx, NumFact::unknown()));
+                                }
+                            }
+                        }
+                    }
                     if let Inst::Call {
                         callee, recv, args, ..
                     } = inst
@@ -9506,12 +9832,7 @@ fn infer_program_param_facts(
                             argv.push(r.0);
                         }
                         argv.extend(args.iter().map(|a| a.0));
-                        let targets: Vec<u32> = match callee {
-                            CalleeRef::Direct { func } => vec![func.0],
-                            CalleeRef::Set { funcs } => funcs.iter().map(|f| f.0).collect(),
-                            _ => Vec::new(),
-                        };
-                        for target in targets {
+                        for target in targets_of(callee) {
                             if indirect.contains(&target) {
                                 continue;
                             }
@@ -9563,7 +9884,50 @@ fn infer_program_param_facts(
         }
         by_func = next;
     }
+    // A fact is an integer's: what a generic entry can hold an argument to (`ts_param_i64_fits`).
+    for facts in by_func.values_mut() {
+        for fact in facts.values_mut() {
+            if !fact.i64_safe {
+                *fact = NumFact::unknown();
+            }
+        }
+    }
     by_func
+}
+
+thread_local! {
+    /// On while a wide entry is classified or emitted (docs/param_facts_design.md): the body of a
+    /// function compiled for any argument, which a generic entry enters when an argument is not what
+    /// the parameter's fact says.
+    static WIDE_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The functions that have a wide entry.
+    static WIDE_FUNCS: std::cell::RefCell<std::rc::Rc<BTreeSet<u32>>> = std::cell::RefCell::new(std::rc::Rc::new(BTreeSet::new()));
+    /// The generic entry of each function's wide body, by function, for the function's own generic entry.
+    static WIDE_ENTRIES: std::cell::RefCell<BTreeMap<u32, String>> = std::cell::RefCell::new(BTreeMap::new());
+}
+fn wide_body() -> bool {
+    WIDE_BODY.with(|w| w.get())
+}
+fn wide_funcs() -> std::rc::Rc<BTreeSet<u32>> {
+    WIDE_FUNCS.with(|w| w.borrow().clone())
+}
+/// `TSAOT_WIDE_ENTRIES=0`: no wide entries, and so no facts for a parameter of a function with a
+/// generic entry (the measurement of what the facts of those functions are worth).
+fn wide_entries_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_WIDE_ENTRIES").as_deref() != Ok("0"))
+}
+/// The function as its wide entry is emitted: the same body under another name. (A copy: what the
+/// analyses keep by an instruction's address, a store proven an integer's among them, is the
+/// original's.)
+fn wide_clone(f: &Function) -> Function {
+    let mut w = f.clone();
+    let base = match cname(f).strip_prefix(&format!("fn_{}", f.id.0)) {
+        Some(rest) => rest.trim_start_matches('_').to_string(),
+        None => String::new(),
+    };
+    w.debug_name = Some(format!("{}__wide", base));
+    w
 }
 
 fn i64_return_facts(i64_fast: &BTreeMap<u32, I64FuncInfo>) -> BTreeMap<u32, NumFact> {
@@ -11297,7 +11661,7 @@ fn emit_function(
         }
         if i < ncap {
             if int_local.contains(&p.0) {
-                let _ = writeln!(s, "  d{} = (long long)ts_to_num(_env[{}]);", p.0, i);
+                let _ = writeln!(s, "  d{} = {};", p.0, param_i64_read(f, i, param_facts.get(&p.0), Some(&format!("_env[{}]", i))));
             } else if unboxed.contains(&p.0) {
                 let _ = writeln!(s, "  d{} = ts_to_num(_env[{}]);", p.0, i);
             } else {
@@ -11308,10 +11672,15 @@ fn emit_function(
         }
         let j = i - ncap;
         if int_local.contains(&p.0) {
+            // (this entry is the function's only one: a call the program resolves enters it too,
+            // with an argument the fact was joined from)
+            let fact = param_facts.get(&p.0);
             let _ = writeln!(
                 s,
-                "  if (nargs > {}) d{} = (long long)ts_to_num(args[{}]);",
-                j, p.0, j
+                "  d{} = nargs > {} ? {} : {};",
+                p.0, j,
+                param_i64_read(f, j, fact, Some(&format!("args[{}]", j))),
+                param_i64_read(f, j, fact, None)
             );
         } else if unboxed.contains(&p.0) {
             let _ = writeln!(s, "  if (nargs > {}) d{} = ts_to_num(args[{}]);", j, p.0, j);
@@ -11465,7 +11834,7 @@ fn emit_function(
         }
     );
     if let Some(sig) = dsig.filter(|sig| sig.needs_generic) {
-        emit_direct_forwarder(s, f, sig, ncap, classes);
+        emit_direct_forwarder(s, f, sig, ncap, classes, param_facts);
     }
     attr
 }
@@ -15096,7 +15465,7 @@ fn emit_coroutine_param_copy(s: &mut String, f: &Function, ctx: &Ctx) {
     for (i, p) in f.params.iter().enumerate() {
         if i < ncap {
             if ctx.int_local.contains(&p.0) {
-                let _ = writeln!(s, "  _fr->d{} = (long long)ts_to_num(_env[{}]);", p.0, i);
+                let _ = writeln!(s, "  _fr->d{} = {};", p.0, param_i64_read(f, i, ctx.numeric_facts.get(&p.0), Some(&format!("_env[{}]", i))));
             } else if ctx.unboxed.contains(&p.0) {
                 let _ = writeln!(s, "  _fr->d{} = ts_to_num(_env[{}]);", p.0, i);
             } else {
@@ -15124,10 +15493,13 @@ fn emit_coroutine_param_copy(s: &mut String, f: &Function, ctx: &Ctx) {
             continue;
         }
         if ctx.int_local.contains(&p.0) {
+            let fact = ctx.numeric_facts.get(&p.0);
             let _ = writeln!(
                 s,
-                "  if (nargs > {}) _fr->d{} = (long long)ts_to_num(args[{}]);",
-                j, p.0, j
+                "  _fr->d{} = nargs > {} ? {} : {};",
+                p.0, j,
+                param_i64_read(f, j, fact, Some(&format!("args[{}]", j))),
+                param_i64_read(f, j, fact, None)
             );
         } else if ctx.unboxed.contains(&p.0) {
             let _ = writeln!(
@@ -27710,7 +28082,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 s.push_str("    g_ts_cur_env = _e;\n");
             }
             if let CalleeRef::Method { recv_class, method, recv_stable: true, method_field } = callee {
-                if recv.is_some() {
+                // (a wide body's arguments are in no parameter's fact: the lookup, whose callee tests them)
+                if recv.is_some() && !wide_body() {
                     let plan = VT_PLANS.with(|p| p.borrow().get(&(recv_class.0, method.0)).cloned());
                     if let Some(plan) = plan {
                         emit_vtable_call(s, ctx, &plan, argv, dst);

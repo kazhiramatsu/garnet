@@ -2893,6 +2893,31 @@ static inline long long ts_int_field_value_k(double d, uint32_t key){
   if (TS_RT_UNLIKELY((double)i != d)) ts_throw_int_field_key(d, key);
   return i;
 }
+/* An integer parameter at a generic entry (docs/param_facts_design.md). A parameter is an integer where every
+   call the compiler sees gives it one, within the bounds those calls give it; the generic entry is what the
+   other calls enter (through a value, by a computed key, by a reflection), with any value. ts_param_i64_fits:
+   whether the value is such an integer (not a fraction, not outside the bounds, not -0), so that the entry goes on
+   to the body compiled for it, and enters the function's wide entry otherwise. ts_param_i64 is the same test where
+   there is no wide entry to enter, which by the analysis no call reaches with another value: a TypeError that
+   names the function, never a value cut silently. */
+static inline int ts_param_i64_fits(tsv v, long long lo, long long hi, int nonzero){
+  if (TS_RT_UNLIKELY(!ts_is_num(v))) return 0;
+  double d = ts_to_num(v);
+  if (TS_RT_UNLIKELY(!(d >= -9007199254740992.0 && d <= 9007199254740992.0))) return 0;
+  long long i = (long long)d;
+  return (double)i == d && i >= lo && i <= hi && !(i == 0 && (nonzero || signbit(d)));
+}
+TS_RT_NORETURN void ts_throw_param_fact(tsv v, const char* fn, int index);
+static inline long long ts_param_i64(tsv v, long long lo, long long hi, int nonzero, const char* fn, int index){
+  if (TS_RT_LIKELY(ts_is_num(v))){
+    double d = ts_to_num(v);
+    if (TS_RT_LIKELY(d >= -9007199254740992.0 && d <= 9007199254740992.0)){
+      long long i = (long long)d;
+      if (TS_RT_LIKELY((double)i == d && i >= lo && i <= hi && !(i == 0 && (nonzero || signbit(d))))) return i;
+    }
+  }
+  ts_throw_param_fact(v, fn, index);
+}
 void ts_register_class(tsv proto, ts_class_field* fields, int nfields);
 /* Class VALUE support (`const K = C; new K()`): register a class's instance size
    and prototype by class id, box a class as a callable value, and construct an

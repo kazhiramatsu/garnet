@@ -16233,6 +16233,16 @@ void ts_throw_int_field_key(double d, uint32_t key){
   else snprintf(msg, sizeof msg, "an integer-typed field (id %u) receives %s", (unsigned)key, buf);
   ts_throw_type_error_msg(msg);
 }
+void ts_throw_param_fact(tsv v, const char* fn, int index){
+  char msg[256];
+  if (ts_is_num(v)){
+    char buf[64]; ts_fmt_num(ts_to_num(v), buf, sizeof buf);
+    snprintf(msg, sizeof msg, "parameter %d of '%s' is an integer at every call the program writes, and a call through a value gives it %s", index + 1, fn, buf);
+  } else {
+    snprintf(msg, sizeof msg, "parameter %d of '%s' is an integer at every call the program writes, and a call through a value gives it no number", index + 1, fn);
+  }
+  ts_throw_type_error_msg(msg);
+}
 TS_RT_ALWAYS_INLINE tsv struct_field_get(ts_object* o, size_t off, int numeric){
   return ts_class_field_read((char*)o + off, numeric);
 }

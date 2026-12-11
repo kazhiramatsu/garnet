@@ -105,7 +105,11 @@ Rust in §315; selfhost is kept as a performance metric).
 - **A fact about a parameter needs every call that reaches the entry, the function's own calls among them.** An argument
   the first pass could not prove was skipped, so the integer entry of a recursive function took the one outside call's
   constant for the parameter (`gcd(1071, 462)` was 147, Session 363). What is assumed of a recursive call holds only as
-  far as something validates it: an integer, here, and no constant, range or sign.
+  far as something validates it: an integer, here, and no constant, range or sign. And a call the program does not
+  resolve enters too: a method called through an interface, read as a value or by a computed key, a function handed to
+  `map`, passed a fraction to a parameter the resolved calls gave integers, and the generic entry cut it (silent,
+  Session 372). A typed call site's arguments are in the join, every other entry tests its arguments and enters the
+  function's wide entry when one does not fit (`docs/param_facts_design.md`).
 - **Every value with the object selector is read before its kind is known.** Generated guards take `cls` and `shape` at
   their offsets from anything `ts_is_obj` admits, so a cell that does not begin with `ts_obj_common` keeps both words zero and
   says so in a `_Static_assert` (`TS_CELL_ZERO_WORDS`). A BigInt's first limb stood there: `1n instanceof A` was true (Session 363).
