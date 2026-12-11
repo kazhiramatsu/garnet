@@ -13,9 +13,11 @@ This directory is the garnet entry for those sources (`garnet/`, `tsconfig.json`
       TSAOT_NATIVE_CC='cc -O2 -gline-tables-only -fomit-frame-pointer' \
       scripts/build_tsc_ts_native.sh build/tsc-ts-up build/up
 
-`TSAOT_PGO=off`: the comparison is a plain build against tsrs without a profile, and the script's default
-training command passes `--fast`, an option of the earlier base's patches. `TSAOT_TSC_TS_PATCHES=0` builds
-upstream's sources as they are (the entry runs them too: `runEntry` ignores the arguments it does not have).
+`TSAOT_PGO=off`: the comparison is a plain build against tsrs without a profile. Without it the build is
+profile-guided as the benchmark's (trained on the compiler project's check; give it `TSC_TS_LIB_DIR`, the
+worktree has no libraries of its own): a bonus, 10 to 15% (Session 372: the compiler project 200 to 174 ms,
+one thread 655 to 559). `TSAOT_TSC_TS_PATCHES=0` builds upstream's sources as they are (the entry runs them
+too: `runEntry` ignores the arguments it does not have).
 
 The entry calls upstream's `runEntry` with garnet's workers: parse threads are shared workers, a checker gets
 a young budget its run fits in, the threads of a kind are started together (`Worker.startTogether`), and a
