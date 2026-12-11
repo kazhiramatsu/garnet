@@ -14274,3 +14274,59 @@ Third batch:
 test262: compound-assignment, logical-assignment, prefix/postfix 567 of 567 in scope; `module-code` 552 of 571 (the
 rest A1 classes, A2, A4, A5); `top-level-await` 245 of 249. Gates: unit, conf all 870/870, bundler 64/64, bench in
 budget, ci.
+
+## Session 372 (2026-12-11): tsc-ts against tsrs after A4: where the parallel run's time is (measurements, nothing landed)
+
+State taken up: `main` at `000ac40` (after Session 371's merge, the commits `171a7a7`..`000ac40` of 2026-12-10/11
+have no entry here: the linear Map/Set bloom filter, contiguous GSS, the `tsrs --fast` preset as patch `0017`
+with `scripts/tsc_ts_fast_harness.py`, and the slices A1, A2, A4 = patches `0018`..`0020`, the shared VFS cache,
+the 8 MiB cage commit; their messages carry the gates and numbers). The binary of A4 is `build/pgo-a4/tsc-ts`.
+A build like it needs `TSAOT_NATIVE_CC='cc -O2 -gline-tables-only -fomit-frame-pointer'`: without it
+`scripts/build_tsc_ts_native.sh` compiles the generated code at `-O0` (a run 7x slower, a 54 MB binary).
+
+**The scorecard** (`tsc_ts_fast_harness.py --only bench`, 7 rounds, `--noEmit`, load average 3.5, median ms; the
+machine was not quiet, the commit messages' numbers are 5 to 10 ms lower on both sides):
+
+| | tsc-ts | tsc-ts `--fast` | tsrs | tsrs `--fast` |
+|---|---|---|---|---|
+| compiler | 167 | 161 | 144 | 124 |
+| vue | 249 | 231 | 175 | 131 |
+| hono | 84 | 84 | 56 | 44 |
+| zod | 383 | 374 | 334 | 196 |
+| playwright | 274 | 280 | 198 | 148 |
+
+One thread (`--only ablation`, G instructions, default / `--fast`): compiler 8.07 / 7.93 against tsrs 4.91 / 4.75;
+vue 15.08 / 14.49 against 8.74 / 8.00; zod 19.89 / 19.29 against 13.29 / 10.42. Peak memory: vue 621 MB against
+191, zod 1,209 against 463. **The preset is complete by the harness's probes and worth 2 to 4% here, 8 to 22% in
+tsrs**: the lazy members save tsrs a fifth of zod and tsc-ts 1.4%.
+
+**Where a parallel run's time is** (`TSC_TS_TIMELINE=1`, `TSC_TS_CHECKERS_TRACE=1`):
+- The check is 190 of vue's 240 ms, 225 of playwright's 305, 51 of hono's 82; the checkers start at 52, 79 and 31 ms.
+- **More checkers repeat more work.** vue with 2 / 4 / 10 checkers: 233 K / 278 K / 375 K types made, 641 K / 762 K /
+  1,026 K instantiations, 674 / 753 / 1,292 ms of user time, the longest checker 363 / 207 / 160 ms. playwright:
+  373 K / 450 K / 650 K types, 550 / 651 / 1,273 ms, 303 / 182 / 168 ms. From four checkers to ten the run pays 70
+  to 95% more processor time for 8 to 23% of the wall time: a third more types, and the efficiency cores.
+  Four checkers do no more work than one thread does (vue: 0.88 s of four against 0.85 s).
+- **hono waits for one file**: `hono-base.ts` (16 K characters, position 5 of the order by text length) takes 28 ms
+  on a performance core and 45 to 55 on an efficiency core, and starts 8 ms late among four checkers. The others'
+  ends are level (vue's ten checkers end within 18 ms of each other).
+
+**Tried and dropped: checkers by the kind of core** (`__garnet_node.perfCores` / `setThreadQos`, the first four
+checkers in `QOS_CLASS_USER_INTERACTIVE` taking the shared queue, the others in `QOS_CLASS_UTILITY` taking their
+own ranges first; `TSC_TS_CORE_CLASSES=0|1|2` in one binary, 11 rotated rounds): no project moved by more than
+the noise (hono 80.1 / 78.9 / 79.1, vue 232.0 / 231.2 / 231.5, playwright 261.5 / 264.7 / 255.0, zod 367 / 363 /
+362, compiler 157.6 / 158.9 / 160.1). hono-base.ts then runs on a performance core (36 ms) but starts 10 ms later,
+behind the four files longer than it. Not kept: the order by text length is what hono loses by, and only hono.
+
+Next, in order of what the measurements say:
+1. **The work ten checkers repeat** (a third of their types against four checkers'). The forks are there
+   (`0004`): start as many checkers as performance cores, and let each fork a helper of itself once it has resolved
+   what its range shares (the helper takes the back of the range with the parent's types in its heap, where a cold
+   checker on an efficiency core resolves them again at half the speed). Bound: the check of vue and playwright
+   from ten checkers' work to four's, 15 to 20% of the check. A design note first (what a helper's result carries
+   that a statement fork's does not: global diagnostics, the libraries it resolved).
+2. **One thread**: 1.6 to 1.85 times tsrs's instructions with a flat profile (vue: `recursiveTypeRelatedTo` 5.1%,
+   the young collector's scan 3.1%, allocation 6%, then nothing over 2%), and three times its memory. What
+   `--fast` saves tsrs and not tsc-ts is the place to look: tsrs's lazy members keep 30% of zod's memory away
+   (463 to 310 MB), tsc-ts's none (1,209 to 1,207).
+3. hono: a cost for the order that sees `hono-base.ts` (the `--checkerCostCache` file does; nothing static yet).
