@@ -1,5 +1,11 @@
 # `tsc-ts --fast` Completion & Verification Harness
 
+> **Retired with its patch (Session 372 (7)).** `--fast` was `0017` of the benchmark's earlier base, which is
+> in `benchmarks/tsc_ts_native/patches/retired/` and no longer applied: measured alone it gained nothing on
+> the wall clock (upstream's sources already make the members `--lazyMembers` avoids), and the patches it
+> stood on and under reported wrong diagnostics outside the corpus. This page and the script describe that
+> port as it was; a build without the patch does not have the option.
+
 [`scripts/tsc_ts_fast_harness.py`](../scripts/tsc_ts_fast_harness.py) is the authoritative verification harness and implementation completion guide for porting `tsrs --fast` into Garnet's `tsc-ts`.
 
 All probes are calibrated directly against `tsrs` (`v7.1.0-beta.tsrs3`): every `G1..G5` completion probe passes `5/5` on `tsrs --strict-complete` and reports `[GAP ]` on `tsc-ts` until the corresponding subsystem is implemented.

@@ -25,7 +25,11 @@ AOT compilers can be compared on one program.
 - `patches/`: changes to the compiler's sources, applied to the build's copy
   of them (`patches/README.md`): each makes the compiler faster and changes
   nothing it reports. `TSAOT_TSC_TS_PATCHES=0` builds the sources unmodified,
-  the program scriptc builds.
+  the program scriptc builds. `patches/retired/` is not applied (six patches
+  that did change what is reported, or gained nothing).
+- `tests/cases/checker/`: programs a tempting shortcut of the checker gets
+  wrong, compared between two builds by
+  `scripts/tsc_ts_corpus_diff.py A B --root benchmarks/tsc_ts_native/tests/cases --dirs checker`.
 - `garnet/scriptc_*.ts`: the `@scriptc/threads` and `@scriptc/types` modules
   (mapped by `tsconfig.json`'s `paths`): `publish` from `garnet:shared`. The
   Node modules (`node:fs`, `node:path`, `node:os`, `node:perf_hooks`,

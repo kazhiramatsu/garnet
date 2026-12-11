@@ -24,13 +24,9 @@ reason and the measurement. A patch that no longer applies stops the build and n
 | `0011-parse-in-a-scope` | a parse thread reads, parses and binds a file inside a scope of the host's (garnet's arena, docs/arena_design.md: kept untraced, published when it ends, so the batch's publish walks no tree) |
 | `0012-type-of-symbol-fast-path` | cached `symbolTypes` lookup at the entry of `getTypeOfSymbol` |
 | `0013-type-facts-union-bit` | `NonNullableUnion` `ObjectFlags` bit answers union nullability facts without walking constituents |
-| `0014-split-contiguous-gss` | `StatementSplit` takes contiguous chunks via guided self-scheduling (`TSC_TS_SPLIT_GSS_DIV`, default 4), flattens giant `FunctionDeclaration` bodies (`>= 150 KB`, e.g. `createNodeBuilder` and `checkTypeRelatedTo`), prioritizes `>= 50 KB` statements for forks, and runs `GrammarChecker` per statement in parallel |
 | `0015-crlf-line-starts` | `computeLineStarts` uses `indexOf` (`memchr`) for CRLF/CR line breaks instead of the character-by-character `charCodeAt` loop |
-| `0016-checker-fast-paths` | behavior-preserving checker fast paths: pre-allocated `LinkTable`/`NearLinkTable` pages, `areEnumMembersOfDifferentValues` literal fast reject, `Relater.maybeKeys` small linear scan, memoized `shouldNormalizeIntersection`/`isWeakType`, `getApplicableIndexInfoForName` empty guard, `checkExpressionForMutableLocationEx` contextual-type reuse, `NameResolver` `Uint8Array` fast-skip table, `getUnionTypeWorker` named-union `Set`, `PendingStatesCache` (`lazyUnaffected`) for `pendingInstantiatedTable`, L10 lazy `getUnmatchedProperty`/`getUnmatchedProperties`, and B2 lazy `InferenceContext` mappers |
-| `0017-tsrs-fast-mode` | full `tsrs --fast` preset (`--fast`, `--lazyMembers`, `--noLazyMembers`, `--checkerAssignment`, `--checkerCostCache`, `--maxMemory`, `TSRS_FAST`/`TSC_TS_FAST`, `TSRS_LAZY_DTS`): `UnionFrontCache` (short `Int32Array` + zero-alloc long table + `shadow`), `IndexedAccessCache` (`shadow`), `InferWalkMemo` (zero-alloc direct-mapped `Int32Array` + `shadow`), `LazyMappedTable` (#64526), L5 conditional combined-mapper elision, canonical base-type cycle history, and lazy `.d.ts` interface member binding; verified 13/13 by `scripts/tsc_ts_fast_harness.py --strict-complete` |
-| `0018-frontend-and-checker-perf` | zero-allocation VFS fast paths via `__garnet_node` (`readFileUtf8`, `statKind`, `fileSize`, direct `readdir`/`realpath`), `CachedFileSystem` parent-directory entry lookup to elide redundant `stat(2)` calls, zero-allocation 1/2-arg `TypeListCache`/`ReferenceCache`/`createTypeReference`/`getObjectTypeInstantiation`/`getConditionalTypeInstantiationCombined` fast paths (eliding `CompositeTypeMapper` and temporary `Type[]` allocations on cache hits), and `Relation` initial sizing + reciprocal multiply |
-| `0019-shared-vfs-and-parallel-cfg` | lock-free cross-process `MAP_SHARED` VFS cache (`enableVfsCache`) for single-shot runs shared across main and all forked parse workers (`statKind`, `realpath`, C-sorted `readdirEntries`, and `.json` `readFileUtf8` including `ENOENT`), eliminating JS `Buffer.from` sorting in `getAccessibleEntries`, plus C `pthread` batch directory prefetch (`prefetchDirs`) for matched subdirectories in `GlobVisitor` |
-| `0020-checker-hotpaths-and-lazy-cond` | zero-Map small-linear + flat open-addressed `(Float64Array, Int32Array)` `TypeListCache` and `ReferenceCache`, precomputed `OwnMemberPlan`/`BaseMergePlan` and `orderedWithBase1` caches eliminating temporary `Map` allocations and `compareSymbols` sorts in `PendingInstantiatedMembers`, and `tsrs`-style lazy conditional branch simplification (`getSimplificationBranchTypes`) under `--lazyMembers` |
+
+`0014` and `0016` to `0020` are in `retired/`, which the build does not apply (below, "Retired").
 
 `0008` to `0011` (Session 367, the seventh slice), each against the one before, the TypeScript 6.0.3
 compiler project, type check only, plain builds:
@@ -204,6 +200,29 @@ What keeps the diagnostics those of files parsed in full:
 The garnet build gives a checker the young budget for the files it may parse in full
 (`garnet/main.ts`, 32 bytes a character on top of the 128 MiB): a collection in the middle of the
 check would promote the file's nodes.
+
+## Retired: `0014` and `0016` to `0020` (Session 372 (7))
+
+Six patches added on 2026-12-10 and 11 were read again and measured one by one (`docs/TODO.md`, Session 372
+(7)); they are kept in `retired/` for what can be learned from them and are not applied. Each passed the
+corpus (6,537 of 6,537, one thread and two checkers) and the five projects: what was wrong is in trees and
+programs those do not have.
+
+| patch | one thread, against the stack before it | why it is not applied |
+|---|---|---|
+| `0014-split-contiguous-gss` | within 0.2% on five projects, the wall clock the same | no gain; a deferred node queued by a grammar check in a statement another fork takes may go unchecked (read, not shown) |
+| `0016-checker-fast-paths` | -1.5 to -5.8% | **errors lost.** `isWeakType`'s answer is kept from a moment when a type has its own members and not yet its bases' (`interface C<T> extends Opt, Marker<T extends C<T> ? 1 : 2> {}`: the TS2559 of `const c: C<number> = s` is gone); the unmatched properties of a lazily instantiated target are read through member positions that a computed name can leave stale (a missing property accepted, or an uncaught TypeError); `Types` of `--extendedDiagnostics` changes (hono 147,141 to 146,913: a name's literal type is no longer made where a type has no index signature) |
+| `0017-tsrs-fast-mode` | +0.1 to +0.3% without `--fast`, -0.7 to -3.0% with it, the wall clock the same | 2,374 lines for an option that is not exact by design and gains nothing here: these sources already make the members tsrs's `--lazyMembers` avoids |
+| `0018-frontend-and-checker-perf` | -5.2% (the compiler project) to +2.3% (vue) | **wrong diagnostics** on one thread and in a build: a directory's entries answered for every name (an import in another case or normal form, a directory that cannot be read, a build's own outputs: TS2307), a null byte in `files` was an uncaught TypeError |
+| `0019-shared-vfs-and-parallel-cfg` | 0 to -2.8% | on `0018`; the host's cache answered every `readFileSync` of a `.json` and every `realpathSync` of the process (the record of a project's runs is read, written and read again), and by its code a slot holding another process's failure could be read as a listing |
+| `0020-checker-hotpaths-and-lazy-cond` | +1.0 to +1.2% on three projects, -0.7 and -1.5% on two | slower on most; **the order of a type's properties** in a message follows the instantiation checked first (`BaseMergePlan`: a base that inherits through `Pick<T, ...>`) |
+
+What was worth having is on upstream's base, written again from these sources' measurements and the review's
+findings (`../upstream/README.md`): the host's file calls with entries that answer only where no file system
+could answer otherwise (`0005` there), the line starts of `0015`, a reference of one or two type arguments
+without a list, the relation slot's product, the name lookup's table of kinds. `scripts/tsc_ts_fs_same.py` is
+the gate the file-system part did not have, and `scripts/tsc_ts_up_same.sh` now compares the counts of types,
+instantiations and symbols.
 
 ## Writing one
 

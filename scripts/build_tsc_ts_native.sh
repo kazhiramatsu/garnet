@@ -166,16 +166,14 @@ case "$PGO" in
     TRAIN="${TSAOT_PGO_TRAIN:-}"
     if [[ -z "$TRAIN" ]]; then
       TS_SRC="$ROOT/build/typescript_603/source"
-      # `--fast` is an option of the benchmark's patches: another entry's sources train on the check without it,
-      # and without the record of its runs upstream's sources keep (TSC_TS_CACHE=0)
-      TRAIN_FAST="--fast"
-      [[ -n "${TSAOT_TSC_TS_ENTRY:-}" ]] && TRAIN_FAST=""
+      # Without the record of its runs upstream's sources keep (TSC_TS_CACHE=0). (The second run had `--fast`
+      # while the benchmark's patches had that option: `patches/retired/0017`.)
       LIB="${TSC_TS_LIB_DIR:-$(ls -d "$CHECKOUT"/node_modules/@scriptc/cli-*/dist/lib/typescript/lib 2>/dev/null | head -1)}"
       if [[ ! -f "$TS_SRC/src/compiler/tsconfig.json" || -z "$LIB" ]]; then
         echo "[pgo] no training workload at hand: the TypeScript compiler project ($TS_SRC/src/compiler) and its lib directory (TSC_TS_LIB_DIR, or the checkout's @scriptc package) are needed; set TSAOT_PGO_TRAIN='<command>' or TSAOT_PGO=off" >&2
         exit 1
       fi
-      TRAIN="cd '$TS_SRC' && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --outDir '$WORK/pgo/out' > /dev/null && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --noEmit $TRAIN_FAST > /dev/null"
+      TRAIN="cd '$TS_SRC' && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --outDir '$WORK/pgo/out' > /dev/null && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --noEmit > /dev/null"
     fi
     native_build "$(tsaot_pgo_gen_flags "$WORK/pgo/raw")" "$WORK/tsc-ts.pgo-gen" "$WORK/pass_gen"
     echo "[pgo] training run: $TRAIN"
