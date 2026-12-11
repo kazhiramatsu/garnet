@@ -6,6 +6,7 @@
 // publish reach the main thread by reference (`shared: true`, garnet's option
 // on the Worker, which Node ignores).
 import { dirname } from 'node:path';
+import { availableParallelism, totalmem } from 'node:os';
 import { runServer } from '../src/api/server.js';
 import { arena } from 'garnet:arena';
 import { runThread, startThreads, type ThreadData, type ThreadDrivers } from '../src/compiler/thread-entry.js';
@@ -65,8 +66,18 @@ function spawnThread(data: ThreadData, together = false): Worker {
     if (program !== undefined && program !== budgetProgram) {
       budgetProgram = program;
       let chars = 0;
-      for (const file of program.getSourceFiles()) if (file.skippedBodies > 0) chars += file.text.length;
-      checkerBudgetMb = checkerYoungMb + Math.ceil((chars * fullFileBytesPerChar) / (1024 * 1024));
+      let totalChars = 0;
+      for (const file of program.getSourceFiles()) {
+        const len = file.text.length;
+        totalChars += len;
+        if (file.skippedBodies > 0) chars += len;
+      }
+      // Scale young budget with program size so heavy generic/.d.ts projects (vue, zod, playwright)
+      // avoid mid-check minor GCs and old-gen write-barrier overhead on every checker worker,
+      // while capping safely within physical memory.
+      const baseMb = Math.min(384, Math.max(checkerYoungMb, Math.ceil(totalChars / 60000)));
+      const perCpuCapMb = Math.max(checkerYoungMb, Math.floor(totalmem() / (1024 * 1024 * Math.max(1, availableParallelism()) * 2)));
+      checkerBudgetMb = Math.min(perCpuCapMb, baseMb + Math.ceil((chars * fullFileBytesPerChar) / (1024 * 1024)));
     }
     return new Worker(new URL(import.meta.url), { workerData: data, resourceLimits: { maxYoungGenerationSizeMb: checkerBudgetMb }, start: !together });
   }

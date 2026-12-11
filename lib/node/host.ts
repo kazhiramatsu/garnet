@@ -4,6 +4,7 @@
 // lastError(); errors.ts turns that into Node's error objects.
 export interface GarnetNodeHost {
   readFile(path: string | number): Uint8Array | undefined;
+  readFileUtf8(path: string): string | undefined;
   writeFile(path: string | number, data: string | Uint8Array, flags?: string, mode?: number): boolean;
   open(path: string, flags: string, mode?: number): number;
   close(fd: number): boolean;
@@ -12,6 +13,8 @@ export interface GarnetNodeHost {
   /** [kind, size, mtimeMs, mode, uid, gid, atimeMs, ctimeMs, birthtimeMs, nlink, dev, ino, blksize, blocks]
    *  (kind: 1 file, 2 directory, 3 link, 4 fifo, 5 socket, 6 character device, 7 block device, 0 other) */
   stat(path: string, follow: boolean): number[] | undefined;
+  statKind(path: string, follow?: boolean): number;
+  fileSize(path: string): number;
   fstat(fd: number): number[] | undefined;
   readdir(path: string): [string[], number[]] | undefined;
   mkdir(path: string, recursive: boolean, mode?: number): boolean;

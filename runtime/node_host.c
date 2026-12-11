@@ -54,6 +54,32 @@ static char* nh_path_of(tsv value){
   if (memchr(result, 0, length)){ free(result); ts_throw_type_error_msg("The argument 'path' must be a string without null bytes"); }
   return result;
 }
+/* Stack-buffered path copy: ASCII paths under stack_cap avoid malloc/free. */
+static const char* nh_path_buf(tsv value, char* stack, size_t stack_cap, char** owned){
+  *owned = NULL;
+  if (!ts_is_str(value)) ts_throw_type_error_msg("The \"path\" argument must be of type string");
+  if (ts_is_short_str(value)){
+    uint32_t len = ts_short_str_len(value);
+    for (uint32_t i = 0; i < len; i++){
+      char c = (char)ts_short_str_byte(value, i);
+      if (c == '\0') ts_throw_type_error_msg("The argument 'path' must be a string without null bytes");
+      stack[i] = c;
+    }
+    stack[len] = '\0';
+    return stack;
+  }
+  ts_strview xs = ts_str_view_typed(value);
+  if (xs.data && (xs.flags & TS_STR_FLAG_ASCII) && !(xs.flags & TS_STR_FLAG_UTF16) && xs.len < stack_cap){
+    if (xs.len && memchr(xs.data, 0, xs.len))
+      ts_throw_type_error_msg("The argument 'path' must be a string without null bytes");
+    memcpy(stack, xs.data, xs.len);
+    stack[xs.len] = '\0';
+    return stack;
+  }
+  char* p = nh_path_of(value);
+  *owned = p;
+  return p;
+}
 static double nh_num(tsv* a, int n, int i, double dflt){ tsv v = nh_arg(a, n, i); return ts_is_num(v) ? ts_to_num(v) : dflt; }
 /* the bytes of a string (UTF-8, a copy) or a Uint8Array argument */
 typedef struct { const uint8_t* data; uint32_t length; char* owned; } nh_bytes;
@@ -120,8 +146,9 @@ static tsv nh_read_fd_all(int fd){
 static tsv nh_read_file(tsv* a, int n){
   tsv p = nh_arg(a, n, 0);
   if (ts_is_num(p)) return nh_read_fd_all((int)ts_to_num(p));
-  char* path = nh_path_of(p);
-  int fd = open(path, O_RDONLY | O_CLOEXEC); free(path);
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(p, pbuf, sizeof pbuf, &owned);
+  int fd = open(path, O_RDONLY | O_CLOEXEC); free(owned);
   if (fd < 0) return nh_fail(TS_UNDEFINED);
   struct stat st;
   if (fstat(fd, &st)){ nh_last_errno = errno; close(fd); return TS_UNDEFINED; }
@@ -139,6 +166,53 @@ static tsv nh_read_file(tsv* a, int n){
     got += (size_t)r;
   }
   close(fd);
+  return out;
+}
+/* readFileUtf8(path): reads a regular file directly into a ts_string without an intermediate Uint8Array. */
+static tsv nh_read_file_utf8(tsv* a, int n){
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  int fd = open(path, O_RDONLY | O_CLOEXEC); free(owned);
+  if (fd < 0) return nh_fail(TS_UNDEFINED);
+  struct stat st;
+  if (fstat(fd, &st)){ nh_last_errno = errno; close(fd); return TS_UNDEFINED; }
+  if (S_ISDIR(st.st_mode)){ nh_last_errno = EISDIR; close(fd); return TS_UNDEFINED; }
+  if (!S_ISREG(st.st_mode)){
+    size_t cap = 4096, len = 0; char* buf = (char*)malloc(cap);
+    for (;;){
+      if (len == cap){ cap *= 2; buf = (char*)realloc(buf, cap); }
+      ssize_t r = read(fd, buf + len, cap - len);
+      if (r < 0){ if (errno == EINTR) continue; nh_last_errno = errno; free(buf); close(fd); return TS_UNDEFINED; }
+      if (r == 0) break;
+      len += (size_t)r;
+    }
+    close(fd);
+    if (len > UINT32_MAX){ free(buf); nh_last_errno = EFBIG; return TS_UNDEFINED; }
+    tsv s = ts_decode_utf8_bytes((const uint8_t*)buf, (uint32_t)len, 0);
+    free(buf);
+    return s;
+  }
+  if ((unsigned long long)st.st_size > UINT32_MAX){ nh_last_errno = EFBIG; close(fd); return TS_UNDEFINED; }
+  size_t sz = (size_t)st.st_size;
+  if (sz == 0){ close(fd); return ts_new_string("", 0); }
+  char sbuf[32768];
+  char* buf = sz <= sizeof sbuf ? sbuf : (char*)malloc(sz);
+  size_t got = 0;
+  while (got < sz){
+    ssize_t r = read(fd, buf + got, sz - got);
+    if (r < 0){
+      if (errno == EINTR) continue;
+      nh_last_errno = errno;
+      if (buf != sbuf) free(buf);
+      close(fd);
+      return TS_UNDEFINED;
+    }
+    if (r == 0) break;
+    got += (size_t)r;
+  }
+  close(fd);
+  tsv out = ts_decode_utf8_bytes((const uint8_t*)buf, (uint32_t)got, 0);
+  if (buf != sbuf) free(buf);
   return out;
 }
 static int nh_write_all(int fd, const uint8_t* data, size_t length){
@@ -237,19 +311,39 @@ static tsv nh_stat_array(struct stat* st){
 #endif
   double v[14] = { (double)kind, (double)st->st_size, mtime, (double)st->st_mode, (double)st->st_uid, (double)st->st_gid, atime, ctime, birth,
                    (double)st->st_nlink, (double)st->st_dev, (double)st->st_ino, (double)st->st_blksize, (double)st->st_blocks };
-  tsv out = ts_new_array(0); ts_gc_root(&out);
-  for (int i = 0; i < 14; i++) ts_array_push(out, ts_num(v[i]));
-  ts_gc_unroot(1);
+  tsv out = ts_new_array(14);
+  for (int i = 0; i < 14; i++) ts_array_set(out, i, ts_num(v[i]));
   return out;
 }
 /* stat(path, follow) -> [kind, size, mtimeMs, mode, uid, gid, atimeMs, ctimeMs, birthtimeMs, nlink, dev, ino, blksize, blocks]
    (kind: 1 file, 2 directory, 3 link, 4 fifo, 5 socket, 6 character device, 7 block device, 0 other) */
 static tsv nh_stat(tsv* a, int n){
-  char* path = nh_path_of(nh_arg(a, n, 0));
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
   struct stat st;
   int rc = ts_truthy(nh_arg(a, n, 1)) ? stat(path, &st) : lstat(path, &st);
-  free(path);
+  free(owned);
   return rc ? nh_fail(TS_UNDEFINED) : nh_stat_array(&st);
+}
+/* statKind(path, follow) -> 0 missing/other, 1 file, 2 dir, 3 link, ... (zero alloc, no throw). */
+static tsv nh_stat_kind(tsv* a, int n){
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  struct stat st;
+  int rc = (n < 2 || ts_truthy(a[1])) ? stat(path, &st) : lstat(path, &st);
+  free(owned);
+  if (rc) return ts_num(0.0);
+  int kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : S_ISFIFO(st.st_mode) ? 4 : S_ISSOCK(st.st_mode) ? 5 : S_ISCHR(st.st_mode) ? 6 : S_ISBLK(st.st_mode) ? 7 : 0;
+  return ts_num((double)kind);
+}
+/* fileSize(path) -> regular file size in bytes, or 0 if missing/non-regular (zero alloc, no throw). */
+static tsv nh_file_size(tsv* a, int n){
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  struct stat st;
+  int rc = stat(path, &st);
+  free(owned);
+  return ts_num(!rc && S_ISREG(st.st_mode) ? (double)st.st_size : 0.0);
 }
 static tsv nh_fstat(tsv* a, int n){
   struct stat st;
@@ -257,14 +351,15 @@ static tsv nh_fstat(tsv* a, int n){
 }
 /* readdir(path) -> [names, kinds] */
 static tsv nh_readdir(tsv* a, int n){
-  char* path = nh_path_of(nh_arg(a, n, 0));
+  char pbuf[1024]; char* owned = NULL;
+  const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
   DIR* dir = opendir(path);
-  if (!dir){ free(path); return nh_fail(TS_UNDEFINED); }
+  if (!dir){ free(owned); return nh_fail(TS_UNDEFINED); }
   tsv names = ts_new_array(0); ts_gc_root(&names);
   tsv kinds = ts_new_array(0); ts_gc_root(&kinds);
   struct dirent* e;
   while ((e = readdir(dir))){
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
     int kind;
     if (e->d_type == DT_REG) kind = 1;
     else if (e->d_type == DT_DIR) kind = 2;
@@ -283,10 +378,9 @@ static tsv nh_readdir(tsv* a, int n){
     ts_array_push(names, name);
     ts_array_push(kinds, ts_num(kind));
   }
-  closedir(dir); free(path);
-  tsv out = ts_new_array(0); ts_gc_root(&out);
-  ts_array_push(out, names); ts_array_push(out, kinds);
-  ts_gc_unroot(3);
+  closedir(dir); free(owned);
+  tsv out = ts_new_array_lit4(2, names, kinds, TS_UNDEFINED, TS_UNDEFINED);
+  ts_gc_unroot(2);
   return out;
 }
 static int nh_mkdir_p(char* path, mode_t mode){
@@ -331,8 +425,10 @@ static tsv nh_readlink(tsv* a, int n){
   return ts_new_string(out, (uint32_t)len);
 }
 static tsv nh_realpath(tsv* a, int n){
-  char* p = nh_path_of(nh_arg(a, n, 0)); char out[PATH_MAX];
-  char* r = realpath(p, out); free(p);
+  char pbuf[1024]; char* owned = NULL;
+  const char* p = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  char out[PATH_MAX];
+  char* r = realpath(p, out); free(owned);
   return r ? nh_string(out) : nh_fail(TS_UNDEFINED);
 }
 static tsv nh_chmod(tsv* a, int n){ char* p = nh_path_of(nh_arg(a, n, 0)); int rc = chmod(p, (mode_t)nh_num(a, n, 1, 0)); free(p); return rc ? nh_fail(ts_bool(0)) : ts_bool(1); }
@@ -353,7 +449,12 @@ static tsv nh_truncate(tsv* a, int n){
   else { char* path = nh_path_of(p); rc = truncate(path, len); free(path); }
   return rc ? nh_fail(ts_bool(0)) : ts_bool(1);
 }
-static tsv nh_access(tsv* a, int n){ char* p = nh_path_of(nh_arg(a, n, 0)); int rc = access(p, (int)nh_num(a, n, 1, F_OK)); free(p); return rc ? nh_fail(ts_bool(0)) : ts_bool(1); }
+static tsv nh_access(tsv* a, int n){
+  char pbuf[1024]; char* owned = NULL;
+  const char* p = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  int rc = access(p, (int)nh_num(a, n, 1, F_OK)); free(owned);
+  return rc ? nh_fail(ts_bool(0)) : ts_bool(1);
+}
 /* copyFile(src, dst, exclusive) */
 static tsv nh_copy_file(tsv* a, int n){
   char* src = nh_path_of(nh_arg(a, n, 0)); char* dst = nh_path_of(nh_arg(a, n, 1));
@@ -1505,12 +1606,15 @@ static void ts_garnet_node_global_init(tsv global){
   nh_load_argv();
   tsv host = ts_new_object(); ts_gc_root(&host);
   nh_method(host, "readFile", nh_read_file, 1);
+  nh_method(host, "readFileUtf8", nh_read_file_utf8, 1);
   nh_method(host, "writeFile", nh_write_file, 4);
   nh_method(host, "open", nh_open, 3);
   nh_method(host, "close", nh_close, 1);
   nh_method(host, "read", nh_read, 5);
   nh_method(host, "write", nh_write, 5);
   nh_method(host, "stat", nh_stat, 2);
+  nh_method(host, "statKind", nh_stat_kind, 2);
+  nh_method(host, "fileSize", nh_file_size, 1);
   nh_method(host, "fstat", nh_fstat, 1);
   nh_method(host, "readdir", nh_readdir, 1);
   nh_method(host, "mkdir", nh_mkdir, 3);

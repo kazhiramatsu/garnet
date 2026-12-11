@@ -1,0 +1,641 @@
+diff --git a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+index bcdc570..fda6823 100644
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+@@ -188,6 +188,47 @@ export function typeListHash(types: readonly Type[], alias: TypeAlias | undefine
+   return (h1 >>> 0) * 0x100000 + ((h2 ^ types.length) & 0xfffff);
+ }
+ 
++export function typeListHash1(t0: Type, alias: TypeAlias | undefined, tag: number): number {
++  const id0 = t0.id;
++  let h1 = Math.imul((0x811c9dc5 ^ tag) ^ id0, 0x01000193);
++  let h2 = 0x9e3779b9 + tag;
++  h2 = Math.imul(h2 + id0, 0x85ebca6b) ^ (h2 >>> 15);
++  if (alias !== undefined) {
++    h1 = Math.imul(h1 ^ (getSymbolId(alias.symbol) + 0x40000000), 0x01000193);
++    for (const t of alias.typeArguments) {
++      h1 = Math.imul(h1 ^ t.id, 0x01000193);
++      h2 = Math.imul(h2 + t.id, 0x85ebca6b) ^ (h2 >>> 15);
++    }
++    h2 = Math.imul(h2 ^ alias.typeArguments.length, 0xc2b2ae35);
++  }
++  h1 ^= h1 >>> 16;
++  h1 = Math.imul(h1, 0x7feb352d);
++  h1 ^= h1 >>> 15;
++  return (h1 >>> 0) * 0x100000 + ((h2 ^ 1) & 0xfffff);
++}
++
++export function typeListHash2(t0: Type, t1: Type, alias: TypeAlias | undefined, tag: number): number {
++  const id0 = t0.id;
++  const id1 = t1.id;
++  let h1 = Math.imul((0x811c9dc5 ^ tag) ^ id0, 0x01000193);
++  let h2 = 0x9e3779b9 + tag;
++  h2 = Math.imul(h2 + id0, 0x85ebca6b) ^ (h2 >>> 15);
++  h1 = Math.imul(h1 ^ id1, 0x01000193);
++  h2 = Math.imul(h2 + id1, 0x85ebca6b) ^ (h2 >>> 15);
++  if (alias !== undefined) {
++    h1 = Math.imul(h1 ^ (getSymbolId(alias.symbol) + 0x40000000), 0x01000193);
++    for (const t of alias.typeArguments) {
++      h1 = Math.imul(h1 ^ t.id, 0x01000193);
++      h2 = Math.imul(h2 + t.id, 0x85ebca6b) ^ (h2 >>> 15);
++    }
++    h2 = Math.imul(h2 ^ alias.typeArguments.length, 0xc2b2ae35);
++  }
++  h1 ^= h1 >>> 16;
++  h1 = Math.imul(h1, 0x7feb352d);
++  h1 ^= h1 >>> 15;
++  return (h1 >>> 0) * 0x100000 + ((h2 ^ 2) & 0xfffff);
++}
++
+ /** Ids below this pack in pairs into exact numbers (`getUnionTypeEx`). */
+ const UnionPairIdLimit = 1 << 24;
+ 
+@@ -2321,6 +2362,52 @@ export function createTypeReference(c: Checker, target: Type, typeArguments: Typ
+   return createTypeReferenceEx(c, target, typeArguments, ObjectFlags.None);
+ }
+ 
++export function createTypeReference1(c: Checker, target: Type, t0: Type): Type {
++  const hash = typeListHash1(t0, undefined, 0);
++  const generic = sideOf(c, target as InterfaceType);
++  let references = generic.references;
++  if (references !== undefined) {
++    const existing = references.get1(hash, t0);
++    if (existing !== undefined) return existing;
++  } else {
++    references = new ReferenceCache();
++    generic.references = references;
++  }
++  const typeArguments = [t0];
++  const type = newObjectType(
++    c,
++    ObjectFlags.Reference | getPropagatingFlagsOfTypes(typeArguments, TypeFlags.None),
++    target.symbol,
++  ) as TypeReference;
++  type.target = target;
++  type.resolvedTypeArguments = typeArguments;
++  references.add(hash, type);
++  return type;
++}
++
++export function createTypeReference2(c: Checker, target: Type, t0: Type, t1: Type): Type {
++  const hash = typeListHash2(t0, t1, undefined, 0);
++  const generic = sideOf(c, target as InterfaceType);
++  let references = generic.references;
++  if (references !== undefined) {
++    const existing = references.get2(hash, t0, t1);
++    if (existing !== undefined) return existing;
++  } else {
++    references = new ReferenceCache();
++    generic.references = references;
++  }
++  const typeArguments = [t0, t1];
++  const type = newObjectType(
++    c,
++    ObjectFlags.Reference | getPropagatingFlagsOfTypes(typeArguments, TypeFlags.None),
++    target.symbol,
++  ) as TypeReference;
++  type.target = target;
++  type.resolvedTypeArguments = typeArguments;
++  references.add(hash, type);
++  return type;
++}
++
+ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: Type[], objectFlags: ObjectFlags): Type {
+   const hash = typeListHash(typeArguments, undefined, 0);
+   const generic = sideOf(c, target as InterfaceType);
+@@ -2559,6 +2646,18 @@ export function createNormalizedTypeReference(c: Checker, target: Type, typeArgu
+   return createTypeReference(c, target, typeArguments);
+ }
+ 
++export function createNormalizedTypeReference1(c: Checker, target: Type, t0: Type): Type {
++  if ((target.objectFlags & ObjectFlags.Tuple) !== 0)
++    return createNormalizedTupleType(c, target as TupleType, [t0], ObjectFlags.None);
++  return createTypeReference1(c, target, t0);
++}
++
++export function createNormalizedTypeReference2(c: Checker, target: Type, t0: Type, t1: Type): Type {
++  if ((target.objectFlags & ObjectFlags.Tuple) !== 0)
++    return createNormalizedTupleType(c, target as TupleType, [t0, t1], ObjectFlags.None);
++  return createTypeReference2(c, target, t0, t1);
++}
++
+ export function createNormalizedTupleType(
+   c: Checker,
+   target: TupleType,
+diff --git a/packages/tsc-ts/src/compiler/checker-type-operators.ts b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+index 057ee8f..39d5cb3 100644
+--- a/packages/tsc-ts/src/compiler/checker-type-operators.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+@@ -105,6 +105,8 @@ import {
+   typeListKey,
+   typesOf,
+   typeListHash,
++  typeListHash1,
++  typeListHash2,
+ } from './checker-type-factory.js';
+ import {
+   appendIndexInfo,
+@@ -2207,16 +2209,49 @@ export function getConditionalTypeInstantiationCombined(
+ ): Type {
+   const root = t.root;
+   const outer = root.outerTypeParameters;
+-  if (outer.length === 0) return t;
++  const olen = outer.length;
++  if (olen === 0) return t;
++  const tag = forConstraint ? 1 : 0;
++  if (olen === 1) {
++    const tp0 = outer[0]!;
++    let a0: Type;
++    if (m1 !== undefined) {
++      const x0 = m1.map(tp0);
++      a0 = x0 !== tp0 ? instantiateType(c, x0, m2) : m2.map(tp0);
++    } else a0 = m2.map(tp0);
++    const hash = typeListHash1(a0, alias, tag);
++    const existing = root.instantiations.get1(hash, a0, alias, tag);
++    if (existing !== undefined) return existing;
++    return getConditionalTypeInstantiationFromArgs(c, root, [a0], forConstraint, alias);
++  }
++  if (olen === 2) {
++    const tp0 = outer[0]!;
++    const tp1 = outer[1]!;
++    let a0: Type;
++    let a1: Type;
++    if (m1 !== undefined) {
++      const x0 = m1.map(tp0);
++      a0 = x0 !== tp0 ? instantiateType(c, x0, m2) : m2.map(tp0);
++      const x1 = m1.map(tp1);
++      a1 = x1 !== tp1 ? instantiateType(c, x1, m2) : m2.map(tp1);
++    } else {
++      a0 = m2.map(tp0);
++      a1 = m2.map(tp1);
++    }
++    const hash = typeListHash2(a0, a1, alias, tag);
++    const existing = root.instantiations.get2(hash, a0, a1, alias, tag);
++    if (existing !== undefined) return existing;
++    return getConditionalTypeInstantiationFromArgs(c, root, [a0, a1], forConstraint, alias);
++  }
+   const typeArguments: Type[] = [];
+   if (m1 !== undefined) {
+-    for (let i = 0; i < outer.length; i++) {
++    for (let i = 0; i < olen; i++) {
+       const tp = outer[i]!;
+       const t1 = m1.map(tp);
+       typeArguments.push(t1 !== tp ? instantiateType(c, t1, m2) : m2.map(tp));
+     }
+   } else {
+-    for (let i = 0; i < outer.length; i++) typeArguments.push(m2.map(outer[i]!));
++    for (let i = 0; i < olen; i++) typeArguments.push(m2.map(outer[i]!));
+   }
+   return getConditionalTypeInstantiationFromArgs(c, root, typeArguments, forConstraint, alias);
+ }
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+index 396f770..4c2a783 100644
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -436,6 +436,45 @@ export class TypeListCache<V> {
+     return entry >= 0 ? this.values[entry] : undefined;
+   }
+ 
++  get1(hash: number, t0: Type, alias: TypeAlias | undefined, tag: number): V | undefined {
++    const head = this.heads.get(hash);
++    if (head === undefined) return undefined;
++    const tags = this.tags;
++    const aliases = this.aliases;
++    const nexts = this.nexts;
++    for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1) {
++      const list = this.lists[entry]!;
++      if (
++        list.length === 1 &&
++        list[0]! === t0 &&
++        (tags !== undefined ? tags[entry]! : 0) === tag &&
++        sameAliasParts(aliases !== undefined ? aliases[entry] : undefined, alias)
++      )
++        return this.values[entry];
++    }
++    return undefined;
++  }
++
++  get2(hash: number, t0: Type, t1: Type, alias: TypeAlias | undefined, tag: number): V | undefined {
++    const head = this.heads.get(hash);
++    if (head === undefined) return undefined;
++    const tags = this.tags;
++    const aliases = this.aliases;
++    const nexts = this.nexts;
++    for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1) {
++      const list = this.lists[entry]!;
++      if (
++        list.length === 2 &&
++        list[0]! === t0 &&
++        list[1]! === t1 &&
++        (tags !== undefined ? tags[entry]! : 0) === tag &&
++        sameAliasParts(aliases !== undefined ? aliases[entry] : undefined, alias)
++      )
++        return this.values[entry];
++    }
++    return undefined;
++  }
++
+   set(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number, value: V): void {
+     const head = this.heads.get(hash);
+     if (head !== undefined) {
+@@ -527,6 +566,24 @@ export class ReferenceCache {
+     return collisions !== undefined ? collisions.get(hash, typeArguments, undefined, 0) : undefined;
+   }
+ 
++  get1(hash: number, t0: Type): TypeReference | undefined {
++    const reference = this.references.get(hash);
++    if (reference === undefined) return undefined;
++    const args = reference.resolvedTypeArguments!;
++    if (args.length === 1 && args[0]! === t0) return reference;
++    const collisions = this.collisions;
++    return collisions !== undefined ? collisions.get1(hash, t0, undefined, 0) : undefined;
++  }
++
++  get2(hash: number, t0: Type, t1: Type): TypeReference | undefined {
++    const reference = this.references.get(hash);
++    if (reference === undefined) return undefined;
++    const args = reference.resolvedTypeArguments!;
++    if (args.length === 2 && args[0]! === t0 && args[1]! === t1) return reference;
++    const collisions = this.collisions;
++    return collisions !== undefined ? collisions.get2(hash, t0, t1, undefined, 0) : undefined;
++  }
++
+   /** Adds `reference`, whose type arguments `get` did not find. */
+   add(hash: number, reference: TypeReference): void {
+     if (this.references.get(hash) === undefined) {
+diff --git a/packages/tsc-ts/src/compiler/file-system.ts b/packages/tsc-ts/src/compiler/file-system.ts
+index 54f9d1a..6dceecf 100644
+--- a/packages/tsc-ts/src/compiler/file-system.ts
++++ b/packages/tsc-ts/src/compiler/file-system.ts
+@@ -41,6 +41,8 @@ class FileSystemCaches {
+   readonly directories = new Map<string, boolean>();
+   readonly entries = new Map<string, DirectoryEntries>();
+   readonly realpaths = new Map<string, string>();
++  readonly entryFiles = new Map<string, Set<string>>();
++  readonly entryDirs = new Map<string, Set<string>>();
+ }
+ 
+ // What each file system shared with other threads (and so immutable) did not know yet when it was
+@@ -76,6 +78,38 @@ export class CachedFileSystem extends FileSystem {
+     return caches;
+   }
+ 
++  private lookupInCachedParent(key: string, own: FileSystemCaches, wantDir: boolean): boolean | undefined {
++    const slash = key.lastIndexOf('/');
++    if (slash <= 0 || slash >= key.length - 1) return undefined;
++    const base = key.slice(slash + 1);
++    if (base === '.' || base === '..') return undefined;
++    const dirKey = key.slice(0, slash);
++    const parentEntries = this.caches.entries.get(dirKey) ?? own.entries.get(dirKey);
++    if (parentEntries === undefined) return undefined;
++    if (wantDir) {
++      const dirs = parentEntries.directories;
++      if (dirs.length === 0) return false;
++      let set = this.caches.entryDirs.get(dirKey) ?? own.entryDirs.get(dirKey);
++      if (set === undefined) {
++        set = new Set<string>();
++        const cs = this.useCaseSensitiveFileNames;
++        for (const d of dirs) set.add(cs ? d : getCanonicalFileName(d, false));
++        own.entryDirs.set(dirKey, set);
++      }
++      return set.has(base);
++    }
++    const files = parentEntries.files;
++    if (files.length === 0) return false;
++    let set = this.caches.entryFiles.get(dirKey) ?? own.entryFiles.get(dirKey);
++    if (set === undefined) {
++      set = new Set<string>();
++      const cs = this.useCaseSensitiveFileNames;
++      for (const f of files) set.add(cs ? f : getCanonicalFileName(f, false));
++      own.entryFiles.set(dirKey, set);
++    }
++    return set.has(base);
++  }
++
+   fileExists(path: string): boolean {
+     const key = this.key(path);
+     let exists = this.caches.files.get(key);
+@@ -83,7 +117,8 @@ export class CachedFileSystem extends FileSystem {
+     const own = this.ownCaches();
+     exists = own.files.get(key);
+     if (exists === undefined) {
+-      exists = this.inner.fileExists(path);
++      const fromParent = this.lookupInCachedParent(key, own, false);
++      exists = fromParent !== undefined ? fromParent : this.inner.fileExists(path);
+       own.files.set(key, exists);
+     }
+     return exists;
+@@ -96,7 +131,8 @@ export class CachedFileSystem extends FileSystem {
+     const own = this.ownCaches();
+     exists = own.directories.get(key);
+     if (exists === undefined) {
+-      exists = this.inner.directoryExists(path);
++      const fromParent = this.lookupInCachedParent(key, own, true);
++      exists = fromParent !== undefined ? fromParent : this.inner.directoryExists(path);
+       own.directories.set(key, exists);
+     }
+     return exists;
+diff --git a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+index 7b76994..7458475 100644
+--- a/packages/tsc-ts/src/compiler/instantiation.ts
++++ b/packages/tsc-ts/src/compiler/instantiation.ts
+@@ -50,6 +50,8 @@ import {
+   UnionReduction,
+   createDeferredTypeReference,
+   createNormalizedTypeReference,
++  createNormalizedTypeReference1,
++  createNormalizedTypeReference2,
+   getIntersectionType,
+   getIntersectionTypeEx,
+   getPropagatingFlagsOfTypes,
+@@ -60,6 +62,8 @@ import {
+   aliasKey,
+   typesOf,
+   typeListHash,
++  typeListHash1,
++  typeListHash2,
+ } from './checker-type-factory.js';
+ import { getOuterTypeParameters } from './checker-declared-types.js';
+ import { getSymbolFromTypeReference, getResolvedSymbolOfIdentifier } from './checker-type-nodes.js';
+@@ -183,7 +187,8 @@ export function instantiateTypeWithAlias(
+ ): Type {
+   if (mapper === undefined) return type;
+   // Aliases with type arguments may be copied with new arguments even when the type itself has no type variables.
+-  if (!couldContainTypeVariables(c, type) && !aliasCouldContainTypeVariables(c, type)) return type;
++  if (!couldContainTypeVariables(c, type) && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type)))
++    return type;
+   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000) {
+     // Probably infinitely expanding generic types; stop with the error type.
+     c.error(c.currentNode, Diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite);
+@@ -347,6 +352,21 @@ function instantiateTypeWorker(c: Checker, type: Type, mapper: TypeMapper, alias
+     if ((objectFlags & (ObjectFlags.Reference | ObjectFlags.Anonymous | ObjectFlags.Mapped)) === 0) return type;
+     if ((objectFlags & ObjectFlags.Reference) !== 0 && (type as TypeReference).node === undefined) {
+       const resolved = (type as TypeReference).resolvedTypeArguments ?? emptyTypes;
++      const rlen = resolved.length;
++      if (rlen === 1) {
++        const t0 = resolved[0]!;
++        const n0 = instantiateType(c, t0, mapper);
++        if (n0 === t0) return type;
++        return createNormalizedTypeReference1(c, (type as TypeReference).target!, n0);
++      }
++      if (rlen === 2) {
++        const t0 = resolved[0]!;
++        const t1 = resolved[1]!;
++        const n0 = instantiateType(c, t0, mapper);
++        const n1 = instantiateType(c, t1, mapper);
++        if (n0 === t0 && n1 === t1) return type;
++        return createNormalizedTypeReference2(c, (type as TypeReference).target!, n0, n1);
++      }
+       const newTypeArguments = instantiateTypes(c, resolved, mapper);
+       if (newTypeArguments === resolved) return type;
+       return createNormalizedTypeReference(c, (type as TypeReference).target!, newTypeArguments);
+@@ -465,22 +485,81 @@ function getObjectTypeInstantiation(
+     }
+     links.outerTypeParameters = typeParameters;
+   }
+-  if (typeParameters.length === 0) return type;
+-  const combinedMapper = combineTypeMappers(c, type.mapper, mapper);
+-  const typeArguments: Type[] = [];
+-  for (const tp of typeParameters) typeArguments.push(combinedMapper.map(tp));
++  const tpLen = typeParameters.length;
++  if (tpLen === 0) return type;
++  const m1 = type.mapper;
+   const newAlias = alias ?? instantiateTypeAlias(c, type.alias, mapper);
+   const singleSignature = (type.objectFlags & ObjectFlags.SingleSignatureType) !== 0;
+   const tag = singleSignature ? 1 : 0;
+-  const hash = typeListHash(typeArguments, newAlias, tag);
+   const generic = sideOf(c, target);
+   let instantiations = generic.instantiations;
+-  if (instantiations === undefined) {
+-    instantiations = new TypeListCache<Type>();
+-    instantiations.set(typeListHash(typeParameters, target.alias, 0), typeParameters, target.alias, 0, target);
+-    generic.instantiations = instantiations;
++  let hash: number;
++  let typeArguments: Type[] | undefined = undefined;
++  let result: Type | undefined = undefined;
++  if (tpLen === 1) {
++    const tp0 = typeParameters[0]!;
++    let a0: Type;
++    if (m1 !== undefined) {
++      const x0 = m1.map(tp0);
++      a0 = x0 !== tp0 ? instantiateType(c, x0, mapper) : mapper.map(tp0);
++    } else a0 = mapper.map(tp0);
++    hash = typeListHash1(a0, newAlias, tag);
++    if (instantiations !== undefined) {
++      result = instantiations.get1(hash, a0, newAlias, tag);
++      if (result !== undefined) return result;
++    } else {
++      instantiations = new TypeListCache<Type>();
++      instantiations.set(typeListHash(typeParameters, target.alias, 0), typeParameters, target.alias, 0, target);
++      generic.instantiations = instantiations;
++      result = instantiations.get1(hash, a0, newAlias, tag);
++      if (result !== undefined) return result;
++    }
++    typeArguments = [a0];
++  } else if (tpLen === 2) {
++    const tp0 = typeParameters[0]!;
++    const tp1 = typeParameters[1]!;
++    let a0: Type;
++    let a1: Type;
++    if (m1 !== undefined) {
++      const x0 = m1.map(tp0);
++      a0 = x0 !== tp0 ? instantiateType(c, x0, mapper) : mapper.map(tp0);
++      const x1 = m1.map(tp1);
++      a1 = x1 !== tp1 ? instantiateType(c, x1, mapper) : mapper.map(tp1);
++    } else {
++      a0 = mapper.map(tp0);
++      a1 = mapper.map(tp1);
++    }
++    hash = typeListHash2(a0, a1, newAlias, tag);
++    if (instantiations !== undefined) {
++      result = instantiations.get2(hash, a0, a1, newAlias, tag);
++      if (result !== undefined) return result;
++    } else {
++      instantiations = new TypeListCache<Type>();
++      instantiations.set(typeListHash(typeParameters, target.alias, 0), typeParameters, target.alias, 0, target);
++      generic.instantiations = instantiations;
++      result = instantiations.get2(hash, a0, a1, newAlias, tag);
++      if (result !== undefined) return result;
++    }
++    typeArguments = [a0, a1];
++  } else {
++    typeArguments = [];
++    if (m1 !== undefined) {
++      for (let i = 0; i < tpLen; i++) {
++        const tp = typeParameters[i]!;
++        const x = m1.map(tp);
++        typeArguments.push(x !== tp ? instantiateType(c, x, mapper) : mapper.map(tp));
++      }
++    } else {
++      for (let i = 0; i < tpLen; i++) typeArguments.push(mapper.map(typeParameters[i]!));
++    }
++    hash = typeListHash(typeArguments, newAlias, tag);
++    if (instantiations === undefined) {
++      instantiations = new TypeListCache<Type>();
++      instantiations.set(typeListHash(typeParameters, target.alias, 0), typeParameters, target.alias, 0, target);
++      generic.instantiations = instantiations;
++    }
++    result = instantiations.get(hash, typeArguments, newAlias, tag);
+   }
+-  let result = instantiations.get(hash, typeArguments, newAlias, tag);
+   if (result === undefined) {
+     let newMapper = newTypeMapper(typeParameters, typeArguments);
+     if ((target.objectFlags & ObjectFlags.SingleSignatureType) !== 0)
+diff --git a/packages/tsc-ts/src/compiler/parallel-parse.ts b/packages/tsc-ts/src/compiler/parallel-parse.ts
+index 0f207f9..179011f 100644
+--- a/packages/tsc-ts/src/compiler/parallel-parse.ts
++++ b/packages/tsc-ts/src/compiler/parallel-parse.ts
+@@ -227,8 +227,13 @@ export function takePreparedFile(
+   return prepared.file;
+ }
+ 
++const garnetFileSize: ((path: string) => number) | undefined = (
++  globalThis as { __garnet_node?: { fileSize?: (path: string) => number } }
++).__garnet_node?.fileSize;
++
+ /** The size of the file `fileName` in bytes, or 0. */
+ export function fileSize(fileName: string): number {
++  if (garnetFileSize !== undefined) return garnetFileSize(fileName);
+   try {
+     return statSync(fileName).size;
+   } catch {
+diff --git a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+index cb071d2..17b538d 100644
+--- a/packages/tsc-ts/src/compiler/relations.ts
++++ b/packages/tsc-ts/src/compiler/relations.ts
+@@ -250,8 +250,8 @@ export const enum RelationComparisonResult {
+  * relations are most of a checker's tables on programs with many structural comparisons.
+  */
+ export class Relation {
+-  private keys = new Float64Array(64);
+-  private results = new Uint8Array(64);
++  private keys = new Float64Array(256);
++  private results = new Uint8Array(256);
+   private count = 0;
+ 
+   get(key: number): number {
+@@ -311,7 +311,7 @@ export class Relation {
+  * keys) mixed with the rest, both small enough for int32 arithmetic.
+  */
+ function relationSlot(key: number): number {
+-  const high = Math.floor(key / 16777216);
++  const high = Math.floor(key * 5.960464477539063e-8);
+   const low = key - high * 16777216;
+   const h = Math.imul((high | 0) ^ Math.imul(low | 0, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+   return h ^ (h >>> 15);
+diff --git a/packages/tsc-ts/src/drivers/node-system.ts b/packages/tsc-ts/src/drivers/node-system.ts
+index ca19784..87cce52 100644
+--- a/packages/tsc-ts/src/drivers/node-system.ts
++++ b/packages/tsc-ts/src/drivers/node-system.ts
+@@ -40,6 +40,15 @@ const enum EntryKind {
+   Symlink,
+ }
+ 
++interface GarnetFsHost {
++  statKind?: (path: string, follow?: boolean) => number;
++  readFileUtf8?: (path: string) => string | undefined;
++  readdir?: (path: string) => [string[], number[]] | undefined;
++  realpath?: (path: string) => string | undefined;
++}
++
++const garnetHost: GarnetFsHost | undefined = (globalThis as { __garnet_node?: GarnetFsHost }).__garnet_node;
++
+ const bundledPrefix = 'bundled:///libs/';
+ 
+ class NodeSystem extends System {
+@@ -81,8 +90,10 @@ class NodeSystem extends System {
+   }
+ 
+   readFile(path: string): string | undefined {
++    const osPath = this.toOsPath(path);
++    if (garnetHost !== undefined && garnetHost.readFileUtf8 !== undefined) return garnetHost.readFileUtf8(osPath);
+     try {
+-      return readFileSync(this.toOsPath(path), 'utf8');
++      return readFileSync(osPath, 'utf8');
+     } catch {
+       return undefined;
+     }
+@@ -99,16 +110,20 @@ class NodeSystem extends System {
+   }
+ 
+   fileExists(path: string): boolean {
++    const osPath = this.toOsPath(path);
++    if (garnetHost !== undefined && garnetHost.statKind !== undefined) return garnetHost.statKind(osPath, true) === 1;
+     try {
+-      return statSync(this.toOsPath(path)).isFile();
++      return statSync(osPath).isFile();
+     } catch {
+       return false;
+     }
+   }
+ 
+   directoryExists(path: string): boolean {
++    const osPath = this.toOsPath(path);
++    if (garnetHost !== undefined && garnetHost.statKind !== undefined) return garnetHost.statKind(osPath, true) === 2;
+     try {
+-      return statSync(this.toOsPath(path)).isDirectory();
++      return statSync(osPath).isDirectory();
+     } catch {
+       return false;
+     }
+@@ -118,9 +133,39 @@ class NodeSystem extends System {
+     const files: string[] = [];
+     const directories: string[] = [];
+     const symlinks = new Set<string>();
++    const osPath = this.toOsPath(path);
++    if (garnetHost !== undefined && garnetHost.readdir !== undefined) {
++      const raw = garnetHost.readdir(osPath);
++      if (raw === undefined) return new DirectoryEntries(files, directories, symlinks);
++      const rnames = raw[0]!;
++      const rkinds = raw[1]!;
++      const n = rnames.length;
++      const order: number[] = [];
++      for (let i = 0; i < n; i++) order.push(i);
++      order.sort((a, b) => compareUtf8(rnames[a]!, rnames[b]!));
++      const statKind = garnetHost.statKind;
++      for (let idx = 0; idx < n; idx++) {
++        const i = order[idx]!;
++        const name = rnames[i]!;
++        const kind = rkinds[i]!;
++        if (kind === 2) directories.push(name);
++        else if (kind === 1) files.push(name);
++        else if (kind === 3) {
++          const targetKind = statKind !== undefined ? statKind(osPath + '/' + name, true) : 0;
++          if (targetKind === 2) {
++            directories.push(name);
++            symlinks.add(name);
++          } else if (targetKind === 1) {
++            files.push(name);
++            symlinks.add(name);
++          }
++        }
++      }
++      return new DirectoryEntries(files, directories, symlinks);
++    }
+     let entries: Dirent[];
+     try {
+-      entries = readdirSync(this.toOsPath(path), { withFileTypes: true });
++      entries = readdirSync(osPath, { withFileTypes: true });
+     } catch {
+       return new DirectoryEntries(files, directories, symlinks);
+     }
+@@ -149,7 +194,7 @@ class NodeSystem extends System {
+       else if (kind === EntryKind.File) files.push(name);
+       else if (kind === EntryKind.Symlink) {
+         try {
+-          const stat = statSync(this.toOsPath(path) + '/' + name);
++          const stat = statSync(osPath + '/' + name);
+           if (stat.isDirectory()) directories.push(name);
+           else if (stat.isFile()) files.push(name);
+           else continue;
+@@ -163,6 +208,10 @@ class NodeSystem extends System {
+   }
+ 
+   realpath(path: string): string {
++    if (garnetHost !== undefined && garnetHost.realpath !== undefined) {
++      const r = garnetHost.realpath(path);
++      return r !== undefined ? normalizePath(r) : path;
++    }
+     try {
+       return normalizePath(realpathSync(path));
+     } catch {

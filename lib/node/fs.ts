@@ -149,12 +149,20 @@ export function readFileSync(p: PathLike | number, options?: string | ReadOption
   if (o.flag !== undefined && o.flag !== "r") {
     const fd = openSync(s, o.flag);
     try { bytes = host.readFile(fd); if (bytes === undefined) throw fail("read", s); } finally { host.close(fd); }
-  } else {
-    bytes = host.readFile(s);
-    if (bytes === undefined) {
-      if (host.lastError() === "EISDIR") throw fail("read");   // Node's read error names no path
+    return decodeFile(bytes, o.encoding);
+  }
+  if (o.encoding === "utf8" || o.encoding === "utf-8") {
+    const text = host.readFileUtf8(s);
+    if (text === undefined) {
+      if (host.lastError() === "EISDIR") throw fail("read");
       throw fail("open", s);
     }
+    return text;
+  }
+  bytes = host.readFile(s);
+  if (bytes === undefined) {
+    if (host.lastError() === "EISDIR") throw fail("read");   // Node's read error names no path
+    throw fail("open", s);
   }
   return decodeFile(bytes, o.encoding);
 }
@@ -193,6 +201,19 @@ export function readdirSync(p: PathLike, options?: string | ReaddirOptions | nul
 export function readdirSync(p: PathLike, options?: string | ReaddirOptions | null): string[] | Dirent[] | Buffer[] {
   const o = encodingArg(options);
   const s = pathOf(p);
+  if (!o.recursive) {
+    const r = host.readdir(s);
+    if (r === undefined) throw fail("scandir", s);
+    const rnames = r[0];
+    if (o.withFileTypes) {
+      const rkinds = r[1];
+      const out: Dirent[] = [];
+      for (let i = 0; i < rnames.length; i++) out.push(new Dirent(rnames[i], rkinds[i], s));
+      return out;
+    }
+    if (o.encoding === null && typeof options === "string" || (typeof options === "object" && options !== null && options.encoding === "buffer")) return rnames.map((n) => Buffer.from(n));
+    return rnames;
+  }
   const names: string[] = [];
   const kinds: number[] = [];
   const parents: string[] = [];

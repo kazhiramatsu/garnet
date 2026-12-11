@@ -20977,6 +20977,49 @@ static uint32_t td_decode_utf16(const uint8_t* b, uint32_t n, uint16_t* u, int b
   if (lead >= 0 || i < n){ if (fatal) td_invalid(be ? 2 : 1); u[o++] = 0xFFFDu; }
   return o;
 }
+static tsv ts_decode_utf8_bytes(const uint8_t* bytes, uint32_t len, int fatal){
+  if (len == 0) return ts_ascii_small_string(0, 0);
+  /* all ASCII (a source text, mostly): the bytes are the one-byte storage */
+  if (ts_bytes_ascii((const char*)bytes, len)) return ts_new_string_ascii((const char*)bytes, len);
+  if (len > 256u){
+    /* A large text with some non-ASCII (a source file with one Bengali
+       character in a comment) is decoded straight into its storage: one
+       byte per unit when every code point fits (only valid two-byte
+       sequences with leads C2/C3 beyond ASCII), UTF-16 otherwise. A byte
+       never yields more than one unit, so `len` units of capacity hold
+       the result and the length is set after. The intermediate buffer and
+       its second scan and copy were 6 ms of a 3 MB file's 7 ms read. */
+    int wide = 0;
+    for (uint32_t i = 0; i < len; ){
+      uint32_t x = bytes[i];
+      if (x < 0x80u){ i++; continue; }
+      if ((x == 0xC2u || x == 0xC3u) && i + 1u < len && bytes[i + 1] >= 0x80u && bytes[i + 1] <= 0xBFu){ i += 2u; continue; }
+      wide = 1; break;
+    }
+    ts_string* str = ts_string_alloc_storage(len, wide ? TS_STR_FLAG_UTF16 : 0u);
+    uint32_t units;
+    if (wide) units = td_decode_utf8(bytes, len, (uint16_t*)str->data, fatal);
+    else {
+      uint8_t* out = (uint8_t*)str->data; uint32_t o = 0;
+      for (uint32_t i = 0; i < len; ){
+        while (i + 8u <= len){ uint64_t w; memcpy(&w, bytes + i, 8); if (w & 0x8080808080808080ull) break; memcpy(out + o, bytes + i, 8); o += 8u; i += 8u; }
+        if (i >= len) break;
+        uint32_t x = bytes[i];
+        if (x < 0x80u){ out[o++] = (uint8_t)x; i++; }
+        else { out[o++] = (uint8_t)(((x & 0x1Fu) << 6) | (bytes[i + 1] & 0x3Fu)); i += 2u; }   /* C2/C3 and its continuation, checked above */
+      }
+      units = o;
+    }
+    uint32_t unit = wide ? 2u : 1u;
+    str->len = units;
+    memset(str->data + (size_t)units * unit, 0, unit);
+    str->flags = wide ? TS_STR_FLAG_UTF16 : 0u;   /* non-ASCII is present: the all-ASCII text took the path above */
+    return ts_str_v(str);
+  }
+  uint16_t stackbuf[256];
+  uint32_t units = td_decode_utf8(bytes, len, stackbuf, fatal);
+  return string_from_units(stackbuf, units);
+}
 /* decode(input, options) */
 static tsv td_m_decode(tsv* a, int n){
   tsv self = n ? a[0] : TS_UNDEFINED;
@@ -21002,64 +21045,13 @@ static tsv td_m_decode(tsv* a, int n){
   }
   /* the bytes are outside the heap and their buffer is rooted: they stay put */
   if (enc == 0){
-    /* all ASCII (a source text, mostly): the bytes are the one-byte storage */
-    uint32_t i = 0;
-    for (; i + 8u <= len; i += 8u){ uint64_t w; memcpy(&w, bytes + i, 8); if (w & 0x8080808080808080ull) break; }
-    if (i + 8u > len){
-      for (; i < len; i++) if (bytes[i] >= 0x80u) break;
-      if (i == len){
-        tsv r;
-        if (len <= TS_SHORTSTR_MAX) r = ts_short_str_ascii((const char*)bytes, len);
-        else {
-          ts_string* str = ts_string_alloc_storage(len, 0);
-          memcpy(str->data, bytes, len);
-          str->flags = strflags_storage(str->data, 0, len);
-          r = ts_str_v(str);
-        }
-        ts_gc_unroot(2);
-        return r;
-      }
-    }
-    if (len > 256u){
-      /* A large text with some non-ASCII (a source file with one Bengali
-         character in a comment) is decoded straight into its storage: one
-         byte per unit when every code point fits (only valid two-byte
-         sequences with leads C2/C3 beyond ASCII), UTF-16 otherwise. A byte
-         never yields more than one unit, so `len` units of capacity hold
-         the result and the length is set after. The intermediate buffer and
-         its second scan and copy were 6 ms of a 3 MB file's 7 ms read. */
-      int wide = 0;
-      for (uint32_t i = 0; i < len; ){
-        uint32_t x = bytes[i];
-        if (x < 0x80u){ i++; continue; }
-        if ((x == 0xC2u || x == 0xC3u) && i + 1u < len && bytes[i + 1] >= 0x80u && bytes[i + 1] <= 0xBFu){ i += 2u; continue; }
-        wide = 1; break;
-      }
-      ts_string* str = ts_string_alloc_storage(len, wide ? TS_STR_FLAG_UTF16 : 0u);
-      uint32_t units;
-      if (wide) units = td_decode_utf8(bytes, len, (uint16_t*)str->data, fatal);
-      else {
-        uint8_t* out = (uint8_t*)str->data; uint32_t o = 0;
-        for (uint32_t i = 0; i < len; ){
-          while (i + 8u <= len){ uint64_t w; memcpy(&w, bytes + i, 8); if (w & 0x8080808080808080ull) break; memcpy(out + o, bytes + i, 8); o += 8u; i += 8u; }
-          if (i >= len) break;
-          uint32_t x = bytes[i];
-          if (x < 0x80u){ out[o++] = (uint8_t)x; i++; }
-          else { out[o++] = (uint8_t)(((x & 0x1Fu) << 6) | (bytes[i + 1] & 0x3Fu)); i += 2u; }   /* C2/C3 and its continuation, checked above */
-        }
-        units = o;
-      }
-      uint32_t unit = wide ? 2u : 1u;
-      str->len = units;
-      memset(str->data + (size_t)units * unit, 0, unit);
-      str->flags = wide ? TS_STR_FLAG_UTF16 : 0u;   /* non-ASCII is present: the all-ASCII text took the path above */
-      ts_gc_unroot(2);
-      return ts_str_v(str);
-    }
+    tsv r = ts_decode_utf8_bytes(bytes, len, fatal);
+    ts_gc_unroot(2);
+    return r;
   }
   uint16_t stackbuf[256];
   uint16_t* u = len + 1 <= 256 ? stackbuf : (uint16_t*)malloc(sizeof(uint16_t) * ((size_t)len + 1));
-  uint32_t units = enc == 0 ? td_decode_utf8(bytes, len, u, fatal) : td_decode_utf16(bytes, len, u, enc == 2, fatal);
+  uint32_t units = td_decode_utf16(bytes, len, u, enc == 2, fatal);
   tsv r = string_from_units(u, units);
   if (u != stackbuf) free(u);
   ts_gc_unroot(2);
