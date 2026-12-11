@@ -14414,3 +14414,63 @@ computing and not allocating, and pays on none of the five projects; what a fork
 what the parent resolved before the fork is every checker's at no cost, allocated once (with side state, never
 copied). The open numbers are how much of ten checkers' repeated work is declarations two or more checkers reach,
 and what resolving them once costs.
+
+### Session 372 (2): upstream's current tsc-ts against tsrs, lined up (Kaz: measure with the current tsc-ts, aligned with tsrs)
+
+`scripts/tsc_ts_vs_tsrs.py --tsc-ts up=build/up-plain/tsc-ts --tsc-ts a4=build/a4-plain/tsc-ts:<7.0.2 libs> --static up`.
+What is lined up, and was not in the scorecard above (a profile-guided 7.0.2 build with 7.0.2's libraries against tsrs):
+- **The version.** tsrs is 7.1.0-beta; upstream's tsc-ts (`8c3ea91`) is 7.1.1-rc; the benchmark's base is 7.0.2.
+- **The libraries.** Both read the 116 files tsrs embeds (`tsrs-src-7.1.0-beta.tsrs3/crates/tsrs_vfs/libs`; tsc-ts through
+  `TSC_TS_LIB_DIR`): with 7.0.2's, playwright's TS2550 / TS2339 differ. With the same files the compiler project (0) and
+  playwright (12) report the same lines; zod the same 35 on one thread and 36 on every core; vue is one short (tsrs's
+  TS2322 at `shared/src/general.ts(133,14)`) and hono two (tsrs's TS7031 at `helper/css/index.ts(192)`), which tsgo
+  7.0.0-dev does not report either.
+- **The builds.** Plain against plain: `TSAOT_PGO=off` (`build/up-plain`, no patch; `build/a4-plain`, the 20 patches on
+  `c002e8e`) against `tsrs-7.1.0-beta.tsrs3-nopgo`.
+- **The work.** One thread, `--extendedDiagnostics`: types 106,530 against tsrs's 100,050 (compiler), 199,969 / 196,213
+  (vue), 668,573 / 698,749 (zod); instantiations 164,246 / 161,518, 547,671 / 546,510, 2,134,774 / 2,125,857.
+- **The shape of a run**, three ways. Wall is the minimum of 9 interleaved rounds (5 for one thread), ms; a browser held
+  one to two cores throughout.
+
+| one thread (`--singleThreaded`) | tsrs | upstream tsc-ts | x | our patched 7.0.2 | x |
+|---|---|---|---|---|---|
+| compiler | 312 | 627 | 2.01 | 610 | 1.95 |
+| vue | 497 | 1,071 | 2.16 | 1,047 | 2.11 |
+| hono | 104 | 219 | 2.10 | 209 | 2.01 |
+| zod | 778 | 1,603 | 2.06 | 1,509 | 1.94 |
+| playwright | 491 | 1,043 | 2.12 | 1,009 | 2.06 |
+
+Instructions on one thread, G (tsrs / upstream / patched): compiler 4.91 / 10.15 / 9.47, vue 8.73 / 19.03 / 17.06, hono
+1.73 / 3.57 / 3.33, zod 13.54 / 26.08 / 22.62, playwright 7.71 / 16.05 / 14.88. Peak resident set, MB: 119 / 365 / 424, 193 /
+524 / 613, 84 / 216 / 237, 449 / 1,069 / 1,173, 257 / 699 / 787. By phase (tsrs / upstream, ms): compiler parse 38 / 116, bind
+20 / 38, check 255 / 472; vue 56 / 155, 20 / 37, 415 / 887; zod 127 / 342, 31 / 63, 625 / 1,164: the parse 2.7 to 3.1 times,
+the bind 1.9 to 2.0, the check 1.85 to 2.14.
+
+| four checkers (tsgo's and tsrs's default) | tsrs | upstream, fixed association | x | upstream, shared queue | patched 7.0.2 | x |
+|---|---|---|---|---|---|---|
+| compiler | 145 | 240 | 1.66 | 242 | 192 | 1.33 |
+| vue | 196 | 396 | 2.02 | 661 | 305 | 1.56 |
+| hono | 63 | 100 | 1.59 | 95 | 86 | 1.37 |
+| zod | 322 | 576 | 1.79 | 977 | 462 | 1.44 |
+| playwright | 206 | 377 | 1.83 | 339 | 312 | 1.52 |
+
+| every core (tsc-ts as it starts: 10; tsrs `--fast`) | tsrs `--fast` | upstream | x | upstream, fixed ranges | patched 7.0.2 | x |
+|---|---|---|---|---|---|---|
+| compiler | 122 | 274 | 2.25 | 275 | 172 | 1.41 |
+| vue | 127 | 560 | 4.40 | 332 | 265 | 2.08 |
+| hono | 45 | 95 | 2.10 | 96 | 85 | 1.88 |
+| zod | 209 | 890 | 4.27 | 516 | 418 | 2.00 |
+| playwright | 149 | 317 | 2.13 | 324 | 298 | 2.00 |
+
+Each as it starts (tsc-ts ten checkers, tsrs four): upstream 1.5 (hono, playwright) to 2.9 times tsrs (vue), the patched
+7.0.2 build 1.19 (compiler) to 1.45 (playwright).
+
+What the table says:
+- On one thread the current tsc-ts under garnet takes twice tsrs's time for the same types and instantiations, and 2.4
+  to 3.1 times its memory. The 20 patches are worth 2 to 6% of that on one thread (and the profile, left out here as
+  Kaz's rule has it, another tenth of the instructions: 9.47 to 8.58 G on the compiler project).
+- With several checkers the patches are worth more (the compiler project 240 to 192 ms: the statement forks), and
+  upstream's shared queue checks vue and zod twice: they report TS5115, an instantiation limit, and a run that reports
+  one is checked again on fixed ranges (39.5 G instructions for vue's 22.0). tsrs reports the same TS5115 from one pass.
+- The patched build's diagnostics depend on timing: vue's TS2345 is reported on one thread and not with four checkers
+  in this build (the profile-guided one reported it with four and not with ten).

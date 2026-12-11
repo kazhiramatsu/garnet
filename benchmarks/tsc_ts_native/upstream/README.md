@@ -14,3 +14,8 @@ pre-phase, the deterministic schedule.
 `TSAOT_PGO=off`: the default training command passes `--fast`, an option of our patches. The entry calls
 upstream's `runEntry` with garnet's workers (parse threads shared, checkers with a young budget their run
 fits in). `@scriptc/experimental`'s `LifetimeRegion` is a pass-through (the API server's), `Int32` a number.
+
+Against tsrs, lined up (the same libraries, plain builds, the same shapes of a run): `scripts/tsc_ts_vs_tsrs.py
+--tsc-ts up=build/up-plain/tsc-ts --static up`. The build reads its libraries from `TSC_TS_LIB_DIR`; the script
+gives it the directory tsrs embeds its own from (TypeScript 7.1.0-beta's), which is what makes the two report the
+same diagnostics on the compiler project and playwright.
