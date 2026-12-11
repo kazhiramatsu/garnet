@@ -14330,3 +14330,31 @@ Next, in order of what the measurements say:
    `--fast` saves tsrs and not tsc-ts is the place to look: tsrs's lazy members keep 30% of zod's memory away
    (463 to 310 MB), tsc-ts's none (1,209 to 1,207).
 3. hono: a cost for the order that sees `hono-base.ts` (the `--checkerCostCache` file does; nothing static yet).
+
+**Whose design the repeated work is** (Kaz asked where tsc-ts left tsgo's; measured the same day). Nowhere: a
+checker with types of its own is tsgo's design, and the repeated work is in tsgo itself and in tsrs. What
+differs is the number of checkers, tsgo's four against one per processor (`checkerPolicy` `auto`, at most 16, in
+tsc-ts as it is at `c002e8e`, before any patch of ours), and how files go to checkers (tsc-ts's order by cost,
+ranges of neighboring files and steals, also upstream's; tsgo's is a fixed association).
+
+| types made, checkers 1 / 2 / 4 / 10 | vue | playwright |
+|---|---|---|
+| tsgo 7.0.0-dev.20260210.1 (`--extendedDiagnostics`) | 207 K / 246 K / 304 K / 419 K | 343 K / - / 614 K / 975 K |
+| tsc-ts, A4 (`TSC_TS_CHECKERS_TRACE=1`) | 201 K / 233 K / 278 K / 375 K | 311 K / 373 K / 450 K / 650 K |
+
+tsgo without `--checkers` makes vue's 304 K: its default is the four. Instructions, checkers 1 / 4 / 10: tsgo vue
+36.1 / 43.9 / 52.8 G, playwright 37.2 / 53.6 / 76.9 G (its check of playwright takes 0.59 s with four and 0.61 s
+with ten); tsrs (`--checkers`, tsgo's association) vue 8.76 / 9.99 / 11.54 G, playwright 7.75 / 10.27 / 12.78 G,
+and 0.16 s with four and with ten alike.
+
+tsc-ts's checkers alone (`TSAOT_FORK_TRACE=1`, the workers' own counters summed; one checker is the main thread's
+count less the parse workers' and the main thread's of a parallel run), G instructions at 1 / 2 / 4 / 10 checkers:
+vue 11.9 / 12.12 / 13.27 / 14.97, playwright 7.87 / 8.17 / 9.14 / 12.12, zod 13.09 / 13.52 / 15.36 / 18.82, hono
+1.63 / 1.90 / 2.31 / 3.45. Cycles at 2 / 4 / 10: vue 3.37 / 3.97 / 5.56 G, playwright 2.60 / 3.34 / 5.14, zod
+3.90 / 4.89 / 7.27, hono 0.51 / 0.64 / 1.14. The longest checker, ms: vue 411 / 268 / 221, playwright 303 / 223 /
+173, zod 457 / 309 / 233, hono 60 / 43 / 49. So of ten checkers' instructions a fifth (vue) to a half (hono) is
+work one checker would not do, at four checkers a tenth to a third, and from four to ten the cycles grow by a
+further 16 to 24% over the instructions (the efficiency cores, memory). No work shared between checkers is the
+bound of item 1 above: 20% of vue's check, 35% of playwright's, 30% of zod's. Item 1's direction (helpers forked
+from warmed checkers, or checkers that exchange what they resolved) is open with Kaz: either is a change to
+tsc-ts's checker that tsgo does not have.
