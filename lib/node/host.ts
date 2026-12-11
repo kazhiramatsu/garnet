@@ -4,7 +4,8 @@
 // lastError(); errors.ts turns that into Node's error objects.
 export interface GarnetNodeHost {
   readFile(path: string | number): Uint8Array | undefined;
-  readFileUtf8(path: string): string | undefined;
+  /** With `cached`, a .json text is read from the cache of `enableVfsCache` and kept there (never node:fs). */
+  readFileUtf8(path: string, cached?: boolean): string | undefined;
   writeFile(path: string | number, data: string | Uint8Array, flags?: string, mode?: number): boolean;
   open(path: string, flags: string, mode?: number): number;
   close(fd: number): boolean;
@@ -13,13 +14,25 @@ export interface GarnetNodeHost {
   /** [kind, size, mtimeMs, mode, uid, gid, atimeMs, ctimeMs, birthtimeMs, nlink, dev, ino, blksize, blocks]
    *  (kind: 1 file, 2 directory, 3 link, 4 fifo, 5 socket, 6 character device, 7 block device, 0 other) */
   stat(path: string, follow: boolean): number[] | undefined;
+  /** What `path` is, as `stat`'s kind, 0 where there is nothing; from the cache of `enableVfsCache` where it is on. */
   statKind(path: string, follow?: boolean): number;
+  /** The size `stat` reports, 0 where it fails. */
   fileSize(path: string): number;
   fstat(fd: number): number[] | undefined;
   readdir(path: string): [string[], number[]] | undefined;
-  readdirEntries(path: string): [string[], string[], string[] | undefined] | undefined;
+  /**
+   * A directory's files and directories by name, sorted by their UTF-8 bytes, a link among what it leads
+   * to, and the links' names: undefined where it cannot be read, null where a name is not UTF-8 (such a
+   * directory is read through `readdir`, whose decoding the order then follows).
+   */
+  readdirEntries(path: string): [string[], string[], string[] | undefined] | null | undefined;
+  /**
+   * A cache of `statKind`, `readdirEntries`, and `readFileUtf8` and `realpath` given `cached`, shared by this
+   * process and the workers it forks, for a run whose files do not change: an answer is kept as first given.
+   */
   enableVfsCache(): boolean;
   disableVfsCache(): void;
+  /** Reads directories into that cache on threads of the host's own; nothing where it is off. */
   prefetchDirs(dirs: string[]): void;
   mkdir(path: string, recursive: boolean, mode?: number): boolean;
   rmdir(path: string): boolean;
@@ -28,7 +41,8 @@ export interface GarnetNodeHost {
   link(from: string, to: string): boolean;
   symlink(target: string, path: string): boolean;
   readlink(path: string): string | undefined;
-  realpath(path: string): string | undefined;
+  /** With `cached`, the answer is read from the cache of `enableVfsCache` and kept there (never node:fs). */
+  realpath(path: string, cached?: boolean): string | undefined;
   chmod(path: string, mode: number): boolean;
   utimes(path: string, atimeMs: number, mtimeMs: number): boolean;
   truncate(path: string | number, length: number): boolean;

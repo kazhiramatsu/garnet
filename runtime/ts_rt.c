@@ -26804,6 +26804,7 @@ static void drain_microtasks(void){
 #include <poll.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <fcntl.h>    /* F_SETNOSIGPIPE, where the system has it (worker_out_fd_prepare) */
 #include <sys/resource.h>
 
 /* ---- Published graphs (garnet:shared; docs/published_graphs_design.md) ----
@@ -27816,12 +27817,13 @@ tsv ts_message_roundtrip(tsv v){
 /* Workers started together (ts_workers_start_together) are children of a starter process, not of the
    process that watches them: what that process needs of each (its pid to signal it, its wait status once it
    has ended) the starter leaves in memory the processes of the batch share. */
-typedef struct worker_slot { volatile int32_t pid, status, done; int32_t unused; } worker_slot;
+typedef struct worker_slot { volatile int32_t pid, status, done, unstarted; } worker_slot;   /* unstarted: the starter could not fork it */
 typedef struct worker_batch { worker_slot* slots; int n, alive; pid_t starter; } worker_batch;
 typedef struct ts_watch { int id; pid_t pid; int fd; uint8_t* buf; size_t len, cap; int messages; struct ts_watch* next;
                           uint32_t region_lo, region_hi;   /* a shared worker's blocks, else 0 */
                           int out_fd;                       /* the parent's end of the pipe to the worker */
                           int unref, terminated;            /* unref: not keeping the loop alive; terminated: by terminate() */
+                          int unstarted;                    /* a worker that got no process (1) or no pipe (2): fd and out_fd are -1 */
                           worker_slot* slot; worker_batch* batch; } ts_watch;   /* of a worker started with others, else NULL */
 /* A worker's side of the parent's frames: the read end, the listener, and
    whether the port is open (a registered listener keeps the loop alive). */
@@ -27857,10 +27859,14 @@ static ts_watch* watch_by_id(int id){ ts_watch* w = g_watches; while (w && w->id
 void ts_worker_kill(int id){
   ts_watch* w = watch_by_id(id); if (!w) return;
   w->terminated = 1;
+  if (w->unstarted) return;   /* no process: its end comes with the loop's next turn */
   pid_t pid = w->pid;
   if (w->slot){
     /* started with others: its process exists once the starter has forked it (within a millisecond or two) */
     for (int k = 0; !w->slot->pid && !w->slot->done && k < 20000; k++) usleep(50);
+    /* Ended already: the starter has waited for it, so the pid is no longer its own (it may be another
+       process's by now). Its end is in its pipe. */
+    if (w->slot->done) return;
     pid = (pid_t)w->slot->pid;
   }
   if (pid > 0) kill(pid, SIGTERM);
@@ -27875,6 +27881,44 @@ static void msg_write_all(int fd, const void* p, size_t n){
     if (w < 0){ if (errno == EINTR) continue; ts_abort_msg("a worker could not write its message"); }
     q += w; n -= (size_t)w;
   }
+}
+/* The parent's end of the pipe to a worker: a write to it once the worker is gone must not end the parent
+   with SIGPIPE. macOS raises that signal for the process, where blocking it in the writing thread does not
+   hold it, and has a flag of the descriptor that says not to raise it; elsewhere the signal is the writing
+   thread's and msg_write_to_worker blocks it. */
+static void worker_out_fd_prepare(int fd){
+#ifdef F_SETNOSIGPIPE
+  (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+#else
+  (void)fd;
+#endif
+}
+/* A frame for a worker: 0, or -1 where the worker is gone (nobody reads its pipe: the message is dropped, as
+   Node drops one posted to a worker that has exited, and the worker's end comes with the loop's next read of
+   its pipe). Where the write raises SIGPIPE in this thread (worker_out_fd_prepare), it is blocked for the
+   call and taken. */
+static int msg_write_to_worker(int fd, const void* p, size_t n){
+  sigset_t pipe_set, old;
+  sigemptyset(&pipe_set); sigaddset(&pipe_set, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+  const uint8_t* q = (const uint8_t*)p;
+  int gone = 0;
+  while (n){
+    ssize_t w = write(fd, q, n);
+    if (w < 0){
+      if (errno == EINTR) continue;
+      if (errno == EPIPE){ gone = 1; break; }
+      pthread_sigmask(SIG_SETMASK, &old, NULL);
+      ts_abort_msg("a message could not be written to a worker");
+    }
+    q += w; n -= (size_t)w;
+  }
+  if (gone && !sigismember(&old, SIGPIPE)){
+    sigset_t pending; sigemptyset(&pending); sigpending(&pending);
+    if (sigismember(&pending, SIGPIPE)){ int sig; (void)sigwait(&pipe_set, &sig); }
+  }
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  return gone ? -1 : 0;
 }
 /* the child's postMessage: one frame, a 4-byte length and the codec's bytes */
 void ts_worker_post(tsv value){
@@ -27962,22 +28006,35 @@ static void watch_close(ts_watch* w){
   ts_watch** pp = &g_watches;
   while (*pp && *pp != w) pp = &(*pp)->next;
   if (*pp) *pp = w->next;
-  close(w->fd); close(w->out_fd);
-  int status = 0;
+  if (w->fd >= 0) close(w->fd);
+  if (w->out_fd >= 0) close(w->out_fd);
+  int status = 0, unstarted = w->unstarted, lost = 0;
   if (w->slot){
     /* Its parent is the batch's starter, which is waiting for it: the status is there within microseconds of
-       the pipe's end. A second without it (the starter was killed) is an exit whose status nobody has. */
-    for (int k = 0; !w->slot->done && k < 20000; k++) usleep(50);
-    status = w->slot->done ? (int)w->slot->status : 0;
+       the pipe's end, later where the starter has to wait for a processor. A starter that is gone (it was
+       killed: this process is its parent and sees its end) or ten seconds without the status is an end
+       whose status nobody has: not an exit with 0, which a worker that did its work makes. */
     worker_batch* b = w->batch;
+    for (int k = 0; !w->slot->done && k < 200000; k++){
+      if ((k & 255) == 255){
+        int st;
+        if (b->starter <= 0) break;
+        if (waitpid(b->starter, &st, WNOHANG) == b->starter){ b->starter = 0; break; }
+      }
+      usleep(50);
+    }
+    if (w->slot->done) status = (int)w->slot->status; else { lost = 1; status = 1 << 8; }
+    if (w->slot->unstarted) unstarted = 1;
     if (--b->alive == 0){
       int st; if (b->starter > 0) (void)waitpid(b->starter, &st, 0);   /* the starter ends with its last worker */
       munmap(b->slots, sizeof(worker_slot) * (size_t)b->n);
       free(b);
     }
-  } else if (waitpid(w->pid, &status, 0) != w->pid) status = 0;
+  } else if (unstarted) status = 1 << 8;
+  else if (waitpid(w->pid, &status, 0) != w->pid) status = 0;
   int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;   /* a signal death is 1, as a terminate()d worker's in Node */
   int died = WIFSIGNALED(status) && !w->terminated;
+  int terminated = w->terminated;
   int id = w->id;
   if (w->region_hi){
     if (publish_protect_on() &&
@@ -27990,7 +28047,18 @@ static void watch_close(ts_watch* w){
     }
   }
   free(w->buf); free(w);
-  if (died){
+  /* A worker that never ran (no process for it, no pipe) and one whose end nobody saw are an 'error', as a
+     death is: a parent that waits for a worker's message or its 'error' hears of each. (One at a time, the
+     parent's `new Worker` throws these; started together, the starter met them, or nobody did.) */
+  if ((unstarted || lost) && !terminated){
+    char buf[160];
+    if (unstarted) snprintf(buf, sizeof buf, "%s", unstarted == 2 ? "Worker: pipe failed" : "Worker: fork failed");
+    else snprintf(buf, sizeof buf, "worker %d ended and nobody has its exit status (the process that started it is gone)", id);
+    tsv msg = ts_new_string(buf, (uint32_t)strlen(buf)); ts_gc_root(&msg);
+    tsv err = ts_new_error(unstarted ? TS_ERR_TYPE : TS_ERR_ERROR, msg); ts_gc_root(&err);
+    watch_call(ts_array_get(watch_handlers(), (uint32_t)id * 3u + 1u), err);
+    ts_gc_unroot(2);
+  } else if (died){
     char buf[128];
     snprintf(buf, sizeof buf, "worker %d died of signal %d", id, WTERMSIG(status));
     tsv msg = ts_new_string(buf, (uint32_t)strlen(buf)); ts_gc_root(&msg);
@@ -28082,6 +28150,8 @@ static void parent_read(void){
   }
 }
 static void ts_watch_poll(int timeout_ms){
+  /* a worker that got no process has no pipe to end: its end is this turn's */
+  for (ts_watch* w = g_watches; w; w = w->next) if (w->fd < 0){ watch_close(w); return; }
   int n = 0;
   for (ts_watch* w = g_watches; w; w = w->next) n++;
   int parent = g_parent_watching && g_parent_fd >= 0;
@@ -28105,8 +28175,7 @@ void ts_worker_send(int id, tsv value){
   msg_encode(&e, value);
   ts_gc_unroot(1);
   uint32_t len = (uint32_t)e.len;
-  msg_write_all(w->out_fd, &len, 4);
-  msg_write_all(w->out_fd, e.p, e.len);
+  if (w->out_fd >= 0 && msg_write_to_worker(w->out_fd, &len, 4) == 0) (void)msg_write_to_worker(w->out_fd, e.p, e.len);
   free(e.p); free((void*)e.seen);
 }
 void ts_worker_on_parent_message(tsv fn){
@@ -28219,6 +28288,27 @@ static void worker_shared_prepare(worker_start* s){
   g_shared_workers_alive++;
 }
 static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftrace) __attribute__((noreturn));
+/* TSAOT_WORKER_FORK_FAIL, for the runtime's tests (tests/worker_start_gate.sh): the steps of starting a
+   worker that fail as if the system had nothing left for them, as a list separated by commas of `starter`
+   (the fork of a batch's starter), `pipes` (a batch's pipes), `pipe` (the pipes of a worker forked alone) and
+   numbers (the k-th fork of a worker's process, from 0, counted in the process that forks it). */
+static int g_worker_forks = 0;
+static int worker_fork_fails(const char* what){
+  int k = what ? 0 : g_worker_forks++;
+  const char* e = getenv("TSAOT_WORKER_FORK_FAIL");
+  if (!e || !*e) return 0;
+  char want[16];
+  if (what) snprintf(want, sizeof want, "%s", what); else snprintf(want, sizeof want, "%d", k);
+  size_t n = strlen(want);
+  for (const char* p = e; *p; ){
+    const char* q = strchr(p, ',');
+    size_t len = q ? (size_t)(q - p) : strlen(p);
+    if (len == n && memcmp(p, want, n) == 0) return 1;
+    p += len;
+    if (*p == ',') p++;
+  }
+  return 0;
+}
 static int ts_worker_fork_ex(tsv entry, tsv data, int shared, uint32_t young_mb){
   if (!ts_is_func(entry)) ts_throw_type_error_msg("Worker: the entry is not a function of the program");
   if (shared && g_region_mode) ts_throw_type_error_msg("Worker: a shared worker cannot fork a shared worker");
@@ -28239,12 +28329,13 @@ static int ts_worker_fork_ex(tsv entry, tsv data, int shared, uint32_t young_mb)
     worker_shared_prepare(&s);
   }
   int fds[2], in[2];
-  if (pipe(fds) != 0) ts_throw_type_error_msg("Worker: pipe failed");
+  if (worker_fork_fails("pipe") || pipe(fds) != 0) ts_throw_type_error_msg("Worker: pipe failed");
   if (pipe(in) != 0){ close(fds[0]); close(fds[1]); ts_throw_type_error_msg("Worker: pipe failed"); }
+  worker_out_fd_prepare(in[1]);
   if (ftrace){ ft2 = fork_trace_now_ms(); g_fork_trace_forked_at = ft2; g_fork_trace_frontier = g_cage_frontier; }
   int id = ++g_watch_ids;
   s.id = id; s.to_parent = fds[1]; s.from_parent = in[0];
-  pid_t pid = fork();
+  pid_t pid = worker_fork_fails(NULL) ? -1 : fork();
   if (pid < 0){ close(fds[0]); close(fds[1]); close(in[0]); close(in[1]); ts_throw_type_error_msg("Worker: fork failed"); }
   if (ftrace && pid > 0){
     struct rusage ru; getrusage(RUSAGE_SELF, &ru);
@@ -28355,6 +28446,32 @@ static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftr
     _exit(0);
   }
 }
+/* One worker of a batch that could not be started as one, forked from this process as ts_worker_fork_ex forks
+   one: its pipes, its process, its watch. Where the system has no pipe or no process for it, its watch has
+   neither, and its end (an 'error', then an 'exit' with 1) is the loop's next turn's: the program registers
+   the worker's handlers when the batch's start returns. */
+static void worker_fork_prepared(worker_start* s, tsv entry, tsv data, int ftrace){
+  int fds[2] = { -1, -1 }, in[2] = { -1, -1 }, unstarted = 0;
+  pid_t pid = -1;
+  if (worker_fork_fails("pipe") || pipe(fds) != 0) unstarted = 2;
+  else if (pipe(in) != 0){ close(fds[0]); close(fds[1]); unstarted = 2; }
+  if (!unstarted){
+    worker_out_fd_prepare(in[1]);
+    s->to_parent = fds[1]; s->from_parent = in[0];
+    if (ftrace){ g_fork_trace_forked_at = fork_trace_now_ms(); g_fork_trace_frontier = g_cage_frontier; }
+    pid = worker_fork_fails(NULL) ? -1 : fork();
+    if (pid == 0){ close(fds[0]); close(in[1]); worker_child_run(s, entry, data, ftrace); }
+    if (pid < 0){ close(fds[0]); close(fds[1]); close(in[0]); close(in[1]); unstarted = 1; }
+    else { close(fds[1]); close(in[0]); }
+  }
+  ts_watch* w = (ts_watch*)calloc(1, sizeof *w);
+  if (!w) ts_abort_msg("out of memory starting a worker");
+  w->id = s->id; w->pid = unstarted ? 0 : pid;
+  w->fd = unstarted ? -1 : fds[0]; w->out_fd = unstarted ? -1 : in[1];
+  w->unstarted = unstarted;
+  w->region_lo = s->region_lo; w->region_hi = s->region_hi;
+  w->next = g_watches; g_watches = w;
+}
 /* Workers started together: `n` forks of this process as it is now, each with its entry, its data, whether it
    is a shared worker and its young budget; their ids go to `ids`.
 
@@ -28396,38 +28513,61 @@ void ts_workers_start_together(int n, tsv* entries, tsv* datas, const int* share
   if (slots == MAP_FAILED) ts_abort_msg("out of memory starting workers");
   memset(slots, 0, sizeof(worker_slot) * (size_t)n);
   batch->slots = (worker_slot*)slots; batch->n = n; batch->alive = n;
-  for (int i = 0; i < n; i++){
+  for (int i = 0; i < n; i++){ starts[i].id = ++g_watch_ids; ids[i] = starts[i].id; }
+  /* every worker's pipes, before the starter exists: four descriptors a worker until the starter has them */
+  int piped = 0;
+  for (; piped < n; piped++){
     int fds[2], in[2];
-    if (pipe(fds) != 0 || pipe(in) != 0) ts_abort_msg("Worker: pipe failed");
-    starts[i].id = ++g_watch_ids; starts[i].to_parent = fds[1]; starts[i].from_parent = in[0];
-    parent_ends[2 * i] = fds[0]; parent_ends[2 * i + 1] = in[1];
-    ids[i] = starts[i].id;
+    if (worker_fork_fails("pipes") || pipe(fds) != 0) break;
+    if (pipe(in) != 0){ close(fds[0]); close(fds[1]); break; }
+    worker_out_fd_prepare(in[1]);
+    starts[piped].to_parent = fds[1]; starts[piped].from_parent = in[0];
+    parent_ends[2 * piped] = fds[0]; parent_ends[2 * piped + 1] = in[1];
   }
-  /* the watches, before the fork: a worker closes its parent's watches, these among them */
-  for (int i = 0; i < n; i++){
-    ts_watch* w = (ts_watch*)calloc(1, sizeof *w);
-    if (!w) ts_abort_msg("out of memory starting a worker");
-    w->id = starts[i].id; w->pid = 0; w->fd = parent_ends[2 * i]; w->out_fd = parent_ends[2 * i + 1]; w->next = g_watches; g_watches = w;
-    w->region_lo = starts[i].region_lo; w->region_hi = starts[i].region_hi;
-    w->slot = &batch->slots[i]; w->batch = batch;
+  ts_watch* watches_before = g_watches;
+  pid_t starter = -1;
+  if (piped == n){
+    /* the watches, before the fork: a worker closes its parent's watches, these among them */
+    for (int i = 0; i < n; i++){
+      ts_watch* w = (ts_watch*)calloc(1, sizeof *w);
+      if (!w) ts_abort_msg("out of memory starting a worker");
+      w->id = starts[i].id; w->pid = 0; w->fd = parent_ends[2 * i]; w->out_fd = parent_ends[2 * i + 1]; w->next = g_watches; g_watches = w;
+      w->region_lo = starts[i].region_lo; w->region_hi = starts[i].region_hi;
+      w->slot = &batch->slots[i]; w->batch = batch;
+    }
+    if (ftrace){ ft2 = fork_trace_now_ms(); g_fork_trace_forked_at = ft2; g_fork_trace_frontier = g_cage_frontier; }
+    starter = worker_fork_fails("starter") ? -1 : fork();
   }
-  if (ftrace){ ft2 = fork_trace_now_ms(); g_fork_trace_forked_at = ft2; g_fork_trace_frontier = g_cage_frontier; }
-  pid_t starter = fork();
   if (starter < 0){
-    /* no process for the starter: every worker of the batch ends as one the starter could not fork does, with
-       an exit of code 1 that its parent sees when it reads the pipe (whose other end is closed below) */
-    for (int i = 0; i < n; i++){ batch->slots[i].status = 1 << 8; batch->slots[i].done = 1; }
+    /* The system has not the descriptors for every worker's pipes at once, or no process for the starter: the
+       batch is undone and its workers are forked from here one at a time, each with what was prepared for it,
+       as a program that starts them one after another has them (two descriptors a worker once it runs; a
+       worker the system has no process for is that worker's 'error'). */
+    while (g_watches != watches_before){ ts_watch* w = g_watches; g_watches = w->next; free(w); }
+    for (int i = 0; i < piped; i++){
+      close(starts[i].to_parent); close(starts[i].from_parent); close(parent_ends[2 * i]); close(parent_ends[2 * i + 1]);
+    }
+    munmap(slots, sizeof(worker_slot) * (size_t)n);
+    free(batch);
+    for (int i = 0; i < n; i++) worker_fork_prepared(&starts[i], entries[i], datas[i], ftrace);
+    if (ftrace) fprintf(stderr, "[fork] %d workers one at a time: the batch could not be started as one\n", n);
+    free(starts); free(parent_ends);
+    ts_gc_unroot(2 * n);
+    return;
   }
   if (starter == 0){
     /* the starter: the workers, then nothing but their ends */
     for (int i = 0; i < n; i++){
-      pid_t pid = fork();
+      pid_t pid = worker_fork_fails(NULL) ? -1 : fork();
       if (pid == 0){
         for (int j = 0; j < n; j++) if (j != i){ close(starts[j].to_parent); close(starts[j].from_parent); }
         worker_child_run(&starts[i], entries[i], datas[i], ftrace);
       }
       if (pid > 0) batch->slots[i].pid = (int32_t)pid;
-      else { batch->slots[i].status = 1 << 8; batch->slots[i].done = 1; }   /* no process: as an exit with code 1 */
+      else {
+        /* no process for it: its parent reads the end of its pipe and makes that an 'error' (watch_close) */
+        batch->slots[i].unstarted = 1; batch->slots[i].status = 1 << 8; batch->slots[i].done = 1;
+      }
     }
     for (int i = 0; i < n; i++){ close(starts[i].to_parent); close(starts[i].from_parent); }
     for (ts_watch* w = g_watches; w; w = w->next){ close(w->fd); close(w->out_fd); }
@@ -28440,7 +28580,7 @@ void ts_workers_start_together(int n, tsv* entries, tsv* datas, const int* share
     _exit(0);
   }
   for (int i = 0; i < n; i++){ close(starts[i].to_parent); close(starts[i].from_parent); }
-  batch->starter = starter > 0 ? starter : 0;
+  batch->starter = starter;
   if (ftrace){
     struct rusage ru; getrusage(RUSAGE_SELF, &ru);
     fprintf(stderr, "[fork] %d workers together, starter %d: young gc %.2f ms, setup %.2f ms, fork() %.2f ms, parent max rss %ld MB\n", n, (int)starter,

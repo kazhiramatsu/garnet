@@ -36,11 +36,16 @@ static struct timespec nh_start;
 static int nh_argc;
 static char** nh_argv;
 
-/* ---- Shared cross-process lock-free VFS cache (opt-in via enableVfsCache) ----
-   Backed by MAP_SHARED|MAP_ANON so main + forked parse workers share statKind,
-   realpath, C-sorted readdirEntries, and small .json reads with zero syscalls on
-   hits and zero lock contention. Disabled by default (only enabled for single-shot
-   non-watch compilations). */
+/* ---- A cache of file-system answers shared by the processes of one run (enableVfsCache) ----
+   A MAP_SHARED|MAP_ANON region: the main process and the workers it forks read what a path is, a
+   directory's entries, a real path and a small .json text from it where one of them asked before,
+   without a system call and without a lock. It is off until asked for, and it answers only the calls
+   made for it: statKind, readdirEntries, and readFileUtf8 and realpath given their `cached` argument,
+   which node:fs never passes (a file the program writes and reads back through node:fs is read from the
+   disk). An answer is kept as first given: the caller's contract is a run whose files do not change,
+   and only an answer that is the path's own is kept (nh_vfs_keeps_errno). A slot is claimed by a
+   compare-and-swap and published by one store; nothing is removed. A caller never takes a slot for its
+   own answer: one of the same key may hold another process's (a directory it could not open). */
 enum {
   NH_VFS_STAT_F = 1,
   NH_VFS_STAT_L = 2,
@@ -52,7 +57,9 @@ enum {
 #define NH_VFS_SLOT_MASK   (NH_VFS_SLOTS - 1u)
 #define NH_VFS_PROBE_MAX   64u
 #define NH_VFS_TOTAL_BYTES (64u << 20)
-#define NH_VFS_MISSING     0xFFFFFFFFu
+#define NH_VFS_MISSING     0xFFFFFFFFu   /* val_len: the path names nothing */
+#define NH_VFS_FOREIGN     0xFFFFFFFEu   /* val_len: a directory left to node:fs (nh_readdir_fetch_packed) */
+#define NH_VFS_SPIN_MAX    4096u
 
 typedef struct {
   uint32_t state;    /* atomic: 0=empty, 1=writing, 2=published */
@@ -84,12 +91,24 @@ static uint64_t nh_vfs_hash(uint8_t op, const char* key, uint32_t klen){
   h ^= h >> 27; h *= 0x94d049bb133111ebULL;
   return h ^ (h >> 31);
 }
+/* The cursor moves only where the bytes fit: a request past the end leaves it, so that no count of
+   refused requests wraps it back into the slots. */
 static uint32_t nh_vfs_alloc(uint32_t bytes){
-  if (!g_vfs || bytes == 0) return 0;
+  if (!g_vfs || bytes == 0 || bytes > NH_VFS_TOTAL_BYTES) return 0;
   uint32_t aligned = (bytes + 7u) & ~7u;
-  uint32_t pos = __atomic_fetch_add(&g_vfs->arena_pos, aligned, __ATOMIC_RELAXED);
-  if (pos > g_vfs->arena_end || aligned > g_vfs->arena_end - pos) return 0;
-  return pos;
+  uint32_t pos = __atomic_load_n(&g_vfs->arena_pos, __ATOMIC_RELAXED);
+  for (;;){
+    if (pos > g_vfs->arena_end || aligned > g_vfs->arena_end - pos) return 0;
+    if (__atomic_compare_exchange_n(&g_vfs->arena_pos, &pos, pos + aligned, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return pos;
+  }
+}
+/* A slot being written is published a few instructions later. A writer that died between the two (a
+   worker terminated) leaves it so for good, and a reader waiting on it would hang with it: past the
+   bound the slot is passed over, and the system is asked as for a path not cached. */
+static uint32_t nh_vfs_settle(const nh_vfs_slot* s, uint32_t st){
+  for (uint32_t spin = 0; st == 1u && spin < NH_VFS_SPIN_MAX; spin++) st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+  return st;
 }
 static const nh_vfs_slot* nh_vfs_find(uint8_t op, const char* key, uint32_t klen, uint64_t h){
   if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return NULL;
@@ -100,31 +119,36 @@ static const nh_vfs_slot* nh_vfs_find(uint8_t op, const char* key, uint32_t klen
     nh_vfs_slot* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
     uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
     if (st == 0u) return NULL;
-    while (st == 1u) st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (nh_vfs_settle(s, st) != 2u) continue;
     if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return s;
   }
   return NULL;
 }
-static const nh_vfs_slot* nh_vfs_put(uint8_t op, const char* key, uint32_t klen, uint64_t h,
-                                     const void* val, uint32_t vlen, uint32_t immediate_len){
-  if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return NULL;
+/* Keeps an answer for `key` unless one is kept already: the bytes `val` (`vlen` > 0), or the number
+   `immediate_len` alone. The key and the value are copied when a free slot is first seen, so a full
+   window of slots costs the region nothing. */
+static void nh_vfs_put(uint8_t op, const char* key, uint32_t klen, uint64_t h,
+                       const void* val, uint32_t vlen, uint32_t immediate_len){
+  if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return;
   uint32_t op_klen = ((uint32_t)op << 24) | klen;
-  uint32_t key_off = nh_vfs_alloc(klen);
-  if (!key_off) return NULL;
   char* base = (char*)g_vfs;
-  memcpy(base + key_off, key, klen);
-  uint32_t val_off = 0, out_len = immediate_len;
-  if (val && vlen > 0){
-    val_off = nh_vfs_alloc(vlen);
-    if (!val_off) return NULL;
-    memcpy(base + val_off, val, vlen);
-    out_len = vlen;
-  }
+  uint32_t key_off = 0, val_off = 0, out_len = immediate_len;
   uint32_t idx = (uint32_t)h & NH_VFS_SLOT_MASK;
   for (uint32_t step = 0; step < NH_VFS_PROBE_MAX; step++){
     nh_vfs_slot* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
     uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
     if (st == 0u){
+      if (!key_off){
+        key_off = nh_vfs_alloc(klen ? klen : 1u);
+        if (!key_off) return;
+        memcpy(base + key_off, key, klen);
+        if (val && vlen > 0){
+          val_off = nh_vfs_alloc(vlen);
+          if (!val_off) return;
+          memcpy(base + val_off, val, vlen);
+          out_len = vlen;
+        }
+      }
       uint32_t expect = 0u;
       if (__atomic_compare_exchange_n(&s->state, &expect, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)){
         s->op_klen = op_klen;
@@ -133,14 +157,19 @@ static const nh_vfs_slot* nh_vfs_put(uint8_t op, const char* key, uint32_t klen,
         s->val_off = val_off;
         s->val_len = out_len;
         __atomic_store_n(&s->state, 2u, __ATOMIC_RELEASE);
-        return s;
+        return;
       }
       st = expect;
     }
-    while (st == 1u) st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
-    if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return s;
+    if (nh_vfs_settle(s, st) != 2u) continue;
+    if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return;
   }
-  return NULL;
+}
+/* Whether a failed call's errno is the path's own answer (it names nothing, or nothing this run's
+   processes may reach) and not the moment's (too many open files, an interrupted call, an I/O error):
+   only the first is kept for the other processes. */
+static int nh_vfs_keeps_errno(int e){
+  return e == ENOENT || e == ENOTDIR || e == EACCES || e == ELOOP || e == ENAMETOOLONG;
 }
 static tsv nh_enable_vfs_cache(tsv* a, int n){
   (void)a; (void)n;
@@ -174,13 +203,14 @@ static int nh_stat_kind_raw(const char* path, uint32_t plen, int follow){
   }
   struct stat st;
   int rc = follow ? stat(path, &st) : lstat(path, &st);
+  int e = rc ? errno : 0;
   int kind = 0;
   if (!rc){
     kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 :
            S_ISFIFO(st.st_mode) ? 4 : S_ISSOCK(st.st_mode) ? 5 : S_ISCHR(st.st_mode) ? 6 :
            S_ISBLK(st.st_mode) ? 7 : 0;
   }
-  if (g_vfs_enabled) nh_vfs_put(op, path, plen, h, NULL, 0, (uint32_t)kind);
+  if (g_vfs_enabled && (!rc || nh_vfs_keeps_errno(e))) nh_vfs_put(op, path, plen, h, NULL, 0, (uint32_t)kind);
   return kind;
 }
 
@@ -316,12 +346,14 @@ static tsv nh_read_file(tsv* a, int n){
   close(fd);
   return out;
 }
-/* readFileUtf8(path): reads a regular file directly into a ts_string without an intermediate Uint8Array. */
+/* readFileUtf8(path, cached): reads a regular file directly into a ts_string without an intermediate
+   Uint8Array. With `cached` (never node:fs, whose caller may have written the file), a .json text of
+   at most 64 KiB is read from the run's cache and kept there. */
 static tsv nh_read_file_utf8(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
   int cache_json = 0; uint32_t plen = 0; uint64_t vh = 0;
-  if (g_vfs_enabled){
+  if (g_vfs_enabled && n > 1 && ts_truthy(a[1])){
     plen = (uint32_t)strlen(path);
     if (nh_is_json_path(path, plen)){
       cache_json = 1;
@@ -503,7 +535,8 @@ static tsv nh_stat(tsv* a, int n){
   free(owned);
   return rc ? nh_fail(TS_UNDEFINED) : nh_stat_array(&st);
 }
-/* statKind(path, follow) -> 0 missing/other, 1 file, 2 dir, 3 link, ... (zero alloc, no throw). */
+/* statKind(path, follow) -> 0 missing/other, 1 file, 2 dir, 3 link, ... (no object for the answer;
+   a path that is no string or holds a null byte throws, as every call here). */
 static tsv nh_stat_kind(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
@@ -512,14 +545,15 @@ static tsv nh_stat_kind(tsv* a, int n){
   free(owned);
   return ts_num((double)kind);
 }
-/* fileSize(path) -> regular file size in bytes, or 0 if missing/non-regular (zero alloc, no throw). */
+/* fileSize(path) -> the size stat reports for the path, as statSync(path).size, or 0 where it fails
+   (no object for the answer; a path that is no string or holds a null byte throws, as every call here). */
 static tsv nh_file_size(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
   struct stat st;
   int rc = stat(path, &st);
   free(owned);
-  return ts_num(!rc && S_ISREG(st.st_mode) ? (double)st.st_size : 0.0);
+  return ts_num(!rc ? (double)st.st_size : 0.0);
 }
 static tsv nh_fstat(tsv* a, int n){
   struct stat st;
@@ -563,9 +597,39 @@ typedef struct { char* name; uint16_t len; uint8_t is_sym; } nh_ent_item;
 static int nh_ent_cmp(const void* a, const void* b){
   return strcmp(((const nh_ent_item*)a)->name, ((const nh_ent_item*)b)->name);
 }
+/* Whether the bytes are UTF-8 as every decoder reads it alike: no overlong form, no surrogate, nothing
+   past U+10FFFF. (ts_new_string reads a stray byte as its own code point, the WHATWG decoder as U+FFFD.) */
+static int nh_utf8_strict(const unsigned char* s, size_t n){
+  size_t i = 0;
+  while (i < n){
+    unsigned char c = s[i];
+    if (c < 0x80u){ i++; continue; }
+    if (c >= 0xC2u && c <= 0xDFu){
+      if (i + 1 >= n || (s[i + 1] & 0xC0u) != 0x80u) return 0;
+      i += 2; continue;
+    }
+    if (c >= 0xE0u && c <= 0xEFu){
+      if (i + 2 >= n || (s[i + 1] & 0xC0u) != 0x80u || (s[i + 2] & 0xC0u) != 0x80u) return 0;
+      if (c == 0xE0u && s[i + 1] < 0xA0u) return 0;
+      if (c == 0xEDu && s[i + 1] > 0x9Fu) return 0;
+      i += 3; continue;
+    }
+    if (c >= 0xF0u && c <= 0xF4u){
+      if (i + 3 >= n || (s[i + 1] & 0xC0u) != 0x80u || (s[i + 2] & 0xC0u) != 0x80u || (s[i + 3] & 0xC0u) != 0x80u) return 0;
+      if (c == 0xF0u && s[i + 1] < 0x90u) return 0;
+      if (c == 0xF4u && s[i + 1] > 0x8Fu) return 0;
+      i += 4; continue;
+    }
+    return 0;
+  }
+  return 1;
+}
 /* Pure C (thread-safe, no GC): read, classify, symlink-resolve, UTF-8 byte-sort, pack, and
-   cache directory entries in g_vfs. Returns 1 on success (packed buffer in *out_buf / *out_len
-   owned by caller if *out_owned == 1, or pointing into g_vfs if *out_owned == 0), 0 if unreadable. */
+   cache directory entries in g_vfs. Returns 1 on success (the packed buffer in *out_buf / *out_len,
+   the caller's to free where *out_owned == 1, inside g_vfs where it is 0), 0 where the directory
+   cannot be read, and 2 where it has a file or a directory whose name is not UTF-8: such a name
+   decodes, and so sorts, by the decoder that reads it, and the directory is left to the caller's
+   node:fs path (the answer the listing here must equal). */
 static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
                                    const uint8_t** out_buf, uint32_t* out_len, int* out_owned){
   *out_buf = NULL; *out_len = 0; *out_owned = 0;
@@ -575,6 +639,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
     const nh_vfs_slot* s = nh_vfs_find(NH_VFS_READDIR, path, plen, vh);
     if (s){
       if (s->val_len == NH_VFS_MISSING) return 0;
+      if (s->val_len == NH_VFS_FOREIGN) return 2;
       *out_buf = (const uint8_t*)g_vfs + s->val_off;
       *out_len = s->val_len;
       return 1;
@@ -582,13 +647,15 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   }
   DIR* dir = opendir(path);
   if (!dir){
-    if (g_vfs_enabled) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+    int oe = errno;
+    if (g_vfs_enabled && nh_vfs_keeps_errno(oe)) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0, NH_VFS_MISSING);
     return 0;
   }
   nh_ent_item* files = NULL; uint32_t nf = 0, cf = 0;
   nh_ent_item* dirs = NULL;  uint32_t nd = 0, cd = 0;
   nh_ent_item* syms = NULL;  uint32_t ns = 0, cs = 0;
   uint32_t total_name_bytes = 0;
+  int foreign = 0;
   char fbuf[1536];
   struct dirent* e;
   while ((e = readdir(dir))){
@@ -617,7 +684,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
     }
     if (kind != 1 && kind != 2) continue;
     size_t nlen = strlen(nm);
-    if (nlen > 0xFFFFu) continue;
+    if (nlen > 0xFFFFu || !nh_utf8_strict((const unsigned char*)nm, nlen)){ foreign = 1; break; }
     char* copy = (char*)malloc(nlen + 1);
     memcpy(copy, nm, nlen + 1);
     nh_ent_item it = { copy, (uint16_t)nlen, (uint8_t)is_sym };
@@ -637,6 +704,13 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
     }
   }
   closedir(dir);
+  if (foreign){
+    for (uint32_t i = 0; i < nf; i++) free(files[i].name);
+    for (uint32_t i = 0; i < nd; i++) free(dirs[i].name);
+    free(files); free(dirs); free(syms);
+    if (g_vfs_enabled) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0, NH_VFS_FOREIGN);
+    return 2;
+  }
   if (nf > 1) qsort(files, nf, sizeof *files, nh_ent_cmp);
   if (nd > 1) qsort(dirs, nd, sizeof *dirs, nh_ent_cmp);
   uint32_t packed_len = 12u + total_name_bytes;
@@ -659,22 +733,16 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   for (uint32_t i = 0; i < nf; i++) free(files[i].name);
   for (uint32_t i = 0; i < nd; i++) free(dirs[i].name);
   free(files); free(dirs); free(syms);
-  if (g_vfs_enabled){
-    const nh_vfs_slot* s = nh_vfs_put(NH_VFS_READDIR, path, plen, vh, packed, packed_len, packed_len);
-    if (s){
-      free(packed);
-      *out_buf = (const uint8_t*)g_vfs + s->val_off;
-      *out_len = s->val_len;
-      *out_owned = 0;
-      return 1;
-    }
-  }
+  /* Kept for the other processes; this caller reads its own copy (the slot of the key may be another's). */
+  if (g_vfs_enabled) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, packed, packed_len, packed_len);
   *out_buf = packed;
   *out_len = packed_len;
   *out_owned = 1;
   return 1;
 }
-/* readdirEntries(path) -> [files, dirs, symlinks | undefined] (UTF-8 sorted in C, symlinks resolved, cached in g_vfs). */
+/* readdirEntries(path) -> [files, dirs, symlinks | undefined] (sorted by their UTF-8 bytes, a link among
+   what it leads to, kept in g_vfs); undefined where the directory cannot be read, null where it is
+   left to node:fs (nh_readdir_fetch_packed). */
 static tsv nh_readdir_entries(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
@@ -684,6 +752,7 @@ static tsv nh_readdir_entries(tsv* a, int n){
   int ok = nh_readdir_fetch_packed(path, plen, &buf, &blen, &buf_owned);
   free(owned);
   if (!ok) return TS_UNDEFINED;
+  if (ok == 2) return TS_NULL;
   uint32_t hdr[3]; memcpy(hdr, buf, 12);
   uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2];
   const uint8_t* p = buf + 12;
@@ -737,7 +806,7 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
   if (!g_vfs_enabled || n < 1 || !ts_is_array(a[0])) return TS_UNDEFINED;
   ts_array* arr = (ts_array*)ts_ptr(a[0]);
   uint32_t len = arr->len;
-  if (len < 4u) return TS_UNDEFINED;
+  if (len < 4u || arr->sparse || !arr->data) return TS_UNDEFINED;
   char** paths = (char**)malloc(sizeof(char*) * len);
   uint32_t* lens = (uint32_t*)malloc(sizeof(uint32_t) * len);
   uint32_t cnt = 0;
@@ -823,28 +892,33 @@ static tsv nh_readlink(tsv* a, int n){
   if (len < 0) return nh_fail(TS_UNDEFINED);
   return ts_new_string(out, (uint32_t)len);
 }
+/* realpath(path, cached): with `cached` (never node:fs) the answer is read from the run's cache and kept
+   there, and read from it by the decoder that reads it from the system. */
 static tsv nh_realpath(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* p = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  int cached = g_vfs_enabled && n > 1 && ts_truthy(a[1]);
   uint32_t plen = 0; uint64_t vh = 0;
-  if (g_vfs_enabled){
+  if (cached){
     plen = (uint32_t)strlen(p);
     vh = nh_vfs_hash(NH_VFS_REALPATH, p, plen);
     const nh_vfs_slot* s = nh_vfs_find(NH_VFS_REALPATH, p, plen, vh);
     if (s){
       free(owned);
       if (s->val_len == NH_VFS_MISSING){ nh_last_errno = ENOENT; return TS_UNDEFINED; }
-      return ts_decode_utf8_bytes((const uint8_t*)g_vfs + s->val_off, s->val_len, 0);
+      return ts_new_string((const char*)g_vfs + s->val_off, s->val_len);
     }
   }
   char out[PATH_MAX];
   char* r = realpath(p, out);
-  if (g_vfs_enabled){
+  int e = r ? 0 : errno;
+  if (cached){
     if (r){ uint32_t rlen = (uint32_t)strlen(out); nh_vfs_put(NH_VFS_REALPATH, p, plen, vh, out, rlen, rlen); }
-    else nh_vfs_put(NH_VFS_REALPATH, p, plen, vh, NULL, 0, NH_VFS_MISSING);
+    else if (nh_vfs_keeps_errno(e)) nh_vfs_put(NH_VFS_REALPATH, p, plen, vh, NULL, 0, NH_VFS_MISSING);
   }
   free(owned);
-  return r ? nh_string(out) : nh_fail(TS_UNDEFINED);
+  if (!r){ nh_last_errno = e; return TS_UNDEFINED; }
+  return nh_string(out);
 }
 static tsv nh_chmod(tsv* a, int n){ char* p = nh_path_of(nh_arg(a, n, 0)); int rc = chmod(p, (mode_t)nh_num(a, n, 1, 0)); free(p); return rc ? nh_fail(ts_bool(0)) : ts_bool(1); }
 static tsv nh_utimes(tsv* a, int n){
@@ -1853,6 +1927,8 @@ static void nh_fdwatches_prune(void){
 }
 /* the loop's wait: the workers' pipes, the parent's, the watched fds and the SIGCHLD pipe in one poll */
 static void nh_wait(int timeout_ms){
+  /* a worker that got no process has no pipe to end: its end ('error', then 'exit') is this turn's */
+  for (ts_watch* w = g_watches; w; w = w->next) if (w->fd < 0){ watch_close(w); return; }
   int nw = 0; for (ts_watch* w = g_watches; w; w = w->next) nw++;
   int parent = g_parent_watching && g_parent_fd >= 0;
   int nf = 0; for (nh_fdwatch* w = g_nh_fdwatches; w; w = w->next) if (w->active) nf++;
@@ -2043,7 +2119,7 @@ static void ts_garnet_node_global_init(tsv global){
   nh_load_argv();
   tsv host = ts_new_object(); ts_gc_root(&host);
   nh_method(host, "readFile", nh_read_file, 1);
-  nh_method(host, "readFileUtf8", nh_read_file_utf8, 1);
+  nh_method(host, "readFileUtf8", nh_read_file_utf8, 2);
   nh_method(host, "writeFile", nh_write_file, 4);
   nh_method(host, "open", nh_open, 3);
   nh_method(host, "close", nh_close, 1);
@@ -2065,7 +2141,7 @@ static void ts_garnet_node_global_init(tsv global){
   nh_method(host, "link", nh_link, 2);
   nh_method(host, "symlink", nh_symlink, 2);
   nh_method(host, "readlink", nh_readlink, 1);
-  nh_method(host, "realpath", nh_realpath, 1);
+  nh_method(host, "realpath", nh_realpath, 2);
   nh_method(host, "chmod", nh_chmod, 2);
   nh_method(host, "utimes", nh_utimes, 3);
   nh_method(host, "truncate", nh_truncate, 2);

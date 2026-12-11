@@ -383,10 +383,29 @@ shared worker's region and shape ids, each worker's two pipes and its watch.
   the last worker has its own; each worker closes the ends of the other workers of its batch, and
   what its parent watched before (as a worker started alone does). A worker that is itself a
   worker's child closes the pipes to its grandparent too.
-- **A fork that fails**: where the starter cannot fork a worker, the slot says an exit with code 1,
-  and the parent's `'exit'` handler sees that when the pipe ends, as for a worker that died at once.
-  Where the starter itself cannot be forked, every slot says so and the pipes' other ends are
-  closed: n workers that could not be started, each reported to its handlers, nothing aborted.
+- **A fork that fails** (Session 372 (7); `tests/worker_start_gate.sh`). One at a time, `new Worker`
+  throws a TypeError where the system has no process or no pipe for the worker. Started together, the
+  parent has returned by the time the starter meets that, so the worker's end is what says it: an
+  `'error'` (TypeError: `Worker: fork failed`), then an `'exit'` with 1. The slot says so
+  (`unstarted`), and the parent reads it when the worker's pipe ends. A batch that cannot be started
+  as one (no process for the starter, or not the descriptors for every worker's pipes at once: four a
+  worker until the starter has them, where two are enough once a worker runs) is undone and its
+  workers are forked from the parent one at a time, with what was prepared for them; a worker without
+  a process or a pipe there has a watch without descriptors, whose end is the loop's next turn's. As
+  first written an unstarted worker was only an `'exit'` with 1 (a program that waits for each worker's
+  message or its `'error'`, as tsc-ts does, then ended with status 0 and nothing done, or waited for
+  good), and a batch without pipes aborted. A status the starter never wrote (it was killed) is an
+  `'error'` too, not an exit with 0.
+- **A message to a worker that is gone is dropped**, as Node drops it: the write has no reader, and
+  must not end the parent with SIGPIPE. macOS raises that signal for the process (blocking it in the
+  writing thread does not hold it) and has a flag of the descriptor that says not to (`F_SETNOSIGPIPE`,
+  set on the parent's end of every worker's pipe); elsewhere the signal is the writing thread's and is
+  blocked for the write and taken (`msg_write_to_worker`).
+- **`terminate()` signals no pid that is no longer the worker's**: a worker of a batch that has ended
+  was waited for by the starter, and its pid may be another process's by then; its end is in its pipe.
+- `TSAOT_WORKER_FORK_FAIL` (for the tests): the steps that fail as if the system had nothing left,
+  `starter`, `pipes` (a batch's), `pipe` (one worker's) and numbers (the k-th fork of a worker's
+  process, counted in the process that forks it).
 - **What the children see** is the parent at the starter's fork: the n workers are siblings with the
   same memory, whatever the parent did after.
 
