@@ -1,6 +1,8 @@
+diff --git a/packages/tsc-ts/src/compiler/checker-declared-types.ts b/packages/tsc-ts/src/compiler/checker-declared-types.ts
+index 32e4186..7df2f6b 100644
 --- a/packages/tsc-ts/src/compiler/checker-declared-types.ts
 +++ b/packages/tsc-ts/src/compiler/checker-declared-types.ts
-@@ -565,7 +565,9 @@
+@@ -565,7 +565,9 @@ export function getBaseTypes(c: Checker, t: Type): Type[] {
          if (declaration.kind === SyntaxKind.ClassDeclaration || declaration.kind === SyntaxKind.InterfaceDeclaration)
            reportCircularBaseType(c, declaration, t);
      // Circular defaults may leave members partially resolved; reset them.
@@ -11,9 +13,11 @@
      data.baseTypesResolved = true;
    }
    return data.resolvedBaseTypes;
+diff --git a/packages/tsc-ts/src/compiler/checker-expressions.ts b/packages/tsc-ts/src/compiler/checker-expressions.ts
+index 3a11a29..290a89d 100644
 --- a/packages/tsc-ts/src/compiler/checker-expressions.ts
 +++ b/packages/tsc-ts/src/compiler/checker-expressions.ts
-@@ -362,13 +362,24 @@
+@@ -362,13 +362,24 @@ export function checkExpressionForMutableLocation(c: Checker, node: Node): Type
  
  export function checkExpressionForMutableLocationEx(c: Checker, node: Node, checkMode: CheckMode): Type {
    const t = checkExpressionEx(c, node, checkMode);
@@ -40,7 +44,7 @@
    );
  }
  
-@@ -1256,6 +1267,10 @@
+@@ -1256,6 +1267,10 @@ export function isConstContext(c: Checker, node: Node): boolean {
    if (parent === undefined) return false;
    // Literals contextually typed by a `const` type parameter are in a const context.
    if (isValidConstAssertionArgument(c, node) && isConstTypeVariable(c, getContextualType(c, node), 0)) return true;
@@ -51,9 +55,11 @@
    switch (parent.kind) {
      case SyntaxKind.AsExpression:
      case SyntaxKind.TypeAssertionExpression:
+diff --git a/packages/tsc-ts/src/compiler/checker-inference.ts b/packages/tsc-ts/src/compiler/checker-inference.ts
+index bf35093..859264c 100644
 --- a/packages/tsc-ts/src/compiler/checker-inference.ts
 +++ b/packages/tsc-ts/src/compiler/checker-inference.ts
-@@ -286,14 +286,15 @@
+@@ -286,14 +286,15 @@ export class IntraExpressionInferenceSite {
  }
  
  export class InferenceContext {
@@ -72,7 +78,7 @@
    /** Maps to inferences from the return type, if any. */
    returnMapper: TypeMapper | undefined = undefined;
    outerReturnMapper: TypeMapper | undefined = undefined;
-@@ -307,12 +308,37 @@
+@@ -307,12 +308,37 @@ export class InferenceContext {
      flags: InferenceFlags,
      compareTypes: TypeComparer,
    ) {
@@ -112,9 +118,11 @@
    }
  }
  
+diff --git a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+index c4db75c..9655e02 100644
 --- a/packages/tsc-ts/src/compiler/checker-members.ts
 +++ b/packages/tsc-ts/src/compiler/checker-members.ts
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,7 @@ import {
    prependTypeMapping,
    LiteralType,
    PendingMembers,
@@ -122,7 +130,7 @@
  } from './checker-types.js';
  import {
    UnionReduction,
-@@ -351,6 +352,8 @@
+@@ -351,6 +352,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
    instantiated: Map<string, Symbol> | undefined;
    /** References: the holder of the declared members of the class or interface. */
    owner: InterfaceType | undefined;
@@ -131,7 +139,7 @@
    /** Whether the instantiated table has an own member, and one that isn't optional. */
    readonly hasOwnMembers: boolean;
    readonly hasRequiredOwnMembers: boolean;
-@@ -384,6 +387,7 @@
+@@ -384,6 +387,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
      this.resolving = false;
      this.instantiated = undefined;
      this.owner = undefined;
@@ -139,7 +147,7 @@
    }
  
    /** Records the next base: `base` where its pending table is complete, else its `properties`. */
-@@ -464,6 +468,78 @@
+@@ -464,6 +468,78 @@ export class PendingInstantiatedMembers extends PendingMembers {
      return existing;
    }
  
@@ -218,7 +226,7 @@
    /** The table of own members, as instantiateSymbolTable or createInstantiatedSymbolTable builds it. */
    ownTable(): SymbolTable {
      const table = new Map<string, Symbol>();
-@@ -620,6 +696,11 @@
+@@ -620,6 +696,11 @@ function hasMemberNames(names: MemberNames, properties: Symbol[], members: Symbo
    return true;
  }
  
@@ -230,7 +238,7 @@
  /**
   * The pending table of `table` instantiated with `mapper`, or undefined where it isn't worth it or
   * tsgo's table wouldn't be keyed by symbol names. Records the decisions instantiateSymbolTable makes.
-@@ -632,19 +713,83 @@
+@@ -632,19 +713,83 @@ function pendingInstantiatedTable(
    const declared = sideOf(c, source);
    const table = declared.declaredMembers;
    if (table === undefined || table.size === 0) return undefined;
@@ -317,7 +325,7 @@
        // Instantiated symbols have the flags of their source.
        hasOwnMembers = true;
        if ((symbol.flags & SymbolFlags.Optional) === 0) hasRequiredOwnMembers = true;
-@@ -657,12 +802,24 @@
+@@ -657,12 +802,24 @@ function pendingInstantiatedTable(
      i++;
    }
    if ((i & 15) !== 0) states.push(word);
@@ -343,7 +351,29 @@
      declaredMemberPositions(declared, table),
      hasOwnMembers,
      hasRequiredOwnMembers,
-@@ -748,6 +905,12 @@
+@@ -671,21 +828,6 @@ function pendingInstantiatedTable(
+   return pending;
+ }
+ 
+-/**
+- * `states`, or the equal list the last instantiation of `source` used: most instantiations of a
+- * source keep and instantiate the same members, and the lists are never changed.
+- */
+-function sharedStates(source: InterfaceType, states: number[]): number[] {
+-  const last = source.lastMemberStates;
+-  if (last !== undefined && last.length === states.length) {
+-    let i = 0;
+-    while (i < states.length && last[i] === states[i]) i++;
+-    if (i === states.length) return last;
+-  }
+-  source.lastMemberStates = states;
+-  return states;
+-}
+-
+ /** The pending table of the properties `list` instantiated with `mapper` (createInstantiatedSymbolTable). */
+ function pendingInstantiatedList(c: Checker, list: Symbol[], mapper: TypeMapper): PendingInstantiatedMembers {
+   const states: number[] = [];
+@@ -748,6 +890,12 @@ function getInheritedProperty(c: Checker, base: StructuredType, name: string): S
    return symbol !== undefined && symbolIsValue(c, symbol) ? symbol : undefined;
  }
  
@@ -356,7 +386,7 @@
  /** The symbol named `name` in a list of properties. Long lists are indexed once. */
  function findProperty(c: Checker, properties: Symbol[], name: string): Symbol | undefined {
    if (properties.length < 16) {
-@@ -770,6 +933,13 @@
+@@ -770,6 +918,13 @@ export function getResolvedMember(t: StructuredType, name: string): Symbol | und
    return t.membersValue?.get(name);
  }
  
@@ -370,7 +400,7 @@
  /** `t.properties.length !== 0` of a type whose members are resolved, without building a pending table. */
  export function hasResolvedProperties(t: StructuredType): boolean {
    const pending = t.pendingMembers;
-@@ -1528,6 +1698,31 @@
+@@ -1528,6 +1683,31 @@ export function getPropertyOfType(c: Checker, t: Type, name: string): Symbol | u
    return getPropertyOfTypeEx(c, t, name, false, false);
  }
  
@@ -402,7 +432,7 @@
  /**
   * The property `name` of `t`: synthesizes union and intersection properties, uses apparent types of
   * primitives and type parameters, and falls back to Object and Function members.
-@@ -1886,7 +2081,9 @@
+@@ -1886,7 +2066,9 @@ export function getApplicableIndexInfo(c: Checker, t: Type, keyType: Type): Inde
  }
  
  export function getApplicableIndexInfoForName(c: Checker, t: Type, name: string): IndexInfo | undefined {
@@ -413,9 +443,11 @@
  }
  
  export function findApplicableIndexInfo(
+diff --git a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+index 346c1d3..de4c14e 100644
 --- a/packages/tsc-ts/src/compiler/checker-type-factory.ts
 +++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts
-@@ -1250,14 +1250,20 @@
+@@ -1250,14 +1250,20 @@ function getUnionTypeWorker(
      const namedUnions: Type[] = [];
      addNamedUnions(namedUnions, types);
      const reducedTypes: Type[] = [];
@@ -444,9 +476,11 @@
      }
      if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) return namedUnions[0]!;
      // A denormalized origin only when the union came from named unions with no overlap.
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+index 0343631..537e89b 100644
 --- a/packages/tsc-ts/src/compiler/checker-types.ts
 +++ b/packages/tsc-ts/src/compiler/checker-types.ts
-@@ -189,6 +189,8 @@
+@@ -189,6 +189,8 @@ export const enum ObjectFlags {
    IsNeverIntersectionComputed = 1 << 25,
    IsNeverIntersection = 1 << 26,
    IsConstrainedTypeVariable = 1 << 27,
@@ -455,7 +489,7 @@
  
    ObjectTypeKindMask = ClassOrInterface |
      Reference |
-@@ -889,8 +891,45 @@
+@@ -889,6 +891,43 @@ export abstract class PendingMembers {
  
    /** `members.get(name)` of the table tsgo would have built by now. */
    abstract get(name: string): Symbol | undefined;
@@ -464,8 +498,8 @@
 +  has(name: string): Symbol | undefined {
 +    return this.get(name);
 +  }
- }
- 
++}
++
 +/** Cached member instantiation states for a class/interface target (mirrors tsrs lazy_unaffected_members). */
 +export class PendingStatesCache {
 +  readonly table: SymbolTable;
@@ -496,12 +530,10 @@
 +    this.pendingIdx = pendingIdx;
 +    this.pendingSyms = pendingSyms;
 +  }
-+}
-+
+ }
+ 
  /**
-  * The property names of instantiated types whose members tables are built on demand, shared by the
-  * instantiations of one source that have the same names in the same order: most instantiations of
-@@ -920,6 +959,8 @@
+@@ -920,6 +959,8 @@ export class StructuredType extends Type {
    callSignatures: Signature[];
    constructSignatures: Signature[];
    indexInfos: IndexInfo[];
@@ -510,7 +542,7 @@
  
    constructor(flags: TypeFlags, objectFlags: ObjectFlags, id: number, symbol: Symbol | undefined) {
      super(flags, objectFlags, id, symbol);
-@@ -929,6 +970,7 @@
+@@ -929,6 +970,7 @@ export class StructuredType extends Type {
      this.callSignatures = emptySignatures;
      this.constructSignatures = emptySignatures;
      this.indexInfos = emptyIndexInfos;
@@ -518,7 +550,7 @@
    }
  
    get objectTypeWithoutAbstractConstructSignatures(): Type | undefined {
-@@ -1022,6 +1064,12 @@
+@@ -1022,6 +1064,12 @@ export class InterfaceType extends TypeReference {
    lastMemberStates: number[] | undefined;
    /** The property names of the last instantiation whose members table is built on demand. */
    lastMemberNames: MemberNames | undefined;
@@ -531,7 +563,7 @@
    /** The references to a generic class, interface or tuple type, by their type arguments. */
    references: ReferenceCache | undefined;
    /** The checker that created the type, for `getBaseTypes()`. */
-@@ -1034,6 +1082,9 @@
+@@ -1034,6 +1082,9 @@ export class InterfaceType extends TypeReference {
      this.declaredMemberPositions = undefined;
      this.lastMemberStates = undefined;
      this.lastMemberNames = undefined;
@@ -541,9 +573,11 @@
      this.allTypeParameters = emptyTypes;
      this.outerTypeParameterCount = 0;
      this.thisType = undefined;
+diff --git a/packages/tsc-ts/src/compiler/link-tables.ts b/packages/tsc-ts/src/compiler/link-tables.ts
+index 1190c9c..ccc96da 100644
 --- a/packages/tsc-ts/src/compiler/link-tables.ts
 +++ b/packages/tsc-ts/src/compiler/link-tables.ts
-@@ -40,9 +40,12 @@
+@@ -40,9 +40,12 @@ export class LinkTable<T> {
  
  /** Creates the page at `index`, filling the gap below it so the page list stays dense. */
  export function newLinkPage<T>(pages: LinkPage<T>[], index: number): (T | undefined)[] {
@@ -559,7 +593,7 @@
    pages[index] = page;
    return page;
  }
-@@ -64,9 +67,14 @@
+@@ -64,9 +67,14 @@ export class IntLinkTable {
    }
  
    private newPage(index: number): Int32Array {
@@ -576,7 +610,7 @@
      return page;
    }
  
-@@ -102,9 +110,12 @@
+@@ -102,9 +110,12 @@ export class NearLinkTable<T> {
      if (page !== undefined) page[id & NearPaging.Mask] = value;
      else if (value !== undefined) {
        const pages = this.pages;
@@ -592,9 +626,11 @@
        pages[index] = created;
        created[id & NearPaging.Mask] = value;
      }
+diff --git a/packages/tsc-ts/src/compiler/name-resolver.ts b/packages/tsc-ts/src/compiler/name-resolver.ts
+index b7bb1b2..b4597fb 100644
 --- a/packages/tsc-ts/src/compiler/name-resolver.ts
 +++ b/packages/tsc-ts/src/compiler/name-resolver.ts
-@@ -160,6 +160,11 @@
+@@ -160,6 +160,11 @@ export class NameResolver {
      const nameIsConst = name === 'const';
      let current = location;
      loop: while (current !== undefined) {
@@ -606,11 +642,10 @@
        // `const` in `as const` is the expression's constant type, not a lookup.
        if (nameIsConst && isConstAssertion(current)) return undefined;
        // From the name of a namespace or enum, skip its own scope: its locals could conflict.
-@@ -566,6 +571,60 @@
- 
+@@ -567,6 +572,60 @@ class ScopeChangeFinder extends NodeVisitor {
  const noArgs: readonly string[] = [];
  const emptyTable: SymbolTable = new Map<string, Symbol>();
-+
+ 
 +/**
 + * Kinds that `NameResolver.resolve` inspects (locals holders, const assertions, switch cases,
 + * deferred contexts, or self-reference locations). Any other ancestor is stepped past directly.
@@ -664,12 +699,15 @@
 +  for (let i = 0; i < kinds.length; i++) table[kinds[i]!] = 1;
 +  return table;
 +})();
- 
++
  /** Whether class fields are emitted as standard `[[Define]]` fields. */
  function getEmitStandardClassFields(options: CompilerOptions): boolean {
+   return getUseDefineForClassFields(options) && getEmitScriptTarget(options) >= ScriptTarget.ES2022;
+diff --git a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+index ffd3b18..cb071d2 100644
 --- a/packages/tsc-ts/src/compiler/relations.ts
 +++ b/packages/tsc-ts/src/compiler/relations.ts
-@@ -114,6 +114,7 @@
+@@ -114,6 +114,7 @@ import {
    getPropertyOfObjectType,
    getPropertyOfType,
    getPropertyOfUnionOrIntersectionType,
@@ -677,7 +715,7 @@
    getReducedType,
    getSignaturesOfStructuredType,
    getSignaturesOfType,
-@@ -128,8 +129,10 @@
+@@ -128,8 +129,10 @@ import {
    isConflictingPrivateProperty,
    resolveStructuredTypeMembers,
    getResolvedMember,
@@ -688,7 +726,7 @@
  } from './checker-members.js';
  import {
    getParentOfSymbol,
-@@ -455,17 +458,18 @@
+@@ -455,17 +458,18 @@ export function areTypesComparable(c: Checker, type1: Type, type2: Type): boolea
  /** The flags of a member of a numeric enum, and of a string enum. */
  const numericEnumMember = TypeFlags.NumberLiteral | TypeFlags.EnumLiteral;
  const stringEnumMember = TypeFlags.StringLiteral | TypeFlags.EnumLiteral;
@@ -712,7 +750,7 @@
    if (flags === numericEnumMember) {
      const x = (source as LiteralType).numberValue;
      const y = (target as LiteralType).numberValue;
-@@ -1158,6 +1162,7 @@
+@@ -1158,6 +1162,7 @@ export class Relater extends TypeComparer {
    relatedInfo: Diagnostic[] = [];
    readonly maybeKeys: number[] = [];
    readonly maybeKeysSet = new Set<number>();
@@ -720,7 +758,7 @@
    /** Recursion stacks: the first `sourceDepth` and `targetDepth` entries are live. */
    readonly sourceStack: Type[] = [];
    readonly targetStack: Type[] = [];
-@@ -1188,7 +1193,10 @@
+@@ -1188,7 +1193,10 @@ export class Relater extends TypeComparer {
      this.errorChain = undefined;
      if (this.relatedInfo.length !== 0) this.relatedInfo = [];
      this.maybeKeys.length = 0;
@@ -732,7 +770,7 @@
      this.sourceDepth = 0;
      this.targetDepth = 0;
      this.expandingFlags = ExpandingFlags.None;
-@@ -1711,7 +1719,7 @@
+@@ -1711,7 +1719,7 @@ export class Relater extends TypeComparer {
        this.overflow = true;
        return Ternary.False;
      }
@@ -741,7 +779,7 @@
      // Constrained keys also check the key with all type parameters unconstrained.
      if (constrained) {
        const broadest = getRelationKey(
-@@ -1722,7 +1730,7 @@
+@@ -1722,7 +1730,7 @@ export class Relater extends TypeComparer {
          this.relation === c.identityRelation,
          true,
        ).key;
@@ -750,7 +788,7 @@
      }
      const sourceDepth = this.sourceDepth;
      const targetDepth = this.targetDepth;
-@@ -1732,7 +1740,12 @@
+@@ -1732,7 +1740,12 @@ export class Relater extends TypeComparer {
      }
      const maybeStart = this.maybeKeys.length;
      this.maybeKeys.push(id);
@@ -764,7 +802,7 @@
      const saveExpandingFlags = this.expandingFlags;
      if ((recursionFlags & RecursionFlags.Source) !== 0) {
        setStackEntry(this.sourceStack, sourceDepth, source);
-@@ -1777,15 +1790,30 @@
+@@ -1777,15 +1790,30 @@ export class Relater extends TypeComparer {
      return result;
    }
  
@@ -800,7 +838,7 @@
    }
  
    structuredTypeRelatedTo(
-@@ -3799,14 +3827,27 @@
+@@ -3799,14 +3827,27 @@ function getNormalizedUnionOrIntersectionType(c: Checker, t: Type, writing: bool
  }
  
  function shouldNormalizeIntersection(c: Checker, t: Type): boolean {
@@ -830,7 +868,7 @@
  }
  
  function getNormalizedTupleType(c: Checker, t: Type, writing: boolean): Type {
-@@ -3824,13 +3865,16 @@
+@@ -3824,13 +3865,16 @@ function getNormalizedTupleType(c: Checker, t: Type, writing: boolean): Type {
  export function isWeakType(c: Checker, t: Type): boolean {
    if ((t.flags & TypeFlags.Object) !== 0) {
      const resolved = resolveStructuredTypeMembers(c, t);
@@ -850,7 +888,7 @@
    }
    if ((t.flags & TypeFlags.Substitution) !== 0) return isWeakType(c, (t as SubstitutionType).baseType);
    if ((t.flags & TypeFlags.Intersection) !== 0) {
-@@ -4167,6 +4211,47 @@
+@@ -4167,6 +4211,47 @@ export function getUnmatchedProperty(
    requireOptionalProperties: boolean,
    matchDiscriminantProperties: boolean,
  ): Symbol | undefined {
@@ -898,7 +936,7 @@
    for (const targetProp of getPropertiesOfType(c, target))
      if (isUnmatchedProperty(c, source, targetProp, requireOptionalProperties, matchDiscriminantProperties))
        return targetProp;
-@@ -4187,9 +4272,9 @@
+@@ -4187,9 +4272,9 @@ export function isUnmatchedProperty(
      ((targetProp.flags & SymbolFlags.Optional) !== 0 || (targetProp.checkFlags & CheckFlags.Partial) !== 0)
    )
      return false;
@@ -909,7 +947,7 @@
    // A unit-typed (discriminant) property whose literal differs in the source is unmatched.
    const targetType = getTypeOfSymbol(c, targetProp);
    if ((targetType.flags & TypeFlags.Unit) === 0) return false;
-@@ -4207,13 +4292,37 @@
+@@ -4207,13 +4292,37 @@ export function getUnmatchedProperties(
    requireOptionalProperties: boolean,
  ): Symbol[] {
    const result: Symbol[] = [];

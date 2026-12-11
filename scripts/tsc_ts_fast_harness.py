@@ -290,8 +290,9 @@ def clean_fast_env(base_env, extra=None):
     for k in (
         "TSC_TS_FAST", "TSRS_FAST", "TSC_TS_LAZY_MEMBERS", "TSRS_LAZY_MEMBERS",
         "TSC_TS_UNION_CACHE", "TSRS_UNION_CACHE", "TSC_TS_IA_MEMO", "TSRS_IA_MEMO",
-        "TSC_TS_INFER_MEMO", "TSRS_INFER_MEMO", "TSRS_LAZY_DTS", "TSRS_FREE_LEAVES",
-        "TSRS_CHECKER_ASSIGNMENT", "TSRS_HISTORY",
+        "TSC_TS_INFER_MEMO", "TSRS_INFER_MEMO", "TSC_TS_LAZY_DTS", "TSRS_LAZY_DTS",
+        "TSRS_FREE_LEAVES", "TSC_TS_CHECKER_ASSIGNMENT", "TSRS_CHECKER_ASSIGNMENT",
+        "TSC_TS_HISTORY", "TSRS_HISTORY",
     ):
         env.pop(k, None)
     if extra:
@@ -666,10 +667,20 @@ def run_pillar_gaps(binary, base_env):
             json.dump({"compilerOptions": {"target": "es2022", "skipLibCheck": True, "noEmit": True}}, fp)
         props = "\n".join(f"  p{i}: number;" for i in range(200))
         with open(os.path.join(proj_dir, "big.d.ts"), "w") as fp:
-            fp.write(f"export interface BigUnused {{\n{props}\n}}\nexport interface SmallUsed {{ x: number; }}\n")
+            fp.write(
+                f"export interface BigUnused {{\n{props}\n}}\n"
+                "export interface SmallUsed { x: number; }\n"
+                "export interface MediumUsed { readonly a: number; b?: string; c: boolean; }\n"
+            )
         ok_file = os.path.join(proj_dir, "app.ts")
         with open(ok_file, "w") as fp:
-            fp.write("import type { SmallUsed } from './big';\nexport const v: SmallUsed = { x: 1 };\n")
+            fp.write(
+                "import type { SmallUsed, MediumUsed } from './big';\n"
+                "export const v: SmallUsed = { x: 1 };\n"
+                "export const m: MediumUsed = { a: 1, c: true };\n"
+                "export const ma: number = m.a;\n"
+                "export const mb: string | undefined = m.b;\n"
+            )
         with open(os.path.join(proj_dir, "b.ts"), "w") as fp:
             fp.write("export const b: string = 'hi';\n")
 
