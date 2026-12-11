@@ -14626,10 +14626,9 @@ Where the rest is:
   at 70; its relation table has 376 K entries where the others have 6 to 55 K). A round with an
   instantiation limit stays on fixed ranges without help, as upstream's does, because a helper's result
   for a file equals its owner's only where neither meets a limit, and what a cold checker would have met
-  cannot be known from a warm one (the depth is the stack's: every lazy cache shortens it). Helping the
-  ranges that meet no limit would take vue to about 200 ms and zod to about 300; it rests on "a file that
-  meets no limit in one checker meets none in another", which upstream assumes of a round without a
-  limit and not of a range. Not done: a decision about what the output may depend on.
+  cannot be known from a warm one (the depth is the stack's: every lazy cache shortens it). (An estimate
+  that helping the ranges which meet no limit would take vue to about 200 ms stood here: measured in (6),
+  it is 268 -> 262 ms. The longest checker is in one file.)
 - One thread, the check: kind-switch accessors (`getLocals`, `getText`, `getName`, ...: about 4%, a jump
   table and a class test each), the link tables (5.8%), allocation and the young collections (8 to 9%),
   calls (the prologues and epilogues are 15% of the samples: `isSimpleTypeRelatedTo` saves ten registers
@@ -14661,9 +14660,19 @@ threads' time is file-system calls (`open` 10.7%: 8 to 10 microseconds a file, a
 out first, half the existence of paths whose directory is not in the cache). The sizes could come with the
 directory's entries (`getattrlistbulk`); it is 6 ms of the phase at most.
 
-Waiting on a decision (asked): helping the fixed ranges that meet no instantiation limit (vue about 200 ms
-from 270, zod about 300 from 435, by the checkers' finish times), which makes the output rest on an
-assumption upstream makes of a whole round only.
+Helping the fixed ranges that meet no instantiation limit: measured, and not worth its assumption. (In (5)
+and in a question to Kaz the estimate was vue about 200 ms and zod about 300, read off the checkers' finish
+times. It was wrong.) Built as an option on the worktree (`TSC_TS_HELP_AT_LIMIT=1`: a checker that makes its
+first hit having neither taken nor lost a file keeps its range, the others go on helping each other; a hit
+by a checker that took or lost files ends the round as before), nine alternating rounds: vue 268 -> 262 ms,
+zod 435 -> 435, the others unchanged; the reports were the same in every run. Why: vue's longest checker is
+not waiting for help with files, it is in one file. `compiler-sfc/src/script/resolveType.ts` (66 KB) takes
+134 ms on its checker (its relation table reaches 374 K entries, the other checkers' 17 to 46 K), and in
+zod four of the ten ranges make a hit and keep their range. Sharing that file's statements (the board of
+`0004` at 50 K and at 20 K characters, the limit rule switched off for the measurement) changed nothing
+either: the time is not spread over its top-level statements. Not kept: the worktree is at `dc26bd0`.
+What bounds vue with every core is the check of that one file on one thread, that is the relations'
+single-thread cost.
 
 Lined up against tsrs after (5) and (6) (`tsc_ts_vs_tsrs.py`, minimum of 9, a quiet machine; ms; tsrs / before
 this session's work on one thread / now, and now over tsrs):
