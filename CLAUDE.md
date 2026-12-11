@@ -93,6 +93,11 @@ Rust in §315; selfhost is kept as a performance metric).
   does not contain its parent's, so clang's TBAA takes `((Sub*)p)->f3` and `((Base*)p)->f3` for two
   objects and a load passes a store (silent, default and strict). Every access to a class field, new
   emission included, goes through the declaring class's struct.
+- **What a reader caches of a cell goes beside the cell when the cell is a shared worker's.** A region is one
+  memory for every process that maps it: a cache written into its cell is every reader's, and an id of one
+  process (a string's property key) names something else in the next (silent, Session 372; the hash and a
+  collection's order before it, `docs/published_graphs_design.md`). `TSAOT_PUBLISH_PROTECT=1` makes such a
+  write a fault: run it on a new workload, not only on the one the gates know.
 - **A cache keyed by a class word assumes one prototype chain per word.** A class in a function has a
   prototype per evaluation: an instance of a later evaluation carries `TS_CLS_RELINKED`
   (`ts_instance_of_evaluation`) and takes the full lookup, or a site's cache answers the first evaluation's

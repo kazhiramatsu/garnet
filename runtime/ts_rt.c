@@ -4988,8 +4988,21 @@ static int ts_key_from_value_slow(tsv keyv, ts_key* out){
     } else if (ts_is_heap_str(keyv) && TS_RT_LIKELY(!g_region_mode)){
       /* A flat heap string's offset word caches its key id (TS_STR_FLAG_KEY): the next lookup through
          the same string (a route's parameter name, the method name a request object holds) skips the
-         intern table. Views and buffers use their offset; a shared worker's heap is not written. */
+         intern table. Views and buffers use their offset; a shared worker's heap is not written, by the
+         worker or by a reader of its region: a key's id is the id of one process, and the next process
+         to name a property with the string found the first one's (another property of its own, silently:
+         tests/conformance/exhaustive/node/worker_published_strings.ts). */
       ts_string* x = ts_str_ptr_typed(keyv);
+      if (TS_RT_UNLIKELY(g_shared_regions_exist) && gc_cell_block(&x->h)->state == GC_BLK_REGION){
+        /* the reader keeps the id beside, as a literal's: a cell of a region it reads is never freed */
+        uint64_t rx = (uint64_t)keyv ^ ((uint64_t)keyv >> 17);
+        uint32_t slot = (uint32_t)(rx >> 3) & (TS_LIT_KEY_CACHE - 1u);
+        if (g_lit_key_cache[slot].s == keyv && g_lit_key_cache[slot].key1){ *out = g_lit_key_cache[slot].key1 - 1u; return 1; }
+        ts_key k = ts_intern_string_value(keyv);
+        g_lit_key_cache[slot].s = keyv; g_lit_key_cache[slot].key1 = k + 1u;
+        *out = k;
+        return 1;
+      }
       if (!(x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF8LEN | TS_STR_FLAG_BUFFER))){
         if (x->flags & TS_STR_FLAG_KEY){ *out = x->offset; return 1; }
         ts_key k = ts_intern_string_value(keyv);

@@ -1118,6 +1118,9 @@ static tsv nh_utf8_length_walk(ts_strview v){
   }
   return ts_num(total);
 }
+/* The UTF-8 lengths of strings of a shared worker's region, kept by their readers (nh_utf8_length). */
+#define NH_UTF8LEN_SIDE 256u
+static struct { const ts_string* s; uint32_t n; } g_nh_utf8len_side[NH_UTF8LEN_SIDE];
 static tsv nh_utf8_length(tsv* a, int n){
   tsv s = nh_arg(a, n, 0);
   if (!ts_is_str(s)) return ts_num(0);
@@ -1129,6 +1132,25 @@ static tsv nh_utf8_length(tsv* a, int n){
   ts_string* cell = ts_is_short_str(s) ? NULL : ts_str_ptr_typed(s);
   if (cell && (cell->flags & TS_STR_FLAG_VIEW)) cell = NULL;
   if (cell && (cell->flags & TS_STR_FLAG_UTF8LEN)) return ts_num((double)cell->offset);
+  /* A string of a shared worker's region is not written: not by the worker, whose readers read the cell while
+     it runs, and not by a reader (the hash's rule, ts_str_hash_of). A reader keeps the length beside, by the
+     cell's address: a cell of a region it reads is never freed or changed (tsc-ts measures a published source
+     text a few times in every process that reads it). */
+  if (cell && TS_RT_UNLIKELY(g_region_mode)){
+    /* the worker caches in a cell it has not published yet (a young cell: a publish makes its cells old) */
+    tsv own_total = nh_utf8_length_walk(v);
+    if (cell->h.gen == TS_GEN_YOUNG && !(cell->flags & TS_STR_FLAG_KEY) && ts_to_num(own_total) <= 4294967295.0){
+      cell->offset = (uint32_t)ts_to_num(own_total); cell->flags |= TS_STR_FLAG_UTF8LEN;
+    }
+    return own_total;
+  }
+  if (cell && TS_RT_UNLIKELY(g_shared_regions_exist) && gc_cell_block(&cell->h)->state == GC_BLK_REGION){
+    uint32_t slot = (uint32_t)((((uintptr_t)cell >> 4) * 0x9E3779B1u) >> 24) & (NH_UTF8LEN_SIDE - 1u);
+    if (g_nh_utf8len_side[slot].s == cell) return ts_num((double)g_nh_utf8len_side[slot].n);
+    tsv region_total = nh_utf8_length_walk(v);
+    if (ts_to_num(region_total) <= 4294967295.0){ g_nh_utf8len_side[slot].s = cell; g_nh_utf8len_side[slot].n = (uint32_t)ts_to_num(region_total); }
+    return region_total;
+  }
   tsv total_v = nh_utf8_length_walk(v);
   if (cell && !(cell->flags & TS_STR_FLAG_KEY) && ts_to_num(total_v) <= 4294967295.0){ cell->offset = (uint32_t)ts_to_num(total_v); cell->flags |= TS_STR_FLAG_UTF8LEN; }   /* the offset word may already cache the key id */
   return total_v;

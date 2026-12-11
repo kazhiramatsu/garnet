@@ -314,6 +314,14 @@ mixed instances).
      within the region) are kept the same way, immortal and opaque but not
      frozen, as a deep freeze leaves prototypes alone (a pre-fork prototype
      is the parent's own).
+- *A fourth, Session 372: what a reader caches in a string's cell.* A string's cell cached the id of the
+  property it names (`TS_STR_FLAG_KEY`, in the offset word) and its UTF-8 length (`TS_STR_FLAG_UTF8LEN`), and
+  a reader of a region wrote both into the worker's cell. The id is one process's: the next process to name a
+  property with the string found the first one's, another property of its own (silent: an object's key was
+  another key). A reader now keeps both beside, by the cell's address (`g_lit_key_cache`, as for a literal;
+  `g_nh_utf8len_side`): a cell of a region it reads is never freed. The worker itself caches the length only
+  in a cell it has not published (a young one). Found when upstream's current tsc-ts measured zod's source
+  texts (`Buffer.byteLength`) under `TSAOT_PUBLISH_PROTECT=1`; fixture `node/worker_published_strings`.
 - Also from the first crashes of this slice: a published cell's payloads get
   the old bit (`publish_mark_payloads`), a young collection runs before a
   shared fork, the walk uses the mark byte rather than a hash set, a payload

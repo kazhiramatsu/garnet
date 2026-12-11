@@ -48,7 +48,10 @@ def arms_of(args):
     for spec in args.tsc_ts:
         label, rest = spec.split("=", 1)
         binary, _, lib = rest.partition(":")
-        env = dict(os.environ, TSC_TS_LIB_DIR=lib or args.lib)
+        # TSC_TS_CACHE=0: upstream's tsc-ts keeps a record of a project's runs (~/Library/Caches/tsc-ts) and a
+        # later run may adopt a configuration the record's samples show faster: a measurement must not depend
+        # on the runs before it, nor leave records behind.
+        env = dict(os.environ, TSC_TS_LIB_DIR=lib or args.lib, TSC_TS_CACHE="0")
         static = dict(env, TSC_TS_CHECK_DYNAMIC="0")
         arms.append(("one thread", label, [binary], ["--singleThreaded"], env, "tsc-ts"))
         arms.append(("four checkers", label, [binary], ["--checkers", "4"], env, "tsc-ts"))

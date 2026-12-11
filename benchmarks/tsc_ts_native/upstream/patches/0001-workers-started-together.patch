@@ -1,0 +1,229 @@
+The parse threads and the checker threads started together
+
+A host that starts a thread by forking the thread that starts it (garnet) keeps that thread for most of a
+millisecond a fork: nine parse threads were started over 5 ms in which the main thread matched no root
+file, and ten checkers over 6 to 10 ms more. `startThreads` and `runEntry` take a `together` function:
+where it is given, `spawn` makes threads that are not started, and the session that made them all hands
+them to it at once (garnet's `Worker.startTogether`: one fork of the caller, which forks them). A chunk
+posted to a thread that is not started yet reaches it once it runs. A checker thread that replaces one at
+its file limit is started alone. (The patch 0008 of the benchmark's earlier base, on upstream's 8c3ea91.)
+
+Plain builds, by the timeline: the parse threads spawned 1.4 ms after the parse starts where it was 5
+(the compiler project), the checkers 0.7 ms after the plan where it was 6.3; zod 0.9 and 6.8 where they
+were 5.2 and 10. Eleven alternating rounds on the fixed ranges, minimum / median ms: hono 97.2 / 100.4 ->
+90.5 / 100.1, vue 325.9 / 334.6 -> 315.0 / 332.0, the compiler project 275.9 / 287.4 -> 264.2 / 279.1,
+zod 526.6 / 532.8 -> 522.4 / 531.8, playwright 314.0 / 321.4 -> 315.3 / 324.9. What the compiler reports
+is unchanged: the five projects on the fixed ranges, the shared queue, four checkers and one thread.
+
+diff --git a/packages/tsc-ts/src/compiler/parallel-check.ts b/packages/tsc-ts/src/compiler/parallel-check.ts
+index e63c377..bdeeee8 100644
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts
+@@ -189,6 +189,12 @@ export type CheckerSpawn = (
+ export class ParallelCheck {
+   /** Set where checker threads can be started. */
+   spawn: CheckerSpawn | undefined = undefined;
++  /**
++   * Starts the threads `spawn` made, together, where a host can start several at the cost of one
++   * (`startThreads`): `spawn` then returns threads that are not started. Undefined where `spawn`
++   * starts each thread itself.
++   */
++  together: ((workers: readonly Worker[]) => void) | undefined = undefined;
+   /** Where checkers write the files they emit (`checkersEmit`); set where they can write files. */
+   writer: OutputWriter | undefined = undefined;
+ }
+@@ -3015,7 +3021,7 @@ export function startParallelCheck(
+     return sharing![i]!;
+   };
+   // oxfmt-ignore
+-  const spawn = (i: number, reserved: number[]): void => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
++  const spawn = (i: number, reserved: number[]): Worker => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+ 
+     const worker = parallelCheck.spawn!(
+       shared ? program : undefined,
+@@ -3046,8 +3052,10 @@ export function startParallelCheck(
+         record(revival === undefined ? publish(result) : revival.result(result));
+       }
+       // A thread at its file limit hands its schedule index to a new one.
+-      if (result.more) spawn(i, result.reserved);
+-      else threadDone();
++      if (result.more) {
++        const next = spawn(i, result.reserved);
++        if (parallelCheck.together !== undefined) parallelCheck.together([next]);
++      } else threadDone();
+     });
+ // oxfmt-ignore
+     worker.on('error', (error: unknown) => { // scriptc-allow SC6107 throwing builds an error whose constructor is resolved at run time
+@@ -3057,8 +3065,12 @@ export function startParallelCheck(
+       if (trace || sharesResults) process.stderr.write(`checkers: thread ${i} failed: ${String(error)}\n`); // scriptc-allow SC6107 the callback comes from the Node worker runtime
+       threadDone();
+     });
++    return worker;
+   };
+-  for (let i = firstThread; i < count; i++) spawn(i, []);
++  const first: Worker[] = [];
++  for (let i = firstThread; i < count; i++) first.push(spawn(i, []));
++  // One after another, each checker starts most of a millisecond after the one before it.
++  if (parallelCheck.together !== undefined) parallelCheck.together(first);
+   mark('checkers spawned');
+   // Without a shared program, this thread's checker (`CheckedProgram.checker`) merges the globals
+   // while the threads start.
+@@ -3088,7 +3100,8 @@ export function startParallelCheck(
+     // A thread continues where this checker stopped (`checkFromQueue`).
+     if (own.more) {
+       remaining++;
+-      spawn(0, own.reserved);
++      const next = spawn(0, own.reserved);
++      if (parallelCheck.together !== undefined) parallelCheck.together([next]);
+     }
+   }
+   ownDone = true;
+diff --git a/packages/tsc-ts/src/compiler/parallel-parse.ts b/packages/tsc-ts/src/compiler/parallel-parse.ts
+index 1e40a88..cc2cfe8 100644
+--- a/packages/tsc-ts/src/compiler/parallel-parse.ts
++++ b/packages/tsc-ts/src/compiler/parallel-parse.ts
+@@ -149,6 +149,12 @@ export class ParallelParse {
+   readonly taken = new Set<string>();
+   /** The `package.json` lookups of the parse threads' module resolution, of all prepared files. */
+   packageJsons: PackageJsonLookup[] = [];
++  /**
++   * Starts the threads `spawn` made, together, where a host can start several at the cost of one
++   * (`startThreads`): `spawn` then returns threads that are not started, and a chunk posted to one
++   * reaches it once it runs. Undefined where `spawn` starts each thread itself.
++   */
++  together: ((workers: readonly Worker[]) => void) | undefined = undefined;
+ }
+ 
+ export const parallelParse = new ParallelParse();
+@@ -504,6 +510,9 @@ export class ParseSession {
+       const chunk = queue.next(count, true);
+       if (chunk !== undefined) this.post(this.idle.pop()!, chunk);
+     }
++    // Started one after another, the threads keep this thread half a millisecond each before it goes on
++    // matching the config's root files.
++    if (parallelParse.together !== undefined) parallelParse.together(this.workers);
+     mark('parse threads spawned');
+     this.dispatch();
+   }
+diff --git a/packages/tsc-ts/src/compiler/thread-entry.ts b/packages/tsc-ts/src/compiler/thread-entry.ts
+index d48135a..b04dc4d 100644
+--- a/packages/tsc-ts/src/compiler/thread-entry.ts
++++ b/packages/tsc-ts/src/compiler/thread-entry.ts
+@@ -36,8 +36,11 @@ export interface ThreadDrivers {
+   parseThreadOfCommandLine(args: readonly string[], configFileName: string): ParseThread | undefined;
+ }
+ 
+-/** Starts a worker that runs `runThread(data)`. */
+-export type ThreadSpawn = (data: ThreadData) => Worker;
++/**
++ * Makes a worker that runs `runThread(data)`: started, or with `together` to be started with the other
++ * workers given to the `together` function of `startThreads`.
++ */
++export type ThreadSpawn = (data: ThreadData, together?: boolean) => Worker;
+ 
+ /** The `workerData` of a thread of tsc-ts. */
+ export type ThreadData = CheckerThreadData | EmitThreadData | ParseThreadData | ReferenceThreadData;
+@@ -94,8 +97,18 @@ export interface ReferenceThreadData {
+  * Lets `--checkers N` start checker threads that write the files they emit, and parse threads where
+  * threads share objects; `args` is the command line the threads read.
+  */
+-export function startThreads(spawn: ThreadSpawn, drivers: ThreadDrivers, args: readonly string[]): void {
++export function startThreads(
++  spawn: ThreadSpawn,
++  drivers: ThreadDrivers,
++  args: readonly string[],
++  together: ((workers: readonly Worker[]) => void) | undefined = undefined,
++): void {
+   parallelCheck.writer = drivers.outputWriter();
++  // Where the threads of one kind can be started together (`together`), the parse threads and the
++  // checker threads are made unstarted and started by the session that made them all.
++  parallelCheck.together = together;
++  parallelParse.together = together;
++  const unstarted = together !== undefined;
+   parallelCheck.spawn = (
+     program,
+     index,
+@@ -111,29 +124,32 @@ export function startThreads(spawn: ThreadSpawn, drivers: ThreadDrivers, args: r
+     globalsInFileDiagnostics,
+     sharing,
+   ) =>
+-    spawn({
+-      kind: 'check',
+-      program,
+-      args,
+-      index,
+-      counter,
+-      order,
+-      nodeIds,
+-      symbolIds,
+-      reserved,
+-      emits,
+-      emitKinds,
+-      checking,
+-      units,
+-      globalsInFileDiagnostics,
+-      reportFormat: formattedReports.format,
+-      sharing,
+-    });
++    spawn(
++      {
++        kind: 'check',
++        program,
++        args,
++        index,
++        counter,
++        order,
++        nodeIds,
++        symbolIds,
++        reserved,
++        emits,
++        emitKinds,
++        checking,
++        units,
++        globalsInFileDiagnostics,
++        reportFormat: formattedReports.format,
++        sharing,
++      },
++      unstarted,
++    );
+   if (sharesPublishedGraphs) {
+     parallelEmit.spawn = (program, index, counter, files, kinds, nodeIds, symbolIds) =>
+       spawn({ kind: 'emit', program, index, counter, files, kinds, nodeIds, symbolIds });
+     parallelParse.spawn = (configFileName, counter, index) =>
+-      spawn({ kind: 'parse', configFileName, args, counter, index });
++      spawn({ kind: 'parse', configFileName, args, counter, index }, unstarted);
+     // The main thread compares the files a reference thread that failed did not.
+     // oxfmt-ignore
+     referenceThreads.spawn = (job) => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+diff --git a/packages/tsc-ts/src/entry.ts b/packages/tsc-ts/src/entry.ts
+index 0fc741d..0a8f6c5 100644
+--- a/packages/tsc-ts/src/entry.ts
++++ b/packages/tsc-ts/src/entry.ts
+@@ -20,9 +20,16 @@ import './drivers/lowering.js';
+ /** An executable's API server, or undefined for the CLI-only executable. */
+ export type ApiServer = (args: string[], defaultLibraryPath: string) => number;
+ 
+-/** Runs the command line in `args`; `spawnThread` starts a worker that runs this executable's entry again. */
++/**
++ * Runs the command line in `args`; `spawnThread` starts a worker that runs this executable's entry again,
++ * or with `together` makes one that `together` starts with others (`startThreads`).
++ */
+ // oxfmt-ignore
+-export function runEntry(spawnThread: (data: ThreadData) => Worker, apiServer: ApiServer | undefined): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
++export function runEntry( // scriptc-allow SC6107 the callback comes from the Node worker runtime
++  spawnThread: (data: ThreadData, together?: boolean) => Worker,
++  apiServer: ApiServer | undefined,
++  together: ((workers: readonly Worker[]) => void) | undefined = undefined,
++): void {
+ 
+   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
+   const defaultLibraryPath =
+@@ -54,7 +61,7 @@ export function runEntry(spawnThread: (data: ThreadData) => Worker, apiServer: A
+   const serves = apiServer !== undefined && args[0] === '--api';
+   // The API serves each file's tree and symbols: it parses every library.
+   if (serves) setLazyLibrariesAllowed(false);
+-  if (!doctor && !serves) startThreads(spawnThread, drivers, args);
++  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together);
+   const status = doctor
+     ? runDoctor(args.slice(1))
+     : serves

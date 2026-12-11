@@ -49,7 +49,9 @@ PY
 # file a patch adds, whose old side is /dev/null.)
 PATCHES=()
 if [[ "${TSAOT_TSC_TS_PATCHES:-1}" != "0" ]]; then
-  for patch_file in "$ROOT"/benchmarks/tsc_ts_native/patches/*.patch; do
+  # another entry (TSAOT_TSC_TS_ENTRY) has the patches for its revision beside it
+  PATCH_DIR="${TSAOT_TSC_TS_ENTRY:-$ROOT/benchmarks/tsc_ts_native}/patches"
+  for patch_file in "$PATCH_DIR"/*.patch; do
     [[ -e "$patch_file" ]] || continue
     if ! patch --no-backup-if-mismatch -p3 -s -N -d "$SOURCE" < "$patch_file" > "$WORK/patch.log" 2>&1; then
       echo "the tsc-ts patch $(basename "$patch_file") does not apply to $CHECKOUT (the patches are against c002e8e; TSAOT_TSC_TS_PATCHES=0 builds without them):" >&2

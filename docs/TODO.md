@@ -14474,3 +14474,56 @@ What the table says:
   one is checked again on fixed ranges (39.5 G instructions for vue's 22.0). tsrs reports the same TS5115 from one pass.
 - The patched build's diagnostics depend on timing: vue's TS2345 is reported on one thread and not with four checkers
   in this build (the profile-guided one reported it with four and not with ten).
+
+### Session 372 (3): the tuning moves to upstream's current tsc-ts (Kaz: "tune on the current tsc-ts")
+
+The base is now `8c3ea91` (0.2.0, TypeScript 7.1.1-rc) with its own patches: `benchmarks/tsc_ts_native/upstream`
+(the entry, `patches/`, the README with how to build, measure and check). The working copy is
+`build/tsc-ts-up-garnet` (branch `garnet-up`), upstream as it is `build/tsc-ts-up`; `build/up` is the patched
+plain build, `build/up-plain` upstream's. Checks: `scripts/tsc_ts_up_same.sh` (the five projects, four ways),
+the corpus with two checkers, and `TSC_TS_CACHE=0` in every measured run (upstream records a project's runs
+under `~/Library/Caches/tsc-ts` and a later run may take a configuration from them).
+
+Where upstream's build stood against the earlier base's (`TSC_TS_TIMELINE=1`, plain builds, fixed ranges): the
+checkers start 10 to 34 ms later (the parse threads start only when enough root text is matched: zod's start
+22 ms in; one fork a thread; no arena, no files without bodies), the check of the compiler project is 56 ms
+longer (no statement forks), vue's and zod's 40 to 56 ms (the fixed association's balance), and vue and zod are
+checked twice.
+
+Landed (each: the same output on the five projects four ways; the corpus for `0002`):
+- **`0001` the threads started together** (the earlier base's `0008`): the checkers 0.7 ms after the plan where
+  it was 6.3, the parse threads 1.4 ms after the parse starts where it was 5.
+- **`0002` the fixed ranges with help; a round ends at its first instantiation limit.** Upstream throws a round
+  of the shared queue away when a checker made a limit hit and checks the program again on the fixed ranges.
+  The check now starts on those ranges, a checker whose range is empty taking the end of another's (by the
+  plan's costs: half a range by file count sent playwright's library files to a checker that resolved them
+  for 200 ms); while no checker has taken another's files a hit only stops that, and the round is reported.
+  A hit after is the round's end at once (the checker posts it; the main thread ends the threads). vue 565
+  to 329 ms, zod 882 to 519 (median of 9, ten checkers), the others within 3%. Gates: the corpus 6,537 of
+  6,537 with two checkers, vscode's 359 diagnostics, every round started as if helped
+  (`TSC_TS_CHECK_HELPED=taken`).
+- **`0003` a parse thread's file in an arena** (the earlier `0011`): the parse threads' instructions -13 to -18%,
+  the compiler project 281 to 263 ms (median). `TSAOT_ARENA_CHECK=1` clean on the five projects and vscode.
+
+**A silent bug of the runtime, found by `TSAOT_PUBLISH_PROTECT=1` on zod** (upstream's tsc-ts measures a source
+text with `Buffer.byteLength`): a reader wrote a string's cached UTF-8 length and the id of the property it
+names into the cell of a shared worker's region. The id is one process's, so the next process that named a
+property with the string named another (`node/worker_published_strings`: 40 keys for 41). Both caches are the
+reader's own now, beside the cell; the worker caches a length only before it publishes the cell. Instructions
+of tsc-ts unchanged (a first version without the caches cost the main thread 6%). Gates: unit, conf all 905 of
+905, bench, the five projects under `TSAOT_PUBLISH_PROTECT=1 TSAOT_ARENA_CHECK=1`.
+
+Lined up against tsrs after the three patches (`scripts/tsc_ts_vs_tsrs.py`, minimum of 9, ms; upstream as it is
+/ patched / the earlier base's patched 7.0.2 / tsrs): every core, compiler 252 / 246 / 156 / 118 (tsrs `--fast`),
+vue 519 / 299 / 238 / 123, hono 92 / 87 / 82 / 43, zod 810 / 481 / 385 / 195, playwright 288 / 283 / 266 / 134;
+four checkers, compiler 227 / 221 / 180 / 140, vue 642 / 371 / 292 / 187, hono 90 / 84 / 82 / 60, zod 906 / 529 /
+430 / 310, playwright 316 / 344 / 287 / 200; one thread unchanged (1.99 to 2.14 times tsrs).
+
+Known, not fixed: playwright with four checkers is 9% slower on the fixed ranges than on the queue (one range
+holds the files of its costly libraries, 216 files and 247 ms against 195 for the others, and by the costs
+nobody gains from taking its end); with ten it is level.
+
+Next on this base, by what the timelines show: the statement forks for a file larger than a checker's share
+(the compiler project: 246 against 156 ms), the parse threads' start (zod's 19 ms before the first thread),
+the host's file calls (`0018` / `0019` of the earlier base), then the single thread (twice tsrs's time, parse
+2.7 to 3.1 times).

@@ -1,0 +1,191 @@
+A parse thread's work on a file in a scope of the host's
+
+What a parse thread makes of a file (its text, its tree, its symbols, the grammar checks' record) all
+outlives the thread, and none of it is written after the file is published. A host can use that: garnet's
+arena keeps what is allocated inside it without tracing it and publishes it when it ends, so a file's
+publish no longer walks every node of it. `startThreads` and `runEntry` take the host's scope function,
+and `PreparingHost` reads, parses, binds and grammar-checks a file inside it (`ParallelParse.scope`;
+TSC_TS_ARENA=0 for none under any host); the publish of the file is then the scope's. The file keeps its
+own copy of the loader's `ExternalModuleIndicatorOptions`, made with it: the one object a file refers to
+that the loader made before. (The patch 0011 of the benchmark's earlier base, on upstream's 8c3ea91.)
+
+Plain builds under garnet, the parse threads' own instructions (medians of five runs): the compiler
+project 3.136 -> 2.567 G (-18%), vue 4.109 -> 3.473, hono 1.504 -> 1.293, zod 8.245 -> 7.215, playwright
+6.716 -> 5.728 (-13 to -16%); the checkers' and the main thread's are the same. Nine alternating rounds,
+minimum / median ms: the compiler project 266.7 / 281.3 -> 258.3 / 262.8 (its parse phase ends with the
+publish of a 3 MB file), vue 291.9 / 307.1 -> 287.2 / 300.2, playwright 291.9 / 308.6 -> 284.6 / 300.8,
+hono 85.1 / 92.3 -> 84.7 / 90.5, zod 485.5 / 493.5 -> 480.0 / 494.6.
+
+What the compiler reports is unchanged (the five projects, four ways), and garnet's TSAOT_ARENA_CHECK=1
+finds no cell of a file that is not published: the five projects and vscode (10,290 files).
+
+diff --git a/packages/tsc-ts/src/compiler/parallel-parse.ts b/packages/tsc-ts/src/compiler/parallel-parse.ts
+index cc2cfe8..f6cb3cd 100644
+--- a/packages/tsc-ts/src/compiler/parallel-parse.ts
++++ b/packages/tsc-ts/src/compiler/parallel-parse.ts
+@@ -155,6 +155,13 @@ export class ParallelParse {
+    * reaches it once it runs. Undefined where `spawn` starts each thread itself.
+    */
+   together: ((workers: readonly Worker[]) => void) | undefined = undefined;
++  /**
++   * Runs the work of a parse thread on one file (read, parse, bind, the grammar checks) where the host
++   * keeps what such work allocates without tracing it, and hands it over without walking it (garnet's
++   * arenas): the file is published when the work returns. Undefined where a thread's allocations are the
++   * collector's as always (TSC_TS_ARENA=0 for that under any host).
++   */
++  scope: (<T>(work: () => T) => T) | undefined = undefined;
+ }
+ 
+ export const parallelParse = new ParallelParse();
+diff --git a/packages/tsc-ts/src/compiler/parse-thread.ts b/packages/tsc-ts/src/compiler/parse-thread.ts
+index dd23665..1420ba4 100644
+--- a/packages/tsc-ts/src/compiler/parse-thread.ts
++++ b/packages/tsc-ts/src/compiler/parse-thread.ts
+@@ -4,7 +4,7 @@
+  * returns their bound source files, published, with the files they add.
+  */
+ import { publish } from '@scriptc/threads';
+-import { type ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
++import { ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
+ import { bindSourceFile } from './binder.js';
+ import { checkGrammarSourceFileInParseThread } from './checker-grammar.js';
+ import { useThreadTextCaches } from './diagnostics.js';
+@@ -20,6 +20,7 @@ import {
+   PackageJsonLookups,
+   PreparedBatch,
+   PreparedFile,
++  parallelParse,
+ } from './parallel-parse.js';
+ import { parseSourceFile } from './parser.js';
+ import { mark, markAt, timeline } from './timeline.js';
+@@ -50,6 +51,35 @@ class PreparingHost extends CompilerHost {
+     fileName: string,
+     path: string,
+     externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
++  ): SourceFile | undefined {
++    // The file's text, tree and symbols are made in one scope of the host's, where it has one
++    // (`ParallelParse.scope`): they all outlive the thread, and nothing of them is written later.
++    const scope = parallelParse.scope;
++    const file =
++      scope === undefined
++        ? this.parsed(fileName, path, externalModuleIndicatorOptions, false)
++        : scope(() => this.parsed(fileName, path, externalModuleIndicatorOptions, true));
++    if (file === undefined) return undefined;
++    const version = this.computesVersions ? computeHash(file.text) : '';
++    this.prepared.push(
++      new PreparedFile(
++        fileName,
++        path,
++        externalModuleIndicatorOptions.jsx,
++        externalModuleIndicatorOptions.force,
++        file,
++        version,
++      ),
++    );
++    return file;
++  }
++
++  /** The file read, parsed, bound and checked for its grammar; `scoped` in a scope that publishes it. */
++  private parsed(
++    fileName: string,
++    path: string,
++    externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
++    scoped: boolean,
+   ): SourceFile | undefined {
+     const t0 = timeline ? performance.now() : 0;
+     const text = this.fs.readFile(fileName);
+@@ -58,7 +88,14 @@ class PreparingHost extends CompilerHost {
+     const file = parseSourceFile(
+       fileName,
+       text,
+-      new ParseOptions(path, ScriptKind.Unknown, externalModuleIndicatorOptions),
++      // In a scope the file keeps options made with it, not the loader's object, which is not the scope's.
++      new ParseOptions(
++        path,
++        ScriptKind.Unknown,
++        scoped
++          ? new ExternalModuleIndicatorOptions(externalModuleIndicatorOptions.jsx, externalModuleIndicatorOptions.force)
++          : externalModuleIndicatorOptions,
++      ),
+     );
+     const t2 = timeline ? performance.now() : 0;
+     bindSourceFile(file);
+@@ -69,8 +106,9 @@ class PreparingHost extends CompilerHost {
+     if (this.grammarChecks && metadata !== undefined && !(this.options.skipLibCheck === true && file.isDeclarationFile))
+       checkGrammarSourceFileInParseThread(file, this.options, metadata);
+     // Published now, while its nodes are in cache: the chunk's publish (`ParseThread.load`) then skips
+-    // them, where walking the whole chunk's files at once reads each node from memory again.
+-    publish(file);
++    // them, where walking the whole chunk's files at once reads each node from memory again. A scope
++    // publishes what was made in it when it ends, without a walk.
++    if (!scoped) publish(file);
+     if (timeline) {
+       const t3 = performance.now();
+       this.readMs += t1 - t0;
+@@ -82,17 +120,6 @@ class PreparingHost extends CompilerHost {
+           `file read ${(t1 - t0).toFixed(1)} parse ${(t2 - t1).toFixed(1)} bind ${(t3 - t2).toFixed(1)} ${text.length} ${fileName}`,
+         );
+     }
+-    const version = this.computesVersions ? computeHash(file.text) : '';
+-    this.prepared.push(
+-      new PreparedFile(
+-        fileName,
+-        path,
+-        externalModuleIndicatorOptions.jsx,
+-        externalModuleIndicatorOptions.force,
+-        file,
+-        version,
+-      ),
+-    );
+     return file;
+   }
+ }
+diff --git a/packages/tsc-ts/src/compiler/thread-entry.ts b/packages/tsc-ts/src/compiler/thread-entry.ts
+index 464a56d..526ae47 100644
+--- a/packages/tsc-ts/src/compiler/thread-entry.ts
++++ b/packages/tsc-ts/src/compiler/thread-entry.ts
+@@ -103,12 +103,14 @@ export function startThreads(
+   drivers: ThreadDrivers,
+   args: readonly string[],
+   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
++  scope: (<T>(work: () => T) => T) | undefined = undefined,
+ ): void {
+   parallelCheck.writer = drivers.outputWriter();
+   // Where the threads of one kind can be started together (`together`), the parse threads and the
+   // checker threads are made unstarted and started by the session that made them all.
+   parallelCheck.together = together;
+   parallelParse.together = together;
++  if (process.env.TSC_TS_ARENA !== '0') parallelParse.scope = scope;
+   const unstarted = together !== undefined;
+   parallelCheck.spawn = (
+     program,
+diff --git a/packages/tsc-ts/src/entry.ts b/packages/tsc-ts/src/entry.ts
+index 0a8f6c5..578494c 100644
+--- a/packages/tsc-ts/src/entry.ts
++++ b/packages/tsc-ts/src/entry.ts
+@@ -22,13 +22,15 @@ export type ApiServer = (args: string[], defaultLibraryPath: string) => number;
+ 
+ /**
+  * Runs the command line in `args`; `spawnThread` starts a worker that runs this executable's entry again,
+- * or with `together` makes one that `together` starts with others (`startThreads`).
++ * or with `together` makes one that `together` starts with others; `scope` is where a parse thread works on a
++ * file (`startThreads`).
+  */
+ // oxfmt-ignore
+ export function runEntry( // scriptc-allow SC6107 the callback comes from the Node worker runtime
+   spawnThread: (data: ThreadData, together?: boolean) => Worker,
+   apiServer: ApiServer | undefined,
+   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
++  scope: (<T>(work: () => T) => T) | undefined = undefined,
+ ): void {
+ 
+   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
+@@ -61,7 +63,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
+   const serves = apiServer !== undefined && args[0] === '--api';
+   // The API serves each file's tree and symbols: it parses every library.
+   if (serves) setLazyLibrariesAllowed(false);
+-  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together);
++  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope);
+   const status = doctor
+     ? runDoctor(args.slice(1))
+     : serves
