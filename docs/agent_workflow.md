@@ -479,7 +479,16 @@ time in microseconds since the sampler started; `scripts/prof_window.py <raw>
 on stderr in ms since the process started, the sampler starting a few ms
 later) gives the windows: the loader's walk is the parse, "program built" to
 "syntactic diagnostics" the bind, to "semantic diagnostics" the check, to
-"exit" the emit.
+"exit" the emit. Several runs are added up by giving their raw files separated
+by commas (each run has its own load address; the later runs' addresses are
+moved to the first's). `scripts/prof_merge.py <out pcs> <pcs>... [--drop poll]`
+does the same for the profiles of several processes (`TSAOT_PROF_PC` writes
+`<path>.<pid>` for every worker; a worker waiting for a message sits in `poll`),
+and `scripts/prof_fn.py <pcs> <binary> <symbol> [--min N] [--lines]` prints one
+function's instructions with the samples beside each (a ThinLTO build has the
+symbols; the C lines need `TSAOT_UNITS_LTO=0`). A sample lands on the instruction
+after the one that waited: a load's cost is on its user, a mispredicted branch's
+on its target.
 
 ### Gotcha: Math is V8's fdlibm port; do not pin the contraction flags
 
