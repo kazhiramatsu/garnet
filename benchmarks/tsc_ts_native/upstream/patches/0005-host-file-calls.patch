@@ -1,0 +1,283 @@
+The host's file calls where it has faster ones, and a directory's entries for the files asked of it
+
+A file system call through `node:fs` makes objects for its answer (a `Stats`, a `Dirent` for each entry,
+the names sorted here), and module resolution and the config's patterns make thousands of them. Where the
+host has its own (garnet's `__garnet_node`), `NodeSystem` asks it instead: a file's text
+(`readFileUtf8`), what a path is (`statKind`), a directory's files and directories by name with its links
+resolved (`readdirEntries`), a real path, a file's size for the parse queue; and for one compile, not a
+watch or a build, the host caches these for this thread and the parse threads together
+(`enableVfsCache`). The walk of the config's patterns has the host read the subdirectories it is about to
+enter ahead, together (`prefetchDirs`), and enters them in the same order. And `CachedFileSystem` answers
+whether a path is a file or a directory from its directory's entries where those are cached: a directory
+read for the patterns answers for every file module resolution then asks for in it. Under Node nothing
+changes. (The file-system parts of the patches 0018 and 0019 of the benchmark's earlier base, on upstream's
+8c3ea91.)
+
+Plain builds under garnet. By the timeline, zod's parse threads start 14 ms in where it was 22 to 25 and
+its checkers at 139 ms where it was 142 to 149; playwright's checkers at 91 ms where it was 100 to 115. The
+main thread's instructions: zod 1.137 -> 0.802 G, playwright 0.510 -> 0.476 G; the parse threads' -3 to
+-4%. Eleven alternating rounds on a loaded machine, minimum / median ms: zod 560.3 / 583.5 -> 521.5 /
+557.1, playwright 341.3 / 351.7 -> 318.5 / 349.6, vue 348.3 / 386.9 -> 339.5 / 383.3; hono and the
+compiler project as before.
+
+What the compiler reports is unchanged: the five projects four ways.
+
+diff --git a/packages/tsc-ts/src/compiler/file-system.ts b/packages/tsc-ts/src/compiler/file-system.ts
+index 54f9d1a..311cb14 100644
+--- a/packages/tsc-ts/src/compiler/file-system.ts
++++ b/packages/tsc-ts/src/compiler/file-system.ts
+@@ -41,6 +41,9 @@ class FileSystemCaches {
+   readonly directories = new Map<string, boolean>();
+   readonly entries = new Map<string, DirectoryEntries>();
+   readonly realpaths = new Map<string, string>();
++  /** The file names and the directory names of a directory whose entries are cached, built on first use. */
++  readonly entryFiles = new Map<string, Set<string>>();
++  readonly entryDirs = new Map<string, Set<string>>();
+ }
+ 
+ // What each file system shared with other threads (and so immutable) did not know yet when it was
+@@ -76,6 +79,32 @@ export class CachedFileSystem extends FileSystem {
+     return caches;
+   }
+ 
++  /**
++   * Whether `key` is a file (or with `wantDir` a directory) by the entries of its directory, where those are
++   * cached; undefined where they are not. A directory read for the config's patterns answers for every
++   * file module resolution then asks for in it, without a call to the system for each.
++   */
++  private lookupInCachedParent(key: string, own: FileSystemCaches, wantDir: boolean): boolean | undefined {
++    const slash = key.lastIndexOf('/');
++    if (slash <= 0 || slash >= key.length - 1) return undefined;
++    const base = key.slice(slash + 1);
++    if (base === '.' || base === '..') return undefined;
++    const dirKey = key.slice(0, slash);
++    const parentEntries = this.caches.entries.get(dirKey) ?? own.entries.get(dirKey);
++    if (parentEntries === undefined) return undefined;
++    const names = wantDir ? parentEntries.directories : parentEntries.files;
++    if (names.length === 0) return false;
++    const sets = wantDir ? own.entryDirs : own.entryFiles;
++    let set = (wantDir ? this.caches.entryDirs : this.caches.entryFiles).get(dirKey) ?? sets.get(dirKey);
++    if (set === undefined) {
++      set = new Set<string>();
++      const caseSensitive = this.useCaseSensitiveFileNames;
++      for (const name of names) set.add(caseSensitive ? name : getCanonicalFileName(name, false));
++      sets.set(dirKey, set);
++    }
++    return set.has(base);
++  }
++
+   fileExists(path: string): boolean {
+     const key = this.key(path);
+     let exists = this.caches.files.get(key);
+@@ -83,7 +112,8 @@ export class CachedFileSystem extends FileSystem {
+     const own = this.ownCaches();
+     exists = own.files.get(key);
+     if (exists === undefined) {
+-      exists = this.inner.fileExists(path);
++      const fromParent = this.lookupInCachedParent(key, own, false);
++      exists = fromParent !== undefined ? fromParent : this.inner.fileExists(path);
+       own.files.set(key, exists);
+     }
+     return exists;
+@@ -96,7 +126,8 @@ export class CachedFileSystem extends FileSystem {
+     const own = this.ownCaches();
+     exists = own.directories.get(key);
+     if (exists === undefined) {
+-      exists = this.inner.directoryExists(path);
++      const fromParent = this.lookupInCachedParent(key, own, true);
++      exists = fromParent !== undefined ? fromParent : this.inner.directoryExists(path);
+       own.directories.set(key, exists);
+     }
+     return exists;
+diff --git a/packages/tsc-ts/src/compiler/parallel-parse.ts b/packages/tsc-ts/src/compiler/parallel-parse.ts
+index f6cb3cd..c355382 100644
+--- a/packages/tsc-ts/src/compiler/parallel-parse.ts
++++ b/packages/tsc-ts/src/compiler/parallel-parse.ts
+@@ -224,8 +224,14 @@ export function takePreparedFile(
+   return prepared.file;
+ }
+ 
++/** The host's own answer, where it has one that makes no object for it (garnet). */
++const hostFileSize: ((path: string) => number) | undefined = (
++  globalThis as { __garnet_node?: { fileSize?: (path: string) => number } }
++).__garnet_node?.fileSize;
++
+ /** The size of the file `fileName` in bytes, or 0. */
+ export function fileSize(fileName: string): number {
++  if (hostFileSize !== undefined) return hostFileSize(fileName);
+   try {
+     return statSync(fileName).size;
+   } catch {
+diff --git a/packages/tsc-ts/src/compiler/vfs-match.ts b/packages/tsc-ts/src/compiler/vfs-match.ts
+index 3a20c86..4210c79 100644
+--- a/packages/tsc-ts/src/compiler/vfs-match.ts
++++ b/packages/tsc-ts/src/compiler/vfs-match.ts
+@@ -50,6 +50,15 @@ function hasWildcard(text: string): boolean {
+   return false;
+ }
+ 
++/**
++ * Reads directories ahead, where the host reads several at once on threads of its own into the cache its
++ * file calls answer from (garnet's `__garnet_node.prefetchDirs`): the walk below then reads them from memory,
++ * in the same order.
++ */
++const prefetchDirectories: ((directories: string[]) => void) | undefined = (
++  globalThis as { __garnet_node?: { prefetchDirs?: (directories: string[]) => void } }
++).__garnet_node?.prefetchDirs;
++
+ /** Files under `path` with one of `extensions` matched by `includes` and not `excludes`, grouped by the first matching include. */
+ export function readDirectory(
+   fs: FileSystem,
+@@ -72,7 +81,13 @@ export function readDirectory(
+     extensions,
+     onMatch,
+   );
+-  for (const basePath of getBasePaths(path, includes, caseSensitive)) {
++  const basePaths = getBasePaths(path, includes, caseSensitive);
++  if (prefetchDirectories !== undefined && basePaths.length >= 4) {
++    const roots: string[] = [];
++    for (const basePath of basePaths) roots.push(combinePaths(currentDirectory, basePath));
++    prefetchDirectories(roots);
++  }
++  for (const basePath of basePaths) {
+     visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '');
+   }
+   const results = visitor.results;
+@@ -653,7 +668,26 @@ class GlobVisitor {
+       if (depth === 0) return;
+     }
+ 
+-    for (const directory of entries.directories) {
++    const directories = entries.directories;
++    if (prefetchDirectories !== undefined && directories.length >= 4) {
++      // The subdirectories the walk enters, read ahead together, then entered in the same order.
++      const matched: string[] = [];
++      const matchedPaths: string[] = [];
++      for (const directory of directories) {
++        if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
++        matched.push(directory);
++        matchedPaths.push(absolutePrefix + directory);
++      }
++      if (matchedPaths.length >= 4) prefetchDirectories(matchedPaths);
++      const symlinks = entries.symlinks;
++      for (let i = 0; i < matched.length; i++) {
++        const directory = matched[i]!;
++        const childRealPath = symlinks !== undefined && !symlinks.has(directory) ? combinePaths(realPath, directory) : '';
++        this.visit(pathPrefix + directory, matchedPaths[i]!, depth, childRealPath);
++      }
++      return;
++    }
++    for (const directory of directories) {
+       if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
+       // Real paths of plain subdirectories follow from the parent's; symlinks need a lookup.
+       const symlinks = entries.symlinks;
+diff --git a/packages/tsc-ts/src/drivers/node-system.ts b/packages/tsc-ts/src/drivers/node-system.ts
+index 755eca2..e127165 100644
+--- a/packages/tsc-ts/src/drivers/node-system.ts
++++ b/packages/tsc-ts/src/drivers/node-system.ts
+@@ -49,6 +49,24 @@ const enum EntryKind {
+   Symlink,
+ }
+ 
++/**
++ * The file calls of a host that answers them without the objects `node:fs` makes for each (garnet's
++ * `__garnet_node`: a path encoded on the stack, a kind instead of a `Stats`, a directory's entries sorted and
++ * its links resolved in one call), and its cache of them shared by the processes of one compile.
++ */
++interface HostFiles {
++  statKind?: (path: string, follow?: boolean) => number;
++  fileSize?: (path: string) => number;
++  readFileUtf8?: (path: string) => string | undefined;
++  readdirEntries?: (path: string) => [string[], string[], string[] | undefined] | undefined;
++  realpath?: (path: string) => string | undefined;
++  enableVfsCache?: () => boolean;
++  disableVfsCache?: () => void;
++}
++
++const hostFiles: HostFiles | undefined = (globalThis as { __garnet_node?: HostFiles }).__garnet_node;
++const noSymlinks: ReadonlySet<string> = new Set<string>();
++
+ const bundledPrefix = 'bundled:///libs/';
+ 
+ class NodeSystem extends System {
+@@ -97,6 +115,7 @@ class NodeSystem extends System {
+ 
+   readFile(path: string): string | undefined {
+     if (isNetworkPath(path)) return undefined;
++    if (hostFiles !== undefined && hostFiles.readFileUtf8 !== undefined) return hostFiles.readFileUtf8(this.toOsPath(path));
+     try {
+       return readFileSync(this.toOsPath(path), 'utf8');
+     } catch {
+@@ -124,6 +143,7 @@ class NodeSystem extends System {
+ 
+   fileExists(path: string): boolean {
+     if (isNetworkPath(path)) return false;
++    if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 1;
+     try {
+       return statSync(this.toOsPath(path)).isFile();
+     } catch {
+@@ -142,6 +162,7 @@ class NodeSystem extends System {
+ 
+   directoryExists(path: string): boolean {
+     if (isNetworkPath(path)) return false;
++    if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 2;
+     try {
+       return statSync(this.toOsPath(path)).isDirectory();
+     } catch {
+@@ -155,6 +176,13 @@ class NodeSystem extends System {
+     const symlinks = new Set<string>();
+     let entries: Dirent[];
+     if (isNetworkPath(path)) return new DirectoryEntries(files, directories, symlinks);
++    if (hostFiles !== undefined && hostFiles.readdirEntries !== undefined) {
++      // The files and the directories by name, a link among what it leads to, and the links' names.
++      const packed = hostFiles.readdirEntries(this.toOsPath(path));
++      if (packed === undefined) return new DirectoryEntries(files, directories, symlinks);
++      const links = packed[2];
++      return new DirectoryEntries(packed[0]!, packed[1]!, links !== undefined ? new Set<string>(links) : noSymlinks);
++    }
+     try {
+       entries = readdirSync(this.toOsPath(path), { withFileTypes: true });
+     } catch {
+@@ -200,6 +228,12 @@ class NodeSystem extends System {
+ 
+   realpath(path: string): string {
+     if (isNetworkPath(path)) return path;
++    if (hostFiles !== undefined && hostFiles.realpath !== undefined) {
++      const found = hostFiles.realpath(path);
++      if (found === undefined) return path;
++      const real = normalizePath(found);
++      return isNetworkPath(real) ? path : real;
++    }
+     try {
+       // A local path may resolve to a network location (a mapped network drive): keep the original.
+       const real = normalizePath(realpathSync(path));
+@@ -312,6 +346,13 @@ export const watching = -1;
+ 
+ /** Runs the tsc command line `args` and returns the exit status, or `watching`. */
+ export function runTsc(args: readonly string[], libraryPath: string): number {
++  // One compile, whose files do not change while it runs: the host's cache of its file calls is shared
++  // by this thread and the parse threads. A watch or a build keeps none (`runCommandLineResult`).
++  if (hostFiles !== undefined && hostFiles.enableVfsCache !== undefined) {
++    let once = true;
++    for (const arg of args) if (arg === '-w' || arg === '--watch' || arg === '-b' || arg === '--build') once = false;
++    if (once) hostFiles.enableVfsCache();
++  }
+   const sys = tscSystem(libraryPath);
+   return runCommandLineResult(sys, executeCommandLine(sys, args));
+ }
+@@ -392,6 +433,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
+     return watching;
+   }
+   if (result.kind === 'build') {
++    if (hostFiles !== undefined && hostFiles.disableVfsCache !== undefined) hostFiles.disableVfsCache();
+     if (result.commandLine.compilerOptions.watch === true) {
+       if (!superviseWatch()) watchBuild(sys, result.commandLine);
+       return watching;
+@@ -403,6 +445,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
+     });
+     return status ?? watching;
+   }
++  if (hostFiles !== undefined && hostFiles.disableVfsCache !== undefined) hostFiles.disableVfsCache();
+   if (!superviseWatch()) watch(sys, result.config, result.commandLine);
+   return watching;
+ }

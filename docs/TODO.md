@@ -14527,3 +14527,53 @@ Next on this base, by what the timelines show: the statement forks for a file la
 (the compiler project: 246 against 156 ms), the parse threads' start (zod's 19 ms before the first thread),
 the host's file calls (`0018` / `0019` of the earlier base), then the single thread (twice tsrs's time, parse
 2.7 to 3.1 times).
+
+### Session 372 (4): upstream's base, the statements of a huge container shared, the host's file calls
+
+On `build/tsc-ts-up-garnet` (`garnet-up`), as patches of `benchmarks/tsc_ts_native/upstream/patches`:
+- **`0004` the statements of a huge container** (shared-statements.ts). The compiler project's checker of
+  checker.ts ran 202 ms where the nine others were done after 82 to 94. A container of 200,000 characters or
+  more (a file, the body of a function at the top of one) has a cursor over its statements in shared memory:
+  the file's checker takes them from it one at a time, and a checker of the fixed ranges with help that has no
+  file left takes runs of what remains, with its own checker. No fork (the earlier base's `0004` / `0014` shared a
+  checker's statements with forks of itself, which had its types; a helper here resolves again what the file's
+  checker had: the checkers' instructions 9.53 to 10.46 G). The file is clean or checked again: where neither
+  its checker nor a helper has a diagnostic in it the file's checker's diagnostics stand, else a new checker
+  checks it whole on the main thread, as upstream does for a declaration file checked in ranges; a helper
+  leaves a container whose file has a diagnostic. Taking statements is taking another's files for the rule of
+  `0002`. The compiler project 277 to 197 ms (minimum of 11, ten checkers), every checker ending within 10 ms of
+  the others.
+- **`0005` the host's file calls** (the file-system parts of the earlier `0018` / `0019`): `readFileUtf8`, `statKind`,
+  `readdirEntries`, `realpath`, `fileSize`, the cache shared by the threads of one compile, directories read
+  ahead for the config's patterns, and a file's existence from its directory's cached entries. zod's parse
+  threads start 14 ms in where it was 22 to 25 (its patterns walk the whole tree before the first root file is
+  matched) and its main thread runs 1.14 to 0.80 G instructions; zod 560 to 522 ms, playwright 341 to 319.
+
+Gates of the five patches together: the five projects four ways (`tsc_ts_up_same.sh`), also with every
+container shared (`TSC_TS_SHARE_STATEMENTS=1`); the corpus on one thread and with two checkers, 6,537 of 6,537
+(with every container shared, 488 cases had a diagnostic in a shared file and were checked again whole);
+`TSAOT_PUBLISH_PROTECT=1 TSAOT_ARENA_CHECK=1` on the five projects.
+
+Tried and not kept:
+- The parse threads started once matching the patterns takes a millisecond: zod's first root file is matched
+  20 ms in, the walk before it is the time (`0005` is what shortens it).
+- Upstream's library pre-phase below its floor of 4.5 M characters (a knob, `TSC_TS_PREPHASE_TEXT=0`):
+  playwright 311 to 418 ms, vue 334 to 441, zod 494 to 601, the compiler project 212 to 303. The floor is right
+  under garnet too; sharing by records does not pay on these five.
+
+Lined up against tsrs (`tsc_ts_vs_tsrs.py`, minimum of 9 on a machine busier than in (3); upstream as it is /
+with the five patches / the earlier base's patched 7.0.2 / tsrs): every core, compiler 280 / 198 / 173 / 131 (tsrs
+`--fast`), vue 559 / 325 / 264 / 133, hono 103 / 93 / 89 / 47, zod 892 / 513 / 438 / 219, playwright 306 / 297 / 288 /
+148; four checkers, compiler 254 / 232 / 205 / 157, vue 701 / 396 / 314 / 197, hono 102 / 97 / 95 / 70, zod 1,059 /
+564 / 469 / 335, playwright 327 / 355 / 307 / 204; one thread 2.0 to 2.2 times tsrs, unchanged.
+
+Where the time is now (timelines): the checkers start at 60 ms (compiler: the parse of checker.ts alone, 45 ms
+on one thread, ends the phase 25 ms after every other file), 57 (vue), 91 (playwright), 131 (zod: the program
+built, the globals merged and the fork take 29 ms of the main thread after the parse); the check is 150 ms
+(compiler), 260 (vue, kept fixed: its checkers end 99 to 315 ms in), 205 (playwright), 350 (zod). The checkers'
+instructions against one thread's check: +26% (vue), +41% (compiler), +45% (playwright), +49% (zod), +112% (hono).
+
+Next: the single thread (parse 2.7 to 3.1 times tsrs: the scanner's identifiers are 14% of a parse thread's
+work), the work the checkers repeat (a helper's cold start on a shared container among it), a file without its
+function bodies for the checkers to start before checker.ts is parsed (the earlier `0006`; with `0004` every
+helper needs the file in full).

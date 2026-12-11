@@ -45,6 +45,8 @@ followed by `git diff <commit>~1 <commit> -- packages/tsc-ts/src`.
 | `0001-workers-started-together` | the parse threads, then the checker threads, are made unstarted and started at once (one fork of the caller, `docs/fork_workers_design.md`) |
 | `0002-fixed-ranges-with-help` | a check starts on the fixed ranges, a checker whose range is empty taking the end of another's; a round of the shared queue ends at its first instantiation limit instead of at its end (below) |
 | `0003-parse-in-a-scope` | a parse thread reads, parses, binds and grammar-checks a file inside a scope of the host's (garnet's arena, `docs/arena_design.md`: kept untraced, published when it ends, so a file's publish walks no tree) |
+| `0004-shared-statements` | the statements of a container of 200,000 characters or more (a file, a top-level function's body) are taken from a cursor in shared memory by the file's checker and by the checkers that have no file left; the file is clean or checked again whole |
+| `0005-host-file-calls` | the host's own file calls where it has them (a text, a path's kind, a directory's entries sorted with its links resolved, its cache shared by the threads of one compile, directories read ahead for the config's patterns), and a file's existence answered from its directory's cached entries |
 
 ### `0002`: a program with an instantiation limit is checked once
 
