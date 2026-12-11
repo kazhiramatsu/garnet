@@ -804,6 +804,23 @@ export class ClassExtractor {
     const decls = sym?.getDeclarations() ?? [];
     return decls.length > 0 && decls.every((d) => d.getSourceFile().isDeclarationFile);
   }
+  /** An assignment used as a value whose right side is a container constructed empty
+   *  (`this.m = m = new Map()`, `return (this.s ??= new Set())`): the operands whose values it can
+   *  also be, none for `=` and the target for `??=`, `||=` and `&&=`. The whole expression's type
+   *  has the empty container's `Map<any, any>` in it, which is no value. Undefined for any other
+   *  expression. */
+  private emptyAssignmentSources(n: ts.Node): ts.Expression[] | undefined {
+    if (!ts.isBinaryExpression(n)) return undefined;
+    const op = n.operatorToken.kind;
+    const logical = op === ts.SyntaxKind.QuestionQuestionEqualsToken || op === ts.SyntaxKind.BarBarEqualsToken ||
+      op === ts.SyntaxKind.AmpersandAmpersandEqualsToken;
+    if (op !== ts.SyntaxKind.EqualsToken && !logical) return undefined;
+    let right = n.right;
+    while (ts.isParenthesizedExpression(right)) right = right.expression;
+    const rest = this.emptyLibraryValue(right) ? [] : this.emptyAssignmentSources(right);
+    if (rest === undefined) return undefined;
+    return logical ? [n.left, ...rest] : rest;
+  }
   /** The classes `t` names at its top level (itself or a union member). */
   private topClasses(t: ts.Type): number[] {
     const out: number[] = [];
@@ -867,7 +884,10 @@ export class ClassExtractor {
             // is not an instance of any class.
             const literal = (ts.isObjectLiteralExpression(n) && !n.properties.some(ts.isSpreadAssignment)) ||
               (ts.isArrayLiteralExpression(n) && !n.elements.some(ts.isSpreadElement));
-            if (literal) {
+            const emptied = this.emptyAssignmentSources(n);
+            if (emptied !== undefined) {
+              for (const e of emptied) this.flowInto(checker.getTypeAtLocation(e), ct, "flow", n, 0);
+            } else if (literal) {
               for (const c of this.topClasses(ct)) {
                 const ctype = (ct.isUnion() ? ct.types : [ct]).find((m) => this.classIdOfInstanceType(m) === c)!;
                 if (checker.isTypeAssignableTo(st, ctype)) this.seedFlow(c, `flow: ${checker.typeToString(st)}${this.flowSite(n)}`);
