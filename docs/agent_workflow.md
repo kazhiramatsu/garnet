@@ -392,6 +392,11 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   and stops the command in the loader until the sampler has read the
   binary, so a run of half a second is sampled whole. `--match RE` for the
   functions of one subject, `--keep FILE` for the sampler's own report.
+- **Where the tested arrays come from** (`scripts/prof_array_origins.py
+  <pcs> <binary> <units> [program.json]`, Session 373): the samples on
+  lines with a tested array access, by what defines the receiver in its
+  function (a parameter, a field read and by which guard, a call's result,
+  an element of another array). It decided which fact to build first.
 - A **measurement variant** settles what a profile only suggests: build the
   binary with one mechanism removed (a header copy with a function stubbed,
   a regex over the generated C, an env knob) and compare instructions and
@@ -411,10 +416,9 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   again), `TSAOT_MEASURE_ARRAYS=param,field,call,builtin` (unsound: the
   arrays that arrive from those places taken for arrays, the ceiling of a
   fact about each), `TSAOT_LENGTH_STORE=0` (an array's `length = n` by the
-  property cache again), `TSAOT_ARRAY_FACTS=measure` (unsound as it is:
-  the program's array facts by rounds, their accesses with the object test
-  alone; `TSAOT_ARRAY_FACTS_LOG=1` and `TSAOT_ARRAY_FACTS_WHY=name,...`
-  say what is left and what refuted a name). One is a define of the header, on the C compiler's command line
+  property cache again), `TSAOT_ARRAY_FIELDS=0` (no array fields: every
+  field's array is tested again; `TSAOT_ARRAY_FIELDS_LOG=1` prints the
+  rounds and the proven fields, `=name,...` what lowered a name). One is a define of the header, on the C compiler's command line
   (`up-m3:TSAOT_NATIVE_CC=cc -O2 ... -DTSAOT_MEASURE_ARRAY_TRUST`): unsound,
   every receiver of an element read and of a length taken for an array, the
   ceiling of proving arrays. A statistics build is both compile

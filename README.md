@@ -602,6 +602,13 @@ wrong, which the TypeScript checker cannot see through an `any`:
   integer is stored as an integer. A store of a fraction into it through an
   `any`-typed receiver then throws a TypeError naming the field, where Node.js
   stores the fraction. `TSAOT_INT_STORE_FIELDS=0` keeps such fields doubles.
+- A class field declared an array, into which every typed store in the program
+  stores an array, is read as one without a test. A store the compiler cannot
+  see (a computed key, `Object.assign`, `Reflect.set` on a value whose type
+  hides the class) of something that is no array then throws a TypeError naming
+  the field, where Node.js stores it. Only in programs that use no `Proxy`, no
+  `call` / `apply` / `bind` on methods and no prototype changes;
+  `TSAOT_ARRAY_FIELDS=0` keeps the test.
 
 Compiling with `--untyped` removes the first three, at a cost in speed.
 

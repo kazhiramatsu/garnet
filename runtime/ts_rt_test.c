@@ -251,6 +251,18 @@ static int write_throws(tsv obj, ts_key key, tsv val){
   ts_eh_pop();
   return 0;
 }
+static int pic_write_throws(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
+  ts_handler* h = ts_eh_push();
+  if (ts_setjmp(h->buf) != 0){
+    ts_gc_set_root_depth(h->gc_root_len);
+    ts_frame_restore(h->frame_top);
+    ts_eh_pop();
+    return 1;
+  }
+  ts_set_sized_pic_inline(obj, key, val, ic);
+  ts_eh_pop();
+  return 0;
+}
 static int map_set_throws(tsv m){
   ts_handler* h = ts_eh_push();
   if (ts_setjmp(h->buf) != 0){
@@ -1094,6 +1106,7 @@ int main(){
     registry_protos[i]=ts_new_proto(); ts_gc_root(&registry_protos[i]);
     registry_fields[i].name_id=registry_key;
     registry_fields[i].numeric=(i&1);
+    registry_fields[i].fact=0;
     registry_fields[i].offset=(i&1)
       ? offsetof(registry_test_class,numeric)
       : offsetof(registry_test_class,boxed);
@@ -1110,6 +1123,41 @@ int main(){
     ts_gc_unroot(1);
   }
   CK("class registry growth", registry_ok);
+  {
+    /* a field with a fact (ts_class_field.fact): a store by key of an array is taken, by the site's cache
+       too once it has seen the class, and the field keeps what it held when another value is refused */
+    static ts_class_field fact_field;
+    const ts_key fact_key=470002u;
+    tsv fact_proto=ts_new_proto(); ts_gc_root(&fact_proto);
+    fact_field.name_id=fact_key; fact_field.numeric=0; fact_field.offset=offsetof(registry_test_class,boxed);
+    fact_field.fact=TS_FIELD_FACT_ARRAY;
+    ts_register_class(fact_proto,&fact_field,1);
+    tsv inst=ts_new_sized(sizeof(registry_test_class)); ts_gc_root(&inst);
+    ((registry_test_class*)ts_ptr(inst))->o.proto=fact_proto;
+    tsv arr1=ts_new_array(0); ts_gc_root(&arr1);
+    tsv arr2=ts_new_array(0); ts_gc_root(&arr2);
+    ts_prop_ic fact_ic=TS_PROP_IC_INIT;
+    int fact_ok=1;
+    for (int round=0; round<4; round++){
+      tsv a = (round&1) ? arr2 : arr1;
+      ts_set_sized_pic_inline(inst,fact_key,a,&fact_ic);
+      if (ts_get(inst,fact_key) != a) fact_ok=0;
+    }
+    ts_set(inst,fact_key,arr1);
+    if (ts_get(inst,fact_key) != arr1) fact_ok=0;
+    int refused=0;
+    refused += write_throws(inst,fact_key,ts_num(5));
+    if (ts_get(inst,fact_key) != arr1) fact_ok=0;
+    refused += pic_write_throws(inst,fact_key,TS_UNDEFINED,&fact_ic);
+    if (ts_get(inst,fact_key) != arr1) fact_ok=0;
+    fact_ic.megamorphic=1;
+    refused += pic_write_throws(inst,fact_key,ts_new_object(),&fact_ic);
+    if (ts_get(inst,fact_key) != arr1) fact_ok=0;
+    ts_set_sized_pic_inline(inst,fact_key,arr2,&fact_ic);
+    if (ts_get(inst,fact_key) != arr2) fact_ok=0;
+    CK("a field with a fact: arrays stored, other values refused", fact_ok && refused==3);
+    ts_gc_unroot(4);
+  }
   tsv impostor=ts_new_object(); ts_gc_root(&impostor);
   ((ts_object*)ts_ptr(impostor))->proto=registry_protos[REGISTRY_TEST_COUNT-1];
   ts_set(impostor,registry_key,ts_num(777));

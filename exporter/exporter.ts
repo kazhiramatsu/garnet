@@ -12609,7 +12609,7 @@ class Exporter {
           let tag = "tsv";
           if (prop && !(prop.declarations ?? []).some((d) => this.unsafeFieldDecls.has(d))) {
             const ft = this.checker.getTypeOfSymbolAtLocation(prop, node);
-            tag = this.classify(ft) === "primitive" ? (this.isInt32ValuedType(ft) ? "int32" : "number") : "tsv";
+            tag = this.classify(ft) === "primitive" ? (this.isInt32ValuedType(ft) ? "int32" : "number") : this.isArrayValuedType(ft) ? "array" : "tsv";
           }
           if (!m.has(fname)) m.set(fname, new Set());
           m.get(fname)!.add(tag);
@@ -12617,6 +12617,25 @@ class Exporter {
         id = info.parentId;
       }
     } catch { /* be conservative on any checker hiccup */ }
+  }
+
+  /** Is every value of `t` an array, undefined or null, and some an array? The declared type of a field
+   *  whose stores the analyzer may then prove (docs/receiver_proofs_design.md, "Array fields"): the tag
+   *  says what the program declares, not what it stores. */
+  isArrayValuedType(t: ts.Type): boolean {
+    const F = ts.TypeFlags;
+    try {
+      const members = t.flags & F.Union ? (t as ts.UnionType).types : [t];
+      let some = false;
+      for (const m of members) {
+        if (m.flags & (F.Undefined | F.Null)) continue;
+        if (!(this.checker.isArrayType(m) || this.checker.isTupleType(m))) return false;
+        some = true;
+      }
+      return some;
+    } catch {
+      return false;
+    }
   }
 
   /** Is every value of `t` an int32? A numeric enum whose members are all
@@ -12656,7 +12675,9 @@ class Exporter {
     for (const [fname, tags] of m) {
       if (tags.size === 1) {
         const tag = [...tags][0];
-        if (tag === "number" || tag === "int32") out[fname] = tag; // only specialize true scalars
+        // (only true scalars are specialized; "array" changes no representation: it names a field the
+        // analyzer may prove to hold arrays)
+        if (tag === "number" || tag === "int32" || tag === "array") out[fname] = tag;
       } else if (tags.size === 2 && tags.has("number") && tags.has("int32")) {
         out[fname] = "number"; // an int32 at some sites, a number at others: a double
       }

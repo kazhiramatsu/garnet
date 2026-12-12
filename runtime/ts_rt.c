@@ -3315,7 +3315,7 @@ static void ts_array_set_grow(ts_array* a, uint32_t i, tsv v){
   a->len = i + 1u;
   array_write_barrier(a, i, v);
 }
-void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_set(arr, ((ts_array*)ts_obj_ptr(arr))->len, v); else if (TS_ARRAY_PROXY(arr)) ts_method_dynamic(arr, "push", &v, 1); }
+void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_set(arr, ((ts_array*)ts_obj_ptr(arr))->len, v); else if (ts_is_undef(arr) || ts_is_null(arr)) ts_throw_cannot_read(arr, "push"); /* (V8 names the method it could not read) */ else if (TS_ARRAY_PROXY(arr)) ts_method_dynamic(arr, "push", &v, 1); }
 void ts_array_push_hole(tsv arr){
   if (!ts_is_indexed_array_fast(arr)) return;
   ts_array* a = ts_obj_ptr(arr);
@@ -3345,6 +3345,8 @@ static inline int is_accessor(tsv v){
 typedef struct ts_class_reg ts_class_reg;
 static ts_class_reg* class_reg_for(ts_object* o);
 static int g_has_class_regs = 0;
+static int g_fact_fields;                                  /* a registered class has a field with a fact */
+static int fact_level_of(ts_object* o, ts_key key);
 /* If key names a struct field of o, return its byte offset (>=0) via *off and
    its TS_FIELD_* kind via *numeric, and return 1. Else return 0. */
 static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeric);
@@ -9493,10 +9495,12 @@ static tsv arrlike_splice(tsv recv, const tsv* args, int nargs){
    every argument (vue's instrumented push sees them together, as V8 does); the result is the new
    length that call returns. */
 double ts_array_push_foreign(tsv arr, const tsv* args, int n){
+  if (ts_is_undef(arr) || ts_is_null(arr)) ts_throw_cannot_read(arr, "push");   /* (V8 names the method it could not read) */
   if (TS_ARRAY_PROXY(arr)) return ts_number_coerce(ts_method_dynamic(arr, "push", args, n));
   return 0;
 }
 double ts_array_unshift_foreign(tsv arr, const tsv* args, int n){
+  if (ts_is_undef(arr) || ts_is_null(arr)) ts_throw_cannot_read(arr, "unshift");
   if (TS_ARRAY_PROXY(arr)) return ts_number_coerce(ts_method_dynamic(arr, "unshift", args, n));
   return 0;
 }
@@ -9845,10 +9849,16 @@ double ts_array_indexof(tsv arr, tsv v, double from, int has_from){
   for(long i=s;i<n;i++) if(!array_is_hole(a->data[i]) && ts_strict_eq(a->data[i], v)) return (double)i;
   return -1;
 }
-void ts_array_fact_failed(tsv v){
-  (void)ts_array_len_foreign(v);   /* undefined, null: the TypeError of a read of `length` */
-  ts_abort_msg("TSAOT_ARRAY_FACTS=measure: a value taken for an array, undefined or null is none of them");
+/* The failing sides of the accesses of a proven array (ts_rt.h): the tested access's own answer for the
+   value, which throws for undefined and null; then, for a value the proof excludes, a TypeError. */
+static void array_proof_broken(void){
+  ts_throw_type_error_msg("a value the program's stores prove an array is not one (garnet: TSAOT_ARRAY_FIELDS=0 compiles without the proof)");
+  ts_abort_msg("a value the program's stores prove an array is not one");
 }
+void ts_array_maybe_len_failed(tsv v){ (void)ts_array_len_foreign(v); array_proof_broken(); __builtin_unreachable(); }
+void ts_array_maybe_get_failed(tsv v, int64_t i){ (void)ts_array_get_key_i64(v, i); array_proof_broken(); __builtin_unreachable(); }
+void ts_array_maybe_set_failed(tsv v, int64_t i, tsv x){ ts_array_set_key_i64(v, i, x); array_proof_broken(); __builtin_unreachable(); }
+void ts_array_maybe_push_failed(tsv v, tsv x){ ts_array_push(v, x); array_proof_broken(); __builtin_unreachable(); }
 int ts_array_includes(tsv arr, tsv v, double from, int has_from){
   /* Array.includes uses SameValueZero, which (unlike indexOf's strict ===)
      treats NaN as equal to NaN. (+0/-0 already compare equal under ===.) */
@@ -15669,6 +15679,7 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
   reg->proto = proto;
   reg->fields = fields;
   reg->nfields = nfields;
+  for (int i = 0; i < nfields; i++) if (fields[i].fact) g_fact_fields = 1;
   reg->min_size = sizeof(ts_sized_head);
   for (int i = 0; i < nfields; i++){
     size_t width = ts_class_field_width(fields[i].numeric);
@@ -16196,7 +16207,9 @@ static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeri
       *off = e->offset; *numeric = e->numeric; return 1;
     }
     int r = class_field_lookup_by_proto(o, key, off, numeric);
-    e->cls = w; e->key = key; e->epoch = g_ts_class_layout_epoch; e->found = r;
+    /* (`found`: 1, plus the level of a field with a fact, which the inline store by the class word leaves
+       to the store that checks) */
+    e->cls = w; e->key = key; e->epoch = g_ts_class_layout_epoch; e->found = r ? 1 + (g_fact_fields ? fact_level_of(o, key) : 0) : 0;
     if (r){ e->offset = (uint32_t)*off; e->numeric = *numeric; }
     return r;
   }
@@ -16224,6 +16237,23 @@ static int class_field_lookup_by_proto(ts_object* o, ts_key key, size_t* off, in
     *off = cache->offset; *numeric = cache->numeric; return ts_obj_sized_bytes(o) >= cache->min_size;
   }
   return 0;
+}
+/* A field the compiler proved to hold arrays (ts_class_field.fact): its level for a store by key, 0 for
+   any other field. g_fact_fields is set once a registered class has one. */
+static int g_fact_fields = 0;
+static int fact_level_of(ts_object* o, ts_key key){
+  ts_class_reg* reg = class_reg_for(o);
+  if (!reg) return 0;
+  for (int i = 0; i < reg->nfields; i++) if (reg->fields[i].name_id == key) return reg->fields[i].fact;
+  return 0;
+}
+static void fact_store_check(int level, tsv v, ts_key key){
+  if (ts_is_indexed_array_fast(v)) return;
+  if (level == TS_FIELD_FACT_ARRAY_OR_NULLISH && (ts_is_undef(v) || ts_is_null(v))) return;
+  const char* nm = ts_field_name(key);
+  char msg[256];
+  snprintf(msg, sizeof msg, "the array field '%s' receives a value that is not an array (garnet: every store the program shows stores one; TSAOT_ARRAY_FIELDS=0 compiles without the proof)", nm ? nm : "?");
+  ts_throw_type_error_msg(msg);
 }
 void ts_throw_int32_field(double d){
   char buf[64]; ts_fmt_num(d, buf, sizeof buf);
@@ -16258,7 +16288,10 @@ static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_ke
     case TS_FIELD_INTEGER: { long long i = ts_int_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_WIDE_INT32: { long long i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_DOUBLE: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
-    default: memcpy(at, &v, sizeof v); ts_write_barrier(ts_obj(o), v); break;
+    default:
+      /* a field the compiler reads as an array without a test keeps holding one */
+      if (TS_RT_UNLIKELY(g_fact_fields)){ int level = fact_level_of(o, key); if (level) fact_store_check(level, v, key); }
+      memcpy(at, &v, sizeof v); ts_write_barrier(ts_obj(o), v); break;
   }
 }
 /* does object o (a typed class instance) have a struct field named `key`? The
@@ -23785,7 +23818,9 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
       if (g_has_class_regs && class_field_lookup(o, key, &off, &numeric)){
         if (ts_obj_integrity(o) & 1u){ ts_throw_readonly_write(obj, key); return; }
         struct_field_set(o, off, numeric, val, key);
-        prop_ic_fill_struct(ic, o, key, off, numeric); return;
+        /* (a field with a fact is not cached: the site's inline store would not check the value) */
+        if (!(g_fact_fields && fact_level_of(o, key))) prop_ic_fill_struct(ic, o, key, off, numeric);
+        return;
       }
       uint32_t len_before = obj_map(o)->len, shape_before = o->shape;
       ts_pref p = ts_set_named_prop(obj, o, key, val, 0);

@@ -429,10 +429,7 @@ fn emit_program_with_string_plans(
     set_length_fields(program);
     let indirect_funcs = infer_indirect_funcs(program);
     set_int_store_fields(infer_int_store_fields(program, &indirect_funcs));
-    if array_facts_measured() {
-        let facts = infer_array_facts(program, &indirect_funcs);
-        *ARRAY_FACTS.write().unwrap() = facts;
-    }
+    *ARRAY_FACTS.write().unwrap() = infer_array_facts(program);
     let param_facts_by_func = infer_program_param_facts(program, &indirect_funcs);
     let i64_fast = infer_i64_fast_funcs(program, &indirect_funcs, &param_facts_by_func);
     infer_int_record_slots(program, &param_facts_by_func, &i64_fast);
@@ -1763,13 +1760,16 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
     for (cid, fields) in &typed {
         let _ = writeln!(s, "static ts_class_field CLASS_FIELDS_{}[] = {{", cid);
         for (fid, kind) in fields {
+            // (an array field's level, which the runtime's stores by key keep: `ts_class_field.fact`)
+            let fact = ARRAY_FACTS.read().unwrap().field_level(*cid, *fid, &classes);
             let _ = writeln!(
                 s,
-                "  {{ {}u, offsetof(struct {}, f{}), {} }},",
+                "  {{ {}u, offsetof(struct {}, f{}), {}{} }},",
                 fid,
                 struct_name(*cid),
                 fid,
-                kind
+                kind,
+                if fact == ARR_NONE { String::new() } else { format!(", {}", fact) }
             );
         }
         s.push_str("};\n");
@@ -2061,8 +2061,8 @@ struct Ctx<'a> {
     /// The locals that hold an array at every use (`known_array_locals`): their length, element reads,
     /// element stores and pushes test no receiver.
     known_arrays: BTreeSet<u32>,
-    /// TSAOT_ARRAY_FACTS=measure: the locals that hold an array, undefined or null by the program's facts
-    /// (`infer_array_facts`); their accesses test that the value is an object and nothing else.
+    /// The locals that hold an array, undefined or null by the program's array fields (`array_locals`):
+    /// their accesses test that the value is an object, by a failing side that does not return.
     maybe_arrays: BTreeSet<u32>,
     /// The entry without a frame being emitted (docs/frameless_entry_design.md): the statement by
     /// which a path that would call or store leaves for the function in full, and the name it
@@ -6596,366 +6596,543 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
     }
     false
 }
-/// TSAOT_ARRAY_FACTS=measure (docs/receiver_proofs_design.md, "Arrays"; a measurement, unsound as it is):
-/// the fields, parameters, returns and globals that hold an array, undefined or null by every store, call,
-/// return and assignment the program resolves, and their accesses with the object test alone. What it
-/// leaves out is what makes it a measurement: a call the program does not resolve can pass a parameter
-/// anything (`docs/param_facts_design.md`: the generic entry would test and take a wide entry), and a
-/// store by a computed key or through `any` can put anything in a field (the slot would have a kind the
-/// dynamic stores check, as the integer slots have).
-fn array_facts_measured() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TSAOT_ARRAY_FACTS").as_deref() == Ok("measure"))
+/* ---- Array fields (docs/receiver_proofs_design.md, "Array fields") ----
+   A class field the program declares an array (the exporter's `array` tag: an array or tuple type, with
+   or without undefined and null) and into which every store the program shows stores one is read without
+   the test of its kind. Two levels: ARR_MAYBE, an array, undefined or null (the read keeps the object
+   test, whose failing side does not return: undefined and null throw there as they do in the tested
+   access); ARR_ALWAYS, an array whenever the field can be read (no test), which also asks that the
+   class's constructor stores the field before `this` can be seen by anything else. A function whose
+   every return is such a value has the fact for its result.
+
+   The proof is of the stores the program shows. A store it does not show (a computed key, Object.assign,
+   Reflect.set, a receiver of no class) is checked where it runs: the class's descriptor names the field,
+   and the runtime's store by key refuses another value with a TypeError that names the field
+   (`ts_class_field.fact`; V8 stores the value: the deviation of the integer slots,
+   docs/int32_fields_design.md). TSAOT_ARRAY_FIELDS=0 compiles without the proof. */
+fn array_fields_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_ARRAY_FIELDS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
 }
-#[derive(Default)]
+const ARR_NONE: u8 = 0;
+const ARR_MAYBE: u8 = 1;
+const ARR_ALWAYS: u8 = 2;
 struct ArrayFacts {
-    /// (declaring class, field)
-    fields: BTreeSet<(u32, u32)>,
-    /// (function, parameter local)
-    params: BTreeSet<(u32, u32)>,
-    returns: BTreeSet<u32>,
-    globals: BTreeSet<u32>,
+    /// (owner class, field) -> ARR_MAYBE or ARR_ALWAYS; the owner is the class that declares the field, a
+    /// specialization clone's generic class for the clone
+    fields: BTreeMap<(u32, u32), u8>,
+    /// function -> the level of its result
+    returns: BTreeMap<u32, u8>,
+    /// a specialization clone -> its generic class: each runs the other's methods on its instances, through
+    /// one layout (the exporter's note at `uniformFieldTypes`), so their fields are one
+    family: BTreeMap<u32, u32>,
 }
-static ARRAY_FACTS: std::sync::RwLock<ArrayFacts> = std::sync::RwLock::new(ArrayFacts {
-    fields: BTreeSet::new(),
-    params: BTreeSet::new(),
-    returns: BTreeSet::new(),
-    globals: BTreeSet::new(),
-});
-/// The locals of `f` that hold an array, undefined or null under `facts`: every definition of the local
-/// is one (an array literal, undefined, null, the array a `for..of` walks, a rest, a copy of such a local,
-/// a load of a field or a global with the fact, a call of functions that return one, a builtin that makes
-/// an array), and a parameter has the fact. The greatest set: a loop's copies assume each other.
-fn array_fact_locals(f: &Function, facts: &ArrayFacts, local_class: &BTreeMap<u32, u32>, classes: &BTreeMap<u32, &ClassDef>) -> BTreeSet<u32> {
+static ARRAY_FACTS: std::sync::RwLock<ArrayFacts> =
+    std::sync::RwLock::new(ArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), family: BTreeMap::new() });
+impl ArrayFacts {
+    fn owner(&self, c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> Option<(u32, u32)> {
+        let d = declaring_class(c, field, classes)?;
+        Some((self.family.get(&d).copied().unwrap_or(d), field))
+    }
+    /// The level of field `field` read or written through class `c`'s struct.
+    fn field_level(&self, c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> u8 {
+        if self.fields.is_empty() {
+            return ARR_NONE;
+        }
+        self.owner(c, field, classes).and_then(|k| self.fields.get(&k).copied()).unwrap_or(ARR_NONE)
+    }
+}
+/// The levels of a function's locals under `facts`: ARR_ALWAYS for a local that holds an array at every use
+/// (one definition, by an array literal, the array a `for..of` walks, a read of an always-array field, a call
+/// of functions that always return one, or a copy of such a local; and no use that could come before the
+/// definition: `known_arrays_walk`), ARR_MAYBE for a local whose every definition is an array, undefined or
+/// null (a local read before any of them ran is undefined). A field read counts only where it has no side
+/// that answers from anything but the field (`direct_only_class`). Locals of no level are left out.
+fn array_locals(
+    f: &Function,
+    facts: &ArrayFacts,
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+) -> BTreeMap<u32, u8> {
+    enum Def {
+        Level(u8),
+        Copy(u32),
+    }
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
-    // per local: its definitions that are one unconditionally, the locals its copies copy, and whether a
-    // definition is neither
-    let mut fits: BTreeSet<u32> = BTreeSet::new();
-    let mut copies: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    let mut other: BTreeSet<u32> = BTreeSet::new();
-    let params: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    let mut defs: BTreeMap<u32, Vec<Def>> = BTreeMap::new();
     for p in &f.params {
-        if facts.params.contains(&(f.id.0, p.0)) {
-            fits.insert(p.0);
-        } else {
-            other.insert(p.0);
-        }
+        defs.entry(p.0).or_default().push(Def::Level(ARR_NONE));
     }
     for inst in &flat {
         if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
-            other.insert(v.0);
+            defs.entry(v.0).or_default().push(Def::Level(ARR_NONE));
         }
         let Some(d) = inst_def_local(inst) else { continue };
-        let ok = match inst {
-            Inst::AllocArray { .. } | Inst::ArraySlice { .. } => true,
-            Inst::Const { value: ConstVal::Undef | ConstVal::Null, .. } => true,
-            Inst::Copy { src, .. } => {
-                copies.entry(d).or_default().push(src.0);
-                continue;
+        let def = match inst {
+            Inst::AllocArray { .. } => Def::Level(ARR_ALWAYS),
+            Inst::CallBuiltinStatic { builtin, .. } if builtin == "forof.arraySource" => Def::Level(ARR_ALWAYS),
+            Inst::Const { value: ConstVal::Undef | ConstVal::Null, .. } => Def::Level(ARR_MAYBE),
+            Inst::Copy { src, .. } => Def::Copy(src.0),
+            Inst::LoadField { obj, field, cls, .. } => Def::Level(
+                direct_only_class(local_class, classes, this_local, obj.0, *cls, field.0)
+                    .map_or(ARR_NONE, |c| facts.field_level(c, field.0, classes)),
+            ),
+            Inst::Call { callee: CalleeRef::Direct { func }, .. } => {
+                Def::Level(facts.returns.get(&func.0).copied().unwrap_or(ARR_NONE))
             }
-            Inst::LoadField { obj, field, cls, .. } => {
-                let class = local_class.get(&obj.0).copied().or(if *cls != 0 { Some(*cls - 1) } else { None });
-                class
-                    .and_then(|c| declaring_class(c, field.0, classes))
-                    .map_or(false, |dc| facts.fields.contains(&(dc, field.0)))
-            }
-            Inst::LoadGlobal { gref, .. } => facts.globals.contains(&gref.0),
-            Inst::Call { callee: CalleeRef::Direct { func }, .. } => facts.returns.contains(&func.0),
-            Inst::Call { callee: CalleeRef::Set { funcs }, .. } => !funcs.is_empty() && funcs.iter().all(|g| facts.returns.contains(&g.0)),
-            Inst::CallBuiltinStatic { builtin, .. } => builtin == "forof.arraySource",
-            Inst::CallBuiltin { builtin, .. } => matches!(builtin.as_str(), "array.map" | "array.filter" | "array.slice" | "array.concat" | "string.split"),
-            _ => false,
+            Inst::Call { callee: CalleeRef::Set { funcs }, .. } if !funcs.is_empty() => Def::Level(
+                funcs.iter().map(|g| facts.returns.get(&g.0).copied().unwrap_or(ARR_NONE)).min().unwrap_or(ARR_NONE),
+            ),
+            _ => Def::Level(ARR_NONE),
         };
-        if ok {
-            fits.insert(d);
-        } else {
-            other.insert(d);
-        }
+        defs.entry(d).or_default().push(def);
     }
-    let _ = params;
-    // a local fits when no definition of it is another thing and every local it copies fits
-    let mut cand: BTreeSet<u32> = fits.iter().chain(copies.keys()).copied().filter(|x| !other.contains(x)).collect();
-    loop {
-        let before = cand.len();
-        let snapshot = cand.clone();
-        cand.retain(|x| copies.get(x).map_or(true, |srcs| srcs.iter().all(|y| snapshot.contains(y))));
-        if cand.len() == before {
-            break;
-        }
+    if !defs.values().any(|ds| ds.iter().any(|d| matches!(d, Def::Level(l) if *l != ARR_NONE))) {
+        return BTreeMap::new();
     }
-    cand
+    // the greatest levels under which every definition has its local's level (a loop's copies assume each other)
+    let solve = |cap: &BTreeSet<u32>| -> BTreeMap<u32, u8> {
+        let mut level: BTreeMap<u32, u8> = defs.keys().map(|k| (*k, if cap.contains(k) { ARR_MAYBE } else { ARR_ALWAYS })).collect();
+        loop {
+            let mut changed = false;
+            for (x, ds) in &defs {
+                let mut lv = level[x];
+                for d in ds {
+                    lv = lv.min(match d {
+                        Def::Level(l) => *l,
+                        Def::Copy(y) => level.get(y).copied().unwrap_or(ARR_NONE),
+                    });
+                }
+                if level[x] != lv {
+                    level.insert(*x, lv);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return level;
+            }
+        }
+    };
+    let first = solve(&BTreeSet::new());
+    // an always-array local has one definition and no use before it; the others are capped
+    let strong: BTreeSet<u32> = first.iter().filter(|(_, l)| **l == ARR_ALWAYS).map(|(x, _)| *x).collect();
+    let single: BTreeSet<u32> = strong.iter().copied().filter(|x| defs[x].len() == 1).collect();
+    let mut early: BTreeSet<u32> = BTreeSet::new();
+    known_arrays_walk(&f.body, &single, &mut BTreeSet::new(), &mut early);
+    let cap: BTreeSet<u32> = strong.iter().copied().filter(|x| !single.contains(x) || early.contains(x)).collect();
+    let mut level = if cap.is_empty() { first } else { solve(&cap) };
+    level.retain(|_, l| *l != ARR_NONE);
+    level
 }
-/// The program's array facts (`ArrayFacts`): everything assumed, then refuted by a store, a call's
-/// argument, a return or a global's assignment of a value that is no array, undefined or null under what
-/// is still assumed, until a round refutes nothing. TSAOT_ARRAY_FACTS_LOG=1 says what is left.
-fn infer_array_facts(program: &Program, indirect: &BTreeSet<u32>) -> ArrayFacts {
-    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
-    let fclass = func_class(program);
-    let by_name = methods_by_name(program);
-    let fn_params: BTreeMap<u32, Vec<u32>> = program.functions.iter().map(|f| (f.id.0, f.params.iter().map(|p| p.0).collect())).collect();
-    // the functions that can run (as `infer_int_store_fields` has them), and those a resolved call enters
-    let mut live: BTreeSet<u32> = indirect.clone();
-    live.extend(fclass.keys().copied());
-    live.extend(program.exports.iter().map(|f| f.0));
-    let mut called: BTreeSet<u32> = BTreeSet::new();
-    for f in &program.functions {
-        if cname(f).ends_with("__module_init") {
-            live.insert(f.id.0);
+/// What is stored into a fresh instance before anything else can see it (the always-array level of a field
+/// needs its store there, at every place the program makes an instance).
+///
+/// From the instruction after an instance's allocation, or from a function's first instruction for its
+/// receiver: the stores of the instance's own fields in that sequence, up to the first instruction that
+/// names the instance otherwise (an argument, a stored value, a copy, a closure, a return of it); a direct
+/// call with the instance for its receiver (a constructor, `super`, a method) adds what that function
+/// stores first of its receiver, and ends the prefix, since the function may have shown the instance to
+/// anything after its own. In a callee a return ends the prefix too. A field read before its store is left
+/// out. Stores under a condition count for nothing.
+struct FirstStores<'a> {
+    funcs: &'a BTreeMap<u32, &'a Function>,
+    classes: &'a BTreeMap<u32, &'a ClassDef>,
+    memo: BTreeMap<(u32, u32), BTreeSet<u32>>,
+    active: BTreeSet<(u32, u32)>,
+}
+impl<'a> FirstStores<'a> {
+    /// The fields function `func` stores first of its receiver, an instance of `class`.
+    fn of_call(&mut self, func: u32, class: u32) -> BTreeSet<u32> {
+        let key = (func, class);
+        if let Some(r) = self.memo.get(&key) {
+            return r.clone();
         }
-        let mut flat = Vec::new();
-        flatten_inst(&f.body, &mut flat);
-        for inst in flat {
-            match inst {
-                Inst::Call { callee: CalleeRef::Direct { func }, .. } => {
-                    live.insert(func.0);
-                    called.insert(func.0);
+        let Some(f) = self.funcs.get(&func).copied() else { return BTreeSet::new() };
+        // (a function entered again while it is being read: nothing is known of the inner call)
+        if !f.takes_this || f.is_async || f.is_generator || !self.active.insert(key) {
+            return BTreeSet::new();
+        }
+        let r = match f.params.first() {
+            Some(this) => self.scan(&f.body, this.0, class, true),
+            None => BTreeSet::new(),
+        };
+        self.active.remove(&key);
+        self.memo.insert(key, r.clone());
+        r
+    }
+    fn scan(&mut self, seq: &'a [Inst], inst: u32, class: u32, in_callee: bool) -> BTreeSet<u32> {
+        let classes = self.classes;
+        let own = |field: u32| struct_direct_offset(class, field, classes).is_some();
+        let mut done: BTreeSet<u32> = BTreeSet::new();
+        let mut read_early: BTreeSet<u32> = BTreeSet::new();
+        for i in seq {
+            match i {
+                Inst::StoreField { obj, field, src, .. } if obj.0 == inst && src.0 != inst && own(field.0) => {
+                    done.insert(field.0);
+                    continue;
                 }
-                Inst::Call { callee: CalleeRef::Set { funcs }, .. } => {
-                    live.extend(funcs.iter().map(|g| g.0));
-                    called.extend(funcs.iter().map(|g| g.0));
+                Inst::Call { dst, callee: CalleeRef::Direct { func }, recv: Some(r), args, .. }
+                    if r.0 == inst && !args.iter().any(|x| x.0 == inst) && dst.map_or(true, |d| d.0 != inst) =>
+                {
+                    done.extend(self.of_call(func.0, class));
+                    break;
                 }
-                Inst::Call { callee: CalleeRef::Method { method, .. }, .. } => {
-                    if let Some(ts) = by_name.get(&method.0) {
-                        called.extend(ts.iter().copied());
+                _ => {}
+            }
+            let mut flat: Vec<&Inst> = Vec::new();
+            flatten_inst(std::slice::from_ref(i), &mut flat);
+            let mut ends = false;
+            for j in &flat {
+                match j {
+                    Inst::LoadField { dst, obj, field, .. } if obj.0 == inst && dst.0 != inst && own(field.0) => {
+                        if !done.contains(&field.0) {
+                            read_early.insert(field.0);
+                        }
                     }
+                    // a store under a condition: no initialization, and nothing that shows the instance
+                    Inst::StoreField { obj, field, src, .. } if obj.0 == inst && src.0 != inst && own(field.0) => {}
+                    Inst::Return { .. } if in_callee => ends = true,
+                    other => {
+                        if inst_def_local(other) == Some(inst) || any_used_local_shallow(other, &mut |u| u == inst) {
+                            ends = true;
+                        }
+                    }
+                }
+            }
+            if ends {
+                break;
+            }
+        }
+        done.retain(|x| !read_early.contains(x));
+        done
+    }
+}
+/// Per class, the fields stored first at every place the program makes an instance of it: every allocation
+/// (`new C(...)`: the allocation, the field initializers or the constructor's call behind it) and the class
+/// value's constructor (`new K()` of the class as a value). A class the program never makes has no entry.
+fn first_stored_fields(program: &Program, classes: &BTreeMap<u32, &ClassDef>, ctor_of: &BTreeMap<u32, u32>) -> BTreeMap<u32, BTreeSet<u32>> {
+    let funcs: BTreeMap<u32, &Function> = program.functions.iter().map(|f| (f.id.0, f)).collect();
+    let mut fs = FirstStores { funcs: &funcs, classes, memo: BTreeMap::new(), active: BTreeSet::new() };
+    let mut out: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut meet = |out: &mut BTreeMap<u32, BTreeSet<u32>>, class: u32, got: BTreeSet<u32>| match out.get_mut(&class) {
+        Some(cur) => cur.retain(|x| got.contains(x)),
+        None => {
+            out.insert(class, got);
+        }
+    };
+    fn sites<'b>(seq: &'b [Inst], found: &mut Vec<(&'b [Inst], u32, u32)>) {
+        for (k, i) in seq.iter().enumerate() {
+            match i {
+                Inst::AllocObject { dst, class_id: Some(c), .. } => found.push((&seq[k + 1..], dst.0, c.0)),
+                Inst::Loop { cond_body, body, .. } => {
+                    sites(cond_body, found);
+                    sites(body, found);
+                }
+                Inst::If { then_body, else_body, .. } => {
+                    sites(then_body, found);
+                    sites(else_body, found);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    sites(try_body, found);
+                    sites(catch_body, found);
+                    sites(finally_body, found);
                 }
                 _ => {}
             }
         }
     }
-    let exports: BTreeSet<u32> = program.exports.iter().map(|f| f.0).collect();
-    let mut facts = ArrayFacts::default();
-    for c in &program.classes {
-        if !c.stable || c.name.as_deref().map_or(false, |n| n.contains('$')) {
-            continue;
+    for f in &program.functions {
+        let mut found: Vec<(&[Inst], u32, u32)> = Vec::new();
+        sites(&f.body, &mut found);
+        for (rest, dst, class) in found {
+            let got = fs.scan(rest, dst, class, false);
+            meet(&mut out, class, got);
         }
-        for fld in &c.own_fields {
-            if declaring_class(c.id.0, fld.0, &classes) == Some(c.id.0) {
-                facts.fields.insert((c.id.0, fld.0));
+    }
+    for (class, ctor) in ctor_of {
+        let got = fs.of_call(*ctor, *class);
+        meet(&mut out, *class, got);
+    }
+    out
+}
+/// Whether control cannot reach the end of `body` (the function's implicit `return undefined`).
+fn always_returns(body: &[Inst]) -> bool {
+    match body.last() {
+        Some(Inst::Return { .. }) | Some(Inst::Throw { .. }) => true,
+        Some(Inst::If { then_body, else_body, .. }) => always_returns(then_body) && always_returns(else_body),
+        _ => false,
+    }
+}
+/// The program's array fields and array returns (the comment above): the candidates are assumed, a store, a
+/// return or a constructor that does not bear a level lowers its field or function, and the rounds end when
+/// one lowers nothing. TSAOT_ARRAY_FIELDS_LOG=1 prints the rounds and what is left; =<name>,... also the
+/// first store that lowered a field of that name.
+fn infer_array_facts(program: &Program) -> ArrayFacts {
+    let mut facts = ArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), family: BTreeMap::new() };
+    if !array_fields_enabled() || !known_arrays_enabled() || !inline_index_enabled() || !index_keys_enabled() {
+        return facts;
+    }
+    // A field read that answers from the field alone exists only in a program with closed receivers
+    // (docs/closed_receivers_design.md): elsewhere every typed access keeps a side that reads by name, no
+    // read could use a level, and the stores' check would be a cost for nothing.
+    if !closed_receivers() {
+        return facts;
+    }
+    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+    let fclass = func_class(program);
+    let log = std::env::var("TSAOT_ARRAY_FIELDS_LOG").ok();
+    let why: Vec<&str> = log.as_deref().map(|v| v.split(',').filter(|x| *x != "1" && !x.is_empty()).collect()).unwrap_or_default();
+    // the families: a specialization clone (`Table$Type`) and its generic class
+    let by_name: BTreeMap<&str, u32> = program.classes.iter().filter_map(|c| c.name.as_deref().map(|n| (n, c.id.0))).collect();
+    let mut members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        if let Some((base, _)) = c.name.as_deref().and_then(|n| n.split_once('$')) {
+            if let Some(&b) = by_name.get(base) {
+                facts.family.insert(c.id.0, b);
+                members.entry(b).or_default().push(c.id.0);
             }
         }
+    }
+    // a class's constructor: the function its class value is made with
+    let mut ctor_of: BTreeMap<u32, u32> = BTreeMap::new();
+    for f in &program.functions {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::AllocClassValue { class_id, ctor, .. } = inst {
+                ctor_of.insert(*class_id, ctor.0);
+            }
+        }
+    }
+    let first_stored = first_stored_fields(program, &classes, &ctor_of);
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        if let Some(p) = c.parent {
+            children.entry(p.0).or_default().push(c.id.0);
+        }
+    }
+    // a class and everything below it: an instance of any of them has the class's fields
+    let below = |c: u32| -> Vec<u32> {
+        let mut all = vec![c];
+        let mut k = 0;
+        while k < all.len() {
+            if let Some(cs) = children.get(&all[k]) {
+                all.extend(cs.iter().copied());
+            }
+            k += 1;
+        }
+        all
+    };
+    // the candidates: an `array` field of a stable class that declares it, a plain slot in every class of
+    // its family; an always-array where every class of the family is a root whose constructor stores the
+    // field first
+    for c in &program.classes {
+        if facts.family.contains_key(&c.id.0) || c.is_internal_ctx {
+            continue;
+        }
+        let mut family: Vec<u32> = vec![c.id.0];
+        family.extend(members.get(&c.id.0).into_iter().flatten().copied());
+        for fld in &c.own_fields {
+            if c.field_types.get(&fld.0.to_string()).map(String::as_str) != Some("array") {
+                continue;
+            }
+            if declaring_class(c.id.0, fld.0, &classes) != Some(c.id.0) {
+                continue;
+            }
+            let plain = family.iter().all(|m| {
+                classes.get(m).is_some_and(|cd| cd.stable && !cd.is_internal_ctx)
+                    && struct_direct_offset(*m, fld.0, &classes).is_some()
+                    && field_kind(*m, fld.0, &classes) == FieldKind::Boxed
+            });
+            if !plain {
+                continue;
+            }
+            // stored first wherever an instance that has the field is made
+            let first = family
+                .iter()
+                .flat_map(|m| below(*m))
+                .all(|m| first_stored.get(&m).map_or(true, |got| got.contains(&fld.0)));
+            facts.fields.insert((c.id.0, fld.0), if first { ARR_ALWAYS } else { ARR_MAYBE });
+        }
+    }
+    if facts.fields.is_empty() {
+        return facts;
+    }
+    let mut by_field: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (c, fld) in facts.fields.keys() {
+        by_field.entry(*fld).or_default().push(*c);
     }
     for f in &program.functions {
-        if !live.contains(&f.id.0) {
-            continue;
-        }
         if !f.is_async && !f.is_generator {
-            facts.returns.insert(f.id.0);
-        }
-        if called.contains(&f.id.0) && !indirect.contains(&f.id.0) && !exports.contains(&f.id.0) {
-            for p in &f.params {
-                facts.params.insert((f.id.0, p.0));
-            }
-        }
-        let mut flat = Vec::new();
-        flatten_inst(&f.body, &mut flat);
-        for inst in flat {
-            if let Inst::StoreGlobal { gref, .. } = inst {
-                facts.globals.insert(gref.0);
-            }
+            facts.returns.insert(f.id.0, ARR_ALWAYS);
         }
     }
-    if let Ok(w) = std::env::var("TSAOT_ARRAY_FACTS_WHY") {
-        for f in &program.functions {
-            let n = cname(f);
-            if w.split(',').any(|x| n.ends_with(x)) {
-                eprintln!(
-                    "[array-facts] {}: live {}, called {}, indirect {}, export {}, params {}",
-                    n, live.contains(&f.id.0), called.contains(&f.id.0), indirect.contains(&f.id.0), exports.contains(&f.id.0), f.params.len()
-                );
-            }
-        }
-    }
-    let started = (facts.fields.len(), facts.params.len(), facts.returns.len(), facts.globals.len());
-    let mut decls_of_field: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (c, fld) in &facts.fields {
-        decls_of_field.entry(*fld).or_default().push(*c);
-    }
-    let why: Vec<String> = std::env::var("TSAOT_ARRAY_FACTS_WHY").map(|v| v.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
-    let fname = |id: u32| -> String {
+    let candidates = (facts.fields.len(), facts.fields.values().filter(|l| **l == ARR_ALWAYS).count());
+    let field_name = |id: u32| -> String {
         program.fields.iter().find(|fi| fi.id.0 == id).and_then(|fi| fi.name.clone()).unwrap_or_else(|| format!("f{}", id))
     };
-    let func_name: BTreeMap<u32, String> = program.functions.iter().map(|f| (f.id.0, cname(f))).collect();
-    let def_kind = |f: &Function, x: u32| -> String {
-        let mut flat = Vec::new();
-        flatten_inst(&f.body, &mut flat);
-        let mut kinds: Vec<String> = Vec::new();
-        if f.params.iter().any(|p| p.0 == x) {
-            kinds.push(format!("param#{}", f.params.iter().position(|p| p.0 == x).unwrap()));
-        }
-        for inst in flat {
-            if inst_def_local(inst) == Some(x) {
-                kinds.push(match inst {
-                    Inst::LoadField { field, .. } => format!("LoadField .{}", fname(field.0)),
-                    Inst::Call { callee: CalleeRef::Direct { func }, .. } => format!("Call {}", func_name.get(&func.0).cloned().unwrap_or_default()),
-                    Inst::Call { callee: CalleeRef::Method { method, .. }, .. } => format!("CallMethod .{}", fname(method.0)),
-                    Inst::Call { .. } => "Call (other)".to_string(),
-                    Inst::CallBuiltin { builtin, .. } | Inst::CallBuiltinStatic { builtin, .. } => format!("builtin {}", builtin),
-                    Inst::Copy { src, .. } => format!("Copy v{}", src.0),
-                    Inst::LoadGlobal { .. } => "LoadGlobal".to_string(),
-                    Inst::LoadIndex { .. } => "LoadIndex".to_string(),
-                    Inst::Const { .. } => "Const".to_string(),
-                    Inst::AllocObject { .. } => "AllocObject".to_string(),
-                    _ => "other".to_string(),
-                });
-            }
-        }
-        kinds.join(" | ")
-    };
-    let mut told: BTreeSet<String> = BTreeSet::new();
+    let class_name = |id: u32| -> String { classes.get(&id).and_then(|c| c.name.clone()).unwrap_or_else(|| format!("Class{}", id)) };
+    let mut told: BTreeSet<(u32, u32, u8)> = BTreeSet::new();
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let mut bad_fields: BTreeSet<(u32, u32)> = BTreeSet::new();
-        let mut bad_params: BTreeSet<(u32, u32)> = BTreeSet::new();
-        let mut bad_returns: BTreeSet<u32> = BTreeSet::new();
-        let mut bad_globals: BTreeSet<u32> = BTreeSet::new();
+        let mut lower_fields: BTreeMap<(u32, u32), u8> = BTreeMap::new();
+        let mut lower_returns: BTreeMap<u32, u8> = BTreeMap::new();
         for f in &program.functions {
-            if !live.contains(&f.id.0) {
-                continue;
-            }
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
                 if let Some(p0) = f.params.first() {
                     local_class.insert(p0.0, c);
                 }
             }
-            let fits = array_fact_locals(f, &facts, &local_class, &classes);
-            let mut flat = Vec::new();
+            let this_local = this_local_of(f, &fclass);
+            // a class value's synthesized constructor (`__class_ctor_<class>`, the exporter's
+            // synthClassValueCtor): its receiver is an instance of the class, though no method of it
+            let synth_this: Option<(u32, u32)> = f
+                .name
+                .as_deref()
+                .and_then(|n| n.strip_prefix("__class_ctor_"))
+                .and_then(|n| n.parse::<u32>().ok())
+                .zip(f.params.first().map(|p| p.0))
+                .filter(|_| f.takes_this);
+            let level = array_locals(f, &facts, &local_class, &classes, this_local);
+            let lv = |x: u32| level.get(&x).copied().unwrap_or(ARR_NONE);
+            let mut flat: Vec<&Inst> = Vec::new();
             flatten_inst(&f.body, &mut flat);
-            for inst in flat {
+            // the receivers that are fresh plain objects (a literal's stores are no class's)
+            let mut ndefs: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+            for inst in &flat {
+                if let Some(d) = inst_def_local(inst) {
+                    let e = ndefs.entry(d).or_insert((0, 0));
+                    e.0 += 1;
+                    if matches!(inst, Inst::AllocObject { class_id: None, .. }) {
+                        e.1 += 1;
+                    }
+                }
+            }
+            let params: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+            let literal = |x: u32| !params.contains(&x) && ndefs.get(&x).is_some_and(|(n, lit)| *n == *lit && *n > 0);
+            let mut ret = if always_returns(&f.body) { ARR_ALWAYS } else { ARR_MAYBE };
+            for inst in &flat {
                 match inst {
                     Inst::StoreField { obj, field, src, cls, .. } => {
-                        if fits.contains(&src.0) {
+                        let Some(owners) = by_field.get(&field.0) else { continue };
+                        let l = lv(src.0);
+                        if l == ARR_ALWAYS {
                             continue;
                         }
-                        let mut targets: Vec<u32> = Vec::new();
-                        if let Some(&c) = local_class.get(&obj.0) {
-                            targets.push(c);
-                        }
-                        if *cls != 0 && !targets.contains(&(*cls - 1)) {
-                            targets.push(*cls - 1);
-                        }
-                        if targets.is_empty() {
-                            // a store the program does not resolve to a class: every class's field of the name
-                            if let Some(ds) = decls_of_field.get(&field.0) {
-                                for d in ds {
-                                    bad_fields.insert((*d, field.0));
+                        let mut lower = |k: (u32, u32), how: &str| {
+                            if facts.fields.get(&k).is_some_and(|cur| l < *cur) {
+                                let e = lower_fields.entry(k).or_insert(l);
+                                *e = (*e).min(l);
+                                if why.contains(&field_name(k.1).as_str()) && told.insert((k.0, k.1, l)) {
+                                    eprintln!(
+                                        "[array-fields] {}.{} to level {}: a store in {} of local {} ({})",
+                                        class_name(k.0), field_name(k.1), l, cname(f), src.0, how
+                                    );
                                 }
                             }
-                            continue;
-                        }
-                        for class in targets {
-                            if let Some(d) = declaring_class(class, field.0, &classes) {
-                                if facts.fields.contains(&(d, field.0)) {
-                                    bad_fields.insert((d, field.0));
-                                    let n = fname(field.0);
-                                    if why.contains(&n) && told.insert(format!("f{}:{}", d, field.0)) {
-                                        eprintln!("[array-facts] why .{} (class {}): stored in {} from v{}: {}", n, d, cname(f), src.0, def_kind(f, src.0));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Inst::StoreGlobal { gref, src } => {
-                        if !fits.contains(&src.0) {
-                            bad_globals.insert(gref.0);
-                        }
-                    }
-                    Inst::Return { src: Some(v) } => {
-                        if !fits.contains(&v.0) {
-                            bad_returns.insert(f.id.0);
-                            let n = cname(f);
-                            if facts.returns.contains(&f.id.0) && why.iter().any(|w| n.ends_with(w.as_str())) && told.insert(format!("r{}", f.id.0)) {
-                                eprintln!("[array-facts] why return of {}: v{}: {}", n, v.0, def_kind(f, v.0));
-                            }
-                        }
-                    }
-                    Inst::Call { callee, recv, args, .. } => {
-                        let targets: Vec<u32> = match callee {
-                            CalleeRef::Direct { func } => vec![func.0],
-                            CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
-                            CalleeRef::Method { method, .. } => by_name.get(&method.0).cloned().unwrap_or_default(),
-                            _ => Vec::new(),
                         };
-                        let mut argv: Vec<u32> = Vec::new();
-                        if let Some(r) = recv {
-                            argv.push(r.0);
-                        }
-                        argv.extend(args.iter().map(|a| a.0));
-                        for t in targets {
-                            let Some(ps) = fn_params.get(&t) else { continue };
-                            for (idx, p) in ps.iter().enumerate() {
-                                // an argument that is not passed is undefined
-                                if let Some(a) = argv.get(idx) {
-                                    if !fits.contains(a) && facts.params.contains(&(t, *p)) {
-                                        bad_params.insert((t, *p));
-                                        let n = func_name.get(&t).cloned().unwrap_or_default();
-                                        if why.iter().any(|w| n.ends_with(w.as_str())) && told.insert(format!("p{}:{}", t, p)) {
-                                            eprintln!("[array-facts] why param#{} of {}: passed in {} v{}: {}", idx, n, cname(f), a, def_kind(f, *a));
+                        match direct_only_class(&local_class, &classes, this_local, obj.0, *cls, field.0) {
+                            Some(c) => {
+                                if let Some(k) = facts.owner(c, field.0, &classes) {
+                                    lower(k, "through its class");
+                                }
+                            }
+                            None if literal(obj.0) => {}
+                            None if synth_this.is_some_and(|(_, this)| this == obj.0) => {
+                                match synth_this.and_then(|(class, _)| facts.owner(class, field.0, &classes)) {
+                                    Some(k) => lower(k, "in its class value's constructor"),
+                                    None => {
+                                        for c in owners {
+                                            lower((*c, field.0), "by name");
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-                    Inst::CallSpread { callee, .. } => {
-                        let targets: Vec<u32> = match callee {
-                            CalleeRef::Direct { func } => vec![func.0],
-                            CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
-                            CalleeRef::Method { method, .. } => by_name.get(&method.0).cloned().unwrap_or_default(),
-                            _ => Vec::new(),
-                        };
-                        for t in targets {
-                            if let Some(ps) = fn_params.get(&t) {
-                                for p in ps {
-                                    if facts.params.contains(&(t, *p)) {
-                                        bad_params.insert((t, *p));
-                                    }
+                            // a store that may land on any object with the name: every class's field of it
+                            None => {
+                                for c in owners {
+                                    lower((*c, field.0), "by name");
                                 }
                             }
                         }
                     }
+                    Inst::Return { src } => {
+                        ret = ret.min(src.map_or(ARR_MAYBE, |v| lv(v.0)));
+                    }
                     _ => {}
                 }
             }
+            if facts.returns.get(&f.id.0).is_some_and(|cur| ret < *cur) {
+                lower_returns.insert(f.id.0, ret);
+            }
         }
-        let mut refuted = 0usize;
-        for x in &bad_fields {
-            refuted += facts.fields.remove(x) as usize;
+        let lowered = lower_fields.len() + lower_returns.len();
+        for (k, l) in lower_fields {
+            facts.fields.insert(k, l);
         }
-        for x in &bad_params {
-            refuted += facts.params.remove(x) as usize;
+        for (k, l) in lower_returns {
+            facts.returns.insert(k, l);
         }
-        for x in &bad_returns {
-            refuted += facts.returns.remove(x) as usize;
-        }
-        for x in &bad_globals {
-            refuted += facts.globals.remove(x) as usize;
-        }
-        if std::env::var("TSAOT_ARRAY_FACTS_LOG").is_ok() {
+        if log.is_some() {
             eprintln!(
-                "[array-facts] round {}: {} refuted; left: {} fields, {} parameters, {} returns, {} globals",
-                rounds, refuted, facts.fields.len(), facts.params.len(), facts.returns.len(), facts.globals.len()
+                "[array-fields] round {}: {} lowered; fields {} always, {} maybe; returns {} always, {} maybe",
+                rounds,
+                lowered,
+                facts.fields.values().filter(|l| **l == ARR_ALWAYS).count(),
+                facts.fields.values().filter(|l| **l == ARR_MAYBE).count(),
+                facts.returns.values().filter(|l| **l == ARR_ALWAYS).count(),
+                facts.returns.values().filter(|l| **l == ARR_MAYBE).count()
             );
         }
-        if refuted == 0 {
+        if lowered == 0 {
             break;
         }
     }
-    if std::env::var("TSAOT_ARRAY_FACTS_LOG").is_ok() {
-        eprintln!("[array-facts] candidates: {} fields, {} parameters, {} returns, {} globals", started.0, started.1, started.2, started.3);
-        let field_name = |id: u32| -> String {
-            program.fields.iter().find(|fi| fi.id.0 == id).and_then(|fi| fi.name.clone()).unwrap_or_else(|| format!("f{}", id))
-        };
+    facts.fields.retain(|_, l| *l != ARR_NONE);
+    facts.returns.retain(|_, l| *l != ARR_NONE);
+    // a field no read uses the level of is left as it was: nothing to gain, and its stores by key unchecked
+    // (a level another fact rests on is a level some read took, so nothing that stays loses its ground)
+    let mut read: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for f in &program.functions {
+        let mut local_class = local_class_map(f);
+        if let Some(&c) = fclass.get(&f.id.0) {
+            if let Some(p0) = f.params.first() {
+                local_class.insert(p0.0, c);
+            }
+        }
+        let this_local = this_local_of(f, &fclass);
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::LoadField { obj, field, cls, .. } = inst {
+                if !by_field.contains_key(&field.0) {
+                    continue;
+                }
+                if let Some(k) = direct_only_class(&local_class, &classes, this_local, obj.0, *cls, field.0).and_then(|c| facts.owner(c, field.0, &classes)) {
+                    read.insert(k);
+                }
+            }
+        }
+    }
+    facts.fields.retain(|k, _| read.contains(k));
+    if log.is_some() {
+        eprintln!("[array-fields] candidates: {} fields, {} of them stored first by their constructors", candidates.0, candidates.1);
         let mut names: Vec<String> = facts
             .fields
             .iter()
-            .map(|(c, fld)| format!("{}.{}", classes.get(c).and_then(|cd| cd.name.clone()).unwrap_or_else(|| format!("Class{}", c)), field_name(*fld)))
+            .map(|((c, fld), l)| format!("{}.{}{}", class_name(*c), field_name(*fld), if *l == ARR_ALWAYS { "!" } else { "?" }))
             .collect();
         names.sort();
-        eprintln!("[array-facts] fields: {}", names.join(" "));
+        eprintln!("[array-fields] fields: {}", names.join(" "));
     }
     facts
 }
@@ -12662,11 +12839,18 @@ fn emit_function(
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
     ctx.known_arrays = known_array_locals(f);
-    if array_facts_measured() {
+    {
+        // the locals the program's array fields and returns make arrays (`array_locals`)
         let facts = ARRAY_FACTS.read().unwrap();
-        let mut fits = array_fact_locals(f, &facts, &ctx.local_class, classes);
-        fits.retain(|x| !ctx.known_arrays.contains(x));
-        ctx.maybe_arrays = fits;
+        if !facts.fields.is_empty() {
+            for (x, l) in array_locals(f, &facts, &ctx.local_class, classes, ctx.this_local) {
+                if l == ARR_ALWAYS {
+                    ctx.known_arrays.insert(x);
+                } else if !ctx.known_arrays.contains(&x) {
+                    ctx.maybe_arrays.insert(x);
+                }
+            }
+        }
     }
     let attr = if leaf_attributes && dsig.is_some() && direct_entry_storage(f) == "static"
         && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() {
@@ -13707,27 +13891,63 @@ fn stack_closures_enabled() -> bool {
 /// receiver's static type (`cls`, docs/receiver_class_hints_design.md),
 /// with what the hinted access must test.
 fn receiver_class(ctx: &Ctx, obj: u32, cls: u32, field: u32) -> (Option<u32>, Option<HintGuard>) {
-    let known = ctx.local_class.get(&obj).copied();
+    receiver_class_in(&ctx.local_class, ctx.classes, ctx.this_local, obj, cls, field)
+}
+/// `receiver_class` from what a pass before the emission has too: the function's local classes
+/// (`local_class_map` and the method's class for `this`), the classes, `this_local_of`.
+fn receiver_class_in(
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+    obj: u32,
+    cls: u32,
+    field: u32,
+) -> (Option<u32>, Option<HintGuard>) {
+    let known = local_class.get(&obj).copied();
     // the analysis's class is flow-insensitive: a downcast's copy keeps the
     // parameter's class, which may lack the field the hint's class has
     if let Some(c) = known {
-        if struct_offset_for(ctx, obj, c, field, &None).is_some() {
+        if struct_offset_in(classes, this_local, obj, c, field, &None).is_some() {
             return (Some(c), None);
         }
         // a parameter or allocation of an unstable class with a class interval: the interval
         // guard, as a hinted receiver of such a class takes (docs/hidden_class_design.md S0)
         if class_hints_enabled() {
-            if let Some(g @ HintGuard::Range { .. }) = hint_guard(c, field, ctx.classes) {
+            if let Some(g @ HintGuard::Range { .. }) = hint_guard(c, field, classes) {
                 return (Some(c), Some(g));
             }
         }
     }
     if cls != 0 && class_hints_enabled() {
-        if let Some(g) = hint_guard(cls - 1, field, ctx.classes) {
+        if let Some(g) = hint_guard(cls - 1, field, classes) {
             return (Some(cls - 1), Some(g));
         }
     }
     (known, None)
+}
+/// The class through whose struct a field access of `obj` reads or writes when the access has no side that
+/// answers from anything else: no guard, or a guard whose failing side does not return (`guard_noreturn`).
+/// `None` for every other access (a class test that falls to the access by name, a receiver of no class).
+/// The emitter's own decision (`receiver_class`, `receiver_guard`), for the passes that reason about what a
+/// field holds (the array fields).
+fn direct_only_class(
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+    obj: u32,
+    cls: u32,
+    field: u32,
+) -> Option<u32> {
+    let (class, hinted) = receiver_class_in(local_class, classes, this_local, obj, cls, field);
+    let c = class?;
+    struct_offset_in(classes, this_local, obj, c, field, &hinted)?;
+    let name = format!("v{}", obj);
+    let guard = receiver_guard(&name, &hinted, c, classes);
+    if guard == "0" || guard_noreturn(&hinted, &name, c) {
+        Some(c)
+    } else {
+        None
+    }
 }
 
 fn class_hints_enabled() -> bool {
@@ -15396,15 +15616,25 @@ fn class_ranged(c: u32) -> bool {
 /// The struct offset an access through local `obj`, read as class `c`, takes: a stable class's
 /// field, or a declared field of the method's `this` when the class has an interval.
 fn struct_offset_for(ctx: &Ctx, obj: u32, c: u32, field: u32, hinted: &Option<HintGuard>) -> Option<String> {
-    if let Some(off) = struct_direct_offset(c, field, ctx.classes) {
+    struct_offset_in(ctx.classes, ctx.this_local, obj, c, field, hinted)
+}
+fn struct_offset_in(
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+    obj: u32,
+    c: u32,
+    field: u32,
+    hinted: &Option<HintGuard>,
+) -> Option<String> {
+    if let Some(off) = struct_direct_offset(c, field, classes) {
         return Some(off);
     }
-    if ctx.this_local == Some(obj) && this_direct_enabled() && class_ranged(c) {
-        return field_path(c, field, ctx.classes);
+    if this_local == Some(obj) && this_direct_enabled() && class_ranged(c) {
+        return field_path(c, field, classes);
     }
     // an unstable class's hint under the interval guard (hint_guard admits no other)
     if matches!(hinted, Some(HintGuard::Range { .. })) && class_ranged(c) {
-        return field_path(c, field, ctx.classes);
+        return field_path(c, field, classes);
     }
     None
 }

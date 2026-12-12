@@ -2878,7 +2878,12 @@ enum {
   TS_FIELD_BOXED, TS_FIELD_DOUBLE, TS_FIELD_INT32, TS_FIELD_INTEGER,
   TS_FIELD_WIDE_INT32 = 5
 };
-typedef struct { uint32_t name_id; size_t offset; int numeric; } ts_class_field;
+/* `fact`: what the compiler proved of the field from the program's stores and now reads without a test
+   (emit_c.rs, "Array fields"): TS_FIELD_FACT_ARRAY_OR_NULLISH, an array, undefined or null;
+   TS_FIELD_FACT_ARRAY, an array. A store by key keeps it (struct_field_set): another value is a TypeError
+   that names the field. 0 for a field nothing is proved of. */
+enum { TS_FIELD_FACT_ARRAY_OR_NULLISH = 1, TS_FIELD_FACT_ARRAY = 2 };
+typedef struct { uint32_t name_id; size_t offset; int numeric; int fact; } ts_class_field;
 static inline size_t ts_class_field_width(int kind){
   if (kind == TS_FIELD_INT32) return sizeof(int32_t);
   return sizeof(tsv);
@@ -3304,7 +3309,8 @@ TS_RT_ALWAYS_INLINE int ts_set_sized_pic_try(tsv obj, ts_key key, tsv value, ts_
     const ts_class_word_cache_entry* c = ts_class_word_cache_probe(o, key);
     if (!c || ts_obj_integrity(o) != 0u) return 0;
     char* at = (char*)o + c->offset;
-    if (c->numeric == 0){ memcpy(at, &value, sizeof value); ts_sized_field_barrier(o, obj, value); return 1; }
+    /* (`found` is 1 for a field nothing is proved of: a field with a fact takes the store that checks) */
+    if (c->numeric == 0 && c->found == 1){ memcpy(at, &value, sizeof value); ts_sized_field_barrier(o, obj, value); return 1; }
     if (c->numeric == 1 && ts_is_num(value)){ double d = ts_to_num(value); memcpy(at, &d, sizeof d); return 1; }
     return 0;
   }
@@ -4587,25 +4593,28 @@ static inline void ts_array_push_known(tsv arr, tsv v){
   }
   ts_array_push(arr, v);
 }
-/* TSAOT_ARRAY_FACTS=measure (emit_c.rs, `infer_array_facts`; a measurement): the accesses of a value the
-   program's facts take for an array, undefined or null. The object test alone, and a failing side that does
-   not return: it does what the tested access does with the value, which throws for undefined and null, and
-   stops the program for any other value (the facts were wrong). */
-TS_RT_NORETURN void ts_array_fact_failed(tsv v);
+/* The accesses of a value the program's array fields make an array, undefined or null (emit_c.rs, "Array
+   fields"): the object test, whose failing side does not return, and the known access. What fails the test
+   is undefined or null, and the failing side does what the tested access does with it, which throws; for
+   any other value, which the proof says cannot stand there, a TypeError of its own. */
+TS_RT_NORETURN void ts_array_maybe_len_failed(tsv v);
+TS_RT_NORETURN void ts_array_maybe_get_failed(tsv v, int64_t i);
+TS_RT_NORETURN void ts_array_maybe_set_failed(tsv v, int64_t i, tsv x);
+TS_RT_NORETURN void ts_array_maybe_push_failed(tsv v, tsv x);
 static inline uint32_t ts_array_len_maybe(tsv arr){
-  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_maybe_len_failed(arr);
   return ((ts_array*)ts_obj_ptr(arr))->len;
 }
 static inline tsv ts_array_get_maybe(tsv arr, int64_t i){
-  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_maybe_get_failed(arr, i);
   return ts_array_get_known(arr, i);
 }
 static inline void ts_array_set_maybe(tsv arr, int64_t i, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_maybe_set_failed(arr, i, v);
   ts_array_set_known(arr, i, v);
 }
 static inline void ts_array_push_maybe(tsv arr, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_maybe_push_failed(arr, v);
   ts_array_push_known(arr, v);
 }
 /* `arr.length = n` in line where it only drops elements: a dense array that nothing protects (not frozen or

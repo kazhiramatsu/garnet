@@ -180,6 +180,11 @@ Rust in §315; selfhost is kept as a performance metric).
   `docs/int32_fields_design.md` "Store-proven fields"); a dynamic store of a fraction into it
   (`(n as any).pos = 2.5`) throws a TypeError naming the field (V8 stores the fraction).
   `TSAOT_INT_STORE_FIELDS=0` turns it off.
+- A class field declared an array whose every static store is an array is read without the array test
+  in a program of closed receivers (Session 373, `docs/receiver_proofs_design.md` "Array fields"); a store
+  the compiler does not see (a computed key, `Object.assign`, `Reflect.set` on a value whose type hides the
+  class) of a value that is no array into it throws a TypeError naming the field (V8 stores the value).
+  `TSAOT_ARRAY_FIELDS=0` turns it off.
 - An ordinary (non-const) enum's member with a constant value is read as that constant at every
   `E.A` / `E["A"]` site (Session 355), as TypeScript inlines const enum members: a write to the enum
   object through `any` (`(E as any).A = 5`) is not seen by those reads, and a read before the enum's

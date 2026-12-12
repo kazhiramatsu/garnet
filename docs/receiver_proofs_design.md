@@ -118,40 +118,80 @@ constants and calls' results, so the parameters', the globals' and the returns' 
 rounds; and a parameter's fact needs every entry (`docs/param_facts_design.md`: a generic entry tests its
 arguments and takes the wide entry).
 
-### The facts, measured (`TSAOT_ARRAY_FACTS=measure`)
+## Array fields (Session 373)
 
-`infer_array_facts` (emit_c.rs) is those rounds: every field of a stable class, every parameter of a
-function that only resolved calls enter, every return and every global is assumed to hold an array,
-undefined or null; a store, a call's argument, a return or a global's assignment of a value that is none
-under what is still assumed refutes its target; a round that refutes nothing ends it (tsc-ts: fourteen
-rounds, three seconds). A local is one when every definition of it is (`array_fact_locals`: a literal,
-undefined, null, a `for..of`'s array, a rest, a copy, a load of a field or a global with the fact, a call of
-functions that return one, a builtin that makes an array). The accesses of such a local are
-`ts_array_len_maybe` and the others: the object test, a failing side that does not return, the known access.
+Where the tested accesses' arrays come from, by a profile (`scripts/prof_array_origins.py`, the compiler
+project, a build with line tables): the tested accesses are 3.8% of the samples, and 2.2 of them read their
+array from a field by a load with no test at all (`this.pages` in a table's method, the checker's working
+lists), 0.6 from an element of another array, 0.4 from a parameter, 0.2 from a call's result, 0.1 from a
+field under a class test that can fail. So the fact that pays is a field's, read through a load that has no
+other side.
 
-**It is a measurement, not a mode**: nothing tests the arguments of a call the program does not resolve,
-and nothing checks a store by a computed key or through `any`. `TSAOT_ARRAY_FACTS_LOG=1` prints the rounds
-and the fields left, `TSAOT_ARRAY_FACTS_WHY=name,...` the first store, argument or return that refuted a
-field, a parameter or a function of that name.
+**The fact.** A field has a level: `ARR_MAYBE`, it holds an array, undefined or null; `ARR_ALWAYS`, it holds
+an array whenever it can be read. A function whose every return is such a value has the level for its
+result. `infer_array_facts` (emit_c.rs) finds them by rounds, as the integer slots are found
+(`docs/int32_fields_design.md`): the candidates are assumed, a store or a return that does not bear a level
+lowers its field or function, and a round that lowers nothing ends it (tsc-ts: eight rounds).
 
-tsc-ts: of 6,171 fields 354 are left, of 17,768 parameters 333, of 13,555 returns 3,310, and no global
-(module constants are fields of the module's context, and have the fact: `noStatements`, `noDeclarations`).
-One thread: instructions -0.7 to -0.8%, cycles about -1%. The fields that carry the weight are not among the
-354: `NodeList.slots`, `UnionType.types`, `Signature.parameters`, `Symbol.declarations` are each refuted by
-their constructor's parameter, and **every constructor is a function a value can reach** (`infer_indirect_funcs`:
-the class is a value), so no constructor's parameter is a candidate. That is the next thing to build:
+- **Candidates**: a field the program declares an array (the exporter's `array` tag,
+  `isArrayValuedType`: an array or tuple type, with or without undefined and null, where every
+  instantiation agrees and no store is one the checker does not vouch for, as for the number tags), of a
+  stable class that declares it, a plain slot in every class of its family (a specialization clone and its
+  generic class run each other's methods through one layout). Not a closure's context.
+- **Only in a program with closed receivers** (`docs/closed_receivers_design.md`): elsewhere every typed
+  access keeps a side that reads by name, and no read could use a level.
+- **A read carries a level only where it reads the field and nothing else** (`direct_only_class`): no guard,
+  or a guard whose failing side does not return. A class test that falls to the access by name answers
+  from whatever the receiver is, and proves nothing.
+- **A store** lowers the field it writes to its source's level: through its class where the store has no
+  other side; **by name**, every class's field of that name, where it may land on another object (a class
+  test that can fail, a receiver of no class), except on a fresh object literal, which is no instance. In
+  a class value's synthesized constructor (`__class_ctor_<id>`) the receiver is the class's.
+- **A local's level** (`array_locals`): `ARR_ALWAYS` with one definition, by an array literal, a `for..of`'s
+  array, a read of an always-array field, a call of functions that always return one, or a copy of such a
+  local, and no use that could come before the definition; `ARR_MAYBE` where every definition is an array,
+  undefined or null (a local read before its definitions ran is undefined). A parameter has none.
+- **`ARR_ALWAYS` needs the store first** (`FirstStores`): at every allocation of an instance that has the
+  field, and in the class value's constructor, the field is stored in the sequence behind the allocation
+  (the inlined initializers, or the constructor's own first stores, entered through direct calls with the
+  instance for receiver) before any instruction names the instance otherwise. A parent's constructor that
+  shows `this` before the child's initializers ran, a read before the store, a store under a condition
+  leave the field at `ARR_MAYBE`.
+- A field no read uses the level of is dropped: nothing to gain, and its stores stay unchecked.
 
-1. **Constructors' parameters**: a class whose value never reaches a construction the program does not
-   resolve (a `new` of a value, `Reflect.construct`, a base class that is an expression) is entered by its
-   `new C(...)` and `super(...)` sites only, and their arguments are in the rounds.
-2. **Entries**: a function with a fact and a generic entry tests the fact there and takes the wide entry
-   (the numeric facts' rule), or has no fact.
-3. **Dynamic stores**: a slot kind for a field with the fact, which a store by key checks as it checks an
-   integer slot (a TypeError naming the field, where V8 stores the value: the integer slots' deviation, with
-   their knob).
-4. The failing side's own errors (the read of `length` of undefined, an element of null), the fixtures of
-   lies (a Proxy, a typed array, a string behind an array type stored in a field: each refutes or is
-   checked), the gates.
+**The accesses.** An `ARR_ALWAYS` local joins the known arrays (`ts_array_get_known` and the others: no
+test). An `ARR_MAYBE` local's accesses are `ts_array_len_maybe` / `get_maybe` / `set_maybe` / `push_maybe`:
+the object test, whose failing side does not return (it runs the tested access's own path, which throws
+for undefined and null, and for any other value, which the proof excludes, a TypeError of its own).
+
+**The stores the program does not show.** A computed key, `Object.assign`, `Reflect.set`, a store through a
+type that hides the class: the class's descriptor carries the field's level (`ts_class_field.fact`) and the
+runtime's store by key keeps it (`struct_field_set`): **a value that is no array (for `ARR_MAYBE`: nor
+undefined or null) is a TypeError that names the field, where V8 stores it.** The deviation of the integer
+slots, narrower: the field is declared an array, so the refused value contradicts the declaration, or is
+an array behind a Proxy that a store the compiler cannot see puts there (a reactive wrapper assigned through
+`Object.assign`). `TSAOT_ARRAY_FIELDS=0` compiles without the proof. The inline stores that would not check
+are closed to such a field: the store by the class word asks `found == 1` (`class_field_lookup` adds the
+level to `found`), and a site's cache is not filled for it. `delete` of a field abandons the instance's
+layout, which a closed program has no route to.
+
+tsc-ts: 511 candidates; 209 fields always arrays and 44 arrays or undefined before the unread are dropped;
+282 functions always return an array. Statically 2,404 of 4,825 element reads, 2,600 of 5,105 lengths and
+1,897 of 2,714 pushes are known. One thread (`build/up-af2` against `build/up-ls`, outputs identical):
+instructions -1.0 to -1.9%, cycles -0.6 to -0.8% in quiet rounds (eleven; the compiler project, vue,
+playwright). `TSAOT_ARRAY_FIELDS_LOG=1` prints the rounds and the fields (`!` always, `?` maybe);
+`=name,...` also the first store that lowered a field of that name.
+
+Tests: `tests/conformance/exhaustive/classes/array_fields.ts` (what V8 does too: fields stored first, late,
+under a condition, by a method, read before their store, seen by a parent's constructor, losing their
+proof to a parameter or a method's result), `tests/array_fields_gate.sh` (the refusals; the knob and a
+program of open receivers as V8).
+
+Not proved yet, by the profile's shares: the elements of an array of arrays (0.6: a table's `values[p][i]`;
+the outer array would have to be the field's alone), a parameter (0.4: the generic entry's test and a wide
+entry, as the numeric facts have), a constructor's parameter stored into a field (`NodeList.slots`,
+`UnionType.types`, `Signature.parameters`: 0.3 together), a generic class with clones (`LinkTable.pages`:
+the clones carry no tags), a closure's context (the module's constant arrays).
 
 ## Left
 
