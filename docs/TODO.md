@@ -15394,3 +15394,42 @@ are wrong; (b) parameter and receiver class facts (every call passes an instance
 where not), which closes the open cases; (c) array fields again on that ground, the two faults of its own fixed, or
 first in the form that needs no (b): fields declared by the root of their hierarchy. Head build for A/B: `build/up-sf`
 (patches 0001 to 0009, this tree); `build/up-plain` is upstream's.
+
+### Session 373 (13): the proof-check build: generated code asserts what it trusts; the `this` of a function with captures found by it and fixed
+
+`TSAOT_PROOF_CHECK=1` (docs/receiver_proofs_design.md, "Checking what the compiler trusts"; the first of the three
+layers of (12)): where a function is entered, a parameter typed with a stable class and a method's `this` are asserted
+to hold an instance of the class (the class word in its interval), or undefined or null; only where an access would
+have no test (closed receivers, no stand-in layout); a specialization's instance, and a subclass's of one, pass in the
+generic class's method. A violation prints the place and aborts
+(`garnet: proof check: fn_0_head, parameter 0 is typed A and holds an instance of B`); `TSAOT_PROOF_CHECK=report` in
+the program's environment prints each place once and goes on.
+
+- The four sibling programs of `tests/open_cases/typed_receivers/` are each named at the function the wrong value
+  enters (`tests/proof_check_gate.sh`, in `gate.sh unit`).
+- **Found by it: the `this` of a function with captures.** A class in a function has methods whose first parameters are
+  the captured cells; nine places (`this_local_of` and eight `local_class` insertions) took the first parameter for
+  `this`, so the cell had the class for its type and `this` none (a wrong read needed a field named like the cell's).
+  Fixed: `this_param`, the parameter after `capture_count`. tsc-ts has no such method: its generated C is the same.
+- Nothing else: conformance under the check is 915/915 in the strict profile and in the default one; tsc-ts built with
+  it reports nothing over the five projects. What the open cases do is not something the suites or the compiler's own
+  source do, which is why no gate saw it: it has to be sought with programs made for it.
+
+Kaz, on where this leads: "この証明検査器こそ真のTypeScriptの型チェッカーと呼べるものになりそうではないですか", then
+"これは別途作りましょう。ただ今はgarnetを進めたいので": a checker of where TypeScript's types can be untrue at run
+time is to be a project of its own, later; garnet keeps the check build and, later, the certificate's checker. And the
+exporter is to be replaced by tsc-rs once the runtime's optimization has come some way (all Rust, faster): until then,
+what the exporter learns is written down as rules in the docs, and what it tells the analyzer goes in IR fields with a
+meaning, not in names (`set_class_dfs`, the check and array fields' family all read a specialization from its name
+`<class>$<arguments>` today: the first field to add).
+
+Gates (`build/gates_s373n`): unit; conformance 915/915 in the default mode, strict and in units. bench: every kernel
+correct, `string_unicode_search_kernel` at 106 ms against its budget of 105 once more. **That kernel is an item of its
+own**: the manifest has V8 at 88 ms and the verdict `AOT_WINS`, garnet takes 103 to 106 ms on a quiet machine with
+this runtime and the one before (3.44 G instructions either way), so it is behind V8 and at its budget's edge; the
+budget is not to be raised over it.
+
+**Next** (unchanged, the first step of (a) done): (b) parameter and receiver class facts (every call passes an
+instance; an entry test and the wide entry where not), which closes the open cases, with the check build as its gate;
+(c) array fields again on that ground. Beside them: `string_unicode_search_kernel` against V8, and the candidates of
+(10) (flow walks exactly, allocation, the one-thread parse).

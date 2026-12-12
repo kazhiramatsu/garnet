@@ -422,7 +422,16 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   say what is left and what refuted a name), `TSAOT_PARAM_CLASS_HINTS=1`
   (a parameter's class is a hint: its accesses are tested, the open cases
   of `tests/open_cases/typed_receivers/` but one print what V8 prints;
-  what the test at every access costs). One is a define of the header, on the C compiler's command line
+  what the test at every access costs).
+- **The proof-check build** (`TSAOT_PROOF_CHECK=1`, Session 373,
+  docs/receiver_proofs_design.md "Checking what the compiler trusts"): the
+  generated code asserts what it uses without a test (a class-typed
+  parameter and a method's `this` hold an instance), a violation prints the
+  place and aborts. Run the suite under it for any change that removes a
+  test from a typed access:
+  `TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all`
+  (915/915); a tsc-ts variant `up-pc:TSAOT_PROOF_CHECK=1` run with
+  `TSAOT_PROOF_CHECK=report` lists the places and goes on. One is a define of the header, on the C compiler's command line
   (`up-m3:TSAOT_NATIVE_CC=cc -O2 ... -DTSAOT_MEASURE_ARRAY_TRUST`): unsound,
   every receiver of an element read and of a length taken for an array, the
   ceiling of proving arrays. A statistics build is both compile

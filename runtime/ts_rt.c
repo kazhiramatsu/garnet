@@ -2382,6 +2382,37 @@ static const char* ts_class_name_of_word(uint32_t w){
   if (!c || c > g_class_name_n) return NULL;
   return g_class_name_tab[c - 1u];
 }
+void ts_proof_check_class(tsv v, uint32_t lo, uint32_t span, const char* fn, int param, const char* cls){
+  if (ts_is_undef(v) || ts_is_null(v)) return;
+  uint32_t w = 0u;
+  const char* holds = "a primitive";
+  if (ts_is_obj(v)){
+    const ts_object* o = (const ts_object*)ts_obj_ptr(v);
+    holds = "a cell that is no plain object";
+    if (o->h.kind == TS_KIND_OBJECT){
+      holds = "a plain object";
+      if (ts_obj_is_sized(o)){
+        /* (an instance of a later evaluation of its class has the class's layout: the flag aside) */
+        w = o->cls & ~TS_CLS_RELINKED;
+        if (w != 0u && (uint32_t)(w - lo) < span) return;
+        holds = ts_class_name_of_word(w);
+        if (!holds) holds = "an instance of an unnamed class";
+        /* a generic class's method runs on its specializations' instances, which have its layout (the
+           exporter names a specialization `<class>$<type arguments>`; the relation is not in the IR yet) */
+        else { size_t n = strlen(cls); if (strncmp(holds, cls, n) == 0 && holds[n] == '$') return; }
+      }
+    }
+  }
+  static int report = -1;
+  if (report < 0){ const char* e = getenv("TSAOT_PROOF_CHECK"); report = e && strcmp(e, "report") == 0; }
+  static struct { const char* fn; int param; } seen[256];
+  static int nseen = 0;
+  for (int i = 0; i < nseen; i++) if (seen[i].fn == fn && seen[i].param == param) return;
+  if (nseen < 256){ seen[nseen].fn = fn; seen[nseen].param = param; nseen++; }
+  fprintf(stderr, "garnet: proof check: %s, parameter %d is typed %s and holds %s%s\n", fn, param, cls,
+          (w && ts_class_name_of_word(w)) ? "an instance of " : "", holds);
+  if (!report){ fflush(NULL); abort(); }
+}
 void ts_register_class_indices(const uint32_t* tab, uint32_t n){
   g_class_index_tab = tab; g_class_index_n = n;
   uint32_t top = 0;

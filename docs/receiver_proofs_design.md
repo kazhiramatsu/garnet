@@ -236,6 +236,44 @@ with the test where the proof fails:
    is below the root (`method_on_sibling.ts`), or the method's `this` is no fact.
 4. The object test for a parameter that may be undefined, by a failing side that does not return.
 
+## Checking what the compiler trusts: the proof-check build (Session 373)
+
+`TSAOT_PROOF_CHECK=1` (the analyzer's and the program's environment) is a build for the test suites in which
+the generated code asserts what it otherwise uses without a test. The first fact it asserts is the one the
+section above is about: where a function is entered, **a parameter typed with a class, and a method's `this`,
+hold an instance of the class, or undefined or null** (`emit_proof_checks`, `ts_proof_check_class`: the class
+word in the class's interval). Asserted only where an access of the parameter would have no test: a stable
+class with struct fields, in a program of closed receivers (an open program keeps the flag's test at every
+typed access), and not for a generic class whose specializations stand in for it with another layout. A
+specialization's instance in its generic class's method, and a subclass's of one, have the class's layout
+and pass (found by the exporter's name for a specialization, `<class>$<type arguments>`, as `set_class_dfs`
+finds it: the relation should be in the IR). A violation prints the function, the parameter and the two
+classes and aborts; `TSAOT_PROOF_CHECK=report` in the program's environment prints each place once and goes on.
+
+```
+garnet: proof check: fn_0_head, parameter 0 is typed A and holds an instance of B
+```
+
+What it found on its first day:
+
+- the four sibling programs of `tests/open_cases/typed_receivers/`, each at the function where the wrong
+  value enters (`tests/proof_check_gate.sh` holds it to that);
+- **the `this` of a function with captures**: a class in a function has methods whose first parameters are
+  the captured cells, and nine places took the first parameter for `this` (`Counter_ctor, parameter 0 is
+  typed Counter and holds an instance of __ctx_makeCounter`): the cell had the class for its type, and `this`
+  none. A wrong read needed a field named like the cell's (the review's `f1c` case); fixed (`this_param`:
+  the parameter after `capture_count`). tsc-ts has no such method, its C is the same;
+- nothing else: conformance under the check is 915/915 in the strict profile and 915/915 in the default
+  one, and tsc-ts built with it reports nothing over the five projects. So what the open cases show is not
+  something the suites or the compiler's own source do: it has to be sought by programs made for it.
+
+How it is used: a change that takes a test away from a typed access runs
+`TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all` beside the ordinary gates, and a fact a
+new proof adds gets its assertion here first (next: a value the code takes for an array without the test, an
+integer slot's load, a field's unguarded read through a hint the proof removed). It asserts on the paths a
+run takes; the proofs' own check is the certificate and its checker (the memory-safety plan of 2026-10-31),
+for which this is the dynamic half and the oracle of generated programs.
+
 ## Left
 
 The first test of each receiver in each function stays. Removing it takes a fact about the value

@@ -138,7 +138,10 @@ Rust in §315; selfhost is kept as a performance metric).
   the array test) passed every gate and were crashed by a review through receivers that were no instances: a
   sibling behind the type, a plain `Object.assign({}, c)`, a function type. The last two were wrong values on main
   (fixed in the exporter's structural flows); the siblings are open (`tests/open_cases/typed_receivers/`,
-  `docs/receiver_proofs_design.md` "The ground under a class type").
+  `docs/receiver_proofs_design.md` "The ground under a class type"). **A change that takes a test away from a
+  typed access runs the suite under the proof-check build** (`TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1
+  scripts/gate.sh conf all`: the generated code asserts what it trusts and names the place), **and is reviewed
+  by an agent that did not write it.**
 - **`ts_to_num` is a raw bit reinterpretation (not ToNumber).** `undefined`→NaN matches JS, but
   `null`→NaN does not.
 - **Gate a new feature behind a single predictable branch** (e.g. `if (g_has_proxies && ...)`) = zero

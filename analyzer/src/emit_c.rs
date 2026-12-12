@@ -5679,7 +5679,7 @@ fn infer_int_record_slots(program: &Program, param_facts_by_func: &BTreeMap<u32,
             }
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
-                if let Some(p0) = f.params.first() {
+                if let Some(p0) = this_param(f) {
                     local_class.insert(p0.0, c);
                 }
             }
@@ -5989,7 +5989,7 @@ fn direct_entry_sigs(
         }
         let mut local_class = local_class_map(f);
         if let Some(&c) = fclass.get(&f.id.0) {
-            if let Some(p0) = f.params.first() {
+            if let Some(p0) = this_param(f) {
                 local_class.insert(p0.0, c);
             }
         }
@@ -6079,7 +6079,7 @@ fn wide_entry_sigs(
         let f = narrowed[&id];
         let mut local_class = local_class_map(f);
         if let Some(&c) = fclass.get(&id) {
-            if let Some(p0) = f.params.first() {
+            if let Some(p0) = this_param(f) {
                 local_class.insert(p0.0, c);
             }
         }
@@ -6818,7 +6818,7 @@ fn infer_array_facts(program: &Program, indirect: &BTreeSet<u32>) -> ArrayFacts 
             }
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
-                if let Some(p0) = f.params.first() {
+                if let Some(p0) = this_param(f) {
                     local_class.insert(p0.0, c);
                 }
             }
@@ -7426,6 +7426,80 @@ fn range_of(f: &NumFact) -> Option<(i64, i64)> {
     }
 }
 
+/// TSAOT_PROOF_CHECK=1 (docs/receiver_proofs_design.md, "Checking what the compiler trusts"): what the generated
+/// code uses without a test is asserted where a function is entered. The first of those facts: a parameter
+/// typed with a stable class, and a method's `this`, hold an instance of the class (the class word in the
+/// class's interval) or nothing an access could read (undefined, null). A program that breaks it prints the
+/// function, the parameter and the two classes and aborts (`ts_proof_check_class`; `TSAOT_PROOF_CHECK=report` in
+/// the program's environment prints each place once and goes on). A build for the test suites, not for use:
+/// every call pays a test per parameter.
+fn proof_check_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| matches!(std::env::var("TSAOT_PROOF_CHECK").as_deref(), Ok("1") | Ok("report")))
+}
+fn emit_proof_checks(s: &mut String, f: &Function, ctx: &Ctx) {
+    if !proof_check_enabled() || !class_index_enabled() {
+        return;
+    }
+    let dfs = class_dfs();
+    for (k, p) in f.params.iter().enumerate() {
+        let Some(&c) = ctx.local_class.get(&p.0) else { continue };
+        let Some(cd) = ctx.classes.get(&c) else { continue };
+        // (a closure's context, a cell, a continuation are the compiler's own records; an unstable class's
+        // accesses are tested or by name, and a class without struct fields has plain objects for instances)
+        if cd.is_internal_ctx || !cd.stable {
+            continue;
+        }
+        // only where an access of the parameter has no test: a program of open receivers keeps the flag's
+        // test at every typed access (a Proxy, a borrowed `this`, an object behind the prototype), and so
+        // does a generic class its specializations' instances stand in for
+        if typed_slow_guard_for("v", c) != "0" {
+            continue;
+        }
+        let (Some(&i), Some(&span)) = (dfs.index.get(&c), dfs.span.get(&c)) else { continue };
+        if struct_fields_of(c, ctx.classes) == 0 {
+            continue;
+        }
+        let name: String = cd.name.as_deref().unwrap_or("?").chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '$').collect();
+        let v = ctx.val(p.0);
+        // a generic class's method runs on the instances of its specializations and of their subclasses,
+        // which have its layout (the exporter names a specialization `<class>$<type arguments>`, as
+        // `set_class_dfs` reads it; the relation itself is not in the IR)
+        let mut clones = String::new();
+        if let Some(n) = cd.name.as_deref() {
+            let prefix = format!("{}$", n);
+            for k2 in ctx.classes.values() {
+                if k2.name.as_deref().is_some_and(|m| m.starts_with(&prefix)) {
+                    if let (Some(&ci), Some(&cs)) = (dfs.index.get(&k2.id.0), dfs.span.get(&k2.id.0)) {
+                        let _ = write!(clones, "ts_typed_outside({}, {}u, {}u) && ", v, ci + 1, cs);
+                    }
+                }
+            }
+        }
+        let _ = writeln!(
+            s,
+            "  if ({}1) ts_proof_check_class({}, {}u, {}u, \"{}\", {}, \"{}\");",
+            clones,
+            v,
+            i + 1,
+            span,
+            cname(f),
+            k,
+            name
+        );
+    }
+}
+/// How many fields the instances of class `c` have in their struct (its own and its ancestors').
+fn struct_fields_of(c: u32, classes: &BTreeMap<u32, &ClassDef>) -> usize {
+    let mut n = 0;
+    let mut cur = Some(c);
+    while let Some(id) = cur {
+        let Some(cd) = classes.get(&id) else { break };
+        n += cd.own_fields.len();
+        cur = cd.parent.map(|p| p.0);
+    }
+    n
+}
 /// TSAOT_PARAM_CLASS_HINTS=1 (a measurement of what it costs, docs/receiver_proofs_design.md, "The ground under
 /// a class type"): a parameter's class is what its annotation says, which a sibling's instance can stand
 /// behind without a cast (an array's covariance, an override's narrower parameter) or with one that is wrong
@@ -11496,7 +11570,7 @@ fn emit_i64_function(
 ) {
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
-        if let Some(p0) = f.params.first() {
+        if let Some(p0) = this_param(f) {
             local_class.insert(p0.0, c);
         }
     }
@@ -11728,6 +11802,7 @@ fn emit_i64_function(
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
+    emit_proof_checks(s, f, &ctx);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -11758,7 +11833,7 @@ fn emit_f64_function(
 ) {
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
-        if let Some(p0) = f.params.first() {
+        if let Some(p0) = this_param(f) {
             local_class.insert(p0.0, c);
         }
     }
@@ -11985,6 +12060,7 @@ fn emit_f64_function(
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
+    emit_proof_checks(s, f, &ctx);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -12066,7 +12142,7 @@ fn emit_function(
 ) -> &'static str {
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
-        if let Some(p0) = f.params.first() {
+        if let Some(p0) = this_param(f) {
             local_class.insert(p0.0, c);
         }
     }
@@ -12726,6 +12802,7 @@ fn emit_function(
             eprintln!("[entry] fn {}: none ({})", cname(f), why);
         }
     }
+    emit_proof_checks(s, f, &ctx);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -14757,7 +14834,7 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
             flatten_inst(&f.body, &mut flat);
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
-                if let Some(p0) = f.params.first() {
+                if let Some(p0) = this_param(f) {
                     local_class.insert(p0.0, c);
                 }
             }
@@ -15401,10 +15478,18 @@ fn struct_direct_offset(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) 
 /// keeps the sized inline cache there.
 fn this_local_of(f: &Function, fclass: &BTreeMap<u32, u32>) -> Option<u32> {
     if f.takes_this && fclass.contains_key(&f.id.0) {
-        f.params.first().map(|p| p.0)
+        this_param(f).map(|p| p.0)
     } else {
         None
     }
+}
+/// A method's or a constructor's `this`: the first parameter after the captured cells (`capture_count`
+/// leading parameters: a class in a function, whose methods capture the function's locals). The first
+/// parameter itself was taken for it until Session 373: the cell had the class for its type, and `this`
+/// none (the proof-check build found it: `Counter_ctor, parameter 0 is typed Counter and holds an instance
+/// of __ctx_makeCounter`).
+fn this_param(f: &Function) -> Option<&LocalId> {
+    f.params.get(f.capture_count as usize)
 }
 fn this_direct_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

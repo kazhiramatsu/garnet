@@ -969,6 +969,11 @@ static inline int ts_typed_slow(tsv v){
    is up, typed accesses test this instead of the layout alone, so a sized
    instance of another class (a borrowed or grafted method's `this`) takes
    the generic path too. */
+/* A checking build's assertion (the analyzer's TSAOT_PROOF_CHECK=1, emit_proof_checks): a parameter typed with
+   a class, or a method's `this`, is undefined, null or an instance whose class word is in the class's
+   interval. Anything else is what the generated code would read through the class's layout: the place and the
+   two classes on stderr, then an abort (TSAOT_PROOF_CHECK=report in the environment: once a place, and on). */
+void ts_proof_check_class(tsv v, uint32_t lo, uint32_t span, const char* fn, int param, const char* cls);
 static inline int ts_typed_outside(tsv v, uint32_t lo, uint32_t span){
   return !ts_is_obj(v) || (uint32_t)(((const ts_object*)ts_obj_ptr(v))->cls - lo) >= span;
 }
