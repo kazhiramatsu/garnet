@@ -9870,7 +9870,8 @@ static tsv arrproto_elements(tsv recv, const char* name);
 /* A fresh array of xn elements of x from xs and then the yn of y: one allocation and a copy, holes staying holes. */
 static tsv array_copy_ranges(tsv x, long xs, long xn, tsv y, long yn){
   ts_gc_root(&x); ts_gc_root(&y);
-  tsv out = ts_new_array((uint32_t)(xn + yn));
+  /* the length is known: the elements in the cell where they fit one (ts_new_array_compact), not a cell and a payload */
+  tsv out = ts_new_array_compact((uint32_t)(xn + yn));
   ts_array* o = (ts_array*)ts_obj_ptr(out);
   if (xn) memcpy(o->data, ((ts_array*)ts_obj_ptr(x))->data + xs, sizeof(tsv) * (size_t)xn);
   if (yn) memcpy(o->data + xn, ((ts_array*)ts_obj_ptr(y))->data, sizeof(tsv) * (size_t)yn);

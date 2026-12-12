@@ -4587,6 +4587,29 @@ static inline void ts_array_push_known(tsv arr, tsv v){
   }
   ts_array_push(arr, v);
 }
+/* `arr.length = n` in line where it only drops elements: a dense array that nothing protects (not frozen or
+   sealed, no read-only length, no table) and a number that is an integer no greater than the length. The
+   dropped slots become holes ([len, cap) holds holes). Returns 0 for anything else, which is the generic
+   store's: another receiver, a longer length, a value to convert or to refuse. The store by name went
+   through the property cache and missed it at every call (an array's `length` is no slot): a list emptied
+   for its next use (`list.length = 0`) paid a hundred instructions for one store. */
+static inline int ts_array_set_length_try(tsv arr, tsv val){
+  if (TS_RT_LIKELY(ts_is_indexed_array_fast(arr)) && ts_is_num(val)){
+    ts_array* a = (ts_array*)ts_obj_ptr(arr);
+    double d = ts_to_num(val);
+    uint32_t old = a->len;
+    if (TS_RT_LIKELY(!a->sparse && ts_obj_integrity(&a->o) == 0u && !(a->kind_spare & TS_ARRAY_LENGTH_READONLY)
+                     && d >= 0.0 && d <= (double)old)){
+      uint32_t n = (uint32_t)d;
+      if (TS_RT_LIKELY((double)n == d)){
+        for (uint32_t i = n; i < old; i++) a->data[i] = TS_ARRAY_HOLE;
+        a->len = n;
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
 static inline void ts_array_set_inline_f64(tsv arr, double d, tsv v){
   uint32_t i;
   if (TS_RT_LIKELY(ts_num_array_index(d, &i))){ ts_array_set_inline(arr, (int64_t)i, v); return; }

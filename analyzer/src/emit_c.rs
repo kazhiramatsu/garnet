@@ -6632,6 +6632,18 @@ fn known_array_locals(f: &Function) -> BTreeSet<u32> {
     }
     let once = |d: u32| defs.get(&d) == Some(&1);
     let mut known: BTreeSet<u32> = BTreeSet::new();
+    // TSAOT_MEASURE_ARRAYS (unsound, a measurement: docs/receiver_proofs_design.md "Arrays"): the arrays that
+    // arrive taken for arrays, by where they come from, as a list of `param`, `field`, `call`, `builtin`.
+    let measured = measure_arrays();
+    let mut arrived: BTreeSet<u32> = BTreeSet::new();
+    if measured.contains("param") {
+        for p in &f.params {
+            if once(p.0) {
+                known.insert(p.0);
+                arrived.insert(p.0);
+            }
+        }
+    }
     for inst in &flat {
         match inst {
             Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } if builtin == "forof.arraySource" && once(d.0) => {
@@ -6639,6 +6651,15 @@ fn known_array_locals(f: &Function) -> BTreeSet<u32> {
             }
             Inst::AllocArray { dst, .. } if known_array_literals_enabled() && once(dst.0) => {
                 known.insert(dst.0);
+            }
+            Inst::LoadField { dst, .. } if measured.contains("field") && once(dst.0) => {
+                known.insert(dst.0);
+            }
+            Inst::Call { dst: Some(d), .. } if measured.contains("call") && once(d.0) => {
+                known.insert(d.0);
+            }
+            Inst::CallBuiltin { dst: Some(d), .. } if measured.contains("builtin") && once(d.0) => {
+                known.insert(d.0);
             }
             _ => {}
         }
@@ -6660,7 +6681,7 @@ fn known_array_locals(f: &Function) -> BTreeSet<u32> {
         return known;
     }
     let mut early: BTreeSet<u32> = BTreeSet::new();
-    let mut defined: BTreeSet<u32> = BTreeSet::new();
+    let mut defined: BTreeSet<u32> = arrived;
     known_arrays_walk(&f.body, &known, &mut defined, &mut early);
     // what is used early is not known, and neither is a copy of it
     loop {
@@ -6679,6 +6700,15 @@ fn known_array_locals(f: &Function) -> BTreeSet<u32> {
         }
     }
     known
+}
+/// TSAOT_MEASURE_ARRAYS: see `known_array_locals`. Empty unless a measurement asks.
+fn measure_arrays() -> &'static BTreeSet<String> {
+    static KINDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    KINDS.get_or_init(|| {
+        std::env::var("TSAOT_MEASURE_ARRAYS")
+            .map(|v| v.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect())
+            .unwrap_or_default()
+    })
 }
 /// TSAOT_KNOWN_ARRAY_LITERALS=0 leaves the array literals out of the known arrays (the `for..of` sources stay).
 fn known_array_literals_enabled() -> bool {
@@ -24554,6 +24584,15 @@ fn try_emit_fused_scalar_slice_loop_body(
 fn emit_store_field_generic(s: &mut String, obj: u32, field: u32, src: u32, ctx: &Ctx, sized: bool) {
     emit_store_field_generic_key(s, obj, &field.to_string(), src, ctx, sized)
 }
+fn length_store_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_LENGTH_STORE").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
 /// The same with the key as a C expression (a constant key interned at the site, `emit_const_key_open`);
 /// `sized` selects the inline write that probes the sized-receiver entries too (LoadField's `sized`).
 fn emit_store_field_generic_key(s: &mut String, obj: u32, field: &str, src: u32, ctx: &Ctx, sized: bool) {
@@ -24561,6 +24600,11 @@ fn emit_store_field_generic_key(s: &mut String, obj: u32, field: &str, src: u32,
         let pic = ctx.fresh_label();
         let sz = if sized { "_sized" } else { "" };
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
+        // `x.length = n`: an array that only drops elements is stored in line (ts_array_set_length_try);
+        // every other receiver and value takes the store by name below. TSAOT_LENGTH_STORE=0 keeps that alone.
+        if length_store_enabled() && field.parse::<u32>().map_or(false, is_length_field) {
+            let _ = writeln!(s, "  if (!ts_array_set_length_try({}, {}))", ctx.val(obj), ctx.val(src));
+        }
         if ctx.lazy_homes {
             let (o, v) = (ctx.val(obj), ctx.val(src));
             let extra = if sized {

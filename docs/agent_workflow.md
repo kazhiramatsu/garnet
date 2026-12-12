@@ -408,7 +408,10 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   test returns again), `TSAOT_UNITS_INLINE_THRESHOLD=0` (the link's inliner
   at the C compiler's own threshold), `TSAOT_KNOWN_ARRAYS=0` /
   `TSAOT_KNOWN_ARRAY_LITERALS=0` (the locals known for arrays are tested
-  again). One is a define of the header, on the C compiler's command line
+  again), `TSAOT_MEASURE_ARRAYS=param,field,call,builtin` (unsound: the
+  arrays that arrive from those places taken for arrays, the ceiling of a
+  fact about each), `TSAOT_LENGTH_STORE=0` (an array's `length = n` by the
+  property cache again). One is a define of the header, on the C compiler's command line
   (`up-m3:TSAOT_NATIVE_CC=cc -O2 ... -DTSAOT_MEASURE_ARRAY_TRUST`): unsound,
   every receiver of an element read and of a length taken for an array, the
   ceiling of proving arrays. A statistics build is both compile

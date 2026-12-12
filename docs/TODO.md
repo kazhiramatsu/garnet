@@ -15268,3 +15268,42 @@ Next, by what is known of each:
    bytes, 84% dead young) and the 32-byte instance header are where the bytes are.
 5. **The parse on one thread** is 18% of a one-thread check and bounds a default run through `checker.ts`: the scanner
    and `Parser_closeList`'s copies first.
+
+### Session 373 (10): an array's `length = n` in line, a copy in one cell (-1.4 to -2.7% of one thread)
+
+Found from the parse's inclusive profile (Session 373 (7): the parse is 18% of a one-thread check and, through
+`checker.ts`, the critical path of a default run): 11% of the parse was under `Parser.closeList`, which is two lines,
+`const nodes = list.slice(); list.length = 0`.
+
+- **`x.length = n` went through the property cache** (`ts_set_pic_inline` with the key `length`): an array's length is
+  no slot, so the cache missed at every call and the store took `ts_set_pic`, `ts_set`, the conversions of
+  ArraySetLength and `ts_array_set_length`: a hundred instructions to empty a list. tsc-ts has 73 such stores (scratch
+  lists emptied for their next use). The store by name now asks the array first (`ts_array_set_length_try`, ts_rt.h): a
+  dense array that nothing protects (not frozen or sealed, no read-only length, no table) and a number that is an
+  integer no greater than the length is stored in line, the dropped slots becoming holes; anything else is the store by
+  name as before. `TSAOT_LENGTH_STORE=0`.
+- **A copy of 4 to 64 elements was a cell and a payload** (`array_copy_ranges`: `slice`, `concat`, spreads): the length
+  is known, so the elements go in the cell (`ts_new_array_compact`, what a literal of that size has): one allocation, and
+  nothing for the collector to free.
+
+One thread (`build/up-ls` against `build/up-pp5`, outputs identical), instructions / cycles: the compiler project -1.70%
+/ -0.50%, vue -2.66% / -1.67%, zod -1.92% / -1.10%, playwright -2.45% / -0.93%, hono -1.43% / -0.82%. A default run,
+fifteen alternating rounds, minimum / median: the compiler project -1.2% / -1.8% (the parse's end 46.6 -> 43.8 ms
+median), vue -4.0% / -2.3%, zod -2.9% / -2.8%, hono -0.2% / -2.1%, playwright within its noise. The compiler project is
+at 8.62 G instructions on one thread.
+
+Gates (`build/gates_s373j`): unit; conformance 913/913 in the default mode, strict and in units, with the new fixture
+`arrays/length_store_and_copies.ts` (the values ArraySetLength converts or refuses, frozen, sealed and dictionary
+arrays, a read-only length, sparse arrays, receivers that are no arrays, a Proxy, a subclass; copies of 0 to 200
+elements grown, stored and cut after the copy, holes kept); bench within budget.
+
+Looked at on the way and left: a product of two integer locals is computed in doubles where its range is not proven
+within 2^53 (487 sites in tsc-ts; an id times a constant is not provable); where the operand is an int32 by definition
+whose range a loop's join dropped (`NumFact::join` keeps no range wider than 4,096: the identifier table's
+`(slot * 2) | 0`), the product could be an integer, but the conversion back is one instruction (`fjcvtzs`) and the
+double product two, so there is little there. `Array.prototype.includes` and `indexOf` already compare by bits.
+
+**Arrays that arrive, by where from** (`TSAOT_MEASURE_ARRAYS`, unsound, docs/receiver_proofs_design.md "Arrays"): a
+field's value -1.9 to -2.7% of the instructions, a parameter -0.4 to -0.8%, a call's result -0.1 to -0.3%. The fact
+worth building is a field's ("every store an array, undefined or null"), on the integer slots' model; its stores'
+sources are parameters, module constants and calls' results, so their facts belong to the same rounds.

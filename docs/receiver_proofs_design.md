@@ -97,10 +97,26 @@ stores. One thread: instructions -0.60 to -1.05% (the `for..of` sources alone -0
 on the others under load. `TSAOT_KNOWN_ARRAYS=0` keeps every test, `TSAOT_KNOWN_ARRAY_LITERALS=0` the
 literals'. Fixture: `tests/conformance/exhaustive/arrays/known_array_locals.ts`.
 
-What is left of the ceiling, about 2.5 points of instructions, is on arrays that arrive: a parameter, a
-field's value, a call's result. Each needs a fact from outside the function, as for the struct accesses
-below, with "an array" for the fact; `T[] | undefined` is the common type there, so the fact wanted is
-"an array, or undefined or null", and the access after the program's own test of the latter.
+What is left of the ceiling is on arrays that arrive. Measured by where they come from
+(`TSAOT_MEASURE_ARRAYS=param|field|call|builtin`, a list; unsound, a measurement: the locals of that origin
+taken for arrays), instructions / cycles over the five projects:
+
+| the receiver is | static sites more (reads, lengths, pushes) | instructions | cycles |
+|---|---|---|---|
+| a field's value | 1,167 / 1,120 / 606 | -1.9 to -2.7% | -0.8 to -1.8% |
+| a parameter | 570 / 630 / 183 | -0.4 to -0.8% | -0.2 to -1.0% |
+| a call's result | 782 / 846 / 46 | -0.1 to -0.3% | 0 to -0.6% |
+| all of them | | -2.6 to -3.2% | -1.3 to -1.9% |
+
+So the fact that matters is a field's: "every store into this field of this class stores an array, or
+undefined or null" (`T[] | undefined` is the common type, and a field not yet assigned reads undefined), with
+the access then testing only that the value is an object, by a failing side that does not return. The
+integer slots are the model (`docs/int32_fields_design.md`, "Store-proven fields": candidates on stable
+classes, an optimistic fixpoint that a store refutes, a slot kind the dynamic stores check). What it needs
+beyond them: the stores' sources are mostly parameters (`this.slots = slots` in a constructor), module
+constants and calls' results, so the parameters', the globals' and the returns' facts have to be in the same
+rounds; and a parameter's fact needs every entry (`docs/param_facts_design.md`: a generic entry tests its
+arguments and takes the wide entry). Not built.
 
 ## Left
 
