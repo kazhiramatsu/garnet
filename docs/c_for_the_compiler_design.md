@@ -172,13 +172,12 @@ proof) or the encoding's (a pointer stored as itself); no statement to the C com
 
 ## Next
 
-- **An entry without a frame**, as two C functions, for plain builds: the leading part of a function
-  that changes nothing (loads, tests, returns) under the function's name, every path that would call
-  or store leaving by `return f_rest(args)`, a call in tail position; `f_rest` is the function as it
-  is. In a plain build 3.5 to 5% of all samples are the frames of functions that have such a return
-  (`scripts/entrypot.py`); under a profile the frames of functions of at most a thousand
-  instructions are 2.6% in all, so it is worth little there. The failing side of a guard in the entry
-  must leave, not run the generic read: `f_rest` would run it again.
+- ~~An entry without a frame, as two C functions, for plain builds.~~ Built in Session 373:
+  `docs/frameless_entry_design.md`. The leading part of a function that changes nothing under the
+  function's name, every path that would call or store leaving by `return f__full(args)`; -0.4 to
+  -1.0% of one thread's instructions on tsc-ts, -0.5 to -1.4% of its cycles. Its extensions (a
+  callee's leading part in the caller's entry, a loop's first round, element reads) were each
+  measured slower than the plain form.
 - **`pure` on what the analyzer proves pure and total**: the C compiler reloads every field after an
   opaque call. A function that can throw is not pure to it (a call whose result is unused may be
   deleted), so this waits for receivers that need no guard.

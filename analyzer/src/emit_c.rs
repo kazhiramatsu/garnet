@@ -472,6 +472,10 @@ fn emit_program_with_string_plans(
     if inline_hint_enabled() {
         s.push_str("#define TS_AOT_HINT static inline\n");
     }
+    if direct_entry_enabled() && entry_split_enabled() {
+        // the function in full behind an entry without a frame: never inlined back into the entry
+        s.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define TS_AOT_REST __attribute__((noinline))\n#else\n#define TS_AOT_REST\n#endif\n");
+    }
     s.push_str("\n");
 
     let leaf_attributes = std::env::var("TSAOT_LEAF_ATTRIBUTES").as_deref() != Ok("0");
@@ -484,6 +488,7 @@ fn emit_program_with_string_plans(
     emit_class_layout(&mut s, &classes);
 
     let no_exit = crate::call_graph::recursion_without_exit(program);
+    ENTRY_WHOLE.with(|w| *w.borrow_mut() = no_exit.iter().copied().collect());
     let keeps_calls = |f: &Function| if no_exit.contains(&f.id.0) { "TS_NO_TAIL_CALLS " } else { "" };
     let mut direct_sigs = direct_entry_sigs(program, &fclass, &param_facts_by_func, &i64_fast);
     if !direct_sigs.is_empty() && std::env::var("TSAOT_DEAD_CAPS").as_deref() != Ok("0") {
@@ -2051,6 +2056,10 @@ struct Ctx<'a> {
     nonnegative_int: BTreeSet<u32>,
     /// int locals provably within ±2^53: their +/- results can't cross the
     /// safe-integer boundary, so they skip the cross-2^53 double-rounding guard.
+    /// The entry without a frame being emitted (docs/frameless_entry_design.md): the statement by
+    /// which a path that would call or store leaves for the function in full, and the name it
+    /// calls. A guarded field read's failing side leaves too.
+    entry_leave: Option<String>,
     /// label-id allocator for the plain finally lowering (interior mutability so
     /// emit_inst can allocate fresh labels through a shared &Ctx).
     label_ctr: std::cell::Cell<u32>,
@@ -6402,6 +6411,268 @@ fn field_guard_region(body: &[Inst], ctx: &Ctx) -> Option<(usize, String)> {
         end = i + 1;
     }
     (end > 1).then_some((end, guard))
+}
+
+/* ---- An entry without a frame (docs/frameless_entry_design.md) ----
+   The C compiler sets a function's frame up at its first instruction whenever a value lives
+   across a call anywhere in it (the parameters do), so a function that answers from a field or
+   a flag most of the time pays for the registers its rare path needs. Such a function is
+   emitted as two: the function in full under `<name>__full`, never inlined, and under the
+   function's own name its entry, the leading part of the body that changes nothing (constants,
+   copies, arithmetic on unboxed values, struct reads, tests, returns). A path of the entry that
+   reaches anything else leaves by `return <name>__full(the arguments)`, a call in tail
+   position; so does the failing side of a struct read's guard. A path that leaves has changed
+   nothing, so the function in full starts again from the arguments and computes the same.
+   What is pure is decided on the text the emitter wrote for the instruction: every call in it
+   is one of the header's helpers known to make no call and no store.
+   TSAOT_ENTRY_SPLIT=0 keeps every function whole. */
+fn entry_split_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_ENTRY_SPLIT").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+/// TSAOT_ENTRY_SPLIT_MAX: the most instructions an entry may hold (default 50; measured with 12,
+/// 20, 30 and 50 on tsc-ts: the short entries alone are a loss, docs/frameless_entry_design.md).
+fn entry_split_max() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TSAOT_ENTRY_SPLIT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(50))
+}
+/// TSAOT_ENTRY_SPLIT_MIN: the fewest instructions a function needs to be given an entry (default
+/// 25; measured with 0, 25, 40, 60, 80 and 160). A smaller one the C compiler inlines whole into
+/// its callers, which the function in full, never inlined, would end.
+fn entry_split_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TSAOT_ENTRY_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(25))
+}
+/// TSAOT_ENTRY_SPLIT_LOG=1: what each function with calls was given, and where an entry leaves.
+fn entry_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSAOT_ENTRY_SPLIT_LOG").is_ok())
+}
+thread_local! {
+    /// The functions whose calls must stay calls (a recursion without an exit): no entry.
+    static ENTRY_WHOLE: std::cell::RefCell<BTreeSet<u32>> = std::cell::RefCell::new(BTreeSet::new());
+}
+/// The header's helpers (and the keywords written like calls) an entry may use: each makes no
+/// call on any path and writes nothing.
+const ENTRY_PURE_CALLS: &[&str] = &[
+    "if", "return", "sizeof",
+    "TS_RT_UNLIKELY", "TS_RT_LIKELY", "TS_BOX", "ts_str_v",
+    "ts_obj_ptr", "ts_is_obj", "ts_is_num", "ts_is_undef", "ts_is_null", "ts_is_nullish_fast",
+    "ts_is_str", "ts_is_bool", "ts_is_func", "ts_is_undefined_fast",
+    "ts_typeof_is_number", "ts_typeof_is_string", "ts_typeof_is_boolean", "ts_typeof_is_undefined",
+    "ts_bool", "ts_num", "ts_num_nonnan", "ts_to_num", "ts_to_int32", "ts_to_uint32",
+    "ts_truthy_fast", "ts_truthy_ref", "ts_truthy_str", "ts_truthy_bool", "ts_eq_num",
+];
+/// Whether the text the emitter wrote for an instruction may stand in an entry: no call but
+/// the pure helpers and the leave (`full`), no static cell, no frame, no label, no write
+/// through a struct pointer.
+fn entry_text_pure(t: &str, full: &str) -> bool {
+    if t.contains("static ") || t.contains("F.") || t.contains("goto ") || entry_text_stores(t) {
+        return false;
+    }
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let mut j = i;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            let id = &t[start..i];
+            if j < b.len() && b[j] == b'(' && id != full && !ENTRY_PURE_CALLS.contains(&id) {
+                if entry_log() {
+                    eprintln!("[entry] not pure: {}", id);
+                }
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+/// A write through a struct pointer in the text (`)->fN = `, not `==`).
+fn entry_text_stores(t: &str) -> bool {
+    let b = t.as_bytes();
+    let mut from = 0;
+    while let Some(k) = t[from..].find("->f") {
+        let mut i = from + k + 3;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'=' && b.get(i + 1) != Some(&b'=') {
+            return true;
+        }
+        from = i.min(b.len());
+    }
+    false
+}
+/// What the entry emission counted: the instructions it holds, its returns, its leaves.
+#[derive(Default)]
+struct EntryCount {
+    insts: u32,
+    returns: u32,
+    leaves: u32,
+}
+/// The entry's part of `body`: its instructions as the emitter writes them while they change
+/// nothing, then the leave. Answers whether every path through it has returned or left.
+fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full: &str, n: &mut EntryCount) -> bool {
+    let leave = |s: &mut String, n: &mut EntryCount, inst: &Inst, why: &str| {
+        if entry_log() {
+            let d = format!("{:?}", inst);
+            let kind = d.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+            let detail = match inst {
+                Inst::CallBuiltin { builtin, .. } | Inst::CallBuiltinStatic { builtin, .. } => builtin.as_str(),
+                Inst::Call { callee: CalleeRef::Direct { .. }, .. } => "direct",
+                _ => "",
+            };
+            eprintln!("[entry] leaves at: {} {}{}", kind, detail, why);
+        }
+        let _ = writeln!(s, "  {}", ctx.entry_leave.as_deref().expect("entry mode"));
+        n.leaves += 1;
+    };
+    for (index, inst) in body.iter().enumerate() {
+        n.insts += 1;
+        match inst {
+            Inst::If { cond, then_body, else_body } => {
+                // (a chain the full body emits as a `switch` is its `if`s here: the plan is the
+                // emitter's, the instructions are all there)
+                let c = ctx.truthy(cond.0);
+                if !entry_text_pure(&c, full) {
+                    leave(s, n, inst, "(text)");
+                    return true;
+                }
+                ctx.emit_path.borrow_mut().push(PathSegment { edge, index });
+                let _ = writeln!(s, "  if ({}) {{", c);
+                let t = emit_entry_seq(s, then_body, ctx, PathEdge::IfThen, full, n);
+                s.push_str("  } else {\n");
+                let e = emit_entry_seq(s, else_body, ctx, PathEdge::IfElse, full, n);
+                s.push_str("  }\n");
+                ctx.emit_path.borrow_mut().pop();
+                if t && e {
+                    return true;
+                }
+            }
+            Inst::Const { .. } | Inst::Copy { .. } | Inst::BinOp { .. } | Inst::UnOp { .. } | Inst::LoadField { .. }
+            | Inst::LoadGlobal { .. } | Inst::Return { .. } => {
+                let mut t = String::new();
+                emit_inst_at(&mut t, inst, ctx, edge, index, false);
+                if !entry_text_pure(&t, full) {
+                    leave(s, n, inst, "(text)");
+                    return true;
+                }
+                s.push_str(&t);
+                if matches!(inst, Inst::Return { .. }) {
+                    n.returns += 1;
+                    return true;
+                }
+            }
+            _ => {
+                leave(s, n, inst, "");
+                return true;
+            }
+        }
+    }
+    false
+}
+/// Whether a body calls anything or allocates (what gives the function in full its frame).
+fn body_has_calls(body: &[Inst]) -> bool {
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(body, &mut flat);
+    flat.iter().any(|i| {
+        matches!(
+            i,
+            Inst::Call { .. } | Inst::CallSpread { .. } | Inst::CallBuiltin { .. } | Inst::CallBuiltinStatic { .. }
+                | Inst::AllocObject { .. } | Inst::AllocArray { .. } | Inst::AllocClosure { .. } | Inst::AllocClassValue { .. }
+                | Inst::NewDynamic { .. } | Inst::NewMap { .. } | Inst::NewSet { .. }
+        )
+    })
+}
+/// The entry of a function, the body of a C function: the source comment, the locals it names,
+/// their parameters' copies, the function's leading instructions with the leave where a path
+/// would call or store, the default return. `head` is the function's text from its signature to
+/// its body's first instruction, `full` the name the leave calls. None where an entry would not
+/// pay or cannot be written: no return reached through instructions that change nothing, no path
+/// that leaves, more instructions than an entry may hold, or a head with a line this does not know.
+fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str) -> Option<String> {
+    let mut n = EntryCount::default();
+    let mut prefix = String::new();
+    emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, full, &mut n);
+    if n.returns == 0 || n.leaves == 0 || n.insts > entry_split_max() {
+        if entry_log() {
+            let why = if n.returns == 0 { "no return before a call or a store" } else if n.leaves == 0 { "nothing leaves" } else { "too long" };
+            eprintln!("[entry] fn {}: none ({}; {} instructions, {} returns, {} leaves)", cname(f), why, n.insts, n.returns, n.leaves);
+        }
+        return None;
+    }
+    let uses = |name: &str| -> bool {
+        let b = prefix.as_bytes();
+        let mut from = 0;
+        while let Some(k) = prefix[from..].find(name) {
+            let at = from + k;
+            let end = at + name.len();
+            let before = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+            let after = end >= b.len() || !(b[end].is_ascii_alphanumeric() || b[end] == b'_');
+            if before && after {
+                return true;
+            }
+            from = end;
+        }
+        false
+    };
+    let mut out = String::new();
+    for (k, line) in head.lines().enumerate() {
+        let t = line.trim();
+        if k == 0 {
+            continue;
+        }
+        if t.starts_with("/* src:") {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        // a local's declaration, or a parameter's copy into its local: kept where the entry names the local
+        let decl = ["volatile tsv ", "tsv ", "volatile long long ", "long long ", "volatile double ", "double ", "volatile int32_t ", "int32_t "]
+            .iter()
+            .find_map(|ty| t.strip_prefix(ty));
+        let (name, known) = match decl {
+            Some(rest) => (rest.split(' ').next().unwrap_or(""), rest.ends_with(" = TS_UNDEFINED;") || rest.ends_with(" = 0;")),
+            None => {
+                let name = t.split(' ').next().unwrap_or("");
+                (name, t.strip_prefix(name).is_some_and(|r| r.starts_with(" = _p") && r.ends_with(';') && r[5..r.len() - 1].bytes().all(|c| c.is_ascii_digit())))
+            }
+        };
+        let local = name.len() > 1 && (name.starts_with('v') || name.starts_with('d')) && name[1..].bytes().all(|c| c.is_ascii_digit());
+        if !known || !local {
+            if entry_log() {
+                eprintln!("[entry] fn {}: none (head line not known: {})", cname(f), t);
+            }
+            return None;
+        }
+        if uses(name) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&prefix);
+    let _ = writeln!(out, "  return {};\n}}\n", default_ret);
+    if entry_log() {
+        eprintln!("[entry] fn {}: entry of {} lines, {} instructions", cname(f), out.lines().count(), n.insts);
+    }
+    Some(out)
 }
 
 fn emit_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge) {
@@ -10877,6 +11148,7 @@ fn emit_i64_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
@@ -11131,6 +11403,7 @@ fn emit_f64_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
@@ -11325,6 +11598,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
@@ -11410,6 +11684,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
@@ -11495,6 +11770,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
@@ -11815,6 +12091,7 @@ fn emit_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
@@ -11839,21 +12116,50 @@ fn emit_function(
     if !attr.is_empty() {
         s.insert_str(definition_at + "static ".len(), attr);
     }
+    let body_at = s.len();
+    // An entry without a frame (emit_entry_seq), made before the body is emitted: the function in
+    // full then takes the name `<name>__full`, and the entry, written after it, the function's own.
+    let default_ret = match ctx.ret_kind {
+        RetKind::Boxed => "TS_UNDEFINED",
+        RetKind::F64 => "0.0",
+        _ => "0",
+    };
+    let mut entry: Option<(String, String)> = None;
+    if let Some(sig) = dsig.filter(|_| entry_split_enabled() && body_has_calls(&f.body)) {
+        let why = if direct_entry_storage(f) != "static" || !attr.is_empty() { "storage or attribute" }
+            else if f.is_async || f.is_generator || f.rest_param.is_some() { "coroutine or rest parameter" }
+            else if use_frame_roots { "a root frame" }
+            else if nroot != 0 || !ctx.root_cleanup().is_empty() { "roots" }
+            else if !method_this_check(f, "").is_empty() { "a check of this" }
+            else if ENTRY_WHOLE.with(|w| w.borrow().contains(&f.id.0)) { "a recursion kept whole" }
+            else if entry_split_min() > 0 && { let mut flat = Vec::new(); flatten_inst(&f.body, &mut flat); flat.len() < entry_split_min() } { "small" }
+            else { "" };
+        if why.is_empty() {
+            let name = format!("{}_d", cname(f));
+            let full = format!("{}__full", name);
+            let args: Vec<String> = sig.live_params().map(|(i, _)| format!("_p{}", i)).collect();
+            let head = s[definition_at..body_at].to_string();
+            ctx.entry_leave = Some(format!("return {}({});", full, args.join(", ")));
+            let text = entry_text(f, &ctx, &head, &full, default_ret);
+            ctx.entry_leave = None;
+            entry = text.map(|t| (full, format!("static {} {}({}){{\n{}", sig.c_ret(), name, sig.c_params(), t)));
+        } else if entry_log() {
+            eprintln!("[entry] fn {}: none ({})", cname(f), why);
+        }
+    }
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
     if !cleanup.is_empty() {
         let _ = writeln!(s, "  {}", cleanup);
     }
-    let _ = writeln!(
-        s,
-        "  return {};\n}}\n",
-        match ctx.ret_kind {
-            RetKind::Boxed => "TS_UNDEFINED",
-            RetKind::F64 => "0.0",
-            _ => "0",
-        }
-    );
+    let _ = writeln!(s, "  return {};\n}}\n", default_ret);
+    if let (Some(sig), Some((full, text))) = (dsig, entry) {
+        let old = format!("static {} {}_d(", sig.c_ret(), cname(f));
+        assert!(s[definition_at..].starts_with(&old), "the head of fn {}'s direct entry", f.id.0);
+        s.replace_range(definition_at..definition_at + old.len(), &format!("static TS_AOT_REST {} {}(", sig.c_ret(), full));
+        s.push_str(&text);
+    }
     if let Some(sig) = dsig.filter(|sig| sig.needs_generic) {
         emit_direct_forwarder(s, f, sig, ncap, classes, param_facts);
     }
@@ -13248,8 +13554,10 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
                 ..
             } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
                 let _ = writeln!(s, "  ts_func sfn{}{};", dst.0, init);
+                live(s, &format!("sfn{}", dst.0));
                 if !captures.is_empty() {
                     let _ = writeln!(s, "  tsv senv{}[{}]{};", dst.0, captures.len(), init);
+                    live(s, &format!("senv{}", dst.0));
                 }
             }
             Inst::AllocObject {
@@ -13259,6 +13567,7 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
                 ..
             } if strat.get(&site.0) == Some(&AllocStrategy::Stack) => {
                 let _ = writeln!(s, "  {} sobj{}{};", struct_name(c.0), dst.0, init);
+                live(s, &format!("sobj{}", dst.0));
             }
             _ => {}
         }
@@ -27238,7 +27547,11 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             return direct;
                         }
                         let test = if guard == "0" { guard.clone() } else { format!("TS_RT_UNLIKELY({guard})") };
-                        let slow = ctx.lazy_linked(&format!("{getter}({obj_name}, {})", field.0));
+                        let slow = match &ctx.entry_leave {
+                            // the entry's failing guard leaves: the function in full makes the read
+                            Some(leave) => format!("({{ {leave} TS_UNDEFINED; }})"),
+                            None => ctx.lazy_linked(&format!("{getter}({obj_name}, {})", field.0)),
+                        };
                         let value = if convert.is_empty() { slow } else { format!("{convert}({slow})") };
                         format!("(({test}) ? {value} : {direct})")
                     };
