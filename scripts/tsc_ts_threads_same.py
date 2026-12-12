@@ -17,6 +17,15 @@ those patches as first written, which then reported nothing, with status 0, for 
 - a project with an error in every file (a parse thread's scanner, made in one file's scope, was frozen
   with it, and the thread died at the next file's error: the count of files parsed on the main thread);
 - a program bound by one library (the number of checkers was decided from another plan);
+- eight large root files on nine parse threads, then files three to a chunk, plain and as an incremental
+  program built twice: the large files just over the size from which a file goes out alone (a parse thread
+  with one was left out of what is queued ahead, as one with a large library is), and of 4 MB that are one
+  string literal each (a thread's load was its text in bytes: a megabyte is 1.5 ms of a literal and 20 ms of
+  statements). In both the ninth thread took every chunk queued ahead, 36 of 44 files and 142 of 152, the
+  parse took 2.5 to 3.5 times as long, and in one the thread's region filled and it died: the busiest parse
+  thread's chunks of several files against an even share, and the files parsed on the main thread. And one
+  such literal on four threads of which two load `lib.dom.d.ts` and `lib.webworker.d.ts` (the literal's
+  thread left out as well, the fourth took every chunk);
 - every one of them with workers that cannot be forked (TSAOT_WORKER_FORK_FAIL, the runtime's test hook:
   one worker of the starter's, the starter, every worker), where the candidate must print what ORACLE
   prints when nothing fails.
@@ -94,6 +103,22 @@ def bound_by_a_library(root):
     cfg(root, include=['s*.ts'], skipLibCheck=True, moduleResolution='bundler')
 
 
+def large_roots(root, mid=36, literal=0, large=8, libs=('es2022',), **options):
+    """The benchmark's shape without its one huge file: `large` root files of 309 K characters in the first
+    directory matched, then `mid` files of 112 K, three of which make a full chunk; an error in each large file
+    and in every sixth of the others. With `literal`, each large file is one string literal of that many
+    characters and an error: large in bytes, parsed in a few milliseconds."""
+    def module(tag, lines, error_at):
+        return ''.join(f'export const {tag}_bad{i}: number = "x{i}";\n' if i == error_at else f'export const {tag}_v{i}: number = {i};\n' for i in range(lines))
+    for k in range(large):
+        text = module(f'b{k}', 8200, 4000) if not literal else f'export const text{k} = "{"t" * literal}";\nexport const bad{k}: number = "x";\n'
+        assert len(text) >= 256 * 1024
+        w(root, f'src/a/big{k:02d}.ts', text)
+    for k in range(mid):
+        w(root, f'src/b/m{k:03d}.ts', module(f'm{k}', 3000, 1500 if k % 6 == 0 else -1))
+    cfg(root, include=['src/**/*.ts'], lib=list(libs), **options)
+
+
 PROJECT = ['-p', 'tsconfig.json', '--pretty', 'false']
 FAILS = ['1', 'starter', 'starter,0', '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32']
 
@@ -156,11 +181,15 @@ class Gate:
                 for extra in v[2:]:
                     print(f'      [{extra}]')
 
-    def both(self, name, make, args, extract=None, env=None, **kw):
-        """ORACLE and CANDIDATE on trees of their own; `extract` adds something read off stdout and stderr."""
+    def both(self, name, make, args, extract=None, env=None, runs=1, **kw):
+        """ORACLE and CANDIDATE on trees of their own; `extract` adds something read off stdout and stderr. With
+        `runs`, each runs that many times on its tree and the last run is the one compared (an incremental
+        program's second build)."""
         found = []
         for binary in (self.a.oracle, self.a.candidate):
-            code, out, err = run(binary, self.tree(name, make, **kw), args, self.a.lib, env)
+            root = self.tree(name, make, **kw)
+            for _ in range(runs):
+                code, out, err = run(binary, root, args, self.a.lib, env)
             found.append((code, out) if extract is None else (code, extract(out, err)[0], extract(out, err)[1]))
         self.report(name, found[0], found[1])
 
@@ -176,6 +205,26 @@ def parsed_on_main(out, err):
     """The diagnostics, and how many files the main thread parsed and how many parse threads failed."""
     m = re.search(r'(\d+) parsed on the main thread', err)
     return out, f'{m.group(1) if m else "?"} files parsed on the main thread, {len(re.findall(r"parsers: thread .* failed", err))} parse threads failed'
+
+
+def parse_threads(takers):
+    """An extractor: the diagnostics; the files the main thread parsed, the parse threads that failed, and
+    whether the busiest parse thread's chunks of several files (the timeline's `chunk from pN: K files` with K
+    of 2 or more) are within one and a half times an even share over `takers` threads, and one. `takers` is
+    how many of the case's parse threads can take such chunks: all of them, less those with a large library.
+    A library or a large file is a chunk of its own, and which thread is free for the next of those is a
+    matter of timing; the chunks of several files are handed out while the config is read or before a build
+    info is, as the code decides."""
+    def extract(out, err):
+        per = {}
+        for m in re.finditer(r'chunk from p(\d+): (\d+) files', err):
+            if int(m.group(2)) >= 2:
+                per[m.group(1)] = per.get(m.group(1), 0) + 1
+        total = sum(per.values())
+        even = -(-total // takers)
+        spread = 'no chunk of several files in the timeline' if total == 0 else str(max(per.values()) <= 3 * even // 2 + 1)
+        return out, parsed_on_main(out, err)[1] + f', the busiest parse thread near an even share of the chunks of several files: {spread}'
+    return extract
 
 
 def checkers_line(out, err):
@@ -203,6 +252,9 @@ def main():
     fails = [(f'TSAOT_WORKER_FORK_FAIL={f if len(f) < 12 else "every worker"}', {'TSAOT_WORKER_FORK_FAIL': f}, None) for f in FAILS]
     kills = [(f'a checker killed after {d} s', None, d) for d in (0.05, 0.1, 0.15, 0.2, 0.3, 0.5)]
     trace = {'TSC_TS_CHECKERS_TRACE': '1'}
+    timeline = {'TSC_TS_CHECKERS_TRACE': '1', 'TSC_TS_TIMELINE': '1', 'TSC_TS_PARSE_THREADS': '9'}
+    four = dict(timeline, TSC_TS_PARSE_THREADS='4')
+    rebuilt = dict(runs=2, mid=144, incremental=True, tsBuildInfoFile='./x.tsbuildinfo')
     cases = {
         'incremental_global_two_checkers': lambda: g.both('incremental_global_two_checkers', shared_module_with_a_global, PROJECT + ['--checkers', '2'], incremental=True),
         'incremental_global_default': lambda: g.both('incremental_global_default', shared_module_with_a_global, PROJECT, incremental=True),
@@ -214,6 +266,12 @@ def main():
         'errors_in_every_file': lambda: g.both('errors_in_every_file', errors_in_every_file, PROJECT, parsed_on_main, trace),
         'errors_in_every_file_no_fork': lambda: g.candidate_as_oracle('errors_in_every_file_no_fork', errors_in_every_file, PROJECT, fails),
         'bound_by_a_library': lambda: g.both('bound_by_a_library', bound_by_a_library, PROJECT + ['--extendedDiagnostics'], checkers_line),
+        'large_roots': lambda: g.both('large_roots', large_roots, PROJECT, parse_threads(9), timeline),
+        'large_roots_incremental': lambda: g.both('large_roots_incremental', large_roots, PROJECT, parse_threads(9), timeline, **rebuilt),
+        'literal_roots': lambda: g.both('literal_roots', large_roots, PROJECT, parse_threads(9), timeline, literal=4000000),
+        'literal_roots_incremental': lambda: g.both('literal_roots_incremental', large_roots, PROJECT, parse_threads(9), timeline, literal=4000000, **rebuilt),
+        'literal_four_threads': lambda: g.both('literal_four_threads', large_roots, PROJECT, parse_threads(2), four, literal=4000000, large=1, libs=('dom', 'webworker', 'es2022')),
+        'large_roots_no_fork': lambda: g.candidate_as_oracle('large_roots_no_fork', large_roots, PROJECT, fails),
     }
     only = [n for n in a.only.split(',') if n]
     for n in only:

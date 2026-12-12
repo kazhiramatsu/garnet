@@ -52,6 +52,7 @@ followed by `git diff <commit>~1 <commit> -- packages/tsc-ts/src`.
 | `0006-enum-members` | two enum members of different values are unrelated under every relation, answered before the rules for simple types (from tsrs; the compiler project -0.92% of one thread's instructions) |
 | `0007-type-of-symbol-cached` | `getTypeOfSymbol` asks for the symbol's cached type before it tells the symbol's kind (from tsrs; -0.1 to -0.25%) |
 | `0008-name-lookup-kinds` | a name's lookup steps over the ancestors of the 310 kinds at which it does nothing (from the earlier base's `0016`; -0.3 to -0.7%) |
+| `0009-parse-hand-out` | the first chunks out (the libraries, then the large root files) go to the parse thread that was started first, and while the config's patterns are matched nothing is queued behind the largest file of 1 MB or more: its thread is left out, as one with a large library is (the compiler project's default run -2 to -3%: nothing waits behind `checker.ts`; below) |
 
 ### `0002`: a program with an instantiation limit is checked once
 
@@ -129,6 +130,45 @@ and nothing printed for a program with an error. What each was, and what it is n
 One difference stays, and is upstream's own: a program in which the fixed ranges make an instantiation
 limit that some assignment of the queue does not is reported with the limit here, and by upstream in the
 runs whose queue made one.
+
+### What three reviews found in `0009` (Session 373)
+
+Upstream queues chunks on the threads ahead of the main thread, on the thread with the fewest, and three
+small files ended up behind `checker.ts` (3 MB, 45 ms on its thread): the last files the program waited for.
+Three rules for "not behind a large file", the first two wrong for programs no gate had, the third in its
+count of threads:
+
+- **Every thread with a large file left out** (256 K and more, as upstream leaves out a thread with a large
+  library). A reviewer that had not written it found the project in half an hour: eight root files just over
+  that size, on nine threads. Eight threads were left out and the ninth took every chunk queued ahead: 36 of
+  44 files while the config's patterns were matched (the parse 2.5 times as long), 142 of 152 before an
+  incremental program's build info was read (3 times, and the thread's region filled: the thread died and
+  its files were parsed on the main thread, with a line on stderr).
+- **A thread's load counted in bytes**, the chunk going to the thread with the least. The same reviewer:
+  bytes say how long a file takes only within one kind of file (measured on a thread, a megabyte is 1.5 ms
+  of one string literal, 6 ms of documented typings, 14 ms of `checker.ts`, 21 ms of dense statements).
+  Eight modules of one 4 MB literal each, and the ninth thread took every chunk again (2.7 times).
+- **Now: upstream's spread by chunk count, with one thread left out**: the one with the largest file of
+  1 MB or more, while the patterns are matched (not before a build info is read: the main thread may be away
+  for longer than any file takes), and only where four or more threads can take chunks. The others take
+  what it would have taken, a third more each at most, whatever the files are. (As first written the four
+  were threads alive: on four threads of which two load `lib.dom.d.ts` and `lib.webworker.d.ts`, the
+  literal's thread was left out as well and the fourth took every chunk, 76 ms against 48. The third review.) On the two shapes above the parse ends
+  where upstream's does (33 against 32 ms, 80 against 81; the literals 30 against 29); on the literals as an
+  incremental program, where the eight threads without the left-out one's share have 144 files queued, 93
+  against 83 ms.
+
+The reports were the same in all of it. `scripts/tsc_ts_threads_same.py` has the shapes (`large_roots`,
+`literal_roots`, each plain and as an incremental program built twice, on nine parse threads;
+`literal_four_threads`: the busiest parse thread's chunks of several files against an even share over the
+threads that can take them, and the files parsed on the main thread): the first rule differs in all five,
+the second in one, the third as first written in one, as it is in none.
+
+Not the patch's, found on the way and left: a parse thread's region is 512 MB (`TSAOT_SHARED_REGION_MB`),
+which about 10 MB of dense declarations on one thread fill (upstream's sources unpatched reach it with
+`TSC_TS_PARSE_THREADS=1` on the second shape); the thread then ends and the main thread parses its files,
+with the runtime's line on stderr. And the main thread's write of a chunk to a thread whose pipe is full
+waits for that thread (some 32 chunks of 16 names queued ahead on one thread).
 
 ## Checking a patch
 

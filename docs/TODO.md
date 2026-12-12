@@ -15167,3 +15167,43 @@ Upstream's one kept walk per reference is for walks of 32 steps; the walks are 7
 of the (key, start) pairs occur more than once, and the pairs that occur five times or more are 40% of all frames.
 tsrs keeps every frame's result (its `notes/flow-memo.md`, seven conditions); tsc-ts under garnet now does for
 identifiers: the next entry.
+
+### Session 373 (8): tsc-ts `0009`, nothing queued behind the largest file (three rules, three reviews)
+
+The compiler project's parse phase ends with `checker.ts` (3 MB, 45 ms on its thread). Upstream hands the first chunks
+to the idle thread started last (2 ms behind the first under garnet's forks) and queues chunks ahead of the main thread
+on the thread with the fewest, so three small files waited behind `checker.ts`. The patch gives the first chunks to the
+thread started first (`takeIdle`) and keeps the queue off the thread with the largest file. Getting the second half right
+took three rules, and a reviewer that had not written them found the program each is wrong for, the third's in its
+count of threads; the gates of the time (the five projects, the corpus, the threads' cases) passed every one:
+
+1. every thread with a large file (256 K) left out, as a thread with a large library is: eight such root files on nine
+   threads, and the ninth took every chunk queued ahead (36 of 44 files, the parse 2.5 times as long; 142 of 152 before a
+   build info is read, where the thread's region filled and it died);
+2. a thread's load counted in bytes: a megabyte is 1.5 ms of one string literal and 20 ms of statements, and eight
+   modules of one 4 MB literal each sent every chunk to the ninth thread again (2.7 times);
+3. (landed) upstream's spread by chunk count, with one thread left out: the one with the largest file of 1 MB or more,
+   while the config's patterns are matched, where four or more threads can take chunks. The others take a third more each
+   at most, whatever the files are; before a build info is read nothing differs from upstream. As first written the four
+   were threads alive: four threads of which two load `lib.dom.d.ts` and `lib.webworker.d.ts`, and the fourth took every
+   chunk (76 ms against 48).
+
+`scripts/tsc_ts_threads_same.py` has the shapes (`large_roots`, `literal_roots`, plain and as an incremental program
+built twice, on nine parse threads, and with workers that cannot be forked; `literal_four_threads`): the busiest parse
+thread's chunks of several files near an even share over the threads that can take them, the files parsed on the main
+thread. Rule 1 differs in all five, rule 2 in one, rule 3 as first written in one, as it is in none (30 runs same).
+
+A default run of the compiler project, fifteen alternating rounds, minimum / median: the parse's end 48.5 / 51.0 ->
+42.3 / 44.9 ms, the exit 160.3 / 163.1 -> 153.6 / 157.6 (-4.2% / -3.4%; -2.1% / -2.7% in another fifteen). The other four
+within their noise. The adversarial shapes against the sources before, the parse's end: 33.2 against 32.4 ms, 79.7
+against 75.5, the literals 30.4 against 29.2, the literals as an incremental program 93.4 against 82.9 (eight threads
+take the ninth's share of 144 files: the bound).
+
+Found on the way, not the patch's, left: a parse thread's region is 512 MB (`TSAOT_SHARED_REGION_MB`) and about 10 MB of
+dense declarations on one thread fill it (the thread ends, the main thread parses its files, the runtime says so on
+stderr); the main thread's write of a chunk to a thread whose pipe is full waits for the thread.
+
+Gates (`build/gates_s373i`, `build/up-pp5` against upstream's sources unpatched): `tsc_ts_up_same.sh` (the five
+projects four ways and the counts: same), `tsc_ts_threads_same.py` (30 runs same). The corpus ran on the rule as it was
+one step earlier (12,444 identical, one thread and two checkers) and again under `0010`; no corpus case starts parse
+threads. Each of the three reviews was the same agent, which wrote none of it.
