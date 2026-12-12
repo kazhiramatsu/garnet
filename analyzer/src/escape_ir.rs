@@ -198,6 +198,10 @@ pub struct ObjectProtoMethod {
 #[serde(rename_all = "camelCase")]
 pub struct ClassDef {
     pub id: ClassId,
+    /// The generic class this class is a specialization clone of (`Box$number` of `Box`): the clone has the
+    /// generic class's layout and each runs the other's methods on its instances. Since IR version 3.
+    #[serde(default)]
+    pub specialization_of: Option<ClassId>,
     #[serde(default)]
     pub name: Option<String>,
     pub parent: Option<ClassId>,

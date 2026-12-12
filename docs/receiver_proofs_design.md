@@ -118,71 +118,128 @@ constants and calls' results, so the parameters', the globals' and the returns' 
 rounds; and a parameter's fact needs every entry (`docs/param_facts_design.md`: a generic entry tests its
 arguments and takes the wide entry).
 
-### The facts, measured (`TSAOT_ARRAY_FACTS=measure`)
-
-`infer_array_facts` (emit_c.rs) is those rounds: every field of a stable class, every parameter of a
-function that only resolved calls enter, every return and every global is assumed to hold an array,
-undefined or null; a store, a call's argument, a return or a global's assignment of a value that is none
-under what is still assumed refutes its target; a round that refutes nothing ends it (tsc-ts: fourteen
-rounds, three seconds). A local is one when every definition of it is (`array_fact_locals`: a literal,
-undefined, null, a `for..of`'s array, a rest, a copy, a load of a field or a global with the fact, a call of
-functions that return one, a builtin that makes an array). The accesses of such a local are
-`ts_array_len_maybe` and the others: the object test, a failing side that does not return, the known access.
-
-**It is a measurement, not a mode**: nothing tests the arguments of a call the program does not resolve,
-and nothing checks a store by a computed key or through `any`. `TSAOT_ARRAY_FACTS_LOG=1` prints the rounds
-and the fields left, `TSAOT_ARRAY_FACTS_WHY=name,...` the first store, argument or return that refuted a
-field, a parameter or a function of that name.
-
-tsc-ts: of 6,171 fields 354 are left, of 17,768 parameters 333, of 13,555 returns 3,310, and no global
-(module constants are fields of the module's context, and have the fact: `noStatements`, `noDeclarations`).
-One thread: instructions -0.7 to -0.8%, cycles about -1%. The fields that carry the weight are not among the
-354: `NodeList.slots`, `UnionType.types`, `Signature.parameters`, `Symbol.declarations` are each refuted by
-their constructor's parameter, and **every constructor is a function a value can reach** (`infer_indirect_funcs`:
-the class is a value), so no constructor's parameter is a candidate. That is the next thing to build:
-
-1. **Constructors' parameters**: a class whose value never reaches a construction the program does not
-   resolve (a `new` of a value, `Reflect.construct`, a base class that is an expression) is entered by its
-   `new C(...)` and `super(...)` sites only, and their arguments are in the rounds.
-2. **Entries**: a function with a fact and a generic entry tests the fact there and takes the wide entry
-   (the numeric facts' rule), or has no fact.
-3. **Dynamic stores**: a slot kind for a field with the fact, which a store by key checks as it checks an
-   integer slot (a TypeError naming the field, where V8 stores the value: the integer slots' deviation, with
-   their knob).
-4. The failing side's own errors (the read of `length` of undefined, an element of null), the fixtures of
-   lies (a Proxy, a typed array, a string behind an array type stored in a field: each refutes or is
-   checked), the gates.
-
-## Array fields: built, measured, not landed (Session 373)
+## Array fields (Session 373)
 
 Where the tested accesses' arrays come from, by a profile (`scripts/prof_array_origins.py`, the compiler
-project, a build with line tables): the tested accesses are 3.8% of the samples; 2.2 read their array from a
-field by a load that has no test at all (`this.pages` in a table's method, the checker's working lists), 0.6
-from an element of another array, 0.4 from a parameter, 0.2 from a call's result, 0.1 from a field under a
-class test that can fail. A constructor's parameter stored into a field, which the measurement above took for
-the key, is 0.3.
+project, a build with line tables): the tested accesses are 3.8% of the samples, and 2.2 of them read their
+array from a field by a load with no test at all (`this.pages` in a table's method, the checker's working
+lists), 0.6 from an element of another array, 0.4 from a parameter, 0.2 from a call's result, 0.1 from a
+field under a class test that can fail. So the fact that pays is a field's, read through a load that has no
+other side. (A constructor's parameter stored into a field, which the measurement above took for the key,
+is 0.3.)
 
-So the proof was built for fields (branch `attic/s373-array-fields`, with its docs, its fixture and its gate):
-two levels for a field the program declares an array, in a stable class of a program with closed receivers:
-an array, undefined or null (the read keeps the object test), and an array whenever the field can be read (no
-test), which needs the field stored first wherever an instance is made. Found by rounds over the stores and
-the returns; the stores the program does not show are checked by the runtime (a TypeError that names the
-field where V8 stores the value: the one deviation, which Kaz allowed). tsc-ts: 209 fields always arrays, 44
-arrays or undefined; one thread's instructions -1.0 to -1.8%, cycles -0.6 to -0.8%; every gate green.
+**The fact.** A field has a level: `ARR_MAYBE`, it holds an array, undefined or null; `ARR_ALWAYS`, it holds
+an array whenever it can be read. A function whose every return is such a value has the level for its
+result. `infer_array_facts` (emit_c.rs) finds them by rounds, as the integer slots are found
+(`docs/int32_fields_design.md`): the candidates are assumed, a store or a return that does not bear a level
+lowers its field or function, and a round that lowers nothing ends it (tsc-ts: eight rounds).
 
-A reviewer that had not written it then crashed it three ways (`tests/attic_array_fields/` on that branch):
+- **Candidates**: a field the program declares an array (the exporter's tags, `arrayValuedTag`: `array` for
+  an array or tuple type, `array?` where undefined or null is among the declared values; where every
+  instantiation agrees and no store is one the checker does not vouch for, as for the number tags), of a
+  stable class that declares it, a plain slot in every class of its family (a specialization clone and its
+  generic class run each other's methods through one layout; the family is the IR's `specializationOf`,
+  version 3, and a generic class that has specializations keeps every field a value as they do, so the
+  layout is one). Not a closure's context. An `array?` field stops at `ARR_MAYBE`: a store the compiler does
+  not see may store the undefined its declaration allows (`Object.assign(this, options)`).
+- **Only a field the root of its hierarchy declares.** A value typed with a class may be another class's
+  instance from the same hierarchy (a downcast that is wrong for it, an override's narrower parameter, an
+  array written through an alias typed with the parent: the next section; nothing tests a parameter's or a
+  `this`'s class). What such an instance has at the offset of a field a subclass declares is its own
+  business; the root's fields every instance of the hierarchy has, at the root's offsets, and every store
+  into them through any class of the hierarchy is in the proof. (A value from outside the hierarchy makes
+  the class unstable, and an unstable class has no candidates.) The subclasses' fields are a tenth of what
+  there is to gain (`TSAOT_ARRAY_FIELDS_BELOW_ROOT=1`, a measurement: 250 fields against 198).
+  **This holds for what is read, not for what a sibling makes the code write**: a store through an untested
+  parameter of a field a subclass declares lands past a smaller sibling's end, in the cell behind it, and
+  the cell behind it may be an instance whose root field is proven (the second review's
+  `sibling_store_past_the_end.ts`: wrong values without array fields, a fault with them). Memory another
+  object owns is written on main too; it closes with the class tests of the next section, and stays with the
+  open cases until then.
+- **Only in a program with closed receivers** (`docs/closed_receivers_design.md`): elsewhere every typed
+  access keeps a side that reads by name, and no read could use a level.
+- **A read carries a level only where it reads the field and nothing else** (`direct_only_class`): no guard,
+  or a guard whose failing side does not return (the object test of a root's hint and of a parameter). A
+  class test that falls to the access by name answers from whatever the receiver is, and proves nothing.
+- **A store** lowers the field it writes to its source's level: through its class where the store has no
+  other side; **by name**, every class's field of that name, where it may land on another object (a class
+  test that can fail, a receiver of no class), except on a fresh object literal, which is no instance. In
+  a class value's constructor that is no method of the class (the exporter's synthesized one, known by the
+  `AllocClassValue` that names it) the receiver is the class's.
+- **A local's level** (`array_locals`): `ARR_ALWAYS` with one definition, by an array literal, a `for..of`'s
+  array, a read of an always-array field, a call of functions that always return one, or a copy of such a
+  local, and no use that could come before the definition (a push counts); `ARR_MAYBE` where every
+  definition is an array, undefined or null (a local read before its definitions ran is undefined). A
+  parameter has none.
+- **`ARR_ALWAYS` needs the store first** (`FirstStores`): at every allocation of an instance that has the
+  field (the class, its clones, everything below them), and in the class value's constructor, the field is
+  stored in the sequence behind the allocation (the inlined initializers, or the constructor's own first
+  stores, entered through direct calls with the instance for receiver: a function's receiver is its
+  parameter after the captured cells) before any instruction names the instance otherwise. A parent's
+  constructor that shows `this` before the child's initializers ran, a read before the store, a store under
+  a condition leave the field at `ARR_MAYBE`.
+- A field no read uses the level of is dropped: nothing to gain, and its stores stay unchecked.
+
+**The accesses.** An `ARR_ALWAYS` local joins the known arrays (`ts_array_get_known` and the others: no
+test). An `ARR_MAYBE` local's accesses are `ts_array_len_maybe` / `get_maybe` / `set_maybe` / `push_maybe`:
+the object test, whose failing side does not return (it runs the tested access's own path, which throws
+for undefined and null, and for any other value, which the proof excludes, a TypeError of its own).
+
+**The stores the program does not show.** A computed key, `Object.assign`, `Reflect.set`, a store through a
+type that hides the class: the class's descriptor carries the field's level (`ts_class_field.fact`) and the
+runtime's store by key keeps it (`struct_field_set`): **a value that is no array (for `ARR_MAYBE`: nor
+undefined or null) is a TypeError that names the field, where V8 stores it.** The deviation of the integer
+slots, narrower (Kaz allowed it): the field is declared an array, so the refused value contradicts the
+declaration, or is an array behind a Proxy that a store the compiler cannot see puts there.
+`TSAOT_ARRAY_FIELDS=0` compiles without the proof. The inline stores that would not check are closed to
+such a field: the store by the class word asks `found == 1` (`class_field_lookup` adds the level to
+`found`), and a site's cache is not filled for it. `delete` of a field abandons the instance's layout, which
+a closed program has no route to.
+
+tsc-ts: 389 candidates; 173 fields always arrays and 25 arrays or undefined; 278 functions always return an
+array. One thread against the build before it (`build/gates_s373s/ab.log`, seven rounds, outputs identical):
+instructions -1.65% (the compiler project), -0.73% (vue), -0.81% (zod), -0.81% (playwright), -0.88% (hono),
+cycles within the noise (-0.4 to +0.3%). `TSAOT_ARRAY_FIELDS_LOG=1` prints the rounds and the fields (`!` always, `?` maybe);
+`=name,...` also the first store that lowered a field of that name.
+
+Tests: `classes/array_fields.ts` (what V8 does too: fields stored first, late, under a condition, by a
+method, read before their store, seen by a parent's constructor, losing their proof to a parameter or a
+method's result), `classes/array_fields_*.ts` (the first review's programs), `tests/array_fields_gate.sh`
+(the refusals; the knob and a program of open receivers as V8), the runtime's test of the checked store, and
+the proof-check build, which asserts every value an array fact hands over (7,440 places in tsc-ts, no
+report over the five projects).
+
+### The two reviews
+
+Built first without the root rule (branch `attic/s373-array-fields`: -1.0 to -1.8%, every gate green), and
+crashed three ways by a reviewer that had not written it:
 
 1. a specialization clone's family was found by class name (a generic class named `Box$`, a generic `Box<T>`
-   beside an unrelated `class Box`);
-2. the first parameter of a constructor with captures is its record, not `this`;
-3. **the receiver was not what its type says**: the field of an instance is an array, and the read was of
-   something that is no instance.
+   beside an unrelated `class Box`): the family is now the IR's;
+2. the first parameter of a constructor with captures is its cell, not `this`: `this_param`, everywhere;
+3. **the receiver was not what its type says**: an instance's field is an array, and the read was of
+   something that is no instance. Undefined and null now throw (below); a value from outside the hierarchy
+   makes the class unstable (three routes the exporter did not see, below); a sibling from inside the
+   hierarchy is what the root rule is for.
 
-The first two are faults of the change. The third is the ground the change stood on, and it was not sound
-before the change either: the next section. Array fields come back after it, with the two faults fixed; a
-form that does not wait for it keeps the proof to fields declared by the root of their hierarchy (every
-instance a sibling confusion can put behind the type has the field at the offset, and its stores are in the
-proof), which keeps the tables and the checker's lists.
+The second review, of the form with the root rule, found four more programs that fault with the proof and
+print a wrong value without it, all through the receiver again; the stores, the first stores, the returns
+and the runtime's check held. Three were garnet's own faults, in programs that lie about nothing, and are
+fixed (next section): a generic class and its specializations had two layouts; a class value typed with
+another class's construct signature made the wrong class and was not seen by the flows; `C.prototype` is
+typed `C` and is no instance. The fourth is the sibling's store above. Beside them it listed what differs
+from V8 with and without the proof; fixed of those: an ES5 constructor whose `prototype` is a class's,
+`new K<string>()` of a generic class's value. The rest are `tests/open_cases/`, among them an instance
+replaced by scalars that keeps the fields of the loop's round before: resetting every field scalar where
+the instance is made is right and cost `generic_kernel` six times its time (the scalar of a field the
+constructor stores at once had two definitions and was no number any more), so it waits for a reset of
+only the fields nothing stores first.
+
+Not proved yet, by the profile's shares: the elements of an array of arrays (0.6: a table's `values[p][i]`;
+the outer array would have to be the field's alone), a parameter (0.4: the generic entry's test and a wide
+entry, as the numeric facts have), a constructor's parameter stored into a field (`NodeList.slots`,
+`UnionType.types`, `Signature.parameters`: 0.3 together), a field a subclass declares, a generic class with
+clones (`LinkTable.pages`: the clones carry no tags), a closure's context (the module's constant arrays).
 
 ## The ground under a class type (Session 373)
 
@@ -210,6 +267,18 @@ without a cast; fixed in Session 373, fixture `classes/structural_flow_function_
 - `Object.assign({}, c)`: TypeScript reduces `{} & C` to `C`, and the value is a plain object (`copy.n` read
   12884901888 for 5; a parameter's access faulted). A class among the result's types is unstable when the
   target is no instance.
+- a construct signature (Session 373 (16)): `const K: new () => A = B` makes a B that is typed an A, and
+  `new K()` made an A, the expression's type, where the binding names B. A flow into a constructor's type is
+  a flow through its construct signatures, and `new` of a binding that names a class makes that class.
+- the prototype object: `C.prototype` is typed `C` and has none of its fields (`const p: C = C.prototype`,
+  `Old.prototype = C.prototype; new Old()`). Used as a value (not as the object of a member's access) it
+  makes the class unstable and the program one of open receivers, and the runtime raises its flag where a
+  function's `prototype` is assigned an object behind a class with fields (a sixth point,
+  `fn_prototype_assigned`).
+- a generic class and its specializations: the class's own instantiations (as an ancestor, or past the cap
+  of specializations) gave it unboxed fields the specializations do not have, and a parameter typed
+  `Pair<string>` read a specialization's instance through the generic class's layout (`3 0` for `3 3`, a
+  double for a boxed number). A generic class that has specializations keeps every field a value.
 
 No class of tsc-ts, hono, zod, rxjs or vue changes its verdict by them (one error class of yaml does).
 
@@ -233,11 +302,24 @@ their tested parameters, what they made) needs none, which is the first half of 
 below; or a fault at the access turned into the TypeError by the fault handler (no instruction, a handler
 for four platforms, and no member's name in the message).
 
+Nobody has this for nothing. scriptc (probed with `--emit llvm`, Session 373) throws V8's TypeError at the
+use, for a parameter too, by an explicit test before every property read and before a resolved call
+(`icmp eq ptr %p, null`, a branch to the thrower), and leaves the repeats to LLVM; its class-typed value is
+a pointer and undefined the null pointer, so a test is one instruction (`cbz`) where garnet's tagged word
+takes two. V8 and JavaScriptCore (Bun) trust no type: every property access checks the object's shape (V8's
+undefined is a heap object with a map of its own, so the same check answers; JavaScriptCore tests "a cell"
+first), and their optimizing tiers remove the repeats inside a function and leave the function when one
+fails. What garnet had before was no test at all.
+
 **What is still open** (`tests/open_cases/typed_receivers/`): a value from inside the hierarchy. A sibling's
 instance stands behind the class's type through a downcast that is wrong for a value, an override's narrower
 parameter, an array's alias typed with the parent. A hint's guard answers for it by name. A parameter's
 access and a resolved call do not: they read the class's layout out of the sibling (a wrong value where the
-layouts differ, the right one by luck where they agree; a fault if what is read there is no value). Kaz
+layouts differ, the right one by luck where they agree; a fault if what is read there is no value), and a
+store through them of a field the class declares below the root writes past a smaller sibling's end. And
+more routes from outside the hierarchy that the flows do not follow yet: an overload that answers a class
+over an implementation of a union, `"f" in x` and a type guard's other branch, a cast to a type parameter
+(`JSON.parse(text) as T`), a `this:` parameter given by a `thisArg`. Kaz
 (2026-12-13): finding these is the soundness checker's work, a project of its own; garnet goes on with its
 optimizations.
 
@@ -287,6 +369,9 @@ What it found on its first day:
 - nothing else: conformance under the check is 915/915 in the strict profile and 915/915 in the default
   one, and tsc-ts built with it reports nothing over the five projects. So what the open cases show is not
   something the suites or the compiler's own source do: it has to be sought by programs made for it.
+
+The second fact it asserts is an array fact's (`ts_proof_check_array`): what a field's read or a call hands
+over under one is an array, or for the lower level an array, undefined or null.
 
 How it is used: a change that takes a test away from a typed access runs
 `TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all` beside the ordinary gates, and a fact a

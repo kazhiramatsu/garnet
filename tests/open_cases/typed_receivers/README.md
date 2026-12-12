@@ -17,9 +17,32 @@ Session 373 (15)).
 | `array_alias_to_parameter.ts` | no cast: an `A[]` written through a `P[]` alias | `2:a,2;1:undefined,1;` | `2:a,2;3:7,1;` |
 | `method_on_sibling.ts` | no cast: `a.show()` on a sibling in an `A[]` | `2:a;TypeError;` | `2:a;3:7;` |
 
+The three `same_layout_*.ts` are the same routes with layouts that agree (the sibling has a field of the
+same name at the same offset): they print what V8 prints today, by the layouts' luck, and the proof-check
+build reports each. They were the first review's programs against array fields, which read the sibling's
+field as an array and faulted; a field a subclass declares is no array field since (the root rule).
+
 `TSAOT_PARAM_CLASS_HINTS=1` (emit_c.rs, `local_class_map`) makes a parameter's class a hint, whose accesses
 are tested as any other value's of that type: the first three then print what V8 prints, and tsc-ts runs
 +1.6 to +2.8% more instructions (+0.7 to +1.0% cycles). `method_on_sibling.ts` needs the test at
 the call. The way that costs less is a proof per parameter and per method's `this` (every call passes an
 instance: an allocation, a tested value, a proven parameter) with one test at the entry where it fails:
 docs/receiver_proofs_design.md, "The ground under a class type".
+
+## More, from the second review of array fields (Session 373 (16))
+
+| program | route | V8 | garnet |
+|---|---|---|---|
+| `sibling_store_past_the_end.ts` | `setG5(keep[i] as A, v)`, a smaller sibling: the store of a field A declares lands past the sibling's end, in the next cell | `3 1;3 1;` | wrong values without array fields, a fault with them (the neighbour's proven field is overwritten) |
+| `sibling_store_past_the_end_no_cast.ts` | the same through an `A[]` aliased as `P[]` | `3;3;` | `7;7;` without, a fault with |
+| `overload_answers_class.ts` | an overload answering `A` over an implementation of `A \| Plain` | `2 1 1` | `2 0 0` |
+| `in_narrowing_and_guard.ts` | `"items" in x`, a type guard's false branch | `2 33 33` | `2 0 0` |
+| `generic_load_as_T.ts` | `load<T>(text): T { return JSON.parse(text) as T }` with a class for `T`; `tuple.reverse()` | `2 3 3 3 3` | `2 0 0 0 0` |
+| `generic_load_push.ts` | the same with a push | works | a TypeError |
+| `this_parameter_thisArg.ts` | a `this: P` function with a `thisArg` | `11,21` | `10,20` |
+
+The first two are why "a field the root declares is safe from a sibling" holds for reads only: a sibling's
+instance is smaller than the class the code writes through, and a store through an untested parameter (or
+`this`) of a field declared below the root writes outside it. That is memory another object owns, on main
+too. It closes with the parameters' and receivers' class tests (docs/receiver_proofs_design.md, "The ground
+under a class type"), not with anything array fields can do.

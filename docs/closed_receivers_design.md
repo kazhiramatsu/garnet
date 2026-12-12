@@ -28,7 +28,7 @@ slots and the globals, at every access. tsc-ts never raises the flag
 
 ## The fact
 
-The runtime raises `g_typed_slow` at five points:
+The runtime raises `g_typed_slow` at six points:
 
 1. `ts_new_proxy`: any Proxy.
 2. `ts_set_proto_user` (`Object.setPrototypeOf`, `Reflect.setPrototypeOf`,
@@ -39,6 +39,10 @@ The runtime raises `g_typed_slow` at five points:
    functions, `Reflect.apply`): a struct method with a `this` that lacks
    the layout.
 5. `ts_funcproto_bind`: likewise.
+
+6. a function's `prototype` assigned an object behind a class with struct fields (`Old.prototype =
+   C.prototype`: what `new Old()` makes has no layout and finds the class's methods; Session 373,
+   `fn_prototype_assigned`). The exporter opens a program that uses a class's prototype object as a value.
 
 A program that can reach none of them never raises the flag, so the flag
 term of every typed access is false for the whole run and can be dropped

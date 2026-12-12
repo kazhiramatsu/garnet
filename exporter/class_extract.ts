@@ -707,7 +707,8 @@ export class ClassExtractor {
     const names = (u: ts.Type): boolean => this.classLeaves(u).size > 0 || (depth < 2 && this.signatureNamesClass(u, depth + 1));
     for (const m of t.isUnionOrIntersection() ? t.types : [t]) {
       if (found || !(m.flags & ts.TypeFlags.Object)) continue;
-      for (const sig of m.getCallSignatures()) {
+      // (a construct signature too: `const K: new () => A = B` makes a B that is typed an A)
+      for (const sig of [...m.getCallSignatures(), ...m.getConstructSignatures()]) {
         if (names(this.checker.getReturnTypeOfSignature(sig))) { found = true; break; }
         for (const prm of sig.getParameters()) {
           let pt: ts.Type;
@@ -835,6 +836,12 @@ export class ClassExtractor {
       if (tsigs.length > 0) {
         const ssigs = s.getCallSignatures();
         for (const to of tsigs) for (const from of ssigs) this.flowSignature(from, to, kind, at, depth + 1);
+      }
+      // a class value where a constructor is expected: what `new` makes of it is read as the target's
+      const tnew = t.getConstructSignatures();
+      if (tnew.length > 0) {
+        const snew = s.getConstructSignatures();
+        for (const to of tnew) for (const from of snew) this.flowSignature(from, to, kind, at, depth + 1);
       }
     }
     const isRef = (u: ts.Type) => (((u as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0);
@@ -989,6 +996,23 @@ export class ClassExtractor {
         }
         if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) {
           this.flowInto(checker.getTypeAtLocation(this.castSource(n.expression)), checker.getTypeFromTypeNode(n.type), "cast", n, 0);
+        }
+        // `C.prototype` is typed C and is no instance: used as a value (not as the object of a member's
+        // access), it stands behind the class's type wherever it goes (`const p: C = C.prototype`,
+        // `F.prototype = C.prototype`), and a typed access read the class's layout out of it
+        if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" &&
+            !(n.parent !== undefined && (ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent)) && n.parent.expression === n)) {
+          const owner = checker.getTypeAtLocation(n.expression);
+          if (owner.getConstructSignatures().length > 0) {
+            const c = this.classIdOfInstanceType(checker.getTypeAtLocation(n));
+            if (c !== undefined) {
+              this.seedFlow(c, `the prototype object as a value${this.flowSite(n)}`);
+              // and whoever is given it can put it behind an object that is no instance (`Old.prototype =
+              // C.prototype; new Old()`), whose methods then run with a `this` that has no layout: the
+              // receivers are open (docs/closed_receivers_design.md)
+              if (!this.protocolLibrary(sf)) this.openAt(n, "a class's prototype object as a value");
+            }
+          }
         }
         if (ts.isCallExpression(n) || ts.isNewExpression(n)) typeArgs(n);
         // `Object.assign(target, ...sources)` is its target, and TypeScript types it `Target & Source`: with a

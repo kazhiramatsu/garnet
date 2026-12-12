@@ -75,7 +75,9 @@ Rust in §315; selfhost is kept as a performance metric).
 - **Whole-program AOT is inherently bundling-oriented.** `ts.Symbol` keying + the checker's alias
   resolution make module linking almost free.
 - **When you add a new field to an IR struct (Local/ClassDef etc.), you must also update the
-  construction sites in `analyzer/.../sroa.rs` and the literal files under `tests/*.rs` (six build a `Function` literal as of Session 356).**
+  construction sites in `analyzer/.../sroa.rs` and the literal files under `tests/*.rs` (six build a `Function` literal as of Session 356,
+  `tests/devirt_tests.rs` a `ClassDef`).** What the exporter tells the analyzer about a class goes in such a field, not in the
+  class's name (a specialization was read from `Box$number` until Session 373: a class named `Box$` broke it).
 - **GC: a function that allocates must root its live tsv arguments** (root/unroot around clone/new).
   Confirm with the GC-stress probe.
 - **A runtime array the collector marks as roots must shrink as it is consumed.** The microtask
@@ -137,7 +139,8 @@ Rust in §315; selfhost is kept as a performance metric).
   the class's layout untested. Array fields (Session 373: a field every store of which is an array, read without
   the array test) passed every gate and were crashed by a review through receivers that were no instances: a
   sibling behind the type, a plain `Object.assign({}, c)`, a function type. The last two were wrong values on main
-  (fixed in the exporter's structural flows); the siblings are open (`tests/open_cases/typed_receivers/`,
+  (fixed in the exporter's structural flows); array fields came back for the fields the hierarchy's root declares,
+  which a sibling has too; the siblings themselves are open (`tests/open_cases/typed_receivers/`,
   `docs/receiver_proofs_design.md` "The ground under a class type"). **A change that takes a test away from a
   typed access runs the suite under the proof-check build** (`TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1
   scripts/gate.sh conf all`: the generated code asserts what it trusts and names the place), **and is reviewed
@@ -195,6 +198,11 @@ Rust in §315; selfhost is kept as a performance metric).
   `docs/int32_fields_design.md` "Store-proven fields"); a dynamic store of a fraction into it
   (`(n as any).pos = 2.5`) throws a TypeError naming the field (V8 stores the fraction).
   `TSAOT_INT_STORE_FIELDS=0` turns it off.
+- A class field declared an array whose every static store is an array is read without the array test
+  in a program of closed receivers (Session 373, `docs/receiver_proofs_design.md` "Array fields"); a store
+  the compiler does not see (a computed key, `Object.assign`, `Reflect.set` on a value whose type hides the
+  class) of a value that is no array into it throws a TypeError naming the field (V8 stores the value).
+  `TSAOT_ARRAY_FIELDS=0` turns it off.
 - An ordinary (non-const) enum's member with a constant value is read as that constant at every
   `E.A` / `E["A"]` site (Session 355), as TypeScript inlines const enum members: a write to the enum
   object through `any` (`(E as any).A = 5`) is not seen by those reads, and a read before the enum's

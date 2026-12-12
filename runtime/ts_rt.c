@@ -2397,9 +2397,6 @@ void ts_proof_check_class(tsv v, uint32_t lo, uint32_t span, const char* fn, int
         if (w != 0u && (uint32_t)(w - lo) < span) return;
         holds = ts_class_name_of_word(w);
         if (!holds) holds = "an instance of an unnamed class";
-        /* a generic class's method runs on its specializations' instances, which have its layout (the
-           exporter names a specialization `<class>$<type arguments>`; the relation is not in the IR yet) */
-        else { size_t n = strlen(cls); if (strncmp(holds, cls, n) == 0 && holds[n] == '$') return; }
       }
     }
   }
@@ -2411,6 +2408,20 @@ void ts_proof_check_class(tsv v, uint32_t lo, uint32_t span, const char* fn, int
   if (nseen < 256){ seen[nseen].fn = fn; seen[nseen].param = param; nseen++; }
   fprintf(stderr, "garnet: proof check: %s, parameter %d is typed %s and holds %s%s\n", fn, param, cls,
           (w && ts_class_name_of_word(w)) ? "an instance of " : "", holds);
+  if (!report){ fflush(NULL); abort(); }
+}
+void ts_proof_check_array(tsv v, int level, const char* fn, int local){
+  if (ts_is_indexed_array_fast(v)) return;
+  if (level == 1 && (ts_is_undef(v) || ts_is_null(v))) return;
+  static int report = -1;
+  if (report < 0){ const char* e = getenv("TSAOT_PROOF_CHECK"); report = e && strcmp(e, "report") == 0; }
+  static struct { const char* fn; int local; } seen[256];
+  static int nseen = 0;
+  for (int i = 0; i < nseen; i++) if (seen[i].fn == fn && seen[i].local == local) return;
+  if (nseen < 256){ seen[nseen].fn = fn; seen[nseen].local = local; nseen++; }
+  fprintf(stderr, "garnet: proof check: %s, local %d is %s by the program's stores and holds %s\n", fn, local,
+          level == 2 ? "an array" : "an array, undefined or null",
+          ts_is_undef(v) ? "undefined" : ts_is_null(v) ? "null" : ts_is_obj(v) ? "another object" : "a primitive");
   if (!report){ fflush(NULL); abort(); }
 }
 void ts_register_class_indices(const uint32_t* tab, uint32_t n){
@@ -2597,6 +2608,10 @@ static ts_key fn_constructor_key(void){
    The property is materialized on the first observation of the prototype
    (ts_get, ts_construct, descriptor read), which is the only way program
    code can reach the object. No allocation happens here, so no roots. */
+/* `F.prototype = C.prototype`: what `new F()` makes from here on is an object without the layout behind a
+   class with struct fields, as `Object.create(C.prototype)` makes one, and the class's methods find it by the
+   prototype chain (it was a fault, Session 373). A sixth point that raises the flag
+   (docs/closed_receivers_design.md); the exporter opens a program that uses a class's prototype as a value. */
 void ts_set_fn_prototype(tsv fn, tsv proto){
   if (!ts_is_func(fn)) return;
   ts_func* f = (ts_func*)ts_ptr(fn);
@@ -3376,6 +3391,18 @@ static inline int is_accessor(tsv v){
 typedef struct ts_class_reg ts_class_reg;
 static ts_class_reg* class_reg_for(ts_object* o);
 static int g_has_class_regs = 0;
+/* `F.prototype = C.prototype`: what `new F()` makes from here on is an object without the layout behind a
+   class with struct fields, as `Object.create(C.prototype)` makes one, and the class's methods find it by the
+   prototype chain (it was a fault, Session 373). A sixth point that raises the flag
+   (docs/closed_receivers_design.md); the exporter opens a program that uses a class's prototype as a value. */
+static int proto_chain_has_struct_class(tsv proto);
+static void fn_prototype_assigned(tsv fn, tsv proto){
+  (void)fn;
+  if (g_has_class_regs && !(g_typed_slow & TS_TYPED_SLOW_ANY) && ts_proto_ref(proto) && proto_chain_has_struct_class(proto))
+    typed_slow_raise("a function's prototype is a class's or has one behind it");
+}
+static int g_fact_fields;                                  /* a registered class has a field with a fact */
+static int fact_level_of(ts_object* o, ts_key key);
 /* If key names a struct field of o, return its byte offset (>=0) via *off and
    its TS_FIELD_* kind via *numeric, and return 1. Else return 0. */
 static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeric);
@@ -4758,6 +4785,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
       if (ts_is_class_value(obj) || f->dyn_class || f->native_ctor || (ts_obj_integrity(&f->o) & 1u)){ ts_throw_readonly_write(obj, key); return; }
       f->prototype_prop = val; f->ctor_pending = 0; f->proto_lazy = 0; f->proto_undef = ts_is_undef(val); ts_write_barrier(obj, val);
       if (TS_RT_UNLIKELY(f->gen_fn)) gen_fn_prototype_stored(f, val);
+      fn_prototype_assigned(obj, val);
       return;
     }
     /* `name` and `length` are read-only (docs/function_own_properties_design.md) */
@@ -9889,10 +9917,16 @@ double ts_array_indexof(tsv arr, tsv v, double from, int has_from){
   for(long i=s;i<n;i++) if(!array_is_hole(a->data[i]) && ts_strict_eq(a->data[i], v)) return (double)i;
   return -1;
 }
-void ts_array_fact_failed(tsv v){
-  (void)ts_array_len_foreign(v);   /* undefined, null: the TypeError of a read of `length` */
-  ts_abort_msg("TSAOT_ARRAY_FACTS=measure: a value taken for an array, undefined or null is none of them");
+/* The failing sides of the accesses of a proven array (ts_rt.h): the tested access's own answer for the
+   value, which throws for undefined and null; then, for a value the proof excludes, a TypeError. */
+static void array_proof_broken(void){
+  ts_throw_type_error_msg("a value the program's stores prove an array is not one (garnet: TSAOT_ARRAY_FIELDS=0 compiles without the proof)");
+  ts_abort_msg("a value the program's stores prove an array is not one");
 }
+void ts_array_maybe_len_failed(tsv v){ (void)ts_array_len_foreign(v); array_proof_broken(); __builtin_unreachable(); }
+void ts_array_maybe_get_failed(tsv v, int64_t i){ (void)ts_array_get_key_i64(v, i); array_proof_broken(); __builtin_unreachable(); }
+void ts_array_maybe_set_failed(tsv v, int64_t i, tsv x){ ts_array_set_key_i64(v, i, x); array_proof_broken(); __builtin_unreachable(); }
+void ts_array_maybe_push_failed(tsv v, tsv x){ ts_array_push(v, x); array_proof_broken(); __builtin_unreachable(); }
 int ts_array_includes(tsv arr, tsv v, double from, int has_from){
   /* Array.includes uses SameValueZero, which (unlike indexOf's strict ===)
      treats NaN as equal to NaN. (+0/-0 already compare equal under ===.) */
@@ -15713,6 +15747,7 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
   reg->proto = proto;
   reg->fields = fields;
   reg->nfields = nfields;
+  for (int i = 0; i < nfields; i++) if (fields[i].fact) g_fact_fields = 1;
   reg->min_size = sizeof(ts_sized_head);
   for (int i = 0; i < nfields; i++){
     size_t width = ts_class_field_width(fields[i].numeric);
@@ -16240,7 +16275,9 @@ static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeri
       *off = e->offset; *numeric = e->numeric; return 1;
     }
     int r = class_field_lookup_by_proto(o, key, off, numeric);
-    e->cls = w; e->key = key; e->epoch = g_ts_class_layout_epoch; e->found = r;
+    /* (`found`: 1, plus the level of a field with a fact, which the inline store by the class word leaves
+       to the store that checks) */
+    e->cls = w; e->key = key; e->epoch = g_ts_class_layout_epoch; e->found = r ? 1 + (g_fact_fields ? fact_level_of(o, key) : 0) : 0;
     if (r){ e->offset = (uint32_t)*off; e->numeric = *numeric; }
     return r;
   }
@@ -16268,6 +16305,23 @@ static int class_field_lookup_by_proto(ts_object* o, ts_key key, size_t* off, in
     *off = cache->offset; *numeric = cache->numeric; return ts_obj_sized_bytes(o) >= cache->min_size;
   }
   return 0;
+}
+/* A field the compiler proved to hold arrays (ts_class_field.fact): its level for a store by key, 0 for
+   any other field. g_fact_fields is set once a registered class has one. */
+static int g_fact_fields = 0;
+static int fact_level_of(ts_object* o, ts_key key){
+  ts_class_reg* reg = class_reg_for(o);
+  if (!reg) return 0;
+  for (int i = 0; i < reg->nfields; i++) if (reg->fields[i].name_id == key) return reg->fields[i].fact;
+  return 0;
+}
+static void fact_store_check(int level, tsv v, ts_key key){
+  if (ts_is_indexed_array_fast(v)) return;
+  if (level == TS_FIELD_FACT_ARRAY_OR_NULLISH && (ts_is_undef(v) || ts_is_null(v))) return;
+  const char* nm = ts_field_name(key);
+  char msg[256];
+  snprintf(msg, sizeof msg, "the array field '%s' receives a value that is not an array (garnet: every store the program shows stores one; TSAOT_ARRAY_FIELDS=0 compiles without the proof)", nm ? nm : "?");
+  ts_throw_type_error_msg(msg);
 }
 void ts_throw_int32_field(double d){
   char buf[64]; ts_fmt_num(d, buf, sizeof buf);
@@ -16302,7 +16356,10 @@ static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_ke
     case TS_FIELD_INTEGER: { long long i = ts_int_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_WIDE_INT32: { long long i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_DOUBLE: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
-    default: memcpy(at, &v, sizeof v); ts_write_barrier(ts_obj(o), v); break;
+    default:
+      /* a field the compiler reads as an array without a test keeps holding one */
+      if (TS_RT_UNLIKELY(g_fact_fields)){ int level = fact_level_of(o, key); if (level) fact_store_check(level, v, key); }
+      memcpy(at, &v, sizeof v); ts_write_barrier(ts_obj(o), v); break;
   }
 }
 /* does object o (a typed class instance) have a struct field named `key`? The
@@ -23840,7 +23897,9 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
       if (g_has_class_regs && class_field_lookup(o, key, &off, &numeric)){
         if (ts_obj_integrity(o) & 1u){ ts_throw_readonly_write(obj, key); return; }
         struct_field_set(o, off, numeric, val, key);
-        prop_ic_fill_struct(ic, o, key, off, numeric); return;
+        /* (a field with a fact is not cached: the site's inline store would not check the value) */
+        if (!(g_fact_fields && fact_level_of(o, key))) prop_ic_fill_struct(ic, o, key, off, numeric);
+        return;
       }
       uint32_t len_before = obj_map(o)->len, shape_before = o->shape;
       ts_pref p = ts_set_named_prop(obj, o, key, val, 0);

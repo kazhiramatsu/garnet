@@ -1546,6 +1546,10 @@ class Exporter {
   classNodeOfId = new Map<number, ts.ClassLikeDeclaration>();
   /** Cache of class specializations: "classId|tag" -> specialized class id. */
   genClassSpecializations = new Map<string, number>();
+  /** A specialization clone's generic class (clone id -> class id): the IR's `specializationOf`. The analyzer
+   *  read the relation from the clone's name (`Box$number`) until Session 373, which a class named `Box$` or a
+   *  second class named `Box` breaks. */
+  specializationOrigin = new Map<number, number>();
   nameIntern = new Map<string, number>();
   /** (classId, methodName) -> FunctionId of the lifted method body. */
   methodFunc = new Map<string, number>();
@@ -10026,6 +10030,7 @@ class Exporter {
     // Allocate a new class id (append to classInfos) and clone the definition.
     const newId = this.classInfos.length;
     this.genClassSpecializations.set(key, newId);
+    this.specializationOrigin.set(newId, origId);
     const orig = this.classInfos[origId];
     const specInfo: ClassInfo = {
       id: newId,
@@ -11587,6 +11592,21 @@ class Exporter {
    *  / factory call is NOT — TS collapses these to one static type that can
    *  disagree with the runtime value. Used to gate static construction of a
    *  no-ctor class value (which has no class value to construct dynamically). */
+  /** The class a `const K = C` binding names (through parentheses, `as` and `!`), if it names one. */
+  classValueInitClass(expr: ts.Expression): number | undefined {
+    if (!ts.isIdentifier(expr)) return undefined;
+    const decls = this.symbolOf(expr)?.getDeclarations?.() ?? [];
+    if (decls.length !== 1) return undefined;
+    const d = decls[0];
+    if (!ts.isVariableDeclaration(d) || !d.initializer) return undefined;
+    const list = d.parent;
+    if (!(list && ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const))) return undefined;
+    let init: ts.Expression = d.initializer;
+    while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isNonNullExpression(init)) init = init.expression;
+    if (!ts.isIdentifier(init)) return undefined;
+    const isym = this.symbolOf(init);
+    return isym ? this.classSymToId.get(isym) : undefined;
+  }
   classValueIsMonomorphic(expr: ts.Expression): boolean {
     if (!ts.isIdentifier(expr)) return false;
     const sym = this.symbolOf(expr);
@@ -12226,6 +12246,14 @@ class Exporter {
         }
       } catch { /* not resolvable -> reject below / non-class reject in helper */ }
     }
+    // The class the binding names, where it names one: a class value typed with another class's construct
+    // signature (`const K: new () => A = B`) makes a B whatever the expression's type says (it made an A,
+    // Session 373).
+    let namedByBinding = false;
+    if (classIdFromValue && classId !== undefined) {
+      const named = this.classValueInitClass(node.expression);
+      if (named !== undefined && named !== classId) { classId = named; namedByBinding = true; }
+    }
     // Dead defensive arm: the polymorphic-new pre-pass (lowerPolymorphicNew) runs
     // for ALL new-expressions before the identifier gate, and always returns a
     // result (or its own reject placeholder) when this union with all-resolvable
@@ -12238,11 +12266,14 @@ class Exporter {
     // (distinct id, cloned ctor/methods under T->concrete). Distinct type args
     // become distinct classes. Falls back to the original id otherwise.
     if (classId !== undefined) {
-      try {
-        const it = this.checker.getTypeAtLocation(node);
-        const spec = this.specializedClassId(it, node);
-        if (spec !== undefined) classId = spec;
-      } catch { /* keep original id */ }
+      // (not for a class the binding named against the expression's type: the type is another class's)
+      if (!namedByBinding) {
+        try {
+          const it = this.checker.getTypeAtLocation(node);
+          const spec = this.specializedClassId(it, node);
+          if (spec !== undefined) classId = spec;
+        } catch { /* keep original id */ }
+      }
       // Generic inheritance: if this class extends Base<number>, specialize the
       // parent so inherited fields/methods are concretely typed.
       this.resolveSpecializedParent(classId);
@@ -12611,7 +12642,7 @@ class Exporter {
           let tag = "tsv";
           if (prop && !(prop.declarations ?? []).some((d) => this.unsafeFieldDecls.has(d))) {
             const ft = this.checker.getTypeOfSymbolAtLocation(prop, node);
-            tag = this.classify(ft) === "primitive" ? (this.isInt32ValuedType(ft) ? "int32" : "number") : "tsv";
+            tag = this.classify(ft) === "primitive" ? (this.isInt32ValuedType(ft) ? "int32" : "number") : this.arrayValuedTag(ft) ?? "tsv";
           }
           if (!m.has(fname)) m.set(fname, new Set());
           m.get(fname)!.add(tag);
@@ -12619,6 +12650,27 @@ class Exporter {
         id = info.parentId;
       }
     } catch { /* be conservative on any checker hiccup */ }
+  }
+
+  /** Is every value of `t` an array, undefined or null, and some an array? The declared type of a field
+   *  whose stores the analyzer may then prove (docs/receiver_proofs_design.md, "Array fields"): the tag
+   *  says what the program declares, not what it stores. "array" for a type every value of which is an
+   *  array, "array?" where undefined or null is among them (the proof then stops at "an array, undefined or
+   *  null": a store the compiler does not see may store what the declaration allows). */
+  arrayValuedTag(t: ts.Type): "array" | "array?" | undefined {
+    const F = ts.TypeFlags;
+    try {
+      const members = t.flags & F.Union ? (t as ts.UnionType).types : [t];
+      let some = false, nullish = false;
+      for (const m of members) {
+        if (m.flags & (F.Undefined | F.Null)) { nullish = true; continue; }
+        if (!(this.checker.isArrayType(m) || this.checker.isTupleType(m))) return undefined;
+        some = true;
+      }
+      return some ? (nullish ? "array?" : "array") : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** Is every value of `t` an int32? A numeric enum whose members are all
@@ -12658,9 +12710,13 @@ class Exporter {
     for (const [fname, tags] of m) {
       if (tags.size === 1) {
         const tag = [...tags][0];
-        if (tag === "number" || tag === "int32") out[fname] = tag; // only specialize true scalars
+        // (only true scalars are specialized; "array" changes no representation: it names a field the
+        // analyzer may prove to hold arrays)
+        if (tag === "number" || tag === "int32" || tag === "array" || tag === "array?") out[fname] = tag;
       } else if (tags.size === 2 && tags.has("number") && tags.has("int32")) {
         out[fname] = "number"; // an int32 at some sites, a number at others: a double
+      } else if (tags.size === 2 && tags.has("array") && tags.has("array?")) {
+        out[fname] = "array?";
       }
     }
     return out;
@@ -19317,8 +19373,13 @@ class Exporter {
       // generic class's method on the clone's instance, which reads and writes the field through the generic
       // struct. An unboxed double there was a raw double read as a value, the same number in representation 0
       // by luck and another in representation 1 (docs/unmasked_pointers_design.md, Session 369).
+      // ... and so does the generic class that has specializations: its own instantiations (as an ancestor, or
+      // past the cap of specializations) gave it unboxed fields its specializations do not have, two layouts
+      // for one family, and a parameter typed `Pair<string>` read the specialization's instance through the
+      // generic class's (a wrong value in a program that lies about nothing, Session 373).
       const isSpecializationClone = [...this.genClassSpecializations.values()].includes(c.id);
-      const uft = isSpecializationClone ? {} : this.uniformFieldTypes(c.id);
+      const hasSpecializations = [...this.specializationOrigin.values()].includes(c.id);
+      const uft = isSpecializationClone || hasSpecializations ? {} : this.uniformFieldTypes(c.id);
       const fieldTypes: Record<string, string> = {};
       for (const [fname, tag] of Object.entries(uft)) {
         fieldTypes[String(this.internField(fname))] = tag;
@@ -19335,6 +19396,7 @@ class Exporter {
         ownMethods: methods,
         ownFields: c.ownFields.map((f) => this.internField(f)),
         ...(c.isInternalCtx ? { isInternalCtx: true } : {}),
+        ...(this.specializationOrigin.has(c.id) ? { specializationOf: this.specializationOrigin.get(c.id) } : {}),
         instantiated: c.instantiated,
         stable: c.stable,
         reasons: c.reasons,
@@ -20247,7 +20309,7 @@ class Exporter {
     }
     return {
       // In version 1 tyKind also held flow-narrowed collection-key hints.
-      version: 2,
+      version: 3,   // 3: a class's `specializationOf` (Session 373)
       strictTypeOptimizations: this.strictTypeOptimizationProfile(),
       closedReceivers: process.env.TSAOT_CLOSED_RECEIVERS === "0"
         ? { closed: false, reasons: ["TSAOT_CLOSED_RECEIVERS=0"], count: 0 }

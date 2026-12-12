@@ -15492,3 +15492,75 @@ build; bench: every kernel correct and within its budget; tsc-ts against upstrea
 IR, not from a name; the receiver of a function with captures), its third class now two things: undefined, which the
 tests above answer, and a sibling behind the type, which is the checker's. Then the parameter facts (an object, then
 a class), which give the tests' cost back. Head build for A/B: `build/up-nr`.
+
+### Session 373 (16): array fields are in, for the fields a hierarchy's root declares (-0.7 to -1.7% of one thread's instructions); what two reviews found under them
+
+Kaz: "配列フィールド再投入に進んでください". The branch `attic/s373-array-fields` on today's tree
+(docs/receiver_proofs_design.md, "Array fields"), with what its reviews broke answered:
+
+- **A clone's family is the IR's** (`specializationOf`, IR version 3: the exporter's `specializationOrigin`, the
+  analyzer's `ClassDef.specialization_of`), not the class's name; `set_class_dfs`'s stand-ins and the proof check's clones
+  read it too. An IR before version 3 has no array fields.
+- **A function's receiver is its parameter after the captured cells** (`this_param`), in `FirstStores` and the rounds; a
+  class value's synthesized constructor is known by the `AllocClassValue` that names it.
+- **Only a field the root of its hierarchy declares is a candidate**: a sibling's instance behind the class's type (the
+  open cases) has the root's fields at the root's offsets, and their stores are all in the proof. The first review's
+  three sibling programs print what V8 prints again. The subclasses' fields were a tenth of the gain (198 fields
+  against 250; `TSAOT_ARRAY_FIELDS_BELOW_ROOT=1` measures them).
+- **A field whose declaration allows undefined or null** (`T[] | undefined`, the exporter's `array?` tag) stops at "an
+  array, undefined or null": a store the compiler does not see may store what the declaration allows
+  (`Object.assign(this, options)`), and was refused.
+- A push before the array's definition is a use to `known_arrays_walk`. The proof-check build asserts every value an
+  array fact hands over (`ts_proof_check_array`).
+
+**The second review** (an agent that had not written it, 103 programs) found four programs that fault with the proof and
+print a wrong value without it, all through the receiver; the stores, the first stores, the returns and the runtime's
+check held. Three were garnet's own, in programs that lie about nothing, wrong on main, and are fixed:
+
+- **a generic class and its specializations had two layouts**: the class's own instantiations (as an ancestor, or past
+  the cap of specializations) gave it unboxed fields the specializations do not have, and a parameter typed
+  `Pair<string>` read a specialization's instance through the generic class's (`3 0` for `3 3`; a double read for a
+  boxed number). A generic class that has specializations keeps every field a value, as they do.
+- **`const K: new () => A = B; new K()` made an A** (the expression's type) and typed a B as an A unseen: `new` of a
+  binding that names a class makes that class, and the structural flows follow construct signatures.
+- **`C.prototype` is typed `C` and is no instance**: used as a value it makes the class unstable and the program one
+  of open receivers; the runtime raises its flag where a function's `prototype` is assigned an object behind a class
+  with fields (`Old.prototype = C.prototype; new Old()` was a fault: a sixth point, `fn_prototype_assigned`).
+
+The fourth stays open and limits what the root rule says: **a sibling's store** through an untested parameter of a field
+the class declares below the root lands past the smaller sibling's end, in the cell behind it
+(`tests/open_cases/typed_receivers/sibling_store_past_the_end*.ts`). Memory another object owns is written on main too
+(wrong values); with array fields the cell behind may hold a proven field, and the program faults. It closes with the
+parameters' and receivers' class tests, which Kaz left to the soundness checker and to later.
+
+Also fixed, from the review's list of what differs with and without the proof: `const K = Pair; new K<string>()`
+faulted. Recorded and open: `tests/open_cases/typed_receivers/` (an overload answering a class, `"f" in x` and a guard's
+other branch, `JSON.parse(text) as T`, a `this:` parameter with a `thisArg`) and `tests/open_cases/classes/` (a dynamic
+subclass's redeclared field, a caught `super()` throw, `defineProperty` with an accessor in a closed program, a method
+called on the prototype object, and **an instance replaced by scalars that keeps the fields of the loop's round
+before** (`106 7` for `106 203`): its remedy, a reset of every field scalar where the instance is made, was built and
+taken back when the bench gate showed `generic_kernel` at 294 ms for its 50 (the scalar of a field the constructor
+stores at once had a second definition and was no number to the analyzer); to build: reset only what nothing stores
+first).
+
+During the review another agent's uncommitted work was in this checkout (Kaz moved it to `build/wt_tsrs`); what was left
+behind of it, the string slices' runtime changes, their TODO entry and fixture, is in `build/handoff_string_slices/`
+(a patch that applies on fa4912d), not in these gates or this commit.
+
+tsc-ts: 389 candidates, 173 fields always arrays, 25 arrays or undefined, 278 functions that always return one. One thread against the build of (15) (`build/gates_s373s/ab.log`, seven rounds, outputs identical):
+instructions -1.65% (the compiler project), -0.73% (vue), -0.81% (zod), -0.81% (playwright), -0.88% (hono); cycles within the
+noise. The one deviation, which Kaz allowed in (12): a store the compiler does not see of a value that is no array
+into such a field is a TypeError that names the field, where V8 stores it; `TSAOT_ARRAY_FIELDS=0` compiles without the
+proof (CLAUDE.md, README.md).
+
+Gates (`build/gates_s373s`, the full set, run four times over the night where once at the end and the gates a change can
+move in between would have done): unit (the runtime's test of the checked store, `tests/array_fields_gate.sh`,
+`tests/proof_check_gate.sh`; `tests/devirt_tests.rs` builds a `ClassDef` and wanted the new field); conformance 933/933
+in the default mode, strict, in units, the classes in units and strict together, and under the proof-check build;
+bench: every kernel correct and within its budget; tsc-ts against upstream's sources unpatched (the five projects four ways and their counts: same; the threads' cases: 30 same); tsc-ts built with the proof check: 7,440 array assertions,
+no report over the five projects.
+
+**Next**: the parameter and receiver facts (an object, then a class): they give (15)'s tests back and close the open
+sibling cases, the store past the end first; then the elements of an array of arrays and a constructor's parameter
+stored into a field, which are what is left of the arrays' ceiling. Head build for A/B: `build/up-af`; `build/up-plain`
+is upstream's.
