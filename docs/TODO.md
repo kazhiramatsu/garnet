@@ -15072,3 +15072,19 @@ reviewer that did not write it, as the patches' procedure has it; `build/up-pp` 
 Builds kept: `build/up-base` (the day's base), `up-es` (entries), `up-t` (and the threshold), `up-n1` (and the
 no-return failing sides: the head), `up-pp` (and the hand-out), `up-m1` (unguarded, a measurement), `up-stats`,
 `up-prof` (the morning's profiling build). The other variants of the day are removed.
+
+### Session 373 (5): what a profile knows, on the day's tree (a measure for the inlining, not a way to win)
+
+The profile-guided build of the same sources (`build/up-pgo`, trained on the compiler project's check as the build
+script trains it), against the plain head (`build/up-n1`), one thread, five rounds, instructions / cycles: the compiler
+project -11.4% / -13.1%, vue -11.0% / -12.3%, zod -10.2% / -9.8%, playwright -9.2% / -8.9%, hono -7.8% / -7.2%. **A
+profile of one project carries to the others almost whole**: what is hot is the checker's core, whatever the program
+checked. Kaz's rule stands (plain against tsrs without a profile; a profile is a bonus both sides can have).
+
+What it changes, the compiler project: the samples on saves and restores 13.5% -> 9.4% of a run that is 13% shorter
+(12.0% -> 8.4% in generated functions), 838 sampled generated functions -> 654 (184 inlined away), still 628 of them
+with a frame at their first instruction. So of its 13 points about five are frames; the rest is layout and what
+follows from it. A profile does not remove the frames either: two thirds of them stay.
+
+For "inline thoroughly" this bounds what knowing the hot call sites is worth at about five points, of which the
+entries and the link's threshold have taken one and a half without knowing them.
