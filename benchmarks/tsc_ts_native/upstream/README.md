@@ -170,6 +170,16 @@ which about 10 MB of dense declarations on one thread fill (upstream's sources u
 with the runtime's line on stderr. And the main thread's write of a chunk to a thread whose pipe is full
 waits for that thread (some 32 chunks of 16 names queued ahead on one thread).
 
+### Not applied: the flow memo (`attic/`, Session 373)
+
+A frame of the flow analysis kept by flow node and identifier, as tsrs keeps it: the compiler project -4.8%
+of one thread's instructions. It passed the five projects, the corpus, the threads' cases and its own
+verification of every answer, and a reviewer then wrote six programs of twenty lines in which the compiler
+reports something else with it (a `finally` that takes a type an answered frame did not leave in
+`flowTypeCache`, a loop, an instantiation count that was not reset). `attic/README.md` has the patch, the
+cases and what an exact form needs. The lesson for the gates: a memo's own verification walks what it
+checks, and so cannot see what an answered walk fails to leave behind; and projects do not have the shapes.
+
 ## Checking a patch
 
 A patch must leave every output as it was:

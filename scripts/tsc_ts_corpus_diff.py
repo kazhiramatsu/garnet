@@ -12,8 +12,8 @@ N cases spread evenly over the sorted list. One thread by default (`--singleThre
 the forked checkers instead. The lib directory is TSC_TS_LIB_DIR, or the tsc-ts checkout's under build/.
 `--env-a` and `--env-b` add to the environment of each side: one build under two settings (A and B may be
 the same binary), such as a checker's statements shared with forks of itself against a checker alone.
-`--count-b TEXT` counts the cases in which B wrote TEXT to stderr (with TSC_TS_TIMELINE=1 in `--env-b`,
-"fork start": the cases whose statements were in fact shared).
+`--count-b TEXT` counts the cases in which B wrote TEXT to stderr and shows the first of them (with
+TSC_TS_TIMELINE=1 in `--env-b`, "fork start": the cases whose statements were in fact shared).
 Exit status 1 when a case differs. Prints how many cases report a diagnostic (a corpus that reports none
 compares nothing) and a hash of A's output, to tell two runs of the same build apart from two builds."""
 import argparse, concurrent.futures, glob, hashlib, os, subprocess, sys, time
@@ -65,12 +65,15 @@ def run(binary, f, side):
 t0 = time.time()
 same = differ = reporting = abnormal = counted = 0
 shown = []
+wrote = []
 digest = hashlib.sha256()
 with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
     for f, ra, rb in pool.map(lambda f: (f, run(args.a, f, env_a), run(args.b, f, env_b)), files):
         if ra[0] not in (0, 1, 2) or rb[0] not in (0, 1, 2): abnormal += 1
         if ra[1].strip(): reporting += 1
-        if args.count_b and args.count_b.encode() in rb[2]: counted += 1
+        if args.count_b and args.count_b.encode() in rb[2]:
+            counted += 1
+            if len(wrote) < args.show: wrote.append((f, rb[2]))
         digest.update(ra[1])
         if ra[0] == rb[0] and ra[1] == rb[1]: same += 1
         else:
@@ -79,6 +82,10 @@ with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
 print(f'cases {len(files)}: identical {same}, differ {differ}; reporting diagnostics (A) {reporting}; '
       f'abnormal exits {abnormal}; A output sha {digest.hexdigest()[:12]}; {time.time() - t0:.0f} s'
       + (f'; B wrote "{args.count_b}" in {counted}' if args.count_b else ''))
+for f, err in wrote:
+    print(f'--- B wrote "{args.count_b}":', os.path.relpath(f, args.root))
+    for line in err.decode('utf8', 'replace').split('\n')[-6:]:
+        if line.strip(): print('  ', line[:240])
 for f, ra, rb in shown:
     print('--- DIFF', os.path.relpath(f, args.root), 'exit', ra[0], rb[0])
     la = ra[1].decode('utf8', 'replace').split('\n'); lb = rb[1].decode('utf8', 'replace').split('\n')

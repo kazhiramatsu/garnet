@@ -15207,3 +15207,64 @@ Gates (`build/gates_s373i`, `build/up-pp5` against upstream's sources unpatched)
 projects four ways and the counts: same), `tsc_ts_threads_same.py` (30 runs same). The corpus ran on the rule as it was
 one step earlier (12,444 identical, one thread and two checkers) and again under `0010`; no corpus case starts parse
 threads. Each of the three reviews was the same agent, which wrote none of it.
+
+### Session 373 (9): the flow memo: -4.8% of the compiler project's instructions, not exact, not applied
+
+The largest single thing the session found, and it does not land. `benchmarks/tsc_ts_native/upstream/attic/` has the
+patch, the six programs and the account; in short:
+
+- **What**: a frame of the flow analysis (`getTypeAtFlowNode`) keeps its result by flow node and identifier in a table
+  of 1,024 entries a checker, and a later walk of the same identifier that comes to the node ends there. Kept only if
+  walking the frame again makes nothing (no type, signature, symbol, instantiation, report, circularity, no read of a
+  passing state); the design is tsrs's (its `notes/flow-memo.md`), the counters upstream's (its memo of inference walks
+  counts the same things).
+- **Measured** (`build/up-fm7` against `build/up-pp5`, one thread, instructions / cycles): the compiler project -4.8% /
+  -3.0% (8.77 -> 8.34 G), vue -1.4% / -1.2%, playwright -1.0% / -0.8%, hono -0.5% / -0.2%, zod -0.5% / -0.2%; the
+  compiler project's default run 153.6 / 157.6 -> 150.2 / 155.3 ms. 512 entries gain what 16,384 do; 4,096 (393 KB at a
+  checker's first walk) moved hono's collections and cost it 0.5%. A flow node's hash number as a field of its own made
+  every flow node a size larger (hono +1%); it went into the high bits of `flags`.
+- **Its own verification** (`TSC_TS_FLOW_MEMO=verify`: every answered frame walked again and compared) found three
+  faults the projects' reports and the corpus's 12,444 outputs did not show: a kept frame that had taken, with a shared
+  flow node, the type of a frame that makes a type (44 answers of 118,000 in the compiler project); answers in a walk
+  that had cached a loop's unfinished type (zod, playwright: five of 115,000); and its own walk one level too deep at the
+  depth limit. Corrected, every gate was green: the five projects four ways with their counts, the corpus three times
+  (one of them verifying), the threads' cases, 331,000 verified answers.
+- **The review** (an agent that had not written it, an hour, 129 runs) then demonstrated six programs of twenty lines in
+  which the compiler reports something else with the memo: a diagnostic gone (`t01b`: try / finally), one that is not
+  upstream's (`t03`), another type in a message (`t05`, `t14`), TS2589 (`gen09.py`), a type more or less (`t02`, `t04`,
+  `t08`). next.js, effect and vscode (1.2 M answers) agree with the memo off. The cause is one: the patch argued about
+  what a kept frame reads and makes, and a walked frame also leaves things later code takes: a type in `flowTypeCache`
+  (taken under a reduce label, where computing it gives another), its walk's shared flow nodes (taken by a later frame of
+  the walk inside a loop's analysis), the instantiation count's reset, upstream's kept walk. The verification walks the
+  frame it checks, so it leaves them too and sees nothing.
+- **A form that answers only whole walks** (the first frame: nothing of the walk is left to take what the frame would
+  have cached) gains nothing: 48,000 answers of 113,000, the instructions +0.1%.
+- **Not applied.** An exact form has to leave what the walked frame leaves (an entry carrying its walk's shared flow
+  nodes, valid only if none of its own graph was cached before), keep no frame that wrote `flowTypeCache` or checked an
+  expression, and leave upstream's kept walk as it would be. The six cases, with the memo off as the oracle, are its gate
+  before any project is. tsrs's notes do not have the first two conditions; whether tsrs passes the six is not known.
+
+What the day says about method: three changes to tsc-ts were written today, each passed every gate there was, and a
+reviewer that had not written them broke each within the hour with a program no gate had (the parse hand-out three
+times). The gates were then given the programs. For a memo in the checker the order has to be the other way: the
+adversarial programs first.
+
+### Session 373: where things stand, and what is next
+
+One thread, the compiler project: 9.12 G instructions when the session began, 8.74 G now (the entries without a frame,
+the link's threshold, the failing side that does not return, the locals known for arrays), tsrs 4.98 G. A default run:
+168.8 -> 157.6 ms (median; the parse hand-out). On the branch `s373-perf`, pushed; not merged to main.
+
+Next, by what is known of each:
+
+1. **The flow walks, exactly** (above): the compiler project's largest known item, 4 to 5% of one thread.
+2. **Arrays that arrive** (Session 373 (6)): a parameter's, a field's, a call's result's array-ness as a fact, about 2.5
+   points of instructions; the frozen test and the first test of each receiver (Session 373 (3)) beside it.
+3. **Smaller rows of the checker, each exact by construction** (inclusive shares from Session 373 (7)): a symbol's
+   deprecation remembered (0.57% of a check is under `isDeprecatedSymbol`), the alias-marking walks of a property access
+   ended where their answer is decided (0.64% under `markPropertyAliasReferenced`), the first answers of an active
+   mapper's cache in an inline array.
+4. **Allocation** (Session 373 (4)): the allocation's slow side is 7.6% inclusive; the working lists (1.4 M arrays of 96
+   bytes, 84% dead young) and the 32-byte instance header are where the bytes are.
+5. **The parse on one thread** is 18% of a one-thread check and bounds a default run through `checker.ts`: the scanner
+   and `Parser_closeList`'s copies first.
