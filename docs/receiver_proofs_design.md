@@ -1,0 +1,82 @@
+# Receivers that need no test
+
+Session 373. Kaz, on the table of where one thread's time is: tsc-ts is a program whose types are all
+determined, so field accesses that test their receiver are optimization that is missing. This document
+is what was measured about that, what is built, and what is left.
+
+## What a struct access tests
+
+A field of a class whose layout is fixed is read at its offset (`((Class7*)ts_obj_ptr(v))->f12`). What
+stands before the load is the receiver's guard (`receiver_guard`, emit_c.rs), one of
+
+| the receiver | the guard | its failing side |
+|---|---|---|
+| `this` in a method, a local of a known class | none | |
+| typed as the root of a stable hierarchy | `!ts_is_obj(v)` | undefined or null: the access throws |
+| typed as a class below the root | the object test and the class index's interval | another class's instance: the generic access |
+| typed as a leaf whose field the cast may have missed | the object test and the prototype | the same |
+
+A store adds the frozen test of the instance (`ts_store_frozen`) in a program that can freeze one.
+
+## Measured (tsc-ts, five projects, one thread)
+
+Of all samples 6.6% are on plain field loads and 3.1% on guarded ones (`scripts/prof_ops.py`): two
+thirds of the reads are one instruction already. The guarded ones, by their guard: the object test
+alone 2.35%, with a class test 0.75%; by where the receiver came from (the definition of the
+receiver's local in its function): a parameter 0.87%, a value read from a field 1.42%, a call's
+result 0.64%, an array element 0.14%.
+
+Two measurement builds, unsound, say what there is to gain (`TSAOT_MEASURE_UNGUARDED=1`: every struct
+read and store takes its receiver for an instance; with `TSAOT_FROZEN_STORES=0`: no frozen test
+either). Both print what the sound build prints on the five projects: no guard fails on them.
+
+| | instructions | cycles |
+|---|---|---|
+| no receiver guard | -1.8 to -2.7% | -1.4 to -2.2% |
+| and no frozen test | -3.1 to -4.0% | -2.6 to -3.1% |
+
+So the receiver tests are two points of one thread and the frozen test one more: real, and not where
+the distance to tsrs is (1.8 times its instructions).
+
+## Built: a failing side that does not return
+
+Where the guard is the object test alone, the receiver's position is typed as the root of a stable
+hierarchy, and the exporter's flow analysis (`class_extract.ts`, pass 3) lets no value of another
+kind be typed as that class: a string passed where a class with a `length` is expected, a cast, an
+`any` make the class unstable, and its accesses then take a class test whose failing side is the
+generic access. What fails the object test of a stable root is therefore undefined or null (an
+element read past the array's end, a `!`, a field not assigned yet), and reading or writing a property
+of those throws.
+
+The failing side of such a guard is `ts_get_no_object` / `ts_set_no_object` (ts_rt.h), declared
+`TS_RT_NORETURN`. They throw what the generic access throws for undefined and null ("Cannot read
+properties of undefined (reading 'x')"), and for a value that is neither, which the analysis says
+cannot stand there, a TypeError of their own ("a value typed as an instance of a class is not an
+object"): loud, where the generic access would have answered from a primitive's prototype.
+
+That they do not return is the point. After `p.x` the C compiler knows `p` for an object in
+everything the test dominates, in the function and in what is inlined into it, and the later accesses
+of `p` test nothing. Nothing in the analyzer tracks it; a `try` whose handler is entered after the
+throw is not dominated by the test and tests again (the fixture's `twice`).
+
+tsc-ts: 15,948 of 25,344 failing sides. One thread, five rounds: instructions -0.39 to -0.56%, cycles
+-0.4 to -1.0%, the binary -1.3%. `TSAOT_GUARD_NORETURN=0` keeps the generic access.
+
+## Left
+
+The first test of each receiver in each function stays. Removing it takes a fact about the value
+before the function has tested it:
+
+- **A parameter** (0.87% of the samples on such reads): every call that reaches the entry passes an
+  instance. The numeric facts' machinery is the model (`docs/param_facts_design.md`: every call in
+  the join, a wide entry for the calls the program does not resolve), with "an object" for the fact.
+  Callers that tested the argument before the call are the common case since this session's change.
+- **A value read from a field** (1.42%): every store into the field stores an instance, and no read
+  comes before the first store. The second half is the hard one (a field assigned after its object
+  is constructed, `parent!: Node`).
+- **A call's result** (0.64%): the callee returns an instance on every path.
+- **The class tests** (0.75%): their failing side is a legal program (another class's instance,
+  structurally typed), so it returns.
+- **The frozen test** (1.2 to 1.6% of the instructions): which classes an instance of can be frozen
+  (`Object.freeze` on a value of the class's type, a graph published or an arena ended that can hold
+  one). Not written.

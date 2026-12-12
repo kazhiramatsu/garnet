@@ -14982,3 +14982,37 @@ whose types are all determined, so field reads that are slow are optimization th
 the ceilings by measurement builds (every struct access unguarded; the tiny functions forced inline), where the guarded
 reads' receivers come from (measured: 3.1% of the samples are on guarded reads; the receiver is a parameter 0.87%, a
 value read from a field 1.42%, a call's result 0.64%, an array element 0.14%), then the proofs.
+
+### Session 373 (3): the receiver tests of struct accesses: the ceiling, and a failing side that does not return
+
+Kaz (2026-12-12): tsc-ts's types are all determined, so field accesses that are slow are optimization that is
+missing. Measured first (`docs/receiver_proofs_design.md`):
+- 6.6% of one thread's samples are on plain field loads (one instruction) and 3.1% on guarded ones: the object test
+  alone 2.35%, with a class test 0.75%; the receiver is a parameter 0.87%, a value read from a field 1.42%, a call's
+  result 0.64%, an array element 0.14%.
+- Two measurement builds, unsound (`TSAOT_MEASURE_UNGUARDED=1`; with `TSAOT_FROZEN_STORES=0`), printing what the sound
+  build prints: no receiver guard -1.8 to -2.7% of the instructions and -1.4 to -2.2% of the cycles; no frozen test
+  either -3.1 to -4.0% and -2.6 to -3.1%. That is all there is in it: three points of the 1.8 times.
+
+**Landed: the failing side of an object test does not return.** Where the guard is the object test alone (the root of
+a stable hierarchy, into whose positions the exporter's flow analysis lets no other value be typed: checked with a
+string passed for a class with a `length`, which makes the class unstable), what fails it is undefined or null, and
+the access throws. The failing side is now `ts_get_no_object` / `ts_set_no_object`, `TS_RT_NORETURN`: the same
+TypeError for undefined and null, a TypeError of their own for a value that is neither. The C compiler then knows the
+receiver for an object in everything the test dominates, and the later accesses of the same receiver test nothing.
+15,948 of tsc-ts's 25,344 failing sides. One thread, five rounds: instructions -0.39 to -0.56%, cycles -0.4 to -1.0%,
+the binary -1.3%; `build/up-n1`. `TSAOT_GUARD_NORETURN=0` keeps the generic access.
+
+Gates: unit; conformance 911 / 911 plain, strict and in units (new fixture `classes/struct_access_of_no_object`: the
+errors of a read and of a store, a second access after a caught throw, null through a field); bench; tsc-ts against
+upstream's build: the five projects four ways with one thread's counts, the 12,444 cases.
+
+**The inline knobs of the emitter, measured again on this base**: `TSAOT_INLINE_HINT=2` (`static inline` on small
+bodies) +0.2 to +0.7% of the instructions; `TSAOT_TINY_INLINE=1` does not build in units (a header function with a
+local static: its inline cache). The C compiler's own decisions under the link's threshold of 600 are what there is
+on that side; the frames that are left are in functions of 50 to 1,000 instructions (3.2% of the samples in those of
+51 to 150, 3.6% in 151 to 400, 3.5% in 401 to 1,000), which only a call site known to be hot justifies inlining.
+
+Left of the receivers: the first test of each receiver in each function (a parameter, a field's value, a call's
+result: a fact about the value before the function has tested it, `docs/receiver_proofs_design.md` "Left"), and the
+frozen test.

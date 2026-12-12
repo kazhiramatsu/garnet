@@ -2715,6 +2715,15 @@ void ts_set(tsv obj, ts_key key, tsv val);
 TS_RT_COLD_CALL tsv  ts_get_checked_cold(tsv obj, ts_key key);
 TS_RT_COLD_CALL tsv  ts_get_cold(tsv obj, ts_key key);
 TS_RT_COLD_CALL void ts_set_cold(tsv obj, ts_key key, tsv val);
+/* The failing side where the receiver can only be an instance, undefined or null: the root of a stable
+   hierarchy, a position the program's flows let no other value be typed as (the exporter's class_extract.ts,
+   pass 3). What reaches it reads or writes a property of undefined or null, which throws; a value that is
+   neither came by a flow the analysis did not see, and throws too ("a value typed as an instance of a class is
+   not an object"). They do not return, which is what they are for: the C compiler then knows the receiver for
+   an object in everything the test dominates, and a function's later accesses of the same receiver test nothing
+   (docs/receiver_proofs_design.md). */
+TS_RT_NORETURN tsv  ts_get_no_object(tsv obj, ts_key key);
+TS_RT_NORETURN void ts_set_no_object(tsv obj, ts_key key, tsv val);
 /* Symbol support (symbol_design.md). */
 tsv  ts_symbol_new(tsv description);          /* Symbol(desc): fresh unique symbol */
 tsv  ts_symbol_description(tsv sym);          /* sym.description (string or undefined) */

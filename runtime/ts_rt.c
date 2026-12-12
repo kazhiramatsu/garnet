@@ -22788,6 +22788,16 @@ tsv ts_get_checked(tsv obj, ts_key key){
 tsv ts_get_checked_cold(tsv obj, ts_key key){ return ts_get_checked(obj, key); }
 tsv ts_get_cold(tsv obj, ts_key key){ return ts_get(obj, key); }
 void ts_set_cold(tsv obj, ts_key key, tsv val){ ts_set(obj, key, val); }
+/* (ts_rt.h) The read and the store of a property of a receiver that is no object, where only an instance,
+   undefined or null can stand: both throw. */
+tsv ts_get_no_object(tsv obj, ts_key key){
+  if (ts_is_null(obj) || ts_is_undef(obj)) ts_throw_cannot_read(obj, ts_field_name(key));
+  ts_throw_type_error("a value typed as an instance of a class is not an object");
+}
+void ts_set_no_object(tsv obj, ts_key key, tsv val){
+  if (ts_is_null(obj) || ts_is_undef(obj)) ts_set(obj, key, val);   /* "Cannot set properties of undefined (setting 'x')" */
+  ts_throw_type_error("a value typed as an instance of a class is not an object");
+}
 
 /* Extra location guards stay outside the compact shape cache. A bounded table
    keyed by the emitted site's stable address covers sized and dictionary

@@ -13310,6 +13310,29 @@ fn private_check_expr(obj: &str, spec: &str) -> String {
 }
 
 /// `c`: the class whose struct offset the access uses.
+/// TSAOT_MEASURE_UNGUARDED=1, a measurement and unsound: every struct read and store takes its receiver
+/// for an instance of its class (no object test, no class test). What a build under it runs faster by is
+/// the most that proving the receivers can gain (docs/agent_workflow.md, "A measurement variant"); a
+/// receiver that is `undefined` faults where the program must throw.
+fn measure_unguarded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSAOT_MEASURE_UNGUARDED").as_deref() == Ok("1"))
+}
+/// Whether the failing side of a struct access's guard cannot return: the guard is the object test alone
+/// (the hint names the root of a stable hierarchy, and no foreign receiver is tested for), so what fails it
+/// is undefined or null, whose property read or write throws (`ts_get_no_object`, ts_rt.h). The C compiler
+/// then takes the receiver for an object after the first access of it, and the later ones test nothing.
+/// TSAOT_GUARD_NORETURN=0 keeps the generic access on that side.
+fn guard_noreturn(hint: &Option<HintGuard>, obj: &str, c: u32) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_GUARD_NORETURN").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    }) && matches!(hint, Some(HintGuard::Root))
+        && typed_slow_guard_for(obj, c) == "0"
+}
 fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32, classes: &BTreeMap<u32, &ClassDef>) -> String {
     if classes.get(&c).is_some_and(|cd| fast_internal_ctx(cd)) {
         return "0".to_string();
@@ -27535,13 +27558,17 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // method's this) routes `this.field` through ts_get. The
                     // g_typed_slow gate keeps the direct struct path for every
                     // program that never creates one.
-                    let guard = if field_guard_proven { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
+                    let guard = if field_guard_proven || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
                     // a hinted receiver may be null or undefined, and so may a
                     // method's `this` once it can be called bare: the read throws
                     // (the frozen emitter's ts_get under TSAOT_TYPED_SLOW=0)
                     // the failing side is told to the C compiler as such: a branch it lays out of line, and a
                     // call that keeps the function's registers (TS_RT_COLD_CALL)
-                    let getter = if hinted.is_some() || typed_slow_enabled() { "ts_get_checked_cold" } else { "ts_get_cold" };
+                    // (the root of a stable hierarchy: what fails the object test is undefined or null, whose
+                    // read throws; the failing side is told to the C compiler as not returning, so the receiver
+                    // is an object in everything the test dominates: `guard_noreturn`)
+                    let no_object = guard_noreturn(&hinted, &obj_name, c);
+                    let getter = if no_object { "ts_get_no_object" } else if hinted.is_some() || typed_slow_enabled() { "ts_get_checked_cold" } else { "ts_get_cold" };
                     let guarded = |direct: String, convert: &str| {
                         if guard == "0" && internal_ctx_fast_enabled() {
                             return direct;
@@ -27747,7 +27774,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // frozen instance throws as strict JS does (the dynamic
                     // paths test the same bit before they store).
                     let obj_name = ctx.val(obj.0);   // boxed: a lie can leave a number behind a class type
-                    let guard = if field_guard_proven { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
+                    let guard = if field_guard_proven || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
                     // Two tests, in this order: a receiver that is not the struct takes the generic store
                     // (which answers for whatever it is, a frozen object and undefined among them: the frozen
                     // bit is read off a struct only, never off a value that may be no object), then a frozen
@@ -27755,7 +27782,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // branch, a call that keeps the function's registers (TS_RT_COLD_CALL) and a throw that
                     // does not come back.
                     if guard != "0" {
-                        let slow = ctx.lazy_linked_stmt(&format!("ts_set_cold({}, {}, {})", obj_name, field.0, ctx.val(src.0)));
+                        let setter = if guard_noreturn(&hinted, &obj_name, c) { "ts_set_no_object" } else { "ts_set_cold" };
+                        let slow = ctx.lazy_linked_stmt(&format!("{}({}, {}, {})", setter, obj_name, field.0, ctx.val(src.0)));
                         let _ = writeln!(s, "  if (TS_RT_UNLIKELY({})) {{ {} }} else", guard, slow);
                     }
                     let internal = ctx.classes.get(&c).is_some_and(|cd| fast_internal_ctx(cd));
