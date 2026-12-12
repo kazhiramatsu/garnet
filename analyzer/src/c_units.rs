@@ -283,6 +283,9 @@ fn top_level_eq(text: &str) -> Option<usize> {
     None
 }
 
+/// The macro the emitter writes before a prototype whose function keeps its calls.
+const NO_TAIL_CALLS: &str = "TS_NO_TAIL_CALLS ";
+
 fn classify(text: String) -> Result<Item, String> {
     let t = text.trim_start();
     if t.is_empty()
@@ -312,6 +315,14 @@ fn classify(text: String) -> Result<Item, String> {
         let body = t[head.len()..].to_string();
         let lines = t.matches('\n').count().max(1);
         return Ok(Item::Func { name, sig, body, lines });
+    }
+    // (a prototype that keeps its function's calls, a recursion without an exit: the macro stands before `static`)
+    if let Some(rest) = t.strip_prefix(NO_TAIL_CALLS) {
+        let trimmed = rest.trim_end();
+        if trimmed.starts_with("static ") && trimmed.ends_with(");") && top_level_eq(trimmed).is_none() && trimmed.contains('(') {
+            let name = declared_name(trimmed).ok_or_else(|| format!("no prototype name: {}", first_line(t)))?;
+            return Ok(Item::Proto { name, text });
+        }
     }
     if t.starts_with("static ") {
         let trimmed = t.trim_end();
@@ -1532,11 +1543,21 @@ pub fn split(
     // the cold units and the module initialization's (run once) call the
     // originals: no copies for them, and their calls make none
     let no_copies = |u: &str| u.starts_with("cold_") || u.starts_with("init_");
+    // A function whose calls stay calls (a recursion without an exit: its prototype says TS_NO_TAIL_CALLS)
+    // has no copy: the copy would not carry the attribute, and its call of itself would become the loop
+    // that spins where the program must overflow the stack (docs/exceptions_design.md).
+    let keeps_calls: HashSet<&str> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Proto { name, text } if text.trim_start().starts_with(NO_TAIL_CALLS) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut cand: HashSet<String> = HashSet::new();
     for it in &items {
         if let Item::Func { name, body, lines, .. } = it {
             let u = &unit_of[name];
-            if no_copies(u) || name == "main" || *lines > opt.inline_lines || has_local_static(body) {
+            if no_copies(u) || name == "main" || *lines > opt.inline_lines || has_local_static(body) || keeps_calls.contains(name.as_str()) {
                 continue;
             }
             if callers_units.get(name).map_or(false, |us| us.iter().any(|x| x != u && !no_copies(x))) {
@@ -1616,13 +1637,17 @@ pub fn split(
                 header.push_str(t);
             }
             Item::Proto { name, text } => {
-                let ext = text.trim_start().strip_prefix("static ").unwrap_or(text.trim_start());
+                let t = text.trim_start();
+                let ext = match t.strip_prefix(NO_TAIL_CALLS) {
+                    Some(rest) => format!("{}{}", NO_TAIL_CALLS, rest.strip_prefix("static ").unwrap_or(rest)),
+                    None => t.strip_prefix("static ").unwrap_or(t).to_string(),
+                };
                 if local.contains(name) {
                     if let Some(u) = unit_of.get(name) {
                         units.entry(u.clone()).or_default().0.push_str(text);
                     }
                 } else {
-                    header.push_str(ext);
+                    header.push_str(&ext);
                 }
                 seen_proto.insert(name.clone());
             }

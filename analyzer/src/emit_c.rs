@@ -13230,8 +13230,15 @@ fn emit_stack_cell_decls(s: &mut String, body: &[Inst], strat: &BTreeMap<u32, Al
     // coloring takes a slot's lifetime to start at its first use, and the CFG has no edge for the longjmp: a cell
     // first touched in a try body and one first touched in its catch body look disjoint and share a slot, so a
     // closure made in the try and called after the catch ran the catch's (silent, -O1 and up, Session 371). An
-    // initializer is a use at the entry.
-    let init = if flat.iter().any(|inst| matches!(inst, Inst::TryCatch { .. })) { " = {0}" } else { "" };
+    // initializer is a use at the entry, as long as it stays: a ThinLTO link removes it as a dead store and the
+    // cells share a slot again, so the cell's address is read there too, opaquely (TS_STACK_CELL_LIVE, ts_rt.h).
+    let in_try = flat.iter().any(|inst| matches!(inst, Inst::TryCatch { .. }));
+    let init = if in_try { " = {0}" } else { "" };
+    let live = |s: &mut String, name: &str| {
+        if in_try {
+            let _ = writeln!(s, "  TS_STACK_CELL_LIVE({});", name);
+        }
+    };
     for inst in &flat {
         match inst {
             Inst::AllocClosure {

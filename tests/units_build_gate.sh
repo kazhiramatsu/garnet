@@ -45,6 +45,12 @@ check() { # name input [driver flags...]
 }
 check modules "$P/entry.ts"
 check modules_nolto "$P/entry.ts" --no-lto
+# What only a unit build under ThinLTO got wrong (Session 373; the conformance runner builds one file
+# a test unless TSAOT_CONF_UNITS=1): the stack cells of a try body and of its catch sharing a slot once
+# the link had removed their initializers (a fault), and a prototype with TS_NO_TAIL_CALLS, a recursion
+# without an exit, which the splitter did not read (no build).
+check try_catch_stack_cells "$ROOT/tests/conformance/exhaustive/exceptions/closures_in_try_and_catch.ts"
+check recursion_without_exit "$ROOT/tests/conformance/exhaustive/exceptions/stack_overflow_no_exit.ts"
 # a module initialization large enough to be split into chunks
 # (docs/startup_design.md, S1): top-level loops, a labeled loop, if/else,
 # a switch, a class, a closure over top-level variables; and one with a

@@ -41,6 +41,18 @@
 #define ts_setjmp(buf) setjmp(buf)
 #define ts_longjmp(buf, value) longjmp(buf, value)
 #endif
+/* A stack cell of a function with a setjmp is in use from its declaration. The C compiler's stack
+   coloring starts a slot's lifetime at its first use and has no edge for the longjmp, so a cell first
+   touched in a try body and one first touched in its catch body look disjoint and share a slot: a
+   closure made in the try and called after the catch ran the catch's. The cells' initializers were
+   the use at the entry (Session 371), until a ThinLTO link removed them as the dead stores they are
+   and the cells shared a slot again (`exceptions/closures_in_try_and_catch` in a unit build, a fault;
+   Session 373). This reads the cell's address where it is declared, in a way no pass sees through. */
+#if defined(__GNUC__) || defined(__clang__)
+#define TS_STACK_CELL_LIVE(x) __asm__ __volatile__("" : : "r"((void*)&(x)) : "memory")
+#else
+#define TS_STACK_CELL_LIVE(x) ((void)&(x))
+#endif
 
 #ifdef __has_attribute
 #if __has_attribute(preserve_most)
