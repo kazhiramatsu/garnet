@@ -62,6 +62,46 @@ throw is not dominated by the test and tests again (the fixture's `twice`).
 tsc-ts: 15,948 of 25,344 failing sides. One thread, five rounds: instructions -0.39 to -0.56%, cycles
 -0.4 to -1.0%, the binary -1.3%. `TSAOT_GUARD_NORETURN=0` keeps the generic access.
 
+## Arrays: the locals known for one
+
+An element read, a length, an element store and a push each test that their receiver is an array
+(`ts_is_indexed_array_fast`: the object test and the cell's kind) before they touch its capacity. The
+failing side is a legal program, in the default mode and in the strict one: a string, a typed array, a
+Proxy, an array-like behind a cast. It returns, so nothing follows from one test for the next, and the C
+compiler cannot keep the kind it read across a call either (the header is memory like any other).
+
+The ceiling, measured with every receiver of an element read and of a length taken for an array
+(`-DTSAOT_MEASURE_ARRAY_TRUST` on the C compiler's command line, unsound, a measurement): instructions
+-3.2 to -3.7%, cycles -1.7 to -2.3% over the five projects. It is the largest of the tests a typed
+access still makes, above the struct accesses' (-1.8 to -2.7%).
+
+Built (`known_array_locals`, emit_c.rs): the locals that hold an array at every use, whatever the
+program does. A local is one when
+
+- it is defined once, by an instruction whose result is an array cell and nothing else: the array a
+  typed `for..of` walks (`forof.arraySource`: the receiver itself where it is an array, an array made of
+  what another iterable yields otherwise), an array literal (`AllocArray`), a copy of such a local;
+- and every use of it comes after that definition: later in the definition's own sequence of
+  instructions, the bodies those later instructions nest included. A use before it (a loop's second
+  round reads what the first defined, its first reads what no instruction wrote), in a branch beside
+  it, or in the handler of the `try` it is in, leaves the local tested everywhere.
+
+An array stays an array: a cell's kind never changes. A dictionary array (an accessor element, a
+read-only length) keeps the kind and has no capacity, a frozen one keeps its integrity bits: the known
+accesses (`ts_array_get_known`, `ts_array_len_known`, `ts_array_set_known`, `ts_array_push_known`) are
+the tested ones without their first test, and take the same paths from the capacity test on.
+
+tsc-ts: 2,036 of 4,825 element reads, 2,164 of 5,105 lengths, 1,536 of 2,714 pushes, 719 of 874 element
+stores. One thread: instructions -0.60 to -1.05% (the `for..of` sources alone -0.4 to -0.9%), cycles
+-0.5 to -0.7% on the two projects measured in quiet rounds (eleven; the compiler and zod), -0.3 to -0.9%
+on the others under load. `TSAOT_KNOWN_ARRAYS=0` keeps every test, `TSAOT_KNOWN_ARRAY_LITERALS=0` the
+literals'. Fixture: `tests/conformance/exhaustive/arrays/known_array_locals.ts`.
+
+What is left of the ceiling, about 2.5 points of instructions, is on arrays that arrive: a parameter, a
+field's value, a call's result. Each needs a fact from outside the function, as for the struct accesses
+below, with "an array" for the fact; `T[] | undefined` is the common type there, so the fact wanted is
+"an array, or undefined or null", and the access after the program's own test of the latter.
+
 ## Left
 
 The first test of each receiver in each function stays. Removing it takes a fact about the value

@@ -395,7 +395,12 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   `TSAOT_ENTRY_SPLIT=0` / `TSAOT_ENTRY_SPLIT_MAX` / `_MIN` (the entries
   without a frame), `TSAOT_GUARD_NORETURN=0` (the failing side of an object
   test returns again), `TSAOT_UNITS_INLINE_THRESHOLD=0` (the link's inliner
-  at the C compiler's own threshold). A statistics build is both compile
+  at the C compiler's own threshold), `TSAOT_KNOWN_ARRAYS=0` /
+  `TSAOT_KNOWN_ARRAY_LITERALS=0` (the locals known for arrays are tested
+  again). One is a define of the header, on the C compiler's command line
+  (`up-m3:TSAOT_NATIVE_CC=cc -O2 ... -DTSAOT_MEASURE_ARRAY_TRUST`): unsound,
+  every receiver of an element read and of a length taken for an array, the
+  ceiling of proving arrays. A statistics build is both compile
   commands with `-DTSAOT_RT_STATS` (`TSAOT_HOST_CC`, `TSAOT_NATIVE_CC`) and a
   run with `--singleThreaded` and `TSAOT_RT_STATS_FILE=<file>`: cells and
   bytes by kind, what died young, the sites (their source lines are in the

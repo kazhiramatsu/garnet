@@ -2054,8 +2054,9 @@ struct Ctx<'a> {
     shl_const_def: BTreeMap<u32, (u32, u8)>,
     /// locals known to hold nonnegative integer values.
     nonnegative_int: BTreeSet<u32>,
-    /// int locals provably within ±2^53: their +/- results can't cross the
-    /// safe-integer boundary, so they skip the cross-2^53 double-rounding guard.
+    /// The locals that hold an array at every use (`known_array_locals`): their length, element reads,
+    /// element stores and pushes test no receiver.
+    known_arrays: BTreeSet<u32>,
     /// The entry without a frame being emitted (docs/frameless_entry_design.md): the statement by
     /// which a path that would call or store leaves for the function in full, and the name it
     /// calls. A guarded field read's failing side leaves too.
@@ -6587,6 +6588,145 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
         }
     }
     false
+}
+/// TSAOT_KNOWN_ARRAYS=0 keeps the receiver test of every array read, store and push.
+fn known_arrays_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_KNOWN_ARRAYS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+/// The locals that hold an array at every use, whatever the program does (docs/receiver_proofs_design.md,
+/// "Arrays"): their length, element reads, element stores and pushes test no receiver
+/// (`ts_array_len_known`, `ts_array_get_known`, `ts_array_set_known`, `ts_array_push_known`).
+///
+/// A local is one when it is defined once, by an instruction whose result is an array cell and nothing
+/// else: the array a typed `for..of` walks (ts_forof_array_source answers an array whatever the loop's
+/// receiver was: the receiver itself, or an array of what another iterable yields), an array literal, a
+/// copy of such a local; and when every use of it comes after that definition, which is to say later in
+/// the definition's own sequence of instructions, the bodies those later instructions nest included. A
+/// use before the definition (a loop's second round reads what the first defined, its first reads what no
+/// instruction wrote), in a branch beside it, or in the handler of the `try` it is in, leaves the local
+/// tested everywhere. An array stays an array: a cell's kind never changes, and a dictionary array keeps
+/// the kind with no capacity, which a known read tests as a tested read does.
+fn known_array_locals(f: &Function) -> BTreeSet<u32> {
+    if !known_arrays_enabled() || !inline_index_enabled() || !index_keys_enabled() {
+        return BTreeSet::new();
+    }
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut defs: BTreeMap<u32, u32> = BTreeMap::new();
+    for p in &f.params {
+        *defs.entry(p.0).or_insert(0) += 1;
+    }
+    for inst in &flat {
+        if let Some(d) = inst_def_local(inst) {
+            *defs.entry(d).or_insert(0) += 1;
+        }
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            *defs.entry(v.0).or_insert(0) += 1;
+        }
+    }
+    let once = |d: u32| defs.get(&d) == Some(&1);
+    let mut known: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        match inst {
+            Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } if builtin == "forof.arraySource" && once(d.0) => {
+                known.insert(d.0);
+            }
+            Inst::AllocArray { dst, .. } if known_array_literals_enabled() && once(dst.0) => {
+                known.insert(dst.0);
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let before = known.len();
+        for inst in &flat {
+            if let Inst::Copy { dst, src, .. } = inst {
+                if once(dst.0) && known.contains(&src.0) {
+                    known.insert(dst.0);
+                }
+            }
+        }
+        if known.len() == before {
+            break;
+        }
+    }
+    if known.is_empty() {
+        return known;
+    }
+    let mut early: BTreeSet<u32> = BTreeSet::new();
+    let mut defined: BTreeSet<u32> = BTreeSet::new();
+    known_arrays_walk(&f.body, &known, &mut defined, &mut early);
+    // what is used early is not known, and neither is a copy of it
+    loop {
+        let before = known.len();
+        known.retain(|d| !early.contains(d));
+        for inst in &flat {
+            if let Inst::Copy { dst, src, .. } = inst {
+                if known.contains(&dst.0) && !known.contains(&src.0) {
+                    early.insert(dst.0);
+                }
+            }
+        }
+        known.retain(|d| !early.contains(d));
+        if known.len() == before {
+            break;
+        }
+    }
+    known
+}
+/// TSAOT_KNOWN_ARRAY_LITERALS=0 leaves the array literals out of the known arrays (the `for..of` sources stay).
+fn known_array_literals_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_KNOWN_ARRAY_LITERALS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+/// The candidates of `known` an instruction of `seq` uses before their definition is behind it: `defined`
+/// holds those defined earlier in this sequence or in one that encloses it, and a sequence's own
+/// definitions leave it at its end (what follows a branch, a loop or a `try` did not have to pass them).
+fn known_arrays_walk(seq: &[Inst], known: &BTreeSet<u32>, defined: &mut BTreeSet<u32>, early: &mut BTreeSet<u32>) {
+    let mut own: Vec<u32> = Vec::new();
+    for inst in seq {
+        any_used_local_shallow(inst, &mut |u| {
+            if known.contains(&u) && !defined.contains(&u) {
+                early.insert(u);
+            }
+            false
+        });
+        match inst {
+            Inst::Loop { cond_body, body, .. } => {
+                known_arrays_walk(cond_body, known, defined, early);
+                known_arrays_walk(body, known, defined, early);
+            }
+            Inst::If { then_body, else_body, .. } => {
+                known_arrays_walk(then_body, known, defined, early);
+                known_arrays_walk(else_body, known, defined, early);
+            }
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                known_arrays_walk(try_body, known, defined, early);
+                known_arrays_walk(catch_body, known, defined, early);
+                known_arrays_walk(finally_body, known, defined, early);
+            }
+            _ => {}
+        }
+        if let Some(d) = inst_def_local(inst) {
+            if known.contains(&d) && defined.insert(d) {
+                own.push(d);
+            }
+        }
+    }
+    for d in own {
+        defined.remove(&d);
+    }
 }
 /// Whether a body calls anything or allocates (what gives the function in full its frame).
 fn body_has_calls(body: &[Inst]) -> bool {
@@ -11148,6 +11288,7 @@ fn emit_i64_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        known_arrays: BTreeSet::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11403,6 +11544,7 @@ fn emit_f64_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        known_arrays: BTreeSet::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11598,6 +11740,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            known_arrays: BTreeSet::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11684,6 +11827,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            known_arrays: BTreeSet::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11770,6 +11914,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            known_arrays: BTreeSet::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12091,6 +12236,7 @@ fn emit_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        known_arrays: BTreeSet::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12109,6 +12255,7 @@ fn emit_function(
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
+    ctx.known_arrays = known_array_locals(f);
     let attr = if leaf_attributes && dsig.is_some() && direct_entry_storage(f) == "static"
         && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() {
         leaf_attribute(&f.body, &ctx).unwrap_or("")
@@ -27873,6 +28020,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         if inline { "ts_array_get_inline_lazy" } else { "ts_array_get_lazy" },
                         sfx, a, i, ctx.frame_nslots
                     )
+                } else if inline && int_key && ctx.known_arrays.contains(&arr.0) {
+                    format!("ts_array_get_known({}, {})", a, i)
                 } else if inline {
                     format!("ts_array_get_inline{}({}, {})", sfx, a, i)
                 } else {
@@ -27925,6 +28074,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 let int_key = ctx.unboxed.contains(&index.0) && ctx.int_local.contains(&index.0);
                 let i = if int_key { format!("d{}", index.0) } else { ctx.num(index.0) };
                 let f = match (inline_index_enabled(), int_key) {
+                    (true, true) if ctx.known_arrays.contains(&arr.0) => "ts_array_set_known",
                     (true, true) => "ts_array_set_inline",
                     (true, false) => "ts_array_set_inline_f64",
                     (false, true) => "ts_array_set_key_i64",
@@ -27949,7 +28099,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 );
                 return;
             }
-            s.push_str(&ctx.set_num_nonnan(dst.0, &format!("ts_array_len_fast({})", ctx.val(arr.0))));
+            let len = if ctx.known_arrays.contains(&arr.0) { "ts_array_len_known" } else { "ts_array_len_fast" };
+            s.push_str(&ctx.set_num_nonnan(dst.0, &format!("{}({})", len, ctx.val(arr.0))));
         }
         Inst::StringLen { dst, src } => {
             if ctx.accums.locals.contains(&src.0) {
@@ -28180,7 +28331,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             ));
         }
         Inst::ArrayPush { arr, src } => {
-            let push_fn = if push_inline_enabled() { "ts_array_push_inline" } else { "ts_array_push" };
+            let push_fn = if !push_inline_enabled() {
+                "ts_array_push"
+            } else if ctx.known_arrays.contains(&arr.0) {
+                "ts_array_push_known"
+            } else {
+                "ts_array_push_inline"
+            };
             let _ = writeln!(s, "  {}({}, {});", push_fn, ctx.val(arr.0), ctx.val(src.0));
         }
         // up==0: plain break/continue (innermost). up>=1: labeled multi-level jump

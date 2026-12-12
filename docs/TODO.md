@@ -15088,3 +15088,37 @@ follows from it. A profile does not remove the frames either: two thirds of them
 
 For "inline thoroughly" this bounds what knowing the hot call sites is worth at about five points, of which the
 entries and the link's threshold have taken one and a half without knowing them.
+
+### Session 373 (6): the locals known for arrays test no receiver
+
+An element read, a length, an element store and a push each test that their receiver is an array (the object test,
+then the cell's kind) before they touch its capacity. The failing side returns (a string, a typed array, a Proxy, an
+array-like behind a cast are legal programs, in both modes), so nothing follows from one test for the next, and the C
+compiler does not keep the kind across a call. The ceiling, every receiver of an element read and of a length taken for
+an array (`-DTSAOT_MEASURE_ARRAY_TRUST`, unsound, `build/up-m3`): instructions -3.2 to -3.7%, cycles -1.7 to -2.3% on
+the five projects. It is the largest test a typed access still makes (the struct accesses' ceiling is -1.8 to -2.7%).
+
+Built (`known_array_locals`, docs/receiver_proofs_design.md "Arrays"): a local defined once, by the array a typed
+`for..of` walks (`ts_forof_array_source` answers an array whatever the receiver was), by an array literal, or by a copy of
+such a local, and used only after that definition (later in the definition's own sequence, nested bodies included: a
+loop's second round reading what the first defined, a branch beside it and the handler of its `try` leave the local
+tested), is read, stored and pushed by `ts_array_get_known` / `_len_known` / `_set_known` / `_push_known`: the tested
+accesses without their first test. A cell's kind never changes; a dictionary or frozen array takes the same paths from
+the capacity test on.
+
+tsc-ts: 2,036 of 4,825 element reads, 2,164 of 5,105 lengths, 1,536 of 2,714 pushes, 719 of 874 element stores. One
+thread (`build/up-ka` against `build/up-n1`, outputs identical): instructions -0.60 to -1.05% (the `for..of` sources
+alone -0.4 to -0.9%), cycles -0.66% (the compiler) and -0.48% (zod) over eleven quiet rounds, -0.3 to -0.9% on the
+others under load. The compiler project is at 8.76 G instructions on one thread (9.12 G when the session began).
+
+Gates (`build/gates_s373e`): unit; conformance 912/912 in the default mode, strict and in units; the new fixture
+`arrays/known_array_locals.ts` (receivers that are no arrays behind an array type, arrays changed while walked, holes,
+accessor elements, frozen, sealed and dictionary arrays, a read-only length, and the three shapes that must stay
+tested, checked in the generated C). bench: every kernel correct; `string_unicode_search_kernel` ran 107 ms against its
+budget of 105 with the machine at load 7.8 (102 and 105 in the day's earlier runs, then 104 / 103 / 106 alone): it has
+no array, and its generated C is the same with `TSAOT_KNOWN_ARRAYS=0`. The budget is two milliseconds above what the
+kernel takes on a quiet machine; left as it is.
+
+Left of the ceiling, about 2.5 points of instructions: arrays that arrive (a parameter, a field's value, a call's
+result). The fact wanted there is "an array, or undefined or null" (`T[] | undefined` is the common type), from every
+call that reaches the entry, every store into the field, every return.

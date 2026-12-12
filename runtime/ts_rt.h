@@ -1598,7 +1598,11 @@ static inline double ts_length(tsv v){
 }
 TS_RT_COLD_CALL uint32_t ts_array_len_foreign(tsv v);   /* a Proxy's length through its trap; null and undefined throw; 0 for anything else */
 static inline uint32_t ts_array_len_fast(tsv arr){
+#ifdef TSAOT_MEASURE_ARRAY_TRUST
+  return ((ts_array*)ts_obj_ptr(arr))->len;
+#else
   return TS_RT_LIKELY(ts_is_indexed_array_fast(arr)) ? ((ts_array*)ts_obj_ptr(arr))->len : ts_array_len_foreign(arr);
+#endif
 }
 /* Array.isArray: an array, or a Proxy whose target is one (ECMA-262 IsArray). */
 TS_RT_COLD_CALL int ts_array_is_array_slow(tsv v);
@@ -4478,13 +4482,29 @@ static inline tsv ts_array_hole_value(tsv arr, int64_t i){ return TS_RT_UNLIKELY
    index. A double key is tested for an index first. The key paths take the
    element path for an index and the dynamic property path otherwise. */
 static inline tsv ts_array_get_inline(tsv arr, int64_t i){
+#ifdef TSAOT_MEASURE_ARRAY_TRUST
+  /* a measurement, unsound: the receiver of an element read taken for an array (docs/receiver_proofs_design.md) */
+  if (1){
+#else
   if (ts_is_indexed_array_fast(arr)){
+#endif
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; return TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; }
     if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
   }
   return ts_array_get_key_i64(arr, i);
 }
+/* The same read of a value the compiler knows for an array (known_array_locals, emit_c.rs: the array a typed
+   `for..of` walks, an array literal's local): no test of the receiver, which a loop's length and element reads
+   made twice a round. A dictionary array (no capacity) and an index past the elements take the paths
+   ts_array_get_inline gives them. */
+static inline tsv ts_array_get_known(tsv arr, int64_t i){
+  ts_array* a = (ts_array*)ts_obj_ptr(arr);
+  if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; return TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; }
+  if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
+  return ts_array_get_key_i64(arr, i);
+}
+static inline uint32_t ts_array_len_known(tsv arr){ return ((ts_array*)ts_obj_ptr(arr))->len; }
 static inline tsv ts_array_get_inline_f64(tsv arr, double d){
   uint32_t i;
   if (TS_RT_LIKELY(ts_num_array_index(d, &i))) return ts_array_get_inline(arr, (int64_t)i);
@@ -4541,6 +4561,29 @@ static inline void ts_array_push_inline(tsv arr, tsv v){
       ts_array_remember_inline(a, u, v);
       return;
     }
+  }
+  ts_array_push(arr, v);
+}
+/* The store and the push of a value the compiler knows for an array (as ts_array_get_known). */
+static inline void ts_array_set_known(tsv arr, int64_t i, tsv v){
+  ts_array* a = (ts_array*)ts_obj_ptr(arr);
+  if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity(&a->o) == 0u)){
+    uint32_t u = (uint32_t)i;
+    a->data[u] = v;
+    if (u >= a->len) a->len = u + 1u;
+    ts_array_remember_inline(a, u, v);
+    return;
+  }
+  ts_array_set_key_i64(arr, i, v);
+}
+static inline void ts_array_push_known(tsv arr, tsv v){
+  ts_array* a = (ts_array*)ts_obj_ptr(arr);
+  uint32_t u = a->len;
+  if (TS_RT_LIKELY(u < a->cap && ts_obj_integrity(&a->o) == 0u)){
+    a->data[u] = v;
+    a->len = u + 1u;
+    ts_array_remember_inline(a, u, v);
+    return;
   }
   ts_array_push(arr, v);
 }
