@@ -388,6 +388,19 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   1 GB nursery and a 4 GB full threshold, a check dropped) is fine for a
   ceiling, never for a commit. `scripts/lib/units.sh`'s cache makes a
   variant a relink when only the header or the runtime changed.
+  Variants that are knobs of the analyzer, for `scripts/tsc_ts_variants.sh`
+  (Session 373): `TSAOT_MEASURE_UNGUARDED=1` (unsound: no receiver test on
+  any struct access, the ceiling of proving receivers),
+  `TSAOT_FROZEN_STORES=0` (unsound in a program that freezes),
+  `TSAOT_ENTRY_SPLIT=0` / `TSAOT_ENTRY_SPLIT_MAX` / `_MIN` (the entries
+  without a frame), `TSAOT_GUARD_NORETURN=0` (the failing side of an object
+  test returns again), `TSAOT_UNITS_INLINE_THRESHOLD=0` (the link's inliner
+  at the C compiler's own threshold). A statistics build is both compile
+  commands with `-DTSAOT_RT_STATS` (`TSAOT_HOST_CC`, `TSAOT_NATIVE_CC`) and a
+  run with `--singleThreaded` and `TSAOT_RT_STATS_FILE=<file>`: cells and
+  bytes by kind, what died young, the sites (their source lines are in the
+  build's `sites.json`, their files by the `/* site N */` comment of the
+  generated C and the `/* src: */` of the function around it).
 
 ## 8. 30-second summary (the shortest single-bug fix)
 
@@ -613,7 +626,9 @@ upstream's base (`benchmarks/tsc_ts_native/upstream`, its README) a patch also g
 builds tsc-ts (upstream's entry, plain) once per setting into `build/<name>` (an analyzer knob,
 `TSAOT_LDLIBS` for the link), and `scripts/tsc_ts_ab.py <rounds> <projects> <label=binary>...`
 alternates any number of builds on one thread over the benchmark projects: the median of the
-instructions, the minimum of the cycles, the outputs compared. Rebuild nothing while the
+instructions, the minimum of the cycles, the outputs compared; `scripts/tsc_ts_wall.py` does the
+same for a default run's wall clock, read off each run's timeline (the parse's end, the first
+checker, the exit). Rebuild nothing while the
 variants build. A link that passes LLVM options (`-Wl,-mllvm,...`) has a ThinLTO cache of its
 own: the cache's key does not have those options, and before Session 373 a second build with
 the same imports and another option was handed the first build's objects (an A/B of two
