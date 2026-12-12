@@ -15328,3 +15328,69 @@ constructor is a function a value can reach (the class is one), so none of their
 to build in: constructors entered only by the `new` and `super` sites the program resolves; the generic entry's test
 and the wide entry for a function with a fact; a slot kind the dynamic stores check; the failing side's errors and the
 fixtures of lies.
+
+### Session 373 (12): array fields built, measured and not landed: the receiver is not what its type says; three wrong values of typed receivers fixed in the exporter
+
+**Where the tested arrays come from** (`scripts/prof_array_origins.py`, new: the samples on generated lines with a tested
+array access, by what defines the receiver; the compiler project, a build with line tables): the tested accesses are 3.8%
+of the samples; 2.2 read their array from a field by a load with no test at all (`this.pages` in a table's method, the
+checker's working lists), 0.6 from an element of another array, 0.4 from a parameter, 0.2 from a call's result. A
+constructor's parameter stored into a field, which (11) took for the key, is 0.3.
+
+**Array fields** (branch `attic/s373-array-fields`, pushed; docs/receiver_proofs_design.md, "Array fields: built,
+measured, not landed"): a class field the program declares an array and every store of which stores one, read without the
+array test; found by rounds, with a level for "stored before anything can see the instance"; the stores the program does
+not show checked by the runtime with a TypeError where V8 stores (Kaz allowed that deviation: "OKです。ひとまず許して
+効果が大きければ採用しましょう"). tsc-ts: 209 fields always arrays, 44 arrays or undefined; one thread's instructions
+-1.78% (the compiler project), -1.03% (vue), -1.04% (zod), -1.10% (playwright), -0.99% (hono), cycles -0.6 to -0.8% over
+eleven quiet rounds. Unit, conformance in three modes and tsc-ts's outputs were green.
+
+**A review by an agent that had not written it crashed it three ways**: a specialization clone's family found by class
+name; the first parameter of a constructor with captures taken for `this`; and the receiver's static class taken for
+proof. Kaz, on the third: "[] に初期化されるプロパティを配列をみなしたら落ちるというのは理解できません". The answer is
+that an instance's field is an array, and the read was of something that is no instance: garnet reads a parameter typed
+with a class, and the `this` of a call it resolved by the receiver's type, through the class's layout with no test, and
+TypeScript lets another value stand behind the type. So the change is not landed, and what it stood on was wrong before
+it (docs/receiver_proofs_design.md, "The ground under a class type"):
+
+- **Fixed (the exporter's structural flows, `class_extract.ts`)**, each a wrong value or a fault on main in a program
+  with no cast: a function type (`const mk: () => A = (): B => new B()`: `2 3 3` for V8's `2 1 1`; a flow into a
+  function type is now a flow through its signatures, a function-typed property's and a declared type's methods too);
+  an array written through an alias (`const gs: G[] = hs; gs.push(new G())`); `Object.assign({}, c)`, which TypeScript
+  types `C` and which is a plain object (`copy.n` read 12884901888 for 5). Fixture
+  `classes/structural_flow_function_types.ts`. No class of tsc-ts, hono, zod, rxjs, vue or of the 102 bench kernels
+  changes its verdict (one error class of yaml does); tsc-ts's functions are the same IR.
+- **Open** (`tests/open_cases/typed_receivers/`, five programs with V8's output and garnet's): a sibling's instance
+  behind the type (a downcast wrong for a value, an override's narrower parameter, an array's alias typed with the
+  parent) passed to a parameter typed with the class or called a method the class alone has, and undefined passed with
+  `!`.
+- **What a test at every access of a parameter costs** (`TSAOT_PARAM_CLASS_HINTS=1`, a knob: the annotation is a hint,
+  not a fact): four of the five programs then print what V8 prints; tsc-ts +2.78% instructions (the compiler project),
+  +1.99% (vue), +1.64% (hono), cycles +0.7 to +1.0% (`build/gates_s373k/ab_param_hints.txt`). More than array fields
+  give back, so the remedy is the proof with one test at the entry where it fails, not the test at every access.
+
+Also: a typed `push` or `unshift` on undefined or null now names the method it could not read, as V8 does
+(`arrays/push_on_nullish.ts`).
+
+Kaz then asked whether an interpreter to fall back to (as Bun and scriptc have) is the better policy, since proofs
+about classes tend to break, and whether a proof's correctness can be checked (property-based tests, Lean). What I
+answered, for the record: the fallback exists (a guard's failing side reads by name, with V8's meaning), what was
+missing at these two receivers was the guard, and a class is the cheapest thing to guard (an interval compare); and
+three layers of checking, in the order of what they cost: (1) a proof-check build that asserts at run time every fact
+the compiler used without a test (the receiver's class at a typed access, an array's kind), run over conformance, the
+real projects and tsc-ts; (2) generated programs aimed at the routes by which a value gets behind a type (route x kind
+of access x layouts that differ), against V8 and under (1); (3) facts emitted with their derivations and a small
+checker that accepts an untested access only on a derivation from allocations, stores and guards, its rules proved in
+Lean (the plan of 2026-10-31): an annotation is no derivation, so what failed here could not pass it. No decision yet.
+
+Gates (`build/gates_s373l`): unit; conformance 915/915 in the default mode, strict and in units; tsc-ts against
+upstream's sources unpatched (same). bench: every kernel correct, `string_unicode_search_kernel` at 108 ms against its
+budget of 105 on a loaded machine (load 5 to 6): the kernel's IR is unchanged and its instructions are the same with
+this runtime and the one before (3.44 G); it has stood at its budget's edge all session and wants the budget raised or
+a look of its own.
+
+**Next, in this order**: (a) the proof-check build, so the open cases and whatever else is like them abort where they
+are wrong; (b) parameter and receiver class facts (every call passes an instance; an entry test and the wide entry
+where not), which closes the open cases; (c) array fields again on that ground, the two faults of its own fixed, or
+first in the form that needs no (b): fields declared by the root of their hierarchy. Head build for A/B: `build/up-sf`
+(patches 0001 to 0009, this tree); `build/up-plain` is upstream's.

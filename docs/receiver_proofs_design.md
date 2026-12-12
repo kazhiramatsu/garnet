@@ -153,6 +153,89 @@ the class is a value), so no constructor's parameter is a candidate. That is the
    lies (a Proxy, a typed array, a string behind an array type stored in a field: each refutes or is
    checked), the gates.
 
+## Array fields: built, measured, not landed (Session 373)
+
+Where the tested accesses' arrays come from, by a profile (`scripts/prof_array_origins.py`, the compiler
+project, a build with line tables): the tested accesses are 3.8% of the samples; 2.2 read their array from a
+field by a load that has no test at all (`this.pages` in a table's method, the checker's working lists), 0.6
+from an element of another array, 0.4 from a parameter, 0.2 from a call's result, 0.1 from a field under a
+class test that can fail. A constructor's parameter stored into a field, which the measurement above took for
+the key, is 0.3.
+
+So the proof was built for fields (branch `attic/s373-array-fields`, with its docs, its fixture and its gate):
+two levels for a field the program declares an array, in a stable class of a program with closed receivers:
+an array, undefined or null (the read keeps the object test), and an array whenever the field can be read (no
+test), which needs the field stored first wherever an instance is made. Found by rounds over the stores and
+the returns; the stores the program does not show are checked by the runtime (a TypeError that names the
+field where V8 stores the value: the one deviation, which Kaz allowed). tsc-ts: 209 fields always arrays, 44
+arrays or undefined; one thread's instructions -1.0 to -1.8%, cycles -0.6 to -0.8%; every gate green.
+
+A reviewer that had not written it then crashed it three ways (`tests/attic_array_fields/` on that branch):
+
+1. a specialization clone's family was found by class name (a generic class named `Box$`, a generic `Box<T>`
+   beside an unrelated `class Box`);
+2. the first parameter of a constructor with captures is its record, not `this`;
+3. **the receiver was not what its type says**: the field of an instance is an array, and the read was of
+   something that is no instance.
+
+The first two are faults of the change. The third is the ground the change stood on, and it was not sound
+before the change either: the next section. Array fields come back after it, with the two faults fixed; a
+form that does not wait for it keeps the proof to fields declared by the root of their hierarchy (every
+instance a sibling confusion can put behind the type has the field at the offset, and its stores are in the
+proof), which keeps the tables and the checker's lists.
+
+## The ground under a class type (Session 373)
+
+A typed access is an offset in the class's layout. What it assumes of its receiver:
+
+| receiver | what tests it |
+|---|---|
+| a value read by a typed expression (a field's, an element's, a call's result): a **hint** | the hint's guard: the object test for a field the hierarchy's root declares, the class interval or the leaf's prototype below it; the failing side reads by name |
+| a fresh allocation | nothing to test |
+| a **parameter** typed with a class (`paramClasses`: the annotation) | nothing |
+| `this` of a method | nothing in the method; the call is resolved by the receiver's static type, without a test where no override exists |
+
+and what the exporter proves for it (`class_extract.ts`, pass 3, the structural flows): no value from outside
+the class's hierarchy reaches the class's type, or the class is unstable and every access of it is by name.
+
+**What the flows did not see** (each a wrong value or a fault on main, in a program TypeScript accepts
+without a cast; fixed in Session 373, fixture `classes/structural_flow_function_types.ts`):
+
+- a function type: `const mk: () => A = (): B => new B()` and `const take: (x: B) => R = (a: A) => ...` type
+  a B as an A twice (`2 3 3` for V8's `2 1 1`). A flow into a function type is now a flow through its
+  signatures (a result forward; a parameter backward, as a claim: `flowSignature`), a function-typed property
+  and a method of a type the program declares likewise.
+- an array written through an alias: `const gs: G[] = hs; gs.push(new G())` puts a G among the `H[]`'s
+  elements. The elements' types flow both ways for a mutable array.
+- `Object.assign({}, c)`: TypeScript reduces `{} & C` to `C`, and the value is a plain object (`copy.n` read
+  12884901888 for 5; a parameter's access faulted). A class among the result's types is unstable when the
+  target is no instance.
+
+No class of tsc-ts, hono, zod, rxjs or vue changes its verdict by them (one error class of yaml does).
+
+**What is still open** (`tests/open_cases/typed_receivers/`): a value from inside the hierarchy. A sibling's
+instance stands behind the class's type through a downcast that is wrong for a value, an override's narrower
+parameter, an array's alias typed with the parent; undefined through `!` or an index past the end. A hint's
+guard answers for it by name. A parameter's access and a resolved call do not: they read the class's layout
+out of the sibling (a wrong value where the layouts differ, the right one by luck where they agree) and
+fault on undefined.
+
+`TSAOT_PARAM_CLASS_HINTS=1` measures the plain remedy for parameters (`local_class_map` leaves the
+annotations out, so each access takes its own hint): three of the four sibling programs and the undefined one
+then print what V8 prints; tsc-ts runs +2.8% (the compiler project), +2.0% (vue), +1.6% (hono) more
+instructions, +0.7 to +1.0% cycles. More than array fields give back. So the remedy to build is the proof,
+with the test where the proof fails:
+
+1. **A parameter's class is a fact when every call that reaches the entry passes an instance**: an
+   allocation, a value a class test dominates, a parameter or a `this` with the fact, a field or an array
+   whose stores are all such values (the rounds of the numeric facts, `docs/param_facts_design.md`: typed
+   call sites in the join, a function a value can reach has none).
+2. **Where it is no fact, one test at the entry** (the class interval; the function's wide entry reads the
+   parameter by name), in place of a test at every access.
+3. **A resolved call tests its receiver the same way** where the receiver is a hint and the method's class
+   is below the root (`method_on_sibling.ts`), or the method's `this` is no fact.
+4. The object test for a parameter that may be undefined, by a failing side that does not return.
+
 ## Left
 
 The first test of each receiver in each function stays. Removing it takes a fact about the value

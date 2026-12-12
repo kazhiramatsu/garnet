@@ -391,6 +391,7 @@ fn emit_program_with_string_plans(
     let _table = ClassTable::new(&program.classes);
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     set_class_dfs(&program.classes);
+    set_param_class_hints(program);
     set_closed_receivers(program.closed_receivers.closed);
     PRIVATE_DELETE_REACHABLE.set(private_delete_reachable(program));
     set_borrow_clones(program);
@@ -7425,13 +7426,32 @@ fn range_of(f: &NumFact) -> Option<(i64, i64)> {
     }
 }
 
+/// TSAOT_PARAM_CLASS_HINTS=1 (a measurement of what it costs, docs/receiver_proofs_design.md, "The ground under
+/// a class type"): a parameter's class is what its annotation says, which a sibling's instance can stand
+/// behind without a cast (an array's covariance, an override's narrower parameter) or with one that is wrong
+/// for a value. With the knob the annotation is no fact of the function: an access of the parameter takes
+/// its own hint (`cls`) and the hint's guard, as an access of any other value of that type does. The
+/// compiler's own records (a closure's context, a cell, a continuation) stay facts. Holds the ids of those
+/// classes when the knob is on.
+static PARAM_CLASS_HINTS: std::sync::RwLock<Option<BTreeSet<u32>>> = std::sync::RwLock::new(None);
+fn set_param_class_hints(program: &Program) {
+    if std::env::var("TSAOT_PARAM_CLASS_HINTS").as_deref() == Ok("1") {
+        let internal: BTreeSet<u32> = program.classes.iter().filter(|c| c.is_internal_ctx).map(|c| c.id.0).collect();
+        *PARAM_CLASS_HINTS.write().unwrap() = Some(internal);
+    }
+}
 fn local_class_map(f: &Function) -> BTreeMap<u32, u32> {
     let mut local_class: BTreeMap<u32, u32> = BTreeMap::new();
+    let hints = PARAM_CLASS_HINTS.read().unwrap();
     for (pid, cid) in &f.param_classes {
+        if hints.as_ref().is_some_and(|internal| !internal.contains(cid)) {
+            continue;
+        }
         if let Ok(p) = pid.parse::<u32>() {
             local_class.insert(p, *cid);
         }
     }
+    drop(hints);
     let params: BTreeSet<u32> = local_class.keys().copied().collect();
     collect_local_class(&f.body, &mut local_class);
     drop_reassigned_classes(&f.body, &params, &mut local_class);

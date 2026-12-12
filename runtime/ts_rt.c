@@ -3315,7 +3315,7 @@ static void ts_array_set_grow(ts_array* a, uint32_t i, tsv v){
   a->len = i + 1u;
   array_write_barrier(a, i, v);
 }
-void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_set(arr, ((ts_array*)ts_obj_ptr(arr))->len, v); else if (TS_ARRAY_PROXY(arr)) ts_method_dynamic(arr, "push", &v, 1); }
+void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_set(arr, ((ts_array*)ts_obj_ptr(arr))->len, v); else if (ts_is_undef(arr) || ts_is_null(arr)) ts_throw_cannot_read(arr, "push"); /* (V8 names the method it could not read) */ else if (TS_ARRAY_PROXY(arr)) ts_method_dynamic(arr, "push", &v, 1); }
 void ts_array_push_hole(tsv arr){
   if (!ts_is_indexed_array_fast(arr)) return;
   ts_array* a = ts_obj_ptr(arr);
@@ -9493,10 +9493,12 @@ static tsv arrlike_splice(tsv recv, const tsv* args, int nargs){
    every argument (vue's instrumented push sees them together, as V8 does); the result is the new
    length that call returns. */
 double ts_array_push_foreign(tsv arr, const tsv* args, int n){
+  if (ts_is_undef(arr) || ts_is_null(arr)) ts_throw_cannot_read(arr, "push");   /* (V8 names the method it could not read) */
   if (TS_ARRAY_PROXY(arr)) return ts_number_coerce(ts_method_dynamic(arr, "push", args, n));
   return 0;
 }
 double ts_array_unshift_foreign(tsv arr, const tsv* args, int n){
+  if (ts_is_undef(arr) || ts_is_null(arr)) ts_throw_cannot_read(arr, "unshift");
   if (TS_ARRAY_PROXY(arr)) return ts_number_coerce(ts_method_dynamic(arr, "unshift", args, n));
   return 0;
 }

@@ -132,6 +132,13 @@ Rust in §315; selfhost is kept as a performance metric).
   another number or as a reference, and the checking build (`-DTS_VALUE_CHECK`) aborts on the zero word. Only the
   marked definitions blocks read a word's bits (`tests/value_rep_gate.sh`). A bisect across the switch builds
   commits from before it (a link guard refuses objects of the two representations together).
+- **A proof about a field's contents is a proof about instances: ask first what can stand behind the receiver's
+  type.** A parameter typed with a class and the `this` of a call resolved by the receiver's type are read through
+  the class's layout untested. Array fields (Session 373: a field every store of which is an array, read without
+  the array test) passed every gate and were crashed by a review through receivers that were no instances: a
+  sibling behind the type, a plain `Object.assign({}, c)`, a function type. The last two were wrong values on main
+  (fixed in the exporter's structural flows); the siblings are open (`tests/open_cases/typed_receivers/`,
+  `docs/receiver_proofs_design.md` "The ground under a class type").
 - **`ts_to_num` is a raw bit reinterpretation (not ToNumber).** `undefined`→NaN matches JS, but
   `null`→NaN does not.
 - **Gate a new feature behind a single predictable branch** (e.g. `if (g_has_proxies && ...)`) = zero
@@ -240,6 +247,12 @@ Rust in §315; selfhost is kept as a performance metric).
   A dense integer-keyed plain object is a dictionary of those names (V8: elements), x35 of Node on a million keys.
 - A dead-zone read of a class binding other than `new` and `instanceof` is undefined, and the static analysis sees through an import cycle only
   for an import that names the module's own `let` / `const` back (`docs/tdz_design.md`). `Number.prototype.valueOf` installed on a typed `Date` instance is not seen by `d.valueOf()` (a builtin receiver's method is static).
+- A sibling class's instance behind a class type (a downcast that is wrong for a value, an override's narrower
+  parameter, an array written through an alias typed with the parent), passed to a parameter typed with the class
+  or called a method the class alone has, is read through the class's layout: a wrong value where the layouts
+  differ (V8 reads by name), a fault for undefined passed with `!`. Not deferred by intent: open since Session 373
+  (`tests/open_cases/typed_receivers/`; `TSAOT_PARAM_CLASS_HINTS=1` tests the parameters, at +1.6 to +2.8% of
+  tsc-ts's instructions).
 - A class whose constructor returns a value is a dynamic class, its subclasses too (`return new Proxy(this, h)`); a private element on a Proxy `this` is a TypeError at its read.
 - A `for..in` over a Proxy does not skip a key deleted during the walk (its keys and descriptors are read at the start, V8 reads each
   descriptor at the visit). `Array.prototype.join.call(arrayLike)` through the array library has no cycle stack (a plain array has, Session 363).

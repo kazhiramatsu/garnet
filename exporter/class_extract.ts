@@ -695,27 +695,91 @@ export class ClassExtractor {
     e.add(c);
   }
   private flowDone = new Set<string>();
+  private signatureClassCache = new Map<ts.Type, boolean>();
+  /** Whether `t` is a function type (or a union with one) whose parameters or result name a class, a
+   *  function type that does among them: a flow into it is a flow through its signatures
+   *  (`flowSignature`), which `classLeaves` does not walk. */
+  private signatureNamesClass(t: ts.Type, depth = 0): boolean {
+    const hit = this.signatureClassCache.get(t);
+    if (hit !== undefined) return hit;
+    this.signatureClassCache.set(t, false);
+    let found = false;
+    const names = (u: ts.Type): boolean => this.classLeaves(u).size > 0 || (depth < 2 && this.signatureNamesClass(u, depth + 1));
+    for (const m of t.isUnionOrIntersection() ? t.types : [t]) {
+      if (found || !(m.flags & ts.TypeFlags.Object)) continue;
+      for (const sig of m.getCallSignatures()) {
+        if (names(this.checker.getReturnTypeOfSignature(sig))) { found = true; break; }
+        for (const prm of sig.getParameters()) {
+          let pt: ts.Type;
+          try { pt = this.checker.getTypeOfSymbol(prm); } catch { continue; }
+          if (names(pt)) { found = true; break; }
+        }
+        if (found) break;
+      }
+    }
+    this.signatureClassCache.set(t, found);
+    return found;
+  }
+  /** `T[]` (not a readonly array or a tuple): a value written through any alias of it. */
+  private isMutableArrayType(t: ts.Type): boolean {
+    if (!this.checker.isArrayType(t)) return false;
+    const sym = (t as ts.TypeReference).target?.getSymbol() ?? t.getSymbol();
+    return sym?.name === "Array";
+  }
+  /** A type declared by the library or another declaration file. */
+  private isLibraryType(t: ts.Type): boolean {
+    const decls = t.getSymbol()?.getDeclarations() ?? [];
+    return decls.length > 0 && decls.every((d) => d.getSourceFile().isDeclarationFile);
+  }
+  /** A function with the signature `from` stands where one with `to` is expected: it is called with what
+   *  `to`'s parameters are typed, and what it returns is read as `to`'s result. A parameter's flow is a
+   *  claim ("param": the function reads its argument as its own parameter's type whatever TypeScript's
+   *  bivariance let through); the result's is an ordinary flow. */
+  private flowSignature(from: ts.Signature, to: ts.Signature, kind: string, at: ts.Node, depth: number): void {
+    const fp = from.getParameters(), tp = to.getParameters();
+    for (let j = 0; j < fp.length && j < tp.length; j++) {
+      let a: ts.Type, b: ts.Type;
+      try { a = this.checker.getTypeOfSymbol(tp[j]); b = this.checker.getTypeOfSymbol(fp[j]); } catch { continue; }
+      this.flowInto(a, b, kind === "flow" ? "param" : kind, at, depth);
+    }
+    this.flowInto(this.checker.getReturnTypeOfSignature(from), this.checker.getReturnTypeOfSignature(to), kind === "param" ? "flow" : kind, at, depth);
+  }
   /** A value of type `s` flows into a position of type `t` (`kind` "flow":
    *  TypeScript checked `s` assignable to `t`; "cast" and "guard" narrow: the
-   *  value is claimed to be a `t`). Matched by position: union members one by
-   *  one, a class target against the source as a whole, other object targets
-   *  property by property, type arguments argument by argument. */
+   *  value is claimed to be a `t`; "param": an argument reaching a function's
+   *  parameter through a function type, a claim that excludes no union member).
+   *  Matched by position: union members one by one, a class target against the
+   *  source as a whole, function targets signature by signature, other object
+   *  targets property by property, type arguments argument by argument. */
   private flowInto(s: ts.Type, t: ts.Type, kind: string, at: ts.Node, depth: number): void {
     if (s === t || depth > 4) return;
-    if (this.classLeaves(t).size === 0) return;
+    const throughSignatures = this.signatureNamesClass(t);
+    if (this.classLeaves(t).size === 0 && !throughSignatures) return;
     const sid = (s as unknown as { id?: number }).id, tid = (t as unknown as { id?: number }).id;
     const memo = sid !== undefined && tid !== undefined ? `${sid}:${tid}:${kind}` : undefined;
     if (memo !== undefined) { if (this.flowDone.has(memo)) return; this.flowDone.add(memo); }
-    const narrows = kind !== "flow";
+    const narrows = kind !== "flow" && kind !== "param";
+    const claims = kind !== "flow";
     if (s.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
       for (const c of this.classLeaves(t).keys()) this.seedFlow(c, `${kind}: any${this.flowSite(at)}`);
+      // a function of no known type: what it returns is read as the target's result
+      if (throughSignatures) {
+        for (const m of t.isUnionOrIntersection() ? t.types : [t]) {
+          if (!(m.flags & ts.TypeFlags.Object)) continue;
+          for (const sig of m.getCallSignatures()) {
+            for (const c of this.classLeaves(this.checker.getReturnTypeOfSignature(sig)).keys()) {
+              this.seedFlow(c, `${kind}: the result of an any function${this.flowSite(at)}`);
+            }
+          }
+        }
+      }
       return;
     }
     if (s.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never)) return;
     if (s.flags & ts.TypeFlags.TypeParameter) {
       const c = s.getConstraint();
       if (c) this.flowInto(c, t, kind, at, depth);
-      else if (narrows) for (const k of this.classLeaves(t).keys()) this.seedFlow(k, `${kind}: ${this.checker.typeToString(s)}${this.flowSite(at)}`);
+      else if (claims) for (const k of this.classLeaves(t).keys()) this.seedFlow(k, `${kind}: ${this.checker.typeToString(s)}${this.flowSite(at)}`);
       return;
     }
     if (s.isUnion()) {
@@ -753,33 +817,53 @@ export class ClassExtractor {
       if (d !== undefined) {
         if (d === c) return;
         if (this.relatedClasses(d, c)) { this.flowEdge(d, c); return; }
-        if (narrows || this.checker.isTypeAssignableTo(s, t)) {
+        if (claims || this.checker.isTypeAssignableTo(s, t)) {
           this.seedFlow(c, `${kind}: class ${this.classes[d].name}${this.flowSite(at)}`);
         }
         return;
       }
-      if (narrows || this.checker.isTypeAssignableTo(s, t)) {
+      if (claims || this.checker.isTypeAssignableTo(s, t)) {
         this.seedFlow(c, `${kind}: ${this.checker.typeToString(s)}${this.flowSite(at)}`);
       }
       return;
     }
     if (!(t.flags & ts.TypeFlags.Object) || !(s.flags & ts.TypeFlags.Object)) return;
+    // a function where a function is expected: its parameters receive the target's, its result is read as
+    // the target's (`const f: (x: B) => A = (a: A): B => ...` types a B as an A twice, without a cast)
+    if (throughSignatures) {
+      const tsigs = t.getCallSignatures();
+      if (tsigs.length > 0) {
+        const ssigs = s.getCallSignatures();
+        for (const to of tsigs) for (const from of ssigs) this.flowSignature(from, to, kind, at, depth + 1);
+      }
+    }
     const isRef = (u: ts.Type) => (((u as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0);
     if (isRef(t) && isRef(s)) {
       const targs = this.checker.getTypeArguments(t as ts.TypeReference);
       const sargs = this.checker.getTypeArguments(s as ts.TypeReference);
       const same = (s as ts.TypeReference).target === (t as ts.TypeReference).target;
+      // an array is written through its alias: what the target's elements are typed reaches the source's
+      // (`const as: A[] = bs; as.push(a)` puts an A among the Bs), a claim as a parameter's is
+      const written = same && this.isMutableArrayType(t);
       for (let j = 0; j < targs.length; j++) {
-        if (this.classLeaves(targs[j]).size === 0) continue;
-        if (same) { if (j < sargs.length) this.flowInto(sargs[j], targs[j], kind, at, depth + 1); }
-        else for (const a of sargs) this.flowInto(a, targs[j], kind, at, depth + 1);
+        if (this.classLeaves(targs[j]).size === 0 && !this.signatureNamesClass(targs[j])) continue;
+        if (same) {
+          if (j < sargs.length) {
+            this.flowInto(sargs[j], targs[j], kind, at, depth + 1);
+            if (written) this.flowInto(targs[j], sargs[j], kind === "flow" ? "param" : kind, at, depth + 1);
+          }
+        } else for (const a of sargs) this.flowInto(a, targs[j], kind, at, depth + 1);
       }
     }
+    // (the library's own types are related by their type arguments above: their methods are not walked)
+    const library = this.isLibraryType(t);
     for (const tp of this.checker.getPropertiesOfType(t)) {
-      if (tp.flags & ts.SymbolFlags.Method) continue;
+      const method = (tp.flags & ts.SymbolFlags.Method) !== 0;
+      if (method && library) continue;
       let tpt: ts.Type;
       try { tpt = this.checker.getTypeOfSymbol(tp); } catch { continue; }
-      if (this.classLeaves(tpt).size === 0) continue;
+      // a method, or a property that holds a function: a flow through its signatures
+      if (method ? !this.signatureNamesClass(tpt) : (this.classLeaves(tpt).size === 0 && !this.signatureNamesClass(tpt))) continue;
       const sp = this.checker.getPropertyOfType(s, tp.name);
       if (!sp) continue;
       let spt: ts.Type;
@@ -844,6 +928,12 @@ export class ClassExtractor {
       return cur;
     }
   }
+  /** `Object`, the library's global (not a local of that name). */
+  private isGlobalObjectValue(e: ts.Expression): boolean {
+    if (!ts.isIdentifier(e) || e.text !== "Object") return false;
+    const decls = this.checker.getSymbolAtLocation(e)?.getDeclarations() ?? [];
+    return decls.length > 0 && decls.every((d) => d.getSourceFile().isDeclarationFile);
+  }
   private scanStructuralFlows(sf: ts.SourceFile): void {
     const checker = this.checker;
     const typeArgs = (n: ts.CallExpression | ts.NewExpression): void => {
@@ -877,7 +967,7 @@ export class ClassExtractor {
           n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.CommaToken));
         if (ts.isExpression(n) && !ts.isParenthesizedExpression(n) && !castOperand && !nameSlot && !passes && !this.emptyLibraryValue(n)) {
           const ct = checker.getContextualType(n);
-          if (ct && this.classLeaves(ct).size > 0) {
+          if (ct && (this.classLeaves(ct).size > 0 || this.signatureNamesClass(ct))) {
             const st = checker.getTypeAtLocation(n);
             // A literal's elements and properties are checked one by one (each
             // is contextually typed); the literal itself is a new object that
@@ -901,6 +991,24 @@ export class ClassExtractor {
           this.flowInto(checker.getTypeAtLocation(this.castSource(n.expression)), checker.getTypeFromTypeNode(n.type), "cast", n, 0);
         }
         if (ts.isCallExpression(n) || ts.isNewExpression(n)) typeArgs(n);
+        // `Object.assign(target, ...sources)` is its target, and TypeScript types it `Target & Source`: with a
+        // class among the sources' types and a target that is no instance (`Object.assign({}, c)`, a copy),
+        // a plain object stands behind the class's type from there on, wherever the value goes (a typed
+        // read of the copy read the class's layout out of a plain object: a wrong number, or a fault)
+        if (ts.isCallExpression(n) && n.arguments.length > 0 && ts.isPropertyAccessExpression(n.expression) &&
+            n.expression.name.text === "assign" && this.isGlobalObjectValue(n.expression.expression)) {
+          // (`{} & C` is reduced to `C` itself: the result's type is the class's, or has it for a member)
+          const rt = checker.getTypeAtLocation(n);
+          const target = checker.getTypeAtLocation(n.arguments[0]);
+          const instance = !(target.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) &&
+            (target.isUnionOrIntersection() ? target.types : [target]).every((m) => this.classIdOfInstanceType(m) !== undefined);
+          if (!instance) {
+            for (const m of rt.isUnionOrIntersection() ? rt.types : [rt]) {
+              const c = this.classIdOfInstanceType(m);
+              if (c !== undefined) this.seedFlow(c, `Object.assign onto a plain target${this.flowSite(n)}`);
+            }
+          }
+        }
         if (ts.isExpressionWithTypeArguments(n) && n.typeArguments && n.typeArguments.length > 0) {
           const bt = checker.getTypeAtLocation(n);
           const params = (bt as { target?: ts.InterfaceType }).target?.typeParameters;
