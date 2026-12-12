@@ -15165,8 +15165,8 @@ whenever one is free. Not taken.
 Upstream's one kept walk per reference is for walks of 32 steps; the walks are 7 steps long. By the reference's shape
 (the compiler project): identifiers are 83% of the steps and 87% of the repeats, property accesses 16% and 13%. A third
 of the (key, start) pairs occur more than once, and the pairs that occur five times or more are 40% of all frames.
-tsrs keeps every frame's result (its `notes/flow-memo.md`, seven conditions); tsc-ts under garnet now does for
-identifiers: the next entry.
+tsrs keeps every frame's result (its `notes/flow-memo.md`, seven conditions). Tried here for identifiers, and not
+applied: Session 373 (9).
 
 ### Session 373 (8): tsc-ts `0009`, nothing queued behind the largest file (three rules, three reviews)
 
