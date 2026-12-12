@@ -14956,3 +14956,29 @@ without direct entries all the same.
 Next: the import and inlining thresholds measured cleanly; the parse threads' hand-out (the working copy's change);
 the start; then what the operation table says is largest and not inherent: allocation and the collector (13%), the
 calls themselves.
+
+### Session 373 (2): the link's inlining threshold, measured with caches of its own
+
+`scripts/lib/units.sh`: the ThinLTO link's inliner takes 600 for its threshold (`-Wl,-mllvm,-inline-threshold=600`;
+`TSAOT_UNITS_INLINE_THRESHOLD=0` keeps the C compiler's 225). Four builds on the entries' build, each with its own
+ThinLTO cache (seven alternating rounds, a quiet machine; one thread, instructions / cycles):
+
+| | compiler | vue | zod | playwright | hono | binary |
+|---|---|---|---|---|---|---|
+| threshold 600 | -1.63 / -0.68 | -1.85 / -1.51 | -1.49 / -0.39 | -1.64 / -0.30 | -1.46 / -0.43 | +4.9% |
+| import limit 400 | +0.33 / +0.19 | +0.03 / -0.22 | -0.06 / -0.67 | +0.03 / +0.36 | +0.09 / +0.54 | +0.0% |
+| both | -1.83 / -1.10 | -1.85 / -1.01 | -1.62 / -0.74 | -1.74 / -0.80 | -1.52 / -0.11 | +5.3% |
+| 1000 and 1000 | -2.25 / -0.28 | -2.76 / -1.53 | -2.67 / -0.85 | -2.61 / -0.08 | -2.33 / -0.99 | +14.2% |
+
+A default run's processes summed (`TSAOT_FORK_TRACE=1`, medians of nine), threshold 600: instructions -1.77 / -1.61 /
+-1.55 / -2.02 / -1.35%, cycles -0.99 / -1.38 / -0.74 / -0.36 / -1.52%; the wall's medians within their noise (2%).
+The morning's "the import limit is what matters, the threshold alone does nothing" was the shared cache's answer and is
+the reverse of the truth. `build/up-t` is this build (its text identical to the measured `build/up-l1`).
+
+Gates: the units gate, unit, conformance 910 / 910 in units, bench.
+
+Kaz, on the operation table (2026-12-12): inline thoroughly for the entries, exits and calls; and tsc-ts is a program
+whose types are all determined, so field reads that are slow are optimization that is missing: improve that too. Next:
+the ceilings by measurement builds (every struct access unguarded; the tiny functions forced inline), where the guarded
+reads' receivers come from (measured: 3.1% of the samples are on guarded reads; the receiver is a parameter 0.87%, a
+value read from a field 1.42%, a call's result 0.64%, an array element 0.14%), then the proofs.

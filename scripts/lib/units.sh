@@ -21,6 +21,7 @@
 #   TSAOT_UNITS_CACHE   object and LTO cache directory (default build/unit-cache)
 #   TSAOT_UNITS_CACHE_DAYS  cache entries unused this many days are removed (default 7)
 #   TSAOT_UNITS_INIT_OPT    the init units' optimization flags (default -O1, native)
+#   TSAOT_UNITS_INLINE_THRESHOLD  the ThinLTO link's inlining threshold (default 600; 0: the C compiler's)
 #   TSAOT_STACK_PROTECTOR   1 keeps the compiler's default stack protection
 # A `-fprofile-use=<file>` in the compile command keys the objects by the
 # profile's content too (docs/pgo_design.md).
@@ -79,12 +80,20 @@ EOF
   local linklto=()
   if [[ "$lto" == "1" ]]; then
     linklto=(-flto=thin)
+    # The link's inliner takes 600 for its threshold where the C compiler's own is 225
+    # (TSAOT_UNITS_INLINE_THRESHOLD; 0 keeps the C compiler's). Measured on tsc-ts, Session 373: one
+    # thread's instructions -1.5 to -1.9% on five projects and its cycles -0.3 to -1.5%, a default
+    # run's processes together -1.4 to -2.0% and -0.4 to -1.5%, the binary +4.9%. 1000 (with imports to
+    # match) takes another point of the instructions, no more cycles, and 14% more binary; a larger
+    # import limit alone (-import-instr-limit) changes nothing.
+    local inl="${TSAOT_UNITS_INLINE_THRESHOLD:-600}"
+    [[ "$inl" != "0" ]] && linklto+=("-Wl,-mllvm,-inline-threshold=$inl")
     # The ThinLTO cache keys an object by its module and its imports, not by the LLVM options of
     # the link (-Wl,-mllvm,...): a link with another inlining threshold and the same imports was
     # handed the objects of the first (Session 373: an A/B that compared a binary with itself).
     # A link with such options has a cache of its own, named by them.
     local ltocache="$cache/lto" mllvm
-    mllvm="$(printf '%s\n' $cc $cflags "$@" | { grep -e '-mllvm' || true; } | sort | tr '\n' ' ')"
+    mllvm="$(printf '%s\n' $cc $cflags "${linklto[@]}" "$@" | { grep -e '-mllvm' || true; } | sort | tr '\n' ' ')"
     [[ -n "$mllvm" ]] && ltocache="$cache/lto-$(printf '%s' "$mllvm" | shasum -a 256 | cut -c1-12)"
     case "$(uname -s)" in
       Darwin) linklto+=("-Wl,-cache_path_lto,$ltocache" "-Wl,-prune_after_lto,$((days * 86400))") ;;

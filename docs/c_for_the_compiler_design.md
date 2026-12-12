@@ -142,6 +142,25 @@ make their calls) and leaves what the representation costs: the mask of every po
 slot and the tag test of every receiver that is not proven. Those are the analyzer's to remove (a
 proof) or the encoding's (a pointer stored as itself); no statement to the C compiler does.
 
+## The link's inlining threshold
+
+Session 373. The ThinLTO link runs its inliner with a threshold of 600 where the C compiler's own is
+225 (`scripts/lib/units.sh`, `TSAOT_UNITS_INLINE_THRESHOLD`; 0 keeps the C compiler's). tsc-ts on five
+projects, builds whose ThinLTO caches are their own:
+
+| the link's options | one thread, instructions | one thread, cycles | a default run's processes, instructions / cycles | binary |
+|---|---|---|---|---|
+| `-inline-threshold=600` | -1.5 to -1.9% | -0.3 to -1.5% | -1.4 to -2.0% / -0.4 to -1.5% | +4.9% |
+| `-import-instr-limit=400` | within 0.3% | within the noise | | +0.0% |
+| both | -1.5 to -1.9% | -0.1 to -1.1% | -0.7 to -1.9% / -0.1 to -1.5% | +5.3% |
+| 1000 and 1000 | -2.3 to -2.8% | -0.1 to -1.5% | | +14.2% |
+
+The first is the default. The instructions saved are frame instructions and the cycles saved are about
+half of them, as with every change of this kind; 1000 buys no cycle that 600 does not. (An earlier
+measurement of the same options, in Session 352 and again in the morning of this session, compared
+builds that shared a ThinLTO cache: the cache's key has no LLVM option in it, and the second build of
+each pair was handed the first one's objects. The script now names the cache by the options.)
+
 ## Tried and not kept
 
 - **Hot/cold splitting under ThinLTO** (`-Wl,-mllvm,-hot-cold-split=true`; Apple clang runs the pass
