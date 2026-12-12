@@ -116,7 +116,42 @@ classes, an optimistic fixpoint that a store refutes, a slot kind the dynamic st
 beyond them: the stores' sources are mostly parameters (`this.slots = slots` in a constructor), module
 constants and calls' results, so the parameters', the globals' and the returns' facts have to be in the same
 rounds; and a parameter's fact needs every entry (`docs/param_facts_design.md`: a generic entry tests its
-arguments and takes the wide entry). Not built.
+arguments and takes the wide entry).
+
+### The facts, measured (`TSAOT_ARRAY_FACTS=measure`)
+
+`infer_array_facts` (emit_c.rs) is those rounds: every field of a stable class, every parameter of a
+function that only resolved calls enter, every return and every global is assumed to hold an array,
+undefined or null; a store, a call's argument, a return or a global's assignment of a value that is none
+under what is still assumed refutes its target; a round that refutes nothing ends it (tsc-ts: fourteen
+rounds, three seconds). A local is one when every definition of it is (`array_fact_locals`: a literal,
+undefined, null, a `for..of`'s array, a rest, a copy, a load of a field or a global with the fact, a call of
+functions that return one, a builtin that makes an array). The accesses of such a local are
+`ts_array_len_maybe` and the others: the object test, a failing side that does not return, the known access.
+
+**It is a measurement, not a mode**: nothing tests the arguments of a call the program does not resolve,
+and nothing checks a store by a computed key or through `any`. `TSAOT_ARRAY_FACTS_LOG=1` prints the rounds
+and the fields left, `TSAOT_ARRAY_FACTS_WHY=name,...` the first store, argument or return that refuted a
+field, a parameter or a function of that name.
+
+tsc-ts: of 6,171 fields 354 are left, of 17,768 parameters 333, of 13,555 returns 3,310, and no global
+(module constants are fields of the module's context, and have the fact: `noStatements`, `noDeclarations`).
+One thread: instructions -0.7 to -0.8%, cycles about -1%. The fields that carry the weight are not among the
+354: `NodeList.slots`, `UnionType.types`, `Signature.parameters`, `Symbol.declarations` are each refuted by
+their constructor's parameter, and **every constructor is a function a value can reach** (`infer_indirect_funcs`:
+the class is a value), so no constructor's parameter is a candidate. That is the next thing to build:
+
+1. **Constructors' parameters**: a class whose value never reaches a construction the program does not
+   resolve (a `new` of a value, `Reflect.construct`, a base class that is an expression) is entered by its
+   `new C(...)` and `super(...)` sites only, and their arguments are in the rounds.
+2. **Entries**: a function with a fact and a generic entry tests the fact there and takes the wide entry
+   (the numeric facts' rule), or has no fact.
+3. **Dynamic stores**: a slot kind for a field with the fact, which a store by key checks as it checks an
+   integer slot (a TypeError naming the field, where V8 stores the value: the integer slots' deviation, with
+   their knob).
+4. The failing side's own errors (the read of `length` of undefined, an element of null), the fixtures of
+   lies (a Proxy, a typed array, a string behind an array type stored in a field: each refutes or is
+   checked), the gates.
 
 ## Left
 

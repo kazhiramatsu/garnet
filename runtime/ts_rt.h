@@ -4587,6 +4587,27 @@ static inline void ts_array_push_known(tsv arr, tsv v){
   }
   ts_array_push(arr, v);
 }
+/* TSAOT_ARRAY_FACTS=measure (emit_c.rs, `infer_array_facts`; a measurement): the accesses of a value the
+   program's facts take for an array, undefined or null. The object test alone, and a failing side that does
+   not return: it does what the tested access does with the value, which throws for undefined and null, and
+   stops the program for any other value (the facts were wrong). */
+TS_RT_NORETURN void ts_array_fact_failed(tsv v);
+static inline uint32_t ts_array_len_maybe(tsv arr){
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  return ((ts_array*)ts_obj_ptr(arr))->len;
+}
+static inline tsv ts_array_get_maybe(tsv arr, int64_t i){
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  return ts_array_get_known(arr, i);
+}
+static inline void ts_array_set_maybe(tsv arr, int64_t i, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  ts_array_set_known(arr, i, v);
+}
+static inline void ts_array_push_maybe(tsv arr, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_obj(arr))) ts_array_fact_failed(arr);
+  ts_array_push_known(arr, v);
+}
 /* `arr.length = n` in line where it only drops elements: a dense array that nothing protects (not frozen or
    sealed, no read-only length, no table) and a number that is an integer no greater than the length. The
    dropped slots become holes ([len, cap) holds holes). Returns 0 for anything else, which is the generic

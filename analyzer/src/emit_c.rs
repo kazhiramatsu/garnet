@@ -429,6 +429,10 @@ fn emit_program_with_string_plans(
     set_length_fields(program);
     let indirect_funcs = infer_indirect_funcs(program);
     set_int_store_fields(infer_int_store_fields(program, &indirect_funcs));
+    if array_facts_measured() {
+        let facts = infer_array_facts(program, &indirect_funcs);
+        *ARRAY_FACTS.write().unwrap() = facts;
+    }
     let param_facts_by_func = infer_program_param_facts(program, &indirect_funcs);
     let i64_fast = infer_i64_fast_funcs(program, &indirect_funcs, &param_facts_by_func);
     infer_int_record_slots(program, &param_facts_by_func, &i64_fast);
@@ -2057,6 +2061,9 @@ struct Ctx<'a> {
     /// The locals that hold an array at every use (`known_array_locals`): their length, element reads,
     /// element stores and pushes test no receiver.
     known_arrays: BTreeSet<u32>,
+    /// TSAOT_ARRAY_FACTS=measure: the locals that hold an array, undefined or null by the program's facts
+    /// (`infer_array_facts`); their accesses test that the value is an object and nothing else.
+    maybe_arrays: BTreeSet<u32>,
     /// The entry without a frame being emitted (docs/frameless_entry_design.md): the statement by
     /// which a path that would call or store leaves for the function in full, and the name it
     /// calls. A guarded field read's failing side leaves too.
@@ -6588,6 +6595,369 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
         }
     }
     false
+}
+/// TSAOT_ARRAY_FACTS=measure (docs/receiver_proofs_design.md, "Arrays"; a measurement, unsound as it is):
+/// the fields, parameters, returns and globals that hold an array, undefined or null by every store, call,
+/// return and assignment the program resolves, and their accesses with the object test alone. What it
+/// leaves out is what makes it a measurement: a call the program does not resolve can pass a parameter
+/// anything (`docs/param_facts_design.md`: the generic entry would test and take a wide entry), and a
+/// store by a computed key or through `any` can put anything in a field (the slot would have a kind the
+/// dynamic stores check, as the integer slots have).
+fn array_facts_measured() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSAOT_ARRAY_FACTS").as_deref() == Ok("measure"))
+}
+#[derive(Default)]
+struct ArrayFacts {
+    /// (declaring class, field)
+    fields: BTreeSet<(u32, u32)>,
+    /// (function, parameter local)
+    params: BTreeSet<(u32, u32)>,
+    returns: BTreeSet<u32>,
+    globals: BTreeSet<u32>,
+}
+static ARRAY_FACTS: std::sync::RwLock<ArrayFacts> = std::sync::RwLock::new(ArrayFacts {
+    fields: BTreeSet::new(),
+    params: BTreeSet::new(),
+    returns: BTreeSet::new(),
+    globals: BTreeSet::new(),
+});
+/// The locals of `f` that hold an array, undefined or null under `facts`: every definition of the local
+/// is one (an array literal, undefined, null, the array a `for..of` walks, a rest, a copy of such a local,
+/// a load of a field or a global with the fact, a call of functions that return one, a builtin that makes
+/// an array), and a parameter has the fact. The greatest set: a loop's copies assume each other.
+fn array_fact_locals(f: &Function, facts: &ArrayFacts, local_class: &BTreeMap<u32, u32>, classes: &BTreeMap<u32, &ClassDef>) -> BTreeSet<u32> {
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    // per local: its definitions that are one unconditionally, the locals its copies copy, and whether a
+    // definition is neither
+    let mut fits: BTreeSet<u32> = BTreeSet::new();
+    let mut copies: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut other: BTreeSet<u32> = BTreeSet::new();
+    let params: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    for p in &f.params {
+        if facts.params.contains(&(f.id.0, p.0)) {
+            fits.insert(p.0);
+        } else {
+            other.insert(p.0);
+        }
+    }
+    for inst in &flat {
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            other.insert(v.0);
+        }
+        let Some(d) = inst_def_local(inst) else { continue };
+        let ok = match inst {
+            Inst::AllocArray { .. } | Inst::ArraySlice { .. } => true,
+            Inst::Const { value: ConstVal::Undef | ConstVal::Null, .. } => true,
+            Inst::Copy { src, .. } => {
+                copies.entry(d).or_default().push(src.0);
+                continue;
+            }
+            Inst::LoadField { obj, field, cls, .. } => {
+                let class = local_class.get(&obj.0).copied().or(if *cls != 0 { Some(*cls - 1) } else { None });
+                class
+                    .and_then(|c| declaring_class(c, field.0, classes))
+                    .map_or(false, |dc| facts.fields.contains(&(dc, field.0)))
+            }
+            Inst::LoadGlobal { gref, .. } => facts.globals.contains(&gref.0),
+            Inst::Call { callee: CalleeRef::Direct { func }, .. } => facts.returns.contains(&func.0),
+            Inst::Call { callee: CalleeRef::Set { funcs }, .. } => !funcs.is_empty() && funcs.iter().all(|g| facts.returns.contains(&g.0)),
+            Inst::CallBuiltinStatic { builtin, .. } => builtin == "forof.arraySource",
+            Inst::CallBuiltin { builtin, .. } => matches!(builtin.as_str(), "array.map" | "array.filter" | "array.slice" | "array.concat" | "string.split"),
+            _ => false,
+        };
+        if ok {
+            fits.insert(d);
+        } else {
+            other.insert(d);
+        }
+    }
+    let _ = params;
+    // a local fits when no definition of it is another thing and every local it copies fits
+    let mut cand: BTreeSet<u32> = fits.iter().chain(copies.keys()).copied().filter(|x| !other.contains(x)).collect();
+    loop {
+        let before = cand.len();
+        let snapshot = cand.clone();
+        cand.retain(|x| copies.get(x).map_or(true, |srcs| srcs.iter().all(|y| snapshot.contains(y))));
+        if cand.len() == before {
+            break;
+        }
+    }
+    cand
+}
+/// The program's array facts (`ArrayFacts`): everything assumed, then refuted by a store, a call's
+/// argument, a return or a global's assignment of a value that is no array, undefined or null under what
+/// is still assumed, until a round refutes nothing. TSAOT_ARRAY_FACTS_LOG=1 says what is left.
+fn infer_array_facts(program: &Program, indirect: &BTreeSet<u32>) -> ArrayFacts {
+    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+    let fclass = func_class(program);
+    let by_name = methods_by_name(program);
+    let fn_params: BTreeMap<u32, Vec<u32>> = program.functions.iter().map(|f| (f.id.0, f.params.iter().map(|p| p.0).collect())).collect();
+    // the functions that can run (as `infer_int_store_fields` has them), and those a resolved call enters
+    let mut live: BTreeSet<u32> = indirect.clone();
+    live.extend(fclass.keys().copied());
+    live.extend(program.exports.iter().map(|f| f.0));
+    let mut called: BTreeSet<u32> = BTreeSet::new();
+    for f in &program.functions {
+        if cname(f).ends_with("__module_init") {
+            live.insert(f.id.0);
+        }
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            match inst {
+                Inst::Call { callee: CalleeRef::Direct { func }, .. } => {
+                    live.insert(func.0);
+                    called.insert(func.0);
+                }
+                Inst::Call { callee: CalleeRef::Set { funcs }, .. } => {
+                    live.extend(funcs.iter().map(|g| g.0));
+                    called.extend(funcs.iter().map(|g| g.0));
+                }
+                Inst::Call { callee: CalleeRef::Method { method, .. }, .. } => {
+                    if let Some(ts) = by_name.get(&method.0) {
+                        called.extend(ts.iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let exports: BTreeSet<u32> = program.exports.iter().map(|f| f.0).collect();
+    let mut facts = ArrayFacts::default();
+    for c in &program.classes {
+        if !c.stable || c.name.as_deref().map_or(false, |n| n.contains('$')) {
+            continue;
+        }
+        for fld in &c.own_fields {
+            if declaring_class(c.id.0, fld.0, &classes) == Some(c.id.0) {
+                facts.fields.insert((c.id.0, fld.0));
+            }
+        }
+    }
+    for f in &program.functions {
+        if !live.contains(&f.id.0) {
+            continue;
+        }
+        if !f.is_async && !f.is_generator {
+            facts.returns.insert(f.id.0);
+        }
+        if called.contains(&f.id.0) && !indirect.contains(&f.id.0) && !exports.contains(&f.id.0) {
+            for p in &f.params {
+                facts.params.insert((f.id.0, p.0));
+            }
+        }
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::StoreGlobal { gref, .. } = inst {
+                facts.globals.insert(gref.0);
+            }
+        }
+    }
+    if let Ok(w) = std::env::var("TSAOT_ARRAY_FACTS_WHY") {
+        for f in &program.functions {
+            let n = cname(f);
+            if w.split(',').any(|x| n.ends_with(x)) {
+                eprintln!(
+                    "[array-facts] {}: live {}, called {}, indirect {}, export {}, params {}",
+                    n, live.contains(&f.id.0), called.contains(&f.id.0), indirect.contains(&f.id.0), exports.contains(&f.id.0), f.params.len()
+                );
+            }
+        }
+    }
+    let started = (facts.fields.len(), facts.params.len(), facts.returns.len(), facts.globals.len());
+    let mut decls_of_field: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (c, fld) in &facts.fields {
+        decls_of_field.entry(*fld).or_default().push(*c);
+    }
+    let why: Vec<String> = std::env::var("TSAOT_ARRAY_FACTS_WHY").map(|v| v.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
+    let fname = |id: u32| -> String {
+        program.fields.iter().find(|fi| fi.id.0 == id).and_then(|fi| fi.name.clone()).unwrap_or_else(|| format!("f{}", id))
+    };
+    let func_name: BTreeMap<u32, String> = program.functions.iter().map(|f| (f.id.0, cname(f))).collect();
+    let def_kind = |f: &Function, x: u32| -> String {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let mut kinds: Vec<String> = Vec::new();
+        if f.params.iter().any(|p| p.0 == x) {
+            kinds.push(format!("param#{}", f.params.iter().position(|p| p.0 == x).unwrap()));
+        }
+        for inst in flat {
+            if inst_def_local(inst) == Some(x) {
+                kinds.push(match inst {
+                    Inst::LoadField { field, .. } => format!("LoadField .{}", fname(field.0)),
+                    Inst::Call { callee: CalleeRef::Direct { func }, .. } => format!("Call {}", func_name.get(&func.0).cloned().unwrap_or_default()),
+                    Inst::Call { callee: CalleeRef::Method { method, .. }, .. } => format!("CallMethod .{}", fname(method.0)),
+                    Inst::Call { .. } => "Call (other)".to_string(),
+                    Inst::CallBuiltin { builtin, .. } | Inst::CallBuiltinStatic { builtin, .. } => format!("builtin {}", builtin),
+                    Inst::Copy { src, .. } => format!("Copy v{}", src.0),
+                    Inst::LoadGlobal { .. } => "LoadGlobal".to_string(),
+                    Inst::LoadIndex { .. } => "LoadIndex".to_string(),
+                    Inst::Const { .. } => "Const".to_string(),
+                    Inst::AllocObject { .. } => "AllocObject".to_string(),
+                    _ => "other".to_string(),
+                });
+            }
+        }
+        kinds.join(" | ")
+    };
+    let mut told: BTreeSet<String> = BTreeSet::new();
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let mut bad_fields: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut bad_params: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut bad_returns: BTreeSet<u32> = BTreeSet::new();
+        let mut bad_globals: BTreeSet<u32> = BTreeSet::new();
+        for f in &program.functions {
+            if !live.contains(&f.id.0) {
+                continue;
+            }
+            let mut local_class = local_class_map(f);
+            if let Some(&c) = fclass.get(&f.id.0) {
+                if let Some(p0) = f.params.first() {
+                    local_class.insert(p0.0, c);
+                }
+            }
+            let fits = array_fact_locals(f, &facts, &local_class, &classes);
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in flat {
+                match inst {
+                    Inst::StoreField { obj, field, src, cls, .. } => {
+                        if fits.contains(&src.0) {
+                            continue;
+                        }
+                        let mut targets: Vec<u32> = Vec::new();
+                        if let Some(&c) = local_class.get(&obj.0) {
+                            targets.push(c);
+                        }
+                        if *cls != 0 && !targets.contains(&(*cls - 1)) {
+                            targets.push(*cls - 1);
+                        }
+                        if targets.is_empty() {
+                            // a store the program does not resolve to a class: every class's field of the name
+                            if let Some(ds) = decls_of_field.get(&field.0) {
+                                for d in ds {
+                                    bad_fields.insert((*d, field.0));
+                                }
+                            }
+                            continue;
+                        }
+                        for class in targets {
+                            if let Some(d) = declaring_class(class, field.0, &classes) {
+                                if facts.fields.contains(&(d, field.0)) {
+                                    bad_fields.insert((d, field.0));
+                                    let n = fname(field.0);
+                                    if why.contains(&n) && told.insert(format!("f{}:{}", d, field.0)) {
+                                        eprintln!("[array-facts] why .{} (class {}): stored in {} from v{}: {}", n, d, cname(f), src.0, def_kind(f, src.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::StoreGlobal { gref, src } => {
+                        if !fits.contains(&src.0) {
+                            bad_globals.insert(gref.0);
+                        }
+                    }
+                    Inst::Return { src: Some(v) } => {
+                        if !fits.contains(&v.0) {
+                            bad_returns.insert(f.id.0);
+                            let n = cname(f);
+                            if facts.returns.contains(&f.id.0) && why.iter().any(|w| n.ends_with(w.as_str())) && told.insert(format!("r{}", f.id.0)) {
+                                eprintln!("[array-facts] why return of {}: v{}: {}", n, v.0, def_kind(f, v.0));
+                            }
+                        }
+                    }
+                    Inst::Call { callee, recv, args, .. } => {
+                        let targets: Vec<u32> = match callee {
+                            CalleeRef::Direct { func } => vec![func.0],
+                            CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                            CalleeRef::Method { method, .. } => by_name.get(&method.0).cloned().unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        let mut argv: Vec<u32> = Vec::new();
+                        if let Some(r) = recv {
+                            argv.push(r.0);
+                        }
+                        argv.extend(args.iter().map(|a| a.0));
+                        for t in targets {
+                            let Some(ps) = fn_params.get(&t) else { continue };
+                            for (idx, p) in ps.iter().enumerate() {
+                                // an argument that is not passed is undefined
+                                if let Some(a) = argv.get(idx) {
+                                    if !fits.contains(a) && facts.params.contains(&(t, *p)) {
+                                        bad_params.insert((t, *p));
+                                        let n = func_name.get(&t).cloned().unwrap_or_default();
+                                        if why.iter().any(|w| n.ends_with(w.as_str())) && told.insert(format!("p{}:{}", t, p)) {
+                                            eprintln!("[array-facts] why param#{} of {}: passed in {} v{}: {}", idx, n, cname(f), a, def_kind(f, *a));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::CallSpread { callee, .. } => {
+                        let targets: Vec<u32> = match callee {
+                            CalleeRef::Direct { func } => vec![func.0],
+                            CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                            CalleeRef::Method { method, .. } => by_name.get(&method.0).cloned().unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        for t in targets {
+                            if let Some(ps) = fn_params.get(&t) {
+                                for p in ps {
+                                    if facts.params.contains(&(t, *p)) {
+                                        bad_params.insert((t, *p));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut refuted = 0usize;
+        for x in &bad_fields {
+            refuted += facts.fields.remove(x) as usize;
+        }
+        for x in &bad_params {
+            refuted += facts.params.remove(x) as usize;
+        }
+        for x in &bad_returns {
+            refuted += facts.returns.remove(x) as usize;
+        }
+        for x in &bad_globals {
+            refuted += facts.globals.remove(x) as usize;
+        }
+        if std::env::var("TSAOT_ARRAY_FACTS_LOG").is_ok() {
+            eprintln!(
+                "[array-facts] round {}: {} refuted; left: {} fields, {} parameters, {} returns, {} globals",
+                rounds, refuted, facts.fields.len(), facts.params.len(), facts.returns.len(), facts.globals.len()
+            );
+        }
+        if refuted == 0 {
+            break;
+        }
+    }
+    if std::env::var("TSAOT_ARRAY_FACTS_LOG").is_ok() {
+        eprintln!("[array-facts] candidates: {} fields, {} parameters, {} returns, {} globals", started.0, started.1, started.2, started.3);
+        let field_name = |id: u32| -> String {
+            program.fields.iter().find(|fi| fi.id.0 == id).and_then(|fi| fi.name.clone()).unwrap_or_else(|| format!("f{}", id))
+        };
+        let mut names: Vec<String> = facts
+            .fields
+            .iter()
+            .map(|(c, fld)| format!("{}.{}", classes.get(c).and_then(|cd| cd.name.clone()).unwrap_or_else(|| format!("Class{}", c)), field_name(*fld)))
+            .collect();
+        names.sort();
+        eprintln!("[array-facts] fields: {}", names.join(" "));
+    }
+    facts
 }
 /// TSAOT_KNOWN_ARRAYS=0 keeps the receiver test of every array read, store and push.
 fn known_arrays_enabled() -> bool {
@@ -11319,6 +11689,7 @@ fn emit_i64_function(
         shl_const_def,
         nonnegative_int,
         known_arrays: BTreeSet::new(),
+        maybe_arrays: BTreeSet::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11575,6 +11946,7 @@ fn emit_f64_function(
         shl_const_def,
         nonnegative_int,
         known_arrays: BTreeSet::new(),
+        maybe_arrays: BTreeSet::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11771,6 +12143,7 @@ fn emit_function(
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
             known_arrays: BTreeSet::new(),
+            maybe_arrays: BTreeSet::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11858,6 +12231,7 @@ fn emit_function(
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
             known_arrays: BTreeSet::new(),
+            maybe_arrays: BTreeSet::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -11945,6 +12319,7 @@ fn emit_function(
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
             known_arrays: BTreeSet::new(),
+            maybe_arrays: BTreeSet::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12267,6 +12642,7 @@ fn emit_function(
         shl_const_def,
         nonnegative_int,
         known_arrays: BTreeSet::new(),
+        maybe_arrays: BTreeSet::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12286,6 +12662,12 @@ fn emit_function(
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
     ctx.frozen_elide = frozen_elision_for(f, &ctx);
     ctx.known_arrays = known_array_locals(f);
+    if array_facts_measured() {
+        let facts = ARRAY_FACTS.read().unwrap();
+        let mut fits = array_fact_locals(f, &facts, &ctx.local_class, classes);
+        fits.retain(|x| !ctx.known_arrays.contains(x));
+        ctx.maybe_arrays = fits;
+    }
     let attr = if leaf_attributes && dsig.is_some() && direct_entry_storage(f) == "static"
         && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() {
         leaf_attribute(&f.body, &ctx).unwrap_or("")
@@ -28066,6 +28448,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     )
                 } else if inline && int_key && ctx.known_arrays.contains(&arr.0) {
                     format!("ts_array_get_known({}, {})", a, i)
+                } else if inline && int_key && ctx.maybe_arrays.contains(&arr.0) {
+                    format!("ts_array_get_maybe({}, {})", a, i)
                 } else if inline {
                     format!("ts_array_get_inline{}({}, {})", sfx, a, i)
                 } else {
@@ -28119,6 +28503,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 let i = if int_key { format!("d{}", index.0) } else { ctx.num(index.0) };
                 let f = match (inline_index_enabled(), int_key) {
                     (true, true) if ctx.known_arrays.contains(&arr.0) => "ts_array_set_known",
+                    (true, true) if ctx.maybe_arrays.contains(&arr.0) => "ts_array_set_maybe",
                     (true, true) => "ts_array_set_inline",
                     (true, false) => "ts_array_set_inline_f64",
                     (false, true) => "ts_array_set_key_i64",
@@ -28143,7 +28528,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 );
                 return;
             }
-            let len = if ctx.known_arrays.contains(&arr.0) { "ts_array_len_known" } else { "ts_array_len_fast" };
+            let len = if ctx.known_arrays.contains(&arr.0) {
+                "ts_array_len_known"
+            } else if ctx.maybe_arrays.contains(&arr.0) {
+                "ts_array_len_maybe"
+            } else {
+                "ts_array_len_fast"
+            };
             s.push_str(&ctx.set_num_nonnan(dst.0, &format!("{}({})", len, ctx.val(arr.0))));
         }
         Inst::StringLen { dst, src } => {
@@ -28379,6 +28770,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "ts_array_push"
             } else if ctx.known_arrays.contains(&arr.0) {
                 "ts_array_push_known"
+            } else if ctx.maybe_arrays.contains(&arr.0) {
+                "ts_array_push_maybe"
             } else {
                 "ts_array_push_inline"
             };

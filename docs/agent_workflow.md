@@ -411,7 +411,10 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   again), `TSAOT_MEASURE_ARRAYS=param,field,call,builtin` (unsound: the
   arrays that arrive from those places taken for arrays, the ceiling of a
   fact about each), `TSAOT_LENGTH_STORE=0` (an array's `length = n` by the
-  property cache again). One is a define of the header, on the C compiler's command line
+  property cache again), `TSAOT_ARRAY_FACTS=measure` (unsound as it is:
+  the program's array facts by rounds, their accesses with the object test
+  alone; `TSAOT_ARRAY_FACTS_LOG=1` and `TSAOT_ARRAY_FACTS_WHY=name,...`
+  say what is left and what refuted a name). One is a define of the header, on the C compiler's command line
   (`up-m3:TSAOT_NATIVE_CC=cc -O2 ... -DTSAOT_MEASURE_ARRAY_TRUST`): unsound,
   every receiver of an element read and of a length taken for an array, the
   ceiling of proving arrays. A statistics build is both compile

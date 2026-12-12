@@ -9845,6 +9845,10 @@ double ts_array_indexof(tsv arr, tsv v, double from, int has_from){
   for(long i=s;i<n;i++) if(!array_is_hole(a->data[i]) && ts_strict_eq(a->data[i], v)) return (double)i;
   return -1;
 }
+void ts_array_fact_failed(tsv v){
+  (void)ts_array_len_foreign(v);   /* undefined, null: the TypeError of a read of `length` */
+  ts_abort_msg("TSAOT_ARRAY_FACTS=measure: a value taken for an array, undefined or null is none of them");
+}
 int ts_array_includes(tsv arr, tsv v, double from, int has_from){
   /* Array.includes uses SameValueZero, which (unlike indexOf's strict ===)
      treats NaN as equal to NaN. (+0/-0 already compare equal under ===.) */

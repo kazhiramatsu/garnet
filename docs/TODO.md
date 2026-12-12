@@ -15312,3 +15312,19 @@ Tried after it and not taken: **an array receiver a loop does not assign, tested
 loop's accesses taking it; no fact about the program needed, 1,094 loops of tsc-ts): instructions -0.11 to -0.38%,
 cycles within their noise. tsc-ts's loops are entered millions of times for one to three rounds, so the test before the
 loop costs what the tests in it saved. The arrays that arrive need the fact, not a cheaper test.
+
+### Session 373 (11): the program's array facts, measured (-0.8% without the constructors; they are the key)
+
+`TSAOT_ARRAY_FACTS=measure` (docs/receiver_proofs_design.md, "The facts, measured"): the rounds that the integer slots
+have, for "an array, undefined or null": fields of stable classes, parameters of functions only resolved calls enter,
+returns and globals assumed, refuted by a store, an argument, a return or an assignment that is none. A measurement:
+nothing tests an unresolved call's arguments or checks a dynamic store. Default emission is byte-identical with it in.
+
+tsc-ts: fourteen rounds, three seconds; 354 of 6,171 fields, 333 of 17,768 parameters, 3,310 of 13,555 returns are
+left. One thread: instructions -0.7 to -0.8%, cycles about -1% (`build/gates_s373j/ab_array_facts.txt`). The fields that
+carry the ceiling (-1.9 to -2.7%: `NodeList.slots`, `UnionType.types`, `Signature.parameters`, `Symbol.declarations`)
+are each refuted by their constructor's parameter (`TSAOT_ARRAY_FACTS_WHY=slots,types,parameters`), and every
+constructor is a function a value can reach (the class is one), so none of their parameters is a candidate. The order
+to build in: constructors entered only by the `new` and `super` sites the program resolves; the generic entry's test
+and the wide entry for a function with a fact; a slot kind the dynamic stores check; the failing side's errors and the
+fixtures of lies.
