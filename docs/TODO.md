@@ -15307,3 +15307,8 @@ double product two, so there is little there. `Array.prototype.includes` and `in
 field's value -1.9 to -2.7% of the instructions, a parameter -0.4 to -0.8%, a call's result -0.1 to -0.3%. The fact
 worth building is a field's ("every store an array, undefined or null"), on the integer slots' model; its stores'
 sources are parameters, module constants and calls' results, so their facts belong to the same rounds.
+
+Tried after it and not taken: **an array receiver a loop does not assign, tested once before the loop** (a flag, the
+loop's accesses taking it; no fact about the program needed, 1,094 loops of tsc-ts): instructions -0.11 to -0.38%,
+cycles within their noise. tsc-ts's loops are entered millions of times for one to three rounds, so the test before the
+loop costs what the tests in it saved. The arrays that arrive need the fact, not a cheaper test.
