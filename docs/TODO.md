@@ -14847,3 +14847,112 @@ Remaining:
 - A review by an agent that did not write the change is now part of landing a tsc-ts patch
   (`benchmarks/tsc_ts_native/deltas/README.md`): the three reviews cost about 2 M tokens and found every
   defect above.
+
+## Session 373 (2026-12-12): one thread again. An entry without a frame; what a unit build under ThinLTO got wrong
+
+Kaz: continue the tuning. State taken up: `s372-perf-notes` at `b0dbfbf` (20 commits ahead of `main`), `build/up` the
+patched plain build. Work on branch `s373-perf`. `build/up-base` is today's build of the same sources (the A/B's base),
+`build/up-es` the build with this session's analyzer.
+
+**Where one thread's time is, by the kind of operation** (new: `scripts/prof_ops.py`, the profile by what the sampled
+line of generated C is; the profiling build, no inlining across units, the compiler project, three runs): function entry
+and exit 19.5% of all samples, calls of generated functions 12.3%, plain field loads 6.6% and guarded ones 3.1%, branches
+6.5%, array element / length / push 4.6%, Map and Set call lines 3.1% (and 2.5% in the runtime), the frozen test of a
+typed store 1.7%, switches 1.6%; the runtime's allocation 6.4%, its collector 5.3%, strings 2.6%. tsrs on the same
+project: 4.98 G instructions and 1.36 G cycles against 9.09 G and 2.45 G, the same instructions a cycle (3.7): the
+distance is the instruction count and nothing else. The flat profile again (the largest function 2.3%).
+
+**A census of the frames** (`scripts/framecensus.py`): of 703 sampled generated functions 667 set their frame up within
+their first two instructions, 17 after a test, 19 have none; 15.6% of the samples are on saves and restores of
+callee-saved registers, 1.3% on the stack pointer, 1.0% on `ret`. LLVM's shrink wrapping almost never applies: the
+parameters live across the calls of the body, are copied into callee-saved registers in the entry block, and the save
+must come before that.
+
+**Landed: an entry without a frame** (`docs/frameless_entry_design.md`; the design note of Session 367, built). A
+function that answers from a field or a flag before its first call is emitted as two: the function in full under
+`<name>__full` (`TS_AOT_REST`: never inlined), and under its own name the entry, the leading part of the body that
+changes nothing, every path that would call or store leaving by `return <name>__full(the parameters)`, a call in tail
+position; the failing side of a struct read's guard leaves too. What is pure is decided on the text the emitter wrote
+for the instruction (every identifier written as a call is one of the header's helpers that make no call and no store),
+so what the emitter writes for a kind tomorrow is judged the same way. A function gets one if its entry reaches a
+return, some path leaves, the entry holds at most 50 instructions and the function at least 25. 1,589 of tsc-ts's
+13,672 functions. One thread, five alternating rounds, instructions (median) / cycles (minimum): the compiler project
+-0.99% / -1.06%, vue -0.66% / -0.88%, zod -0.60% / -0.55%, playwright -0.53% / -0.88%, hono -0.41% / -0.22%; the
+samples on frame instructions 17.9% -> 16.1%. Generated C +2.3%, the binary +0.4%.
+
+**Measured slower than that, and not kept** (each a build, five rounds; the code is gone, the design document has the
+numbers):
+- a callee's leading part in the caller's entry (a "try" variant of every function, always inlined, made callee first
+  in a pass before the functions: the commonest reason for no entry is a call of a generated function before the first
+  return, 4,845 functions and 3.2% of all samples as their frames): 1,825 entries, the compiler project -0.40% where the
+  plain form has -0.70%;
+- a loop's first round in the entry (a `switch` is a loop its arms break out of): -0.17% against -0.66%;
+- element and length reads in the entry: +0.48%;
+- every function eligible, whatever its size: the entries of at most 12 instructions alone are a loss (+0.44%): they are
+  the entries of small functions, which the C compiler inlined whole. Hence the floor of 25 instructions.
+The bound of Session 367 (3.5 to 5% of the samples are the frames of functions with a return reachable through loads and
+tests) stands as a bound: about a third of it is what an entry gets, because a leading part that leaves is run twice and
+is added to every caller the entry is inlined into.
+
+**Found on the way: three faults of a unit build under ThinLTO**, none of them in a one-file build. The conformance
+runner builds one file a test; `TSAOT_CONF_UNITS=1` had not been run since Session 358, and tsc-ts and every large
+program are unit builds.
+- **The stack cells of a try body and of its catch shared a slot again** (`exceptions/closures_in_try_and_catch`: a
+  segmentation fault in a unit build). Session 371 gave the cells initializers, the use at the entry that keeps the
+  stack coloring from starting their lifetimes in the two bodies; the ThinLTO link removes the initializers as the dead
+  stores they are. The cell's address is now read where it is declared, opaquely (`TS_STACK_CELL_LIVE`, ts_rt.h).
+- **The unit split did not read a prototype with `TS_NO_TAIL_CALLS`** (a recursion without an exit: "unclassified
+  top-level item", no build), and once it did, **the inline copy of such a function had no attribute**: its call of
+  itself became the loop that spins where the program must overflow the stack (the units gate's new case ran 9 minutes
+  at 100% before it was killed). Such a function has no copy now.
+- `tests/units_build_gate.sh` (in `ci_fast.sh`) builds both programs in units and compares with the one-file build.
+
+**Also found: an A/B that compared a binary with itself.** The ThinLTO cache keys an object by its module and its
+imports, not by the LLVM options of the link: a link with `-Wl,-mllvm,-inline-threshold=600` after one without was
+handed the first build's objects (two "variants" 16 bytes apart). `scripts/lib/units.sh` gives a link with `-mllvm`
+options a cache of its own. What the first, unpolluted builds said: `-import-instr-limit=400` with
+`-inline-threshold=600` -1.8% of one thread's instructions and -1.0 to -1.7% of its cycles, the binary +5.5%; 1000 and
+1000 -2.7% and no more cycles, the binary +15%; the import limit alone (200, 3000, 400 with no decay) within 0.9% of
+nothing. To be measured again on the entries' build, with caches that are each variant's own.
+
+**Answered for Kaz** (are `scan`, `intern` and the string comparison not inlined?): no, none of the three.
+`Scanner.scan` calls `scanIdentifier` (612 instructions, three sites in `scan`: over the C compiler's threshold; seven
+register pairs saved at its entry); `getIdentifierValue` calls `IdentifierTable.intern`, whose one real call site does
+not make it a function with one caller, because its generic entry (the `(tsv* args, int nargs)` wrapper of the function
+table) calls it too; `text.startsWith(name, start)` is `ts_str_startswith` -> `ts_str_region_eq` -> `memcmp`, three calls
+for ten bytes, the first of them into the runtime, which is a native object beside the ThinLTO units and cannot be
+inlined. In the parse thread of checker.ts: the three calls 5%, `intern` 5.5%. Counted over the program
+(`onesite`, a scratch script): 105 sampled functions have one direct call site and stayed out of line, 8.3% of the
+samples in them, 1.4% on their frames: forcing those inline is worth that at most.
+
+**Measured, for what comes next.**
+- A default run's timeline, the five projects (ms since the load; parse done / first checker checking / exit): compiler
+  51.5 / 55.5 / 176; vue 43.8 / 54.1 / 269; hono 26.4 / 31.9 / 80; zod 91.2 / 119.4 / 428; playwright 69.5 / 85.3 / 280.
+  Between the parse and the check the main thread works alone: zod 26 ms (the globals merged 8.5, the checkers forked 6,
+  the loader's walk and collection 8), playwright 16, vue 10, hono 5.5, compiler 4.
+- The compiler project's parse phase ends 3.3 ms after checker.ts is parsed: three files were queued behind it on its
+  thread while the other threads were idle; and checker.ts goes to the thread started last (2 ms after the first). A
+  change to `parallel-parse.ts` for both is written in the working copy (`build/tsc-ts-up-garnet`, uncommitted): to be
+  built, measured and reviewed.
+- The start: `--version` takes 6.5 ms against tsrs's 3.2 and 1.2 for `/usr/bin/true`; a third of the sampled part is
+  the shapes and function objects of the classes' prototypes (`shape_desc_record` 11%, `shape_transition_f` 5%,
+  `ts_register_class` 6%).
+- `(slot * 2) | 0` is a conversion to double, a multiply and `fjcvtzs` where a shift would do (the product of two
+  integer locals is made in doubles unless its range is proven; a constant factor is not used for that); a parameter
+  reassigned by `x = x | 0` stays the double it was declared as (one type a local). Both small: the conversions are
+  0.6% of the samples.
+
+**Gates.** unit; conformance 910 / 910 plain, strict and in units (the three unit-build failures above before the
+fixes); bench within its budgets; the units gate (with the two new cases); tsc-ts: the five projects four ways and one
+thread's counts against upstream's build (`tsc_ts_up_same.sh`), TypeScript's `compiler` and `conformance` cases on one
+thread 12,444 of 12,444. New fixture `functions/entry_without_frame` (a Proxy's trap and an accessor counted: what an
+entry did before it left is not seen). `gate.sh parity` is red as since Session 370 (identical 0: the frozen emitter's
+text lost touch when the leaf attributes' macros went in, before this session); the entries' macro is not emitted
+without direct entries all the same.
+
+**Tools** (in `scripts/`, `docs/agent_workflow.md`): `prof_ops.py`, `framecensus.py`, `entry_blockers.py`,
+`tsc_ts_ab.py` (any number of builds, the five projects, one thread), `tsc_ts_variants.sh` (builds one setting apart).
+
+Next: the import and inlining thresholds measured cleanly; the parse threads' hand-out (the working copy's change);
+the start; then what the operation table says is largest and not inherent: allocation and the collector (13%), the
+calls themselves.
