@@ -381,6 +381,17 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   change nothing) and `scripts/deadcaps.py <ir.json>` finds the capture
   parameters no function reads. (Session 367's; in its build/s367 until
   Session 370.)
+- **Inclusive time** (`scripts/sample_inclusive.py -- <command>`, Session
+  373): where the PC sampler says in which function the instructions are,
+  this says under which: the system's stack sampler (`sample`) on the
+  thread that runs the program, a recursion counted once, shares of the
+  samples under generated code. It needs a build whose units keep frame
+  records (`TSAOT_NATIVE_CC='cc -O2 -gline-tables-only
+  -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer'` for
+  `scripts/tsc_ts_variants.sh`; without them the sampler sees leaves only)
+  and stops the command in the loader until the sampler has read the
+  binary, so a run of half a second is sampled whole. `--match RE` for the
+  functions of one subject, `--keep FILE` for the sampler's own report.
 - A **measurement variant** settles what a profile only suggests: build the
   binary with one mechanism removed (a header copy with a function stubbed,
   a regex over the generated C, an env knob) and compare instructions and

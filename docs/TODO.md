@@ -15122,3 +15122,48 @@ kernel takes on a quiet machine; left as it is.
 Left of the ceiling, about 2.5 points of instructions: arrays that arrive (a parameter, a field's value, a call's
 result). The fact wanted there is "an array, or undefined or null" (`T[] | undefined` is the common type), from every
 call that reaches the entry, every store into the field, every return.
+
+### Session 373 (7): time by what it is spent under; a service class that changes nothing; the flow walks
+
+**Inclusive time** (`scripts/sample_inclusive.py`, new): the system's stack sampler on a build with frame records
+(`build/up-fp`: `TSAOT_NATIVE_CC='cc -O2 -gline-tables-only -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer'`; the
+ordinary units keep no chain, and `sample` then sees leaves only), the command stopped in the loader until the sampler
+has read the binary (a compile of half a second ends before its first sample otherwise), shares of the samples under
+generated code, a recursion counted once. The PC sampler says where the instructions are; this says under what. The
+compiler project, one thread, three runs (1,569 samples):
+
+| under | share |
+|---|---|
+| `checkSourceFile` | 71.7% |
+| `checkCallExpression` / `getResolvedSignature` | 39.3% / 38.5% |
+| `checkIdentifier` | 25.8% |
+| `parseSourceFile` (250 files, one thread) | 18.1% |
+| `getFlowTypeOfReferenceAt`: the flow walks | 17.5%, of which 16.1% the walk itself (steps, matching, narrowing) and 1.3% expressions and symbols typed for the first time under one |
+| `getTypeAtFlowBranchLabel` | 8.1% |
+| `checkTypeRelatedTo` | 13.6% |
+| `gc_young_cell_slow` (the allocation's slow side, collections included) | 7.6% |
+| `Binder_bind` | 6.1% |
+
+**The service class of the program's thread**: the runtime runs the program on a thread it makes (256 MB of stack), with
+plain attributes: the default class, where the process's first thread has the class it was started with (a command of a
+terminal: user-interactive), and every forked worker has its forking thread's. Given the first thread's class
+(`TSAOT_MAIN_QOS`, tried and removed), default runs of the five projects, fifteen alternating rounds of one binary:
+medians +0.2, -0.6, +1.2, -0.3, -1.1%. Nothing: on this machine a default-class process is on a performance core
+whenever one is free. Not taken.
+
+**The flow walks are a sixth of a check, and half of their frames repeat.** A census build (a counter a step, a set of
+(reference key, flow node) pairs; `build/up-census`, its patch not kept), one thread:
+
+| | walks | frames | steps | steps on a pair an earlier walk saw | frames starting on one | the kept walk (`FlowWalk`) answers |
+|---|---|---|---|---|---|---|
+| compiler | 210 K | 1.03 M | 1.56 M | 53% | 51% | 290 |
+| vue | 183 K | 431 K | 1.11 M | 65% | 49% | 3,052 |
+| playwright | 166 K | 564 K | 1.15 M | 56% | 45% | 5,439 |
+| zod | 123 K | 277 K | 548 K | 55% | 43% | 1,450 |
+| hono | 15 K | 67 K | 106 K | 43% | 43% | 0 |
+
+Upstream's one kept walk per reference is for walks of 32 steps; the walks are 7 steps long. By the reference's shape
+(the compiler project): identifiers are 83% of the steps and 87% of the repeats, property accesses 16% and 13%. A third
+of the (key, start) pairs occur more than once, and the pairs that occur five times or more are 40% of all frames.
+tsrs keeps every frame's result (its `notes/flow-memo.md`, seven conditions); tsc-ts under garnet now does for
+identifiers: the next entry.

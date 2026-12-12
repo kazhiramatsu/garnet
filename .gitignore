@@ -26,3 +26,4 @@ tests/bundler/*/prog
 .claude/settings.local.json
 .claude/*.lock
 .DS_Store
+__pycache__/
