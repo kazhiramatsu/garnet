@@ -15564,3 +15564,17 @@ no report over the five projects.
 sibling cases, the store past the end first; then the elements of an array of arrays and a constructor's parameter
 stored into a field, which are what is left of the arrays' ceiling. Head build for A/B: `build/up-af`; `build/up-plain`
 is upstream's.
+
+### Session 373 (17): merged to main (Kaz: "mainにマージして")
+
+The gates of the milestone set that the slices had not run, on 5b826ba (`build/gates_s373_main`): bundler 66/66; the
+real projects with outputs identical (hono 190 ms against Node's 256, hono_app 106 / 160, vue 790 / 772, zod 549 / 148,
+rxjs 346 / 154, yaml 2,500 / 1,356; plain builds, medians of three); ci (`CI-FAST PASSED`). The GC stress was stopped
+on Kaz's word ("GCストレスはもういいですよ") with its first conformance pass green and its ASan pass running: not a
+gate of this merge.
+
+`gate.sh syntax` fails five of its nine reject fixtures, on main as on this branch (the fixtures and the script are the
+same in both, from 2026-07-30): `bigint_literal`, `import_meta` and `new_target` expect a reject for what the exporter
+has supported since, and `using_declaration` / `await_using_declaration` stop at TypeScript's own error for
+`Symbol.dispose` under the gate's library target, not at an UNSUPPORTED. To do: move the three to fixtures that run,
+and give the two a library target that has the symbols.
