@@ -490,6 +490,19 @@ symbols; the C lines need `TSAOT_UNITS_LTO=0`). A sample lands on the instructio
 after the one that waited: a load's cost is on its user, a mispredicted branch's
 on its target.
 
+`scripts/prof_ops.py <pcs> <binary> <units dir> [--shapes N]` reads the same profile by
+the kind of operation the sampled line of generated C is (the emitter writes one IR
+instruction a line): function entry and exit, calls of generated functions, plain and
+guarded field loads, element reads, Map calls, the frozen test of a typed store, and
+the runtime's functions by what they are for (allocation, the collector, strings, ...).
+It needs the profiling build (`TSAOT_UNITS_LTO=0`, line tables). tsc-ts, the compiler
+project on one thread, Session 373: entry and exit 19%, calls 12%, field loads 10%,
+branches 6%, allocation and the collector 13% (in that build, which has no inlining
+across units). `scripts/framecensus.py <binary> <pcs>...` says how the sampled
+functions set their frames up (at the first instruction: every call pays), and
+`scripts/entry_blockers.py` why a function has no entry without a frame
+(`docs/frameless_entry_design.md`).
+
 ### Gotcha: Math is V8's fdlibm port; do not pin the contraction flags
 
 `Math.exp/log/sin/cos/tan/tanh/...` and `**` are `ts_m_<name>` in the generated C,
@@ -595,6 +608,16 @@ upstream's base (`benchmarks/tsc_ts_native/upstream`, its README) a patch also g
 - A reviewer that did not write it (an agent, read-only, the two builds at hand), told to find where
   the patch is not exact and to show it. Each of the three reviews of that session took an hour or
   two and found every defect; what a review shows becomes a case of one of the gates above first.
+
+**Several builds, one setting apart.** `scripts/tsc_ts_variants.sh <name>[:ENV=VALUE;...] ...`
+builds tsc-ts (upstream's entry, plain) once per setting into `build/<name>` (an analyzer knob,
+`TSAOT_LDLIBS` for the link), and `scripts/tsc_ts_ab.py <rounds> <projects> <label=binary>...`
+alternates any number of builds on one thread over the benchmark projects: the median of the
+instructions, the minimum of the cycles, the outputs compared. Rebuild nothing while the
+variants build. A link that passes LLVM options (`-Wl,-mllvm,...`) has a ThinLTO cache of its
+own: the cache's key does not have those options, and before Session 373 a second build with
+the same imports and another option was handed the first build's objects (an A/B of two
+inlining thresholds that compared one binary with itself).
 
 The wall clock of a default run at millisecond resolution is the timeline's own
 (`TSC_TS_TIMELINE=1`: `@<ms> main exit`, milliseconds since the executable was loaded):

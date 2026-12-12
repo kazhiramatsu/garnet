@@ -79,9 +79,16 @@ EOF
   local linklto=()
   if [[ "$lto" == "1" ]]; then
     linklto=(-flto=thin)
+    # The ThinLTO cache keys an object by its module and its imports, not by the LLVM options of
+    # the link (-Wl,-mllvm,...): a link with another inlining threshold and the same imports was
+    # handed the objects of the first (Session 373: an A/B that compared a binary with itself).
+    # A link with such options has a cache of its own, named by them.
+    local ltocache="$cache/lto" mllvm
+    mllvm="$(printf '%s\n' $cc $cflags "$@" | { grep -e '-mllvm' || true; } | sort | tr '\n' ' ')"
+    [[ -n "$mllvm" ]] && ltocache="$cache/lto-$(printf '%s' "$mllvm" | shasum -a 256 | cut -c1-12)"
     case "$(uname -s)" in
-      Darwin) linklto+=("-Wl,-cache_path_lto,$cache/lto" "-Wl,-prune_after_lto,$((days * 86400))") ;;
-      *) linklto+=("-Wl,--thinlto-cache-dir=$cache/lto") ;;
+      Darwin) linklto+=("-Wl,-cache_path_lto,$ltocache" "-Wl,-prune_after_lto,$((days * 86400))") ;;
+      *) linklto+=("-Wl,--thinlto-cache-dir=$ltocache") ;;
     esac
   fi
   # the link takes the optimization level from the compile command (ThinLTO
