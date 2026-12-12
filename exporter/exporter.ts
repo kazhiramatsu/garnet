@@ -8536,7 +8536,9 @@ class Exporter {
                 return dst;
               }
               if (bname === "string.localeCompare" && argLs.length > 1) this.unsupported(node, "localeCompare with locales or options");
-              const numericResult = bname === "string.indexOf" || bname === "string.charCodeAt" || bname === "string.localeCompare"
+              // (`string.lastIndexOf` was missing until Session 373: its index was a boxed value, and `sum + s.lastIndexOf(t)`
+              // an addition that might concatenate)
+              const numericResult = bname === "string.indexOf" || bname === "string.lastIndexOf" || bname === "string.charCodeAt" || bname === "string.localeCompare"
                 || bname === "array.indexOf" || bname === "array.push"
                 || bname === "array.findIndex" || bname === "array.lastIndexOf"
                 || bname === "array.unshift";

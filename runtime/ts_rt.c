@@ -5525,6 +5525,15 @@ static double ts_u16_utf8_length(const char* p, size_t n){
   return total;
 }
 
+/* The rest of a needle after the units a search compared itself: a few bytes, compared in line (a call of
+   memcmp for two bytes cost more than the search around it: string_unicode_search_kernel, Session 373). */
+static inline int str_bytes_eq(const char* a, const char* b, size_t n){
+  if (n > 16u) return memcmp(a, b, n) == 0;
+  if (n >= 8u){ uint64_t x, y, u, v; memcpy(&x, a, 8); memcpy(&y, b, 8); memcpy(&u, a + n - 8u, 8); memcpy(&v, b + n - 8u, 8); return ((x ^ y) | (u ^ v)) == 0u; }
+  if (n >= 4u){ uint32_t x, y, u, v; memcpy(&x, a, 4); memcpy(&y, b, 4); memcpy(&u, a + n - 4u, 4); memcpy(&v, b + n - 4u, 4); return ((x ^ y) | (u ^ v)) == 0u; }
+  if (n >= 2u){ uint16_t x, y, u, v; memcpy(&x, a, 2); memcpy(&y, b, 2); memcpy(&u, a + n - 2u, 2); memcpy(&v, b + n - 2u, 2); return ((x ^ y) | (u ^ v)) == 0; }
+  return n == 0u || a[0] == b[0];
+}
 long long ts_str_find_forward_view_slow(ts_strview xs, ts_strview ns,
                                         long long start){
   char nbuf[TS_SHORTSTR_MAX];
@@ -5561,7 +5570,7 @@ long long ts_str_find_forward_view_slow(ts_strview xs, ts_strview ns,
       while (cur < end){
         const char* hit = memchr(cur, first, (size_t)(end - cur));
         if (!hit) return -1;
-        if (memcmp(hit + 1, ndata + 1, ns.len - 1) == 0)
+        if (str_bytes_eq(hit + 1, ndata + 1, ns.len - 1))
           return (long long)(hit - xdata);
         cur = hit + 1;
       }
@@ -5582,7 +5591,7 @@ long long ts_str_find_forward_view_slow(ts_strview xs, ts_strview ns,
       size_t at = ts_u16_find2(xdata + 2u * (size_t)i, left, first, second);
       if (at >= left) return -1;
       i += (uint32_t)at;
-      if (ns.len == 2 || ts_str_region_eq(xs, i + 2, ns, 2, ns.len - 2)) return (long long)i;
+      if (ns.len == 2 || str_bytes_eq(xdata + 2u * ((size_t)i + 2u), ndata + 4, 2u * (size_t)(ns.len - 2))) return (long long)i;
       i++;
     }
     return -1;
@@ -5617,11 +5626,13 @@ long long ts_str_find_backward_view_slow(ts_strview xs, ts_strview ns,
   if (xs.data && ns.data && ts_str_same_storage_width(xs, ns)){
     uint16_t first = ts_str_cu_at_contiguous(ns, 0);
     uint16_t last = ts_str_cu_at_contiguous(ns, ns.len - 1);
+    /* (the first and the last unit here, the units between them in line) */
+    const size_t w = ts_str_unit_size_flags(xs.flags);
     for (long long i = start; i >= 0; i--){
       if (ts_str_cu_at_contiguous(xs, (uint32_t)i) == first &&
           (ns.len == 1 ||
            (ts_str_cu_at_contiguous(xs, (uint32_t)i + ns.len - 1) == last &&
-            ts_str_region_eq(xs, (uint32_t)i + 1, ns, 1, ns.len - 1))))
+            (ns.len == 2 || str_bytes_eq(xs.data + w * ((size_t)i + 1u), ns.data + w, w * (size_t)(ns.len - 2))))))
         return i;
     }
     return -1;

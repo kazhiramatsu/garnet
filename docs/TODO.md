@@ -15433,3 +15433,29 @@ budget is not to be raised over it.
 instance; an entry test and the wide entry where not), which closes the open cases, with the check build as its gate;
 (c) array fields again on that ground. Beside them: `string_unicode_search_kernel` against V8, and the candidates of
 (10) (flow walks exactly, allocation, the one-thread parse).
+
+### Session 373 (14): `string_unicode_search_kernel` is ahead of V8 again (-24% instructions): `lastIndexOf` is a number, a needle's rest is compared in line
+
+The kernel that stood at its budget's edge (13): 5 M rounds of `hay.indexOf(needle, from)` and
+`hay.lastIndexOf(tail, hay.length)` on a two-byte text, 688 instructions a round, 103 to 106 ms against V8's 88.
+
+- **`string.lastIndexOf` was no number to the exporter** (`numericResult` listed `string.indexOf` and not it): its
+  index was a boxed value, and `sum + hay.lastIndexOf(t)` an addition that might concatenate (`ts_i64_add_str`, a call
+  a round). The analyzer's tables had it all along. 3.44 G -> 3.08 G instructions.
+- **A needle's rest went through `memcmp`** (`ts_str_region_eq`): two bytes for a three-unit needle after the search had
+  matched the first two units, and in the backward search the last unit a second time. A call of libc for two bytes
+  was 15% of the kernel, its wrapper 8%. The searches compare the rest in line (`str_bytes_eq`: overlapping loads up to
+  16 bytes, `memcmp` beyond), and the backward search only the units between the first and the last. 3.08 G -> 2.62 G.
+
+The kernel: 3.44 G -> 2.62 G instructions (-24%), 446 to 471 M -> 335 M cycles, about 105 -> 75 ms; node takes 130 ms
+for the whole program on this machine today. Its budget stays 105 (the manifest's V8 reference is 88). Fixture
+`strings/search_needle_rest.ts` (needles of 1 to 20 units in one-byte and two-byte texts, a rest of every length class,
+near misses in the last, the third and a middle unit; 5,224 checks against a naive search, and against V8). tsc-ts is
+unmoved (instructions -0.01 to -0.13%, outputs the same).
+
+What is left in the kernel, by its profile: the two searches 35% and 27%, their inline wrappers 12% each, and
+`ts_str_view_typed_slow` 10%: `hay` is a concatenation's result, which is a view of its builder's buffer for good, so
+every use of it takes the view's out-of-line path (a first use could make it a plain string once).
+
+Gates (`build/gates_s373o`): unit; conformance 916/916 in the default mode, strict and in units; bench: every kernel correct and within its budget (this one at 80 ms on a machine at load 6).
+Head build for A/B: `build/up-ss`.
