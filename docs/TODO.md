@@ -15016,3 +15016,59 @@ on that side; the frames that are left are in functions of 50 to 1,000 instructi
 Left of the receivers: the first test of each receiver in each function (a parameter, a field's value, a call's
 result: a fact about the value before the function has tested it, `docs/receiver_proofs_design.md` "Left"), and the
 frozen test.
+
+### Session 373 (4): what is allocated (Kaz: "is it hard without improving the GC after all?")
+
+Answered with the table of (1): allocation and the collector are 13.5% of one thread's samples (the runtime's allocation
+6.4%, the generated code's allocation lines 1.8%, the collector 5.3%), the largest block that is not the program's own
+work; with all of it gone the distance to tsrs would be 1.6 times and not 1.8. Necessary and not sufficient.
+
+Counted with a statistics build (`-DTSAOT_RT_STATS` in both compile commands, `build/up-stats`; the compiler project,
+one thread): 59 young collections and 2 full ones, 56 ms of pauses in all. By kind, cells allocated / bytes:
+
+| | cells | bytes | bytes a cell | die young |
+|---|---|---|---|---|
+| class instances and plain objects | 2,484,171 | 214 MB | 86 | 447,457 (34 MB) |
+| arrays | 1,695,571 | 163 MB | 96 (every one: the array's cell is 96 bytes) | 1,432,433 (138 MB) |
+| strings | 261,375 | 38 MB | | 168,712 |
+| closures | 121,053 | 12 MB | 96 | 111,143 |
+| Maps | 64,922 | 9 MB, and 21 MB of tables | 144 | 19,430 |
+
+- **Arrays are 37% of the bytes allocated and 84% of them die young**: `const types: Type[] = []` in
+  `getTypeAtFlowBranchLabel` (191 K), `[first]` in `getDeclarations` (130 K: a list made for a caller that walks it),
+  `[antecedent]` in the binder (80 K), the `[]`s of a call's state (53 K each at five sites). A 96-byte cell for an
+  array of zero to three elements: the common prefix's 48 bytes (header, prototype, class and shape words, a 24-byte
+  property map no array of these has), the data pointer, length and capacity, a word of flags, three elements in line.
+- Class instances: 48 to 128 bytes, of which 32 are the prefix (header, prototype, class and shape, the sidecar's
+  pointer); `Identifier` 226 K, `ReferenceIdentifier` 201 K, `NodeList` 148 K, `Symbol` 194 K, `FlowNode` 141 K.
+- **In a default run the collector does not run** (a checker's young budget holds its run: one collection each), and
+  what the memory costs there is its size: a checker of the compiler project touches 130 to 180 MB in 125 ms, 12 to 15
+  of its 100 to 110 ms are the kernel's (8 to 12 K page faults), and its instructions a cycle are 2.4 where one thread
+  has 3.7 (ten processes on four performance and six efficiency cores, each with a heap of its own). tsrs's whole run
+  on one thread peaks at 125 MB.
+
+So for the default run "improving the GC" means fewer bytes an object, before anything about collecting: the array's
+cell (96 bytes for the temporaries above), the 32-byte prefix of every instance, the temporaries themselves (a list
+made to be walked once). For one thread it also means the 5.3% of the collector and the 2.1% of finding and zeroing
+free runs in blocks that survivors fragment (`gc_space_refill_z`), and the 1.8% of tenured sites allocating out of
+line (`ts_new_sized_site`).
+
+**Kaz's directions of the day, and where they stand.**
+- *Inline thoroughly.* The C compiler's side is at its end: the link's threshold of 600 is in (2), 1000 buys no cycle,
+  the emitter's hints make it worse, an entry without a frame is in (1). What is left of the frames is in functions of
+  50 to 1,000 instructions, whose inlining only a call site known to be hot justifies; a plain build has no such
+  knowledge (the profile-guided build, the bonus, has: it halves the frames). Not started: inlining in the analyzer
+  with the allocations it would remove as its measure (`getDeclarations`'s `[first]` inlined into the loop that walks
+  it is no array at all), which is where it can do what the C compiler cannot.
+- *Field accesses in a program whose types are all determined.* (3): the ceiling is 2 points for the receivers and 1
+  for the frozen test; the first sound step is in.
+
+**The parse threads' hand-out** (tsc-ts, `garnet-up` at `c925ae0`, not yet a patch file): the largest root file goes
+to the idle thread started first, and nothing is queued behind a large file. The compiler project's parse ends 5.7 ms
+earlier and its default run 5.6 ms (median of 15: 168.8 -> 163.2 ms, -3.3%); the four other projects, which have no
+file of that size, unchanged. `tsc_ts_up_same.sh` and `tsc_ts_threads_same.py` (21 runs) the same. Being read by a
+reviewer that did not write it, as the patches' procedure has it; `build/up-pp` is its build.
+
+Builds kept: `build/up-base` (the day's base), `up-es` (entries), `up-t` (and the threshold), `up-n1` (and the
+no-return failing sides: the head), `up-pp` (and the hand-out), `up-m1` (unguarded, a measurement), `up-stats`,
+`up-prof` (the morning's profiling build). The other variants of the day are removed.
