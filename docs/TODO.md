@@ -15459,3 +15459,36 @@ every use of it takes the view's out-of-line path (a first use could make it a p
 
 Gates (`build/gates_s373o`): unit; conformance 916/916 in the default mode, strict and in units; bench: every kernel correct and within its budget (this one at 80 ms on a machine at load 6).
 Head build for A/B: `build/up-ss`.
+
+### Session 373 (15): undefined and null behind a class type throw, as V8 does (they were faults): a parameter's access and a resolved call's receiver are tested
+
+Kaz: "とりあえず落ちるのは論外なので、その部分を修正できますか", then "落ちるのを防ぐのは健全性チェッカーに任せてひとまず
+今の最適化をすすめるのもありです". What was done is the half that cannot be left to a checker; the other half is left
+to it, as he said:
+
+- **Undefined and null are not a lie about a type.** `xs[5]` has the element's type under TypeScript's default options
+  and holds undefined; so do a hole, `m.get(k)!`, `a.next!`. Of 17 plain programs 7 were faults on main:
+  `xs[5].show()` (a method of an element past the end), `f(xs[5])` where `f(p: A)` reads `p.items` or calls `p.show()`,
+  the same in a loop, null through a cast. V8 throws a TypeError a `try` catches. And the fault is no clean one:
+  `ts_obj_ptr` tells the C compiler the word is an object's, so the access is undefined behavior (a trap turned into a
+  TypeError by the fault handler would need accesses that assume nothing).
+- **Two tests** (`nullish_receivers`, docs/receiver_proofs_design.md "Undefined and null"), each with a failing side that
+  does not return and V8's message: a class-typed parameter's access tests that the parameter is an object
+  (`HintGuard::Object`; an object the function made and `this` need none); a call the receiver's class resolved, a
+  getter and a setter test the receiver before the call (`ts_method_of_no_object`: "Cannot read properties of undefined
+  (reading 'show')"). Fixture `classes/nullish_typed_receivers.ts`, 47 cases.
+- **Cost**: tsc-ts instructions +3.09% (the compiler project), +2.37% (vue), +1.98% (zod), +2.05% (playwright), +1.63% (hono), cycles +0.4 to +1.5% (seven rounds on a loaded machine, outputs identical); the parameters' tests are four fifths of it (+2.4% against the calls' +0.6% on the compiler
+  project, by `TSAOT_NULLISH_RECEIVERS=params` and `=calls`). The 102 bench kernels stay in their budgets. It is taken
+  because a fault is no answer; what gives it back is a fact (a parameter every call of which passes an object needs
+  no test: the first half of the parameter class facts), not a cheaper test.
+- **Left to the soundness checker** (Kaz, 2026-12-13): a sibling class's instance behind a class type (the four programs
+  of `tests/open_cases/typed_receivers/`): wrong values today, possibly a fault. garnet goes on with its optimizations;
+  the proof-check build names such a value where it enters.
+
+Gates (`build/gates_s373p`): unit; conformance 917/917 in the default mode, strict, in units and under the proof-check
+build; bench: every kernel correct and within its budget; tsc-ts against upstream's sources unpatched (same).
+
+**Next**: array fields again (the branch `attic/s373-array-fields`): its two own faults fixed (a clone's family from the
+IR, not from a name; the receiver of a function with captures), its third class now two things: undefined, which the
+tests above answer, and a sibling behind the type, which is the checker's. Then the parameter facts (an object, then
+a class), which give the tests' cost back. Head build for A/B: `build/up-nr`.

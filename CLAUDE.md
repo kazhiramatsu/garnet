@@ -142,6 +142,11 @@ Rust in §315; selfhost is kept as a performance metric).
   typed access runs the suite under the proof-check build** (`TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1
   scripts/gate.sh conf all`: the generated code asserts what it trusts and names the place), **and is reviewed
   by an agent that did not write it.**
+- **A class type says nothing about undefined.** `xs[5]`, a hole, `m.get(k)!` have the element's type and hold
+  undefined; `ts_obj_ptr` tells the C compiler its word is an object's (`__builtin_assume`), so an access no
+  guard tested is undefined behavior, not a clean fault (`xs[5].show()` was a SIGSEGV until Session 373). A
+  class-typed receiver is an object only where something made it one: an allocation in the function, a guard,
+  the object test of `nullish_receivers` (a parameter's access, a resolved call's receiver).
 - **`ts_to_num` is a raw bit reinterpretation (not ToNumber).** `undefined`→NaN matches JS, but
   `null`→NaN does not.
 - **Gate a new feature behind a single predictable branch** (e.g. `if (g_has_proxies && ...)`) = zero
@@ -253,9 +258,11 @@ Rust in §315; selfhost is kept as a performance metric).
 - A sibling class's instance behind a class type (a downcast that is wrong for a value, an override's narrower
   parameter, an array written through an alias typed with the parent), passed to a parameter typed with the class
   or called a method the class alone has, is read through the class's layout: a wrong value where the layouts
-  differ (V8 reads by name), a fault for undefined passed with `!`. Not deferred by intent: open since Session 373
-  (`tests/open_cases/typed_receivers/`; `TSAOT_PARAM_CLASS_HINTS=1` tests the parameters, at +1.6 to +2.8% of
-  tsc-ts's instructions).
+  differ (V8 reads by name), possibly a fault. Open since Session 373 (`tests/open_cases/typed_receivers/`;
+  `TSAOT_PARAM_CLASS_HINTS=1` tests the parameters' classes, at +1.6 to +2.8% of tsc-ts's instructions); Kaz
+  (2026-12-13): finding the routes is the soundness checker's work, a project of its own. Undefined and null
+  behind a class type are not part of it: they throw as V8 does (`nullish_receivers`, about +1% of tsc-ts's
+  cycles).
 - A class whose constructor returns a value is a dynamic class, its subclasses too (`return new Proxy(this, h)`); a private element on a Proxy `this` is a TypeError at its read.
 - A `for..in` over a Proxy does not skip a key deleted during the walk (its keys and descriptors are read at the start, V8 reads each
   descriptor at the visit). `Array.prototype.join.call(arrayLike)` through the array library has no cycle stack (a plain array has, Session 363).

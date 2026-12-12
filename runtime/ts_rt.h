@@ -2733,6 +2733,10 @@ TS_RT_COLD_CALL void ts_set_cold(tsv obj, ts_key key, tsv val);
    (docs/receiver_proofs_design.md). */
 TS_RT_NORETURN tsv  ts_get_no_object(tsv obj, ts_key key);
 TS_RT_NORETURN void ts_set_no_object(tsv obj, ts_key key, tsv val);
+/* A call resolved by its receiver's class, a getter or a setter of one (`recv.m()`), whose receiver is no
+   object: undefined and null throw as V8 does at the member's read, before any call ("Cannot read properties
+   of undefined (reading 'm')", "Cannot set properties of undefined (setting 'x')" for a setter). */
+TS_RT_NORETURN void ts_method_of_no_object(tsv recv, const char* name, int setter);
 /* Symbol support (symbol_design.md). */
 tsv  ts_symbol_new(tsv description);          /* Symbol(desc): fresh unique symbol */
 tsv  ts_symbol_description(tsv sym);          /* sym.description (string or undefined) */

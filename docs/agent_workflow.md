@@ -422,7 +422,10 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   say what is left and what refuted a name), `TSAOT_PARAM_CLASS_HINTS=1`
   (a parameter's class is a hint: its accesses are tested, the open cases
   of `tests/open_cases/typed_receivers/` but one print what V8 prints;
-  what the test at every access costs).
+  what the test at every access costs), `TSAOT_NULLISH_RECEIVERS=0`
+  (no object test of a class-typed parameter's access and of a resolved
+  call's receiver: undefined there is a fault again; `=params`, `=calls`
+  keep one kind).
 - **The proof-check build** (`TSAOT_PROOF_CHECK=1`, Session 373,
   docs/receiver_proofs_design.md "Checking what the compiler trusts"): the
   generated code asserts what it uses without a test (a class-typed

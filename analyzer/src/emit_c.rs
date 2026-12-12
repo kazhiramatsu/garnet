@@ -2065,6 +2065,9 @@ struct Ctx<'a> {
     /// TSAOT_ARRAY_FACTS=measure: the locals that hold an array, undefined or null by the program's facts
     /// (`infer_array_facts`); their accesses test that the value is an object and nothing else.
     maybe_arrays: BTreeSet<u32>,
+    /// The locals that hold an object this function made (`fresh_object_locals`): never undefined or null.
+    /// Every other class-typed receiver that no guard tests (a parameter) may be: `nullish_receivers`.
+    fresh_objects: BTreeSet<u32>,
     /// The entry without a frame being emitted (docs/frameless_entry_design.md): the statement by
     /// which a path that would call or store leaves for the function in full, and the name it
     /// calls. A guarded field read's failing side leaves too.
@@ -6395,6 +6398,11 @@ fn direct_field_guard(inst: &Inst, ctx: &Ctx) -> Option<(u32, String)> {
     let c = class?;
     struct_offset_for(ctx, obj.0, c, field.0, &hint)?;
     let guard = receiver_guard(&ctx.val(obj.0), &hint, c, ctx.classes);
+    // (a parameter's object test whose failing side does not return needs no region: the first test stands
+    // for the ones behind it, and a region would write every instruction twice)
+    if matches!(hint, Some(HintGuard::Object)) && guard_noreturn(&hint, &ctx.val(obj.0), c) {
+        return None;
+    }
     (guard != "0").then_some((obj.0, guard))
 }
 
@@ -7426,6 +7434,37 @@ fn range_of(f: &NumFact) -> Option<(i64, i64)> {
     }
 }
 
+/// A class-typed value that no guard tests may be undefined or null whatever its type says: an element past an
+/// array's end and a `!` have the element's type, and TypeScript's default options say nothing. Reading the
+/// class's layout out of such a value was a fault (`xs[5].show()`, `f(xs[5])` with `f(p: A)`: Session 373), where
+/// V8 throws a TypeError a `try` catches. Two tests, each with a failing side that does not return:
+/// - a parameter's access tests that the parameter is an object (`HintGuard::Object`);
+/// - a call resolved by its receiver's class tests the receiver before the call, as V8 reads the method of the
+///   receiver before it calls it ("Cannot read properties of undefined (reading 'm')"); so a method's `this`
+///   is an object in a program of closed receivers.
+/// TSAOT_NULLISH_RECEIVERS=0 compiles without them, for a measurement.
+fn nullish_receivers() -> bool {
+    nullish_receivers_mode() & 1 != 0
+}
+/// bit 0: the parameters' accesses; bit 1: the calls' receivers (TSAOT_NULLISH_RECEIVERS=params / calls
+/// keeps one of the two, for a measurement).
+fn nullish_receivers_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("TSAOT_NULLISH_RECEIVERS").as_deref() {
+        Ok("0") | Ok("false") | Ok("no") | Ok("off") => 0,
+        Ok("params") => 1,
+        Ok("calls") => 2,
+        _ => 3,
+    })
+}
+/// The locals that hold an object this function made: an allocation of a class, and the copies of one that
+/// are nothing else anywhere in the function.
+fn fresh_object_locals(f: &Function) -> BTreeSet<u32> {
+    let mut made: BTreeMap<u32, u32> = BTreeMap::new();
+    collect_local_class(&f.body, &mut made);
+    drop_reassigned_classes(&f.body, &BTreeSet::new(), &mut made);
+    made.into_keys().collect()
+}
 /// TSAOT_PROOF_CHECK=1 (docs/receiver_proofs_design.md, "Checking what the compiler trusts"): what the generated
 /// code uses without a test is asserted where a function is entered. The first of those facts: a parameter
 /// typed with a stable class, and a method's `this`, hold an instance of the class (the class word in the
@@ -11784,6 +11823,7 @@ fn emit_i64_function(
         nonnegative_int,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
+        fresh_objects: fresh_object_locals(f),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12042,6 +12082,7 @@ fn emit_f64_function(
         nonnegative_int,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
+        fresh_objects: fresh_object_locals(f),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12240,6 +12281,7 @@ fn emit_function(
             nonnegative_int,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
+        fresh_objects: fresh_object_locals(f),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12328,6 +12370,7 @@ fn emit_function(
             nonnegative_int,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
+        fresh_objects: fresh_object_locals(f),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12416,6 +12459,7 @@ fn emit_function(
             nonnegative_int,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
+        fresh_objects: fresh_object_locals(f),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -12739,6 +12783,7 @@ fn emit_function(
         nonnegative_int,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
+        fresh_objects: fresh_object_locals(f),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
@@ -13809,6 +13854,11 @@ fn receiver_class(ctx: &Ctx, obj: u32, cls: u32, field: u32) -> (Option<u32>, Op
     // parameter's class, which may lack the field the hint's class has
     if let Some(c) = known {
         if struct_offset_for(ctx, obj, c, field, &None).is_some() {
+            // a parameter: the object test (a method's `this` is tested where it is called, an object the
+            // function made needs none)
+            if nullish_receivers() && ctx.this_local != Some(obj) && !ctx.fresh_objects.contains(&obj) {
+                return (Some(c), Some(HintGuard::Object));
+            }
             return (Some(c), None);
         }
         // a parameter or allocation of an unstable class with a class interval: the interval
@@ -13842,6 +13892,11 @@ fn class_hints_enabled() -> bool {
 /// generic access, which throws as V8 does). The slot belongs to the
 /// topmost ancestor declaring the field (`numeric_field`'s rule).
 enum HintGuard {
+    /// A parameter typed with the class, whose struct the access reads as the class's (its annotation is
+    /// trusted for the class): the value may still be undefined or null (an element past an array's end, a
+    /// `!`), so the access tests that it is an object, and the failing side throws as V8 does
+    /// (`nullish_receivers`, Session 373: the read was a fault).
+    Object,
     /// The root of a hierarchy declares the field: every class of the
     /// hierarchy has it at the offset (a value of another hierarchy cannot be
     /// typed as the class, `class_extract.ts` pass 3).
@@ -13986,7 +14041,7 @@ fn guard_noreturn(hint: &Option<HintGuard>, obj: &str, c: u32) -> bool {
             std::env::var("TSAOT_GUARD_NORETURN").as_deref(),
             Ok("0") | Ok("false") | Ok("no") | Ok("off")
         )
-    }) && matches!(hint, Some(HintGuard::Root))
+    }) && matches!(hint, Some(HintGuard::Root | HintGuard::Object))
         && typed_slow_guard_for(obj, c) == "0"
 }
 fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32, classes: &BTreeMap<u32, &ClassDef>) -> String {
@@ -13995,7 +14050,7 @@ fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32, classes: &BTreeMa
     }
     match hint {
         None => typed_slow_guard_for(obj, c),
-        Some(HintGuard::Root) => format!("!ts_is_obj({}) || ({})", obj, typed_slow_guard_for(obj, c)),
+        Some(HintGuard::Root | HintGuard::Object) => format!("!ts_is_obj({}) || ({})", obj, typed_slow_guard_for(obj, c)),
         Some(HintGuard::Leaf(d)) => format!(
             "!ts_is_obj({o}) || ((ts_object*)ts_obj_ptr({o}))->proto != CLASS_PROTO[{d}] || ({g})",
             o = obj,
@@ -14081,7 +14136,43 @@ thread_local! {
     static METHOD_CLASS: std::cell::RefCell<BTreeMap<u32, u32>> = std::cell::RefCell::new(BTreeMap::new());
 }
 
+thread_local! {
+    /// The methods and accessors of the classes that have a string name, by their function and by (class,
+    /// method name): the name, and whether a setter. What a call of one reads of its receiver before it calls
+    /// (`nullish_receivers`: V8's TypeError names it).
+    static INSTANCE_METHOD_NAMES: std::cell::RefCell<(BTreeMap<u32, (String, bool)>, BTreeMap<(u32, u32), (String, bool)>)> =
+        std::cell::RefCell::new((BTreeMap::new(), BTreeMap::new()));
+}
+fn instance_method_name(func: u32) -> Option<(String, bool)> {
+    INSTANCE_METHOD_NAMES.with(|m| m.borrow().0.get(&func).cloned())
+}
+/// The method `method` of class `c` or of the nearest ancestor that has it.
+fn class_method_name(c: u32, method: u32, classes: &BTreeMap<u32, &ClassDef>) -> Option<(String, bool)> {
+    let mut cur = Some(c);
+    while let Some(id) = cur {
+        if let Some(found) = INSTANCE_METHOD_NAMES.with(|m| m.borrow().1.get(&(id, method)).cloned()) {
+            return Some(found);
+        }
+        cur = classes.get(&id).and_then(|cd| cd.parent.map(|p| p.0));
+    }
+    None
+}
 fn set_method_classes(program: &Program) {
+    {
+        let mut by_func: BTreeMap<u32, (String, bool)> = BTreeMap::new();
+        let mut by_class: BTreeMap<(u32, u32), (String, bool)> = BTreeMap::new();
+        for c in &program.classes {
+            for m in &c.own_methods {
+                if let Some(n) = m.prop_name.as_deref() {
+                    let entry = (n.to_string(), matches!(m.kind, MethodKind::Setter));
+                    by_func.insert(m.func.0, entry.clone());
+                    // (a getter and a setter share the name: the call's own arguments say which)
+                    by_class.entry((c.id.0, m.name.0)).or_insert(entry);
+                }
+            }
+        }
+        INSTANCE_METHOD_NAMES.with(|x| *x.borrow_mut() = (by_func, by_class));
+    }
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     let mut m = BTreeMap::new();
     for c in &program.classes {
@@ -29033,6 +29124,40 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 argv.push(r.0);
             }
             argv.extend(args.iter().map(|a| a.0));
+            // `recv.m(...)` resolved by the receiver's class: undefined and null throw at the method's read,
+            // before any call (`nullish_receivers`)
+            // (the callee is the class's method by the time it is emitted: a call by the method's name where
+            // the dispatch is the receiver's, the method's function where the program has one for the name;
+            // a method's own `this` was tested by whoever called the method)
+            if let Some(r) = recv {
+                let named: Option<(String, bool)> = match callee {
+                    CalleeRef::Method { recv_class, method, recv_stable: true, .. } if recv_class.0 != u32::MAX => {
+                        class_method_name(recv_class.0, method.0, ctx.classes)
+                    }
+                    CalleeRef::Direct { func } => instance_method_name(func.0),
+                    CalleeRef::Set { funcs } if !funcs.is_empty() => {
+                        let first = instance_method_name(funcs[0].0);
+                        if funcs.iter().all(|g| instance_method_name(g.0) == first) { first } else { None }
+                    }
+                    _ => None,
+                };
+                if let Some((name, setter)) = named {
+                    if nullish_receivers_mode() & 2 != 0
+                        && ctx.this_local != Some(r.0)
+                        && !ctx.fresh_objects.contains(&r.0)
+                        && !ctx.json_locals.contains(&r.0)
+                        && !ctx.unboxed.contains(&r.0)
+                    {
+                        let v = ctx.val(r.0);
+                        let _ = writeln!(
+                            s,
+                            "  if (TS_RT_UNLIKELY(!ts_is_obj({v}))) ts_method_of_no_object({v}, {}, {});",
+                            c_string_lit(&name),
+                            u8::from(setter)
+                        );
+                    }
+                }
+            }
             if let CalleeRef::Direct { func } = callee {
                 if let Some(info) = ctx.i64_fast.get(&func.0) {
                     if argv.len() == info.params.len()

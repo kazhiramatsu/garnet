@@ -22843,6 +22843,17 @@ tsv ts_get_no_object(tsv obj, ts_key key){
   if (ts_is_null(obj) || ts_is_undef(obj)) ts_throw_cannot_read(obj, ts_field_name(key));
   ts_throw_type_error("a value typed as an instance of a class is not an object");
 }
+void ts_method_of_no_object(tsv recv, const char* name, int setter){
+  if (ts_is_null(recv) || ts_is_undef(recv)){
+    if (setter){
+      char buf[256];
+      snprintf(buf, sizeof buf, "Cannot set properties of %s (setting '%s')", ts_is_null(recv) ? "null" : "undefined", name);
+      ts_throw(ts_new_error(TS_ERR_TYPE, ts_new_string(buf, (uint32_t)strlen(buf))));
+    }
+    ts_throw_cannot_read(recv, name);
+  }
+  ts_throw_type_error("a value typed as an instance of a class is not an object");
+}
 void ts_set_no_object(tsv obj, ts_key key, tsv val){
   if (ts_is_null(obj) || ts_is_undef(obj)) ts_set(obj, key, val);   /* "Cannot set properties of undefined (setting 'x')" */
   ts_throw_type_error("a value typed as an instance of a class is not an object");

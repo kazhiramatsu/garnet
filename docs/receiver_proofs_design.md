@@ -192,8 +192,8 @@ A typed access is an offset in the class's layout. What it assumes of its receiv
 |---|---|
 | a value read by a typed expression (a field's, an element's, a call's result): a **hint** | the hint's guard: the object test for a field the hierarchy's root declares, the class interval or the leaf's prototype below it; the failing side reads by name |
 | a fresh allocation | nothing to test |
-| a **parameter** typed with a class (`paramClasses`: the annotation) | nothing |
-| `this` of a method | nothing in the method; the call is resolved by the receiver's static type, without a test where no override exists |
+| a **parameter** typed with a class (`paramClasses`: the annotation) | that it is an object (Session 373 (15), below); its class, nothing |
+| `this` of a method | nothing in the method; the call that the receiver's static type resolved tests that the receiver is an object, and not its class |
 
 and what the exporter proves for it (`class_extract.ts`, pass 3, the structural flows): no value from outside
 the class's hierarchy reaches the class's type, or the class is unstable and every access of it is by name.
@@ -213,12 +213,33 @@ without a cast; fixed in Session 373, fixture `classes/structural_flow_function_
 
 No class of tsc-ts, hono, zod, rxjs or vue changes its verdict by them (one error class of yaml does).
 
+**Undefined and null** (Session 373 (15), `nullish_receivers`, fixture `classes/nullish_typed_receivers.ts`).
+A class-typed value is undefined in programs that lie about nothing: `xs[5]` has the element's type under
+TypeScript's default options, and so have a hole, `m.get(k)!` and `a.next!`. `xs[5].show()` and `f(xs[5])`
+with `f(p: A)` reading `p.items` were faults, where V8 throws a TypeError a `try` catches. Two tests, each
+with a failing side that does not return and V8's message:
+
+- a parameter's access tests that the parameter is an object (`HintGuard::Object`; the struct is still read
+  as the annotation's class);
+- a call the receiver's class resolved (a method, a getter, a setter) tests its receiver before the call, as
+  V8 reads the member of the receiver before it calls it (`ts_method_of_no_object`: "Cannot read properties
+  of undefined (reading 'show')"). An object the function made and the method's own `this` need none.
+
+tsc-ts: +1.6 to +3.1% instructions, about +1% cycles (the parameters' tests are four fifths of it: +2.4%
+against the calls' +0.6% on the compiler project); the 102 bench kernels stay in their budgets.
+`TSAOT_NULLISH_RECEIVERS=0` compiles without the tests, `=params` and `=calls` with one kind. What gives it
+back is a fact, not another test: a parameter every call of which passes an object (the callers' own `this`,
+their tested parameters, what they made) needs none, which is the first half of the parameter class facts
+below; or a fault at the access turned into the TypeError by the fault handler (no instruction, a handler
+for four platforms, and no member's name in the message).
+
 **What is still open** (`tests/open_cases/typed_receivers/`): a value from inside the hierarchy. A sibling's
 instance stands behind the class's type through a downcast that is wrong for a value, an override's narrower
-parameter, an array's alias typed with the parent; undefined through `!` or an index past the end. A hint's
-guard answers for it by name. A parameter's access and a resolved call do not: they read the class's layout
-out of the sibling (a wrong value where the layouts differ, the right one by luck where they agree) and
-fault on undefined.
+parameter, an array's alias typed with the parent. A hint's guard answers for it by name. A parameter's
+access and a resolved call do not: they read the class's layout out of the sibling (a wrong value where the
+layouts differ, the right one by luck where they agree; a fault if what is read there is no value). Kaz
+(2026-12-13): finding these is the soundness checker's work, a project of its own; garnet goes on with its
+optimizations.
 
 `TSAOT_PARAM_CLASS_HINTS=1` measures the plain remedy for parameters (`local_class_map` leaves the
 annotations out, so each access takes its own hint): three of the four sibling programs and the undefined one
