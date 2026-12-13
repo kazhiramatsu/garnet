@@ -66,7 +66,8 @@ covering_run() { # <sha>
 jobs_table() { # <run id>
   gh api "repos/$REPO/actions/runs/$1/jobs?per_page=100&filter=latest" --jq '.jobs[] | [.name, .status, (.conclusion // "-"), (.started_at // ""), (.completed_at // "")] | @tsv' 2>/dev/null |
     python3 -B -c '
-import sys, datetime
+import sys, datetime, signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # (read by `head`: end quietly)
 def t(s):
     return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ") if s else None
 for line in sys.stdin:
@@ -105,7 +106,8 @@ failed_logs() { # <run id>
     [ -n "$id" ] || continue
     gh api "repos/$REPO/actions/jobs/$id/logs" 2>/dev/null |
       python3 -B -c '
-import sys, re
+import sys, re, signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 keep, name = int(sys.argv[1]), sys.argv[2]
 rows = [re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", line.rstrip("\n")) for line in sys.stdin]
 # the failing step ends at the first error annotation; what follows is the cleanup of the job
