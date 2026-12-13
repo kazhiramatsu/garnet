@@ -1183,7 +1183,7 @@ int main(){
                           ts_new_array_lit4_pretenured(1, values[0], TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE);
       ts_gc_root(&a);
       ts_array* cell = ts_ptr(a);
-      lazy &= (cell->o.h.flags & TS_HDR_SIDECAR) && !cell->o.dyn && !ts_obj_is_sized((ts_object*)cell);
+      lazy &= (cell->o.h.flags & TS_HDR_SIDECAR) && !cell->o.dyn_vals && !ts_obj_is_sized((ts_object*)cell);
       ts_array_set(a, 0, ts_num(91));
       ts_set(a, extra, ts_num(1));
       tsv child = ts_new_object(); ts_gc_root(&child);

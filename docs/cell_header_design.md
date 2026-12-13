@@ -330,7 +330,7 @@ typedef struct ts_obj_common {       /* every object kind's prefix, 48 bytes */
 typedef struct ts_sized_head {       /* a class instance's prefix, 32 bytes */
   ts_gc_header h; tsv proto;
   uint32_t cls, shape;
-  ts_propmap* dyn;                   /* its own dynamic properties: NULL until the first */
+  tsv* dyn_vals;                     /* its own dynamic properties: NULL until the first; their sidecar's values, the map in front (below) */
 } ts_sized_head;
 ```
 
@@ -338,7 +338,7 @@ typedef struct ts_sized_head {       /* a class instance's prefix, 32 bytes */
 everything that reads them (the property caches' shape guards, the class
 index tests, the generated code's typed guards, relinking, integrity) works
 on either. A new header flag, `TS_HDR_SIDECAR` (bit 2), says the map lives
-behind `dyn`: set on every instance made from a class struct (heap through
+in a sidecar behind `dyn_vals`: set on every instance made from a class struct (heap through
 `ts_new_sized`, stack, stack-check copies), sized or header-only, and kept
 by `delete`'s conversion; `TS_HDR_SIZED` keeps its meaning (an extent above
 zero). A header-only instance is now 32 bytes, smaller than an in-place map
@@ -346,7 +346,7 @@ needs, so it is a sidecar object too, never a plain one (which would read
 its map past the cell). Generated class structs start with
 `ts_sized_head header;`; the extent counts words after it; the emitters no
 longer store `props`, `cap` and `len` at allocation (cells and stack structs
-are zeroed, `dyn` starts NULL).
+are zeroed, `dyn_vals` starts NULL).
 
 ### Every access to the map
 
@@ -373,12 +373,35 @@ frozen template. They fall in two classes.
   `prop_add_fill`, `ts_set_pic`), `obj_abandon_layout`, and the collector
   (`gc_mark_common_props`, the statistics' `g0_count_fate`).
 
-`obj_map(o)` is `&o->map` for a plain object and `o->dyn` (or a shared
-empty map) for a sidecar object: one test of the header byte the paths
-already load. A shape alone cannot distinguish the two layouts. An array
-with named properties can use both a shape and a sidecar. Shared paths
-such as `ts_obj_slot_ptr`, the property caches, shape checks and
-`obj_to_dictionary` therefore use the general accessor.
+`obj_map(o)` is `&o->map` for a plain object and the sidecar's map (or a
+shared empty map) for a sidecar object: one test of the header byte the
+paths already load. A shape alone cannot distinguish the two layouts. An
+array with named properties can use both a shape and a sidecar. Shared
+paths such as the property caches' checks of a map's length, shape checks
+and `obj_to_dictionary` therefore use the general accessor.
+
+**The slot of a shaped object is the same two loads in both layouts.** A
+sidecar is one payload of its object: the map and, for a shaped object,
+its values behind the map. The prefix's word (`dyn_vals`) points at those
+values, not at the map, and it stands at the offset of a plain object's
+`map.props`: `ts_obj_slot_ptr` reads that one word (`ts_obj_ext_vals`, as
+bytes: it is a member of two structs) and indexes it, with no test of the
+layout. The map is found in front of the values (`ts_sidecar_map`), which
+is what `obj_map` does. A sidecar is made with room for five values (64
+bytes with its map), a regexp result's with three (48), and grows as a
+whole (`props_append_f`: the word follows the values). A dictionary's
+entries are a vector of their own, as before; nothing is read behind its
+map (a class instance's own properties are a dictionary from the first,
+an array's after a delete, whose values stay allocated and unused).
+
+Before this (the word was the map's address) a named property of an array
+cost a third dependent load, a test and a branch at every cached read, and
+the first property two allocations: a loop over `r.end - r.pos` on arrays
+took 21% more instructions than with the map in the cell, a store 20%,
+`exec()` with a read of `index` 6.7%. With the values behind the word the
+first two are what they were (15.027 G and 1.225 G instructions for the
+kernels, to the last digit) and the third is +1.8%, at the same bytes per
+result (80 + 48 where the array and its vector were 96 + 32).
 
 ### Compact array cells
 
@@ -390,11 +413,15 @@ down from 96. Longer compact literals extend the cell as before.
 
 Creation through a generated literal, a regular runtime allocation or a
 pretenured site initializes the same prefix. The first named property
-allocates a map owned by the array. Indexed writes need no map. Converting
-an empty shape into a dictionary must leave the read-only empty map
-untouched. The collector traces the sidecar, its slots and the prototype
-separately from dense or sparse elements. `scripts/run_runtime_tests.sh`
-checks that shaped and dictionary properties survive young and full GC.
+allocates a sidecar owned by the array (its map and its first values).
+Indexed writes need no map. Converting an empty shape into a dictionary
+must leave the read-only empty map untouched. The collector traces the
+sidecar, its slots and the prototype separately from dense or sparse
+elements. `scripts/run_runtime_tests.sh` checks that shaped and dictionary
+properties survive young and full GC; `arrays/named_props_sidecar` walks
+every count of properties across the sidecar's sizes, deletes, descriptors,
+frozen arrays, regexp results and template strings, also under
+`TSAOT_GC_YOUNG_THRESHOLD=1`, ASan and `TSAOT_GC_PROTECT=1`.
 
 **A gate keeps it that way**: a script copies the runtime, renames the
 in-place fields, compiles it (also under `TSAOT_RT_STATS`) and fails when a

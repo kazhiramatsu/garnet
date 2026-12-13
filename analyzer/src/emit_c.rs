@@ -1689,7 +1689,7 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
         span = plan.span,
         relinked = relink_guard(),
         // an instance with own dynamic properties may shadow the method: the lookup path
-        shadow = if shadow_guard_enabled() { " && !((const ts_sized_head*)_vo)->dyn" } else { "" },
+        shadow = if shadow_guard_enabled() { " && !((const ts_sized_head*)_vo)->dyn_vals" } else { "" },
         t = plan.table
     );
     s.push_str("    if (_vf) {

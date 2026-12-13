@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The common object prefix's property map is read through obj_map (any
 # object) and obj_map_plain (an object whose map is in place), never by its
-# fields: a sized instance keeps its map behind a pointer
-# (docs/cell_header_design.md, H2). This gate compiles a copy of the runtime
-# with the in-place fields and `map` renamed; the only accesses the compiler
-# may then reject are the accessors' own.
+# fields: a sized instance and an array keep their map in a sidecar
+# (docs/cell_header_design.md, H2). The one word the two layouts share, the
+# address of a shaped object's values outside its cell, is read through
+# ts_obj_ext_vals. This gate compiles a copy of the runtime with the in-place
+# fields and `map` renamed; the only accesses the compiler may then reject are
+# the accessors' own.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC_CHECK="${TSAOT_GATE_CC:-cc}"
@@ -45,11 +47,11 @@ for line in open(out):
     if not m: continue
     path, ln, msg = m.group(1), int(m.group(2)), m.group(3)
     lines = open(path if path.startswith("/") else work + "/" + path.lstrip("./")).read().split("\n")
-    if enclosing(lines, ln) in ("obj_map", "obj_map_plain"): continue
+    if enclosing(lines, ln) in ("obj_map", "obj_map_plain", "ts_obj_ext_vals"): continue
     bad.append(f"{path.split('/')[-1]}:{ln}: {msg}: {lines[ln - 1].strip()}")
 for b in bad: print("[propmap] FAIL:", b)
 sys.exit(1 if bad else 0)
 PY
 done
 [ "$fail" = 0 ] || exit 1
-echo "[propmap] PASS: the property map is read only through obj_map and obj_map_plain"
+echo "[propmap] PASS: the property map is read only through obj_map, obj_map_plain and ts_obj_ext_vals"

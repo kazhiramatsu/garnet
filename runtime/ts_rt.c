@@ -2799,7 +2799,7 @@ static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
     sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_YOUNG; sh->h.flags = 0;
     sh->h.pin_word = 0;
     ts_hdr_init_sized(&sh->h, size);   /* the flag and the extent, through the helper */
-    sh->proto = TS_UNDEFINED; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+    sh->proto = TS_UNDEFINED; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn_vals = NULL;
     if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_once(&sh->h);
     RT_STAT_INC(young_alloc);
     return ts_obj((ts_object*)sh);
@@ -2807,7 +2807,7 @@ static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
   ts_sized_head* o = gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
   if (old_classes == g_cclass_old_sized){
     o->h.mark = 0; o->h.flags = 0; o->h.pin_word = 0;
-    o->proto = TS_UNDEFINED; o->cls = 0; o->dyn = NULL;
+    o->proto = TS_UNDEFINED; o->cls = 0; o->dyn_vals = NULL;
   }
   /* The flag and the extent before anything can remember the cell (the
      site path's prototype barrier). */
@@ -2850,7 +2850,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
         sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_YOUNG; sh->h.flags = 0;
         sh->h.pin_word = 0; sh->h.spare = (uint16_t)site;
         ts_hdr_init_sized(&sh->h, size);
-        sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+        sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn_vals = NULL;
         if (site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
         return ts_obj(sh);
       }
@@ -2864,7 +2864,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
         sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_OLD; sh->h.flags = 0;
         sh->h.pin_word = 0; sh->h.spare = (uint16_t)site;
         ts_hdr_init_sized(&sh->h, size);
-        sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+        sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn_vals = NULL;
         ts_write_barrier_hdr(&sh->h, proto);
         s->allocs++; TS_SITE_STAT_TOTAL(s);
         return ts_obj(sh);
@@ -3899,17 +3899,21 @@ static int32_t prop_index_lookup(ts_object* o, ts_key key, uint32_t* probes){
    read-only (a write through obj_map instead of obj_map_w faults). */
 const ts_propmap g_ts_empty_propmap = { NULL, 0u, 0u, NULL };
 /* The map a property addition (or a conversion) writes: a sidecar object's
-   sidecar, allocated as a zeroed payload of the object on its first own
-   property (docs/cell_header_design.md, H2). */
+   sidecar, allocated as a payload of the object on its first own property
+   (docs/cell_header_design.md, H2): the map, zeroed, and for a shaped object
+   (an array) its first values behind it, which the object's word points at
+   (ts_rt.h, ts_sized_head). One allocation where the map and its first vector
+   were two. */
+static ts_propmap* obj_sidecar_make(ts_object* o, uint32_t vals){   /* `vals` values behind the map: 0 for a dictionary */
+  ts_propmap* m = (ts_propmap*)gc_owned_alloc(&o->h, sizeof(ts_propmap) + vals * sizeof(tsv));
+  m->props = vals ? (ts_prop*)(m + 1) : NULL; m->cap = vals; m->len = 0; m->prop_index = NULL;
+  ((ts_sized_head*)o)->dyn_vals = (tsv*)(m + 1);
+  return m;
+}
 static ts_propmap* obj_map_w(ts_object* o){
   if (!(o->h.flags & TS_HDR_SIDECAR)) return obj_map_plain(o);
-  ts_sized_head* sh = (ts_sized_head*)o;
-  if (!sh->dyn){
-    ts_propmap* m = (ts_propmap*)gc_owned_alloc(&o->h, sizeof(ts_propmap));
-    memset(m, 0, sizeof *m);
-    sh->dyn = m;
-  }
-  return sh->dyn;
+  const tsv* d = ((ts_sized_head*)o)->dyn_vals;
+  return d ? ts_sidecar_map(d) : obj_sidecar_make(o, obj_shaped(o) ? TS_SIDECAR_VALS : 0u);
 }
 static ts_prop* props_alloc_small(const ts_gc_header* owner){
   RT_STAT_INC(small_props_fresh);
@@ -3921,9 +3925,10 @@ static tsv* vals_alloc_small(const ts_gc_header* owner){
 }
 /* A dying object's vectors (malloc'd only for owners outside the heap). */
 static void props_release_dead(ts_object* o){
-  gc_owned_release_dead(obj_map(o)->props);
-  gc_owned_release_dead(obj_map(o)->prop_index);
-  if (o->h.flags & TS_HDR_SIDECAR) gc_owned_release_dead(((ts_sized_head*)o)->dyn);
+  ts_propmap* m = obj_map(o);
+  if (!ts_sidecar_vals_in_place(m)) gc_owned_release_dead(m->props);   /* (in place: part of the sidecar below) */
+  gc_owned_release_dead(m->prop_index);
+  if ((o->h.flags & TS_HDR_SIDECAR) && ((ts_sized_head*)o)->dyn_vals) gc_owned_release_dead(m);
 }
 static void obj_to_dictionary(ts_object* o){
   if (o->h.gen == TS_GEN_OLD) gc_cards_all(&o->h); /* slots renumber: a remembered range would be stale */
@@ -3942,8 +3947,9 @@ static void obj_to_dictionary(ts_object* o){
     for (uint32_t i = 0; i < len; i++){ v[i].key = ks[i]; v[i].val = obj_val_read(o, i); v[i].flags = (uint8_t)(fl[i] & ~TS_PROP_INT32); }
   }
   /* the inline area stays allocated (inline_cap keeps the cell size honest)
-     but a dictionary never reads it; the external vector is released. */
-  if (oldcap) gc_owned_free(m->props);
+     but a dictionary never reads it; the external vector is released (a
+     sidecar's values are part of its payload, which stays for the map). */
+  if (oldcap && !ts_sidecar_vals_in_place(m)) gc_owned_free(m->props);
   /* An empty array can become a dictionary before it acquires a map. */
   if (oldcap || len){ m->props = v; m->cap = cap; }
   ts_obj_set_shape(o, TS_SHAPE_NONE);
@@ -3962,9 +3968,18 @@ static ts_pref props_append_f(ts_object* o, ts_key key, uint32_t next_shape, uin
     uint32_t icap = o->h.inline_cap;
     if (m->len >= icap && m->len - icap == m->cap){
       uint32_t cap = m->cap;
-      if (!cap) m->props = (ts_prop*)vals_alloc_small(&o->h);
-      else m->props = (ts_prop*)gc_owned_realloc(&o->h, m->props, sizeof(tsv) * (size_t)cap, sizeof(tsv) * (size_t)cap * 2u);
-      m->cap = cap ? cap * 2u : 4u;
+      if (o->h.flags & TS_HDR_SIDECAR){
+        /* a sidecar grows as a whole: its values stay behind its map, and the object's word follows them */
+        uint32_t ncap = cap ? cap * 2u : TS_SIDECAR_VALS;
+        m = (ts_propmap*)gc_owned_realloc(&o->h, m, sizeof(ts_propmap) + sizeof(tsv) * (size_t)cap, sizeof(ts_propmap) + sizeof(tsv) * (size_t)ncap);
+        m->props = (ts_prop*)(m + 1);
+        m->cap = ncap;
+        ((ts_sized_head*)o)->dyn_vals = (tsv*)(m + 1);
+      } else {
+        if (!cap) m->props = (ts_prop*)vals_alloc_small(&o->h);
+        else m->props = (ts_prop*)gc_owned_realloc(&o->h, m->props, sizeof(tsv) * (size_t)cap, sizeof(tsv) * (size_t)cap * 2u);
+        m->cap = cap ? cap * 2u : 4u;
+      }
     }
   } else if (m->len==m->cap){
     uint32_t cap = m->cap;
@@ -4374,7 +4389,7 @@ tsv ts_get(tsv obj, ts_key key){
          the chain on every read; an instance with own dynamic properties (rxjs's OperatorSubscriber
          assigns `this._next = ...`) first shows its map lacks the key */
       if (ts_obj_is_sized(fast)){
-        if ((!((ts_sized_head*)fast)->dyn || !pref_ok(prop_find(fast, key))) && sized_inherited_get(fast, key, obj, &found)) return found;
+        if ((!((ts_sized_head*)fast)->dyn_vals || !pref_ok(prop_find(fast, key))) && sized_inherited_get(fast, key, obj, &found)) return found;
         if (sized_absent_cached(fast, key)) return TS_UNDEFINED;
         if (lookup_prop_chain(obj, fast, key, &found)) return found;
         sized_absent_fill(fast, key);
@@ -7848,13 +7863,14 @@ TS_RT_ALWAYS_INLINE void gc_mark_common_props_impl(ts_object* o, gc_mark_mode mo
   /* a sidecar object's map is a payload of its own (docs/cell_header_design.md, H2) */
   ts_propmap* m;
   if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_SIDECAR)){
-    m = ((ts_sized_head*)o)->dyn;
-    if (!m) return;
+    const tsv* d = ((ts_sized_head*)o)->dyn_vals;
+    if (!d) return;
+    m = ts_sidecar_map(d);
     gc_scan_payload(m);
   } else {
     m = obj_map_plain(o);
   }
-  if (m->props) gc_scan_payload(m->props);
+  if (m->props && !ts_sidecar_vals_in_place(m)) gc_scan_payload(m->props);   /* (in place: the sidecar's own bytes) */
   if (m->prop_index) gc_scan_payload(m->prop_index);
   uint32_t first = 0, end = m->len;
   /* A remembered old plain object rescanned by a minor collection visits its
@@ -16428,7 +16444,7 @@ static int class_has_field(ts_object* o, ts_key key){
    become read-only or an accessor this way (the inline stores would not see it): a TypeError. The
    instance's conversion to a dictionary (obj_abandon_layout) folds the record into the field's entry. */
 static ts_pref sized_field_attr_find(ts_object* o, ts_key key){
-  if (!(o->h.flags & TS_HDR_SIDECAR) || !((ts_sized_head*)o)->dyn) return PREF_NONE;
+  if (!(o->h.flags & TS_HDR_SIDECAR) || !((ts_sized_head*)o)->dyn_vals) return PREF_NONE;
   ts_pref p = prop_find(o, key);
   return pref_ok(p) && (pref_flags(p) & TS_PROP_FIELD_ATTR) ? p : PREF_NONE;
 }
@@ -18151,7 +18167,7 @@ static int obj_abandon_layout(tsv obj){
     d[w].flags = obj_flags_at(o, j);
     w++;
   }
-  if (m->props && m->cap) gc_owned_free(m->props);
+  if (m->props && m->cap && !ts_sidecar_vals_in_place(m)) gc_owned_free(m->props);
   if (m->prop_index) gc_owned_free(m->prop_index);
   gc_hdr_unsize(&o->h);
   m->props = d; m->len = n; m->cap = n ? (n < 4u ? 4u : n) : 0u; m->prop_index = NULL;
@@ -22865,7 +22881,7 @@ tsv ts_method_lookup_sized_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* 
           return v;
         }
       }
-      if (((ts_sized_head*)o)->dyn){
+      if (((ts_sized_head*)o)->dyn_vals){
         ts_pref p = prop_find(o, fkey);
         if (pref_ok(p)){
           /* an own property shadows the prototype's method whatever it holds (a value that is not
@@ -23251,7 +23267,7 @@ __attribute__((noinline)) static tsv ts_get_pic_primitive(tsv obj, ts_key key, t
 __attribute__((noinline)) static tsv ts_get_pic_sized(tsv obj, ts_key key, ts_prop_ic* ic){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   tsv v;
-  if (sized_inherited_cached(o, key, &v) && (!((ts_sized_head*)o)->dyn || !pref_ok(prop_find(o, key)))) return v;
+  if (sized_inherited_cached(o, key, &v) && (!((ts_sized_head*)o)->dyn_vals || !pref_ok(prop_find(o, key)))) return v;
   if (sized_absent_cached(o, key)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }
   /* a megamorphic site (many classes at one access): the field straight from the registry's
      cache, past the slow path's probes (docs/pic_sized_inline_design.md, "The megamorphic site") */
@@ -23303,7 +23319,7 @@ tsv ts_get_pic_checked(tsv obj, ts_key key, ts_prop_ic* ic){
            properties, a megamorphic site's registry entry, the site's sized entries; the rest
            (an instance with dynamic properties, the registry's miss, the slow read) out of line */
         tsv v;
-        if (!((ts_sized_head*)o)->dyn){
+        if (!((ts_sized_head*)o)->dyn_vals){
           if (sized_inherited_cached(o, key, &v)) return v;
           if (sized_absent_cached_core(o, key)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }
         }
@@ -23492,7 +23508,7 @@ static inline int sized_absent_cached_core(const ts_object* o, ts_key key){
 }
 static int sized_absent_cached(ts_object* o, ts_key key){
   if (!sized_absent_cached_core(o, key)) return 0;
-  if (((const ts_sized_head*)o)->dyn && pref_ok(prop_find(o, key))) return 0;
+  if (((const ts_sized_head*)o)->dyn_vals && pref_ok(prop_find(o, key))) return 0;
   return 1;
 }
 static void sized_absent_fill(ts_object* o, ts_key key){
@@ -23744,11 +23760,13 @@ int ts_array_adopt_layout(tsv arr, ts_lit_layout* L){
   uint32_t sh = lit_layout_shape(L);
   uint32_t n = L->n;
   if (sh == UINT32_MAX || n == 0 || n > 4u || L->kinds) return 0;
-  /* an array has no inline value slots: the small vector of four holds the layout's */
-  m = obj_map_w(o);
-  tsv* slots = vals_alloc_small(&o->h);
+  /* an array has no inline value slots: its sidecar's values hold the layout's (no sidecar yet: a
+     shaped object's has room from the first, and the test above refused one) */
+  if (((ts_sized_head*)o)->dyn_vals) return 0;
+  m = obj_sidecar_make(o, n <= 3u ? 3u : TS_SIDECAR_VALS);
+  tsv* slots = (tsv*)m->props;
   for (uint32_t i = 0; i < n; i++) slots[i] = TS_UNDEFINED;
-  m->props = (ts_prop*)slots; m->cap = 4u; m->len = n;
+  m->len = n;
   ts_obj_set_shape(o, sh);
   SHAPE_CHECK(o);
   return 1;
@@ -23764,10 +23782,13 @@ int ts_array_adopt_layout_vals(tsv arr, ts_lit_layout* L, const tsv* vals){
   uint32_t sh = lit_layout_shape(L);
   uint32_t n = L->n;
   if (sh == UINT32_MAX || n == 0 || n > 4u || L->kinds) return 0;
-  m = obj_map_w(o);
-  tsv* slots = vals_alloc_small(&o->h);
-  for (uint32_t i = 0; i < 4u; i++) slots[i] = i < n ? vals[i] : TS_UNDEFINED;   /* four stores, no call */
-  m->props = (ts_prop*)slots; m->cap = 4u; m->len = n;
+  /* the map and three values are a payload of 48 bytes (index, input, groups: with the array's 80, what
+     the array and its vector were before its map left the cell); a match with indices has the usual five */
+  if (((ts_sized_head*)o)->dyn_vals) return 0;
+  m = obj_sidecar_make(o, n <= 3u ? 3u : TS_SIDECAR_VALS);
+  tsv* slots = (tsv*)m->props;
+  for (uint32_t i = 0; i < n; i++) slots[i] = vals[i];
+  m->len = n;
   ts_obj_set_shape(o, sh);
   SHAPE_CHECK(o);
   if (TS_RT_UNLIKELY(o->h.gen == TS_GEN_OLD)) for (uint32_t i = 0; i < n; i++) ts_write_barrier(arr, vals[i]);
@@ -24468,7 +24489,7 @@ static tsv proxy_trap_cached(tsv handler, int ti){
   ts_object* h = (ts_object*)ts_ptr(handler);
   tsv trap;
   if (e->holder){
-    if (h->h.kind != TS_KIND_OBJECT || !ts_obj_is_sized(h) || h->cls != e->word || ((ts_sized_head*)h)->dyn) return TS_UNDEFINED;
+    if (h->h.kind != TS_KIND_OBJECT || !ts_obj_is_sized(h) || h->cls != e->word || ((ts_sized_head*)h)->dyn_vals) return TS_UNDEFINED;
     ts_object* ho = (ts_object*)ts_ptr(e->holder);
     if (ho->shape != e->holder_shape) return TS_UNDEFINED;
     trap = *ts_obj_slot_ptr(ho, e->slot);
@@ -24485,7 +24506,7 @@ static void proxy_trap_fill(tsv handler, int ti, ts_key key){
   ts_trap_cache_entry* e = &g_trap_cache[ti];
   if (ts_obj_is_sized(h)){
     uint32_t w = h->cls;
-    if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO || ((ts_sized_head*)h)->dyn) return;
+    if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO || ((ts_sized_head*)h)->dyn_vals) return;
     for (ts_object* p = ts_next_proto(h); p; p = ts_next_proto(p)){
       if (chain_link_exotic(p) || p->h.kind != TS_KIND_OBJECT) return;
       ts_pref q = prop_find(p, key);
@@ -27080,7 +27101,7 @@ static const char* publish_rejected_kind(const ts_gc_header* h){
 }
 TS_RT_ALWAYS_INLINE void publish_common_props(publish_walk* w, ts_object* o){
   /* a class instance without a property of its own (nearly every one): its sidecar is absent */
-  if ((o->h.flags & TS_HDR_SIDECAR) && !((ts_sized_head*)o)->dyn){ publish_keep_proto(w, o->proto); return; }
+  if ((o->h.flags & TS_HDR_SIDECAR) && !((ts_sized_head*)o)->dyn_vals){ publish_keep_proto(w, o->proto); return; }
   ts_propmap* m = obj_map(o);
   if (obj_shaped(o)){
     for (uint32_t i = 0; i < m->len; i++) publish_push(w, *ts_obj_slot_ptr(o, i));
@@ -27142,9 +27163,9 @@ static void publish_mark_payloads(ts_gc_header* h){
   if (h->kind == TS_KIND_OBJECT || h->kind == TS_KIND_ARRAY || h->kind == TS_KIND_FUNC || h->kind == TS_KIND_MAP || h->kind == TS_KIND_SET){
     ts_object* o = (ts_object*)h;
     ts_propmap* m;
-    if (o->h.flags & TS_HDR_SIDECAR){ m = ((ts_sized_head*)o)->dyn; if (m) gc_payload_mark(m); }
+    if (o->h.flags & TS_HDR_SIDECAR){ const tsv* d = ((ts_sized_head*)o)->dyn_vals; m = d ? ts_sidecar_map(d) : NULL; if (m) gc_payload_mark(m); }
     else m = obj_map_plain(o);
-    if (m){ if (m->props) gc_payload_mark(m->props); if (m->prop_index) gc_payload_mark(m->prop_index); }
+    if (m){ if (m->props && !ts_sidecar_vals_in_place(m)) gc_payload_mark(m->props); if (m->prop_index) gc_payload_mark(m->prop_index); }
   }
   if (h->kind == TS_KIND_ARRAY){
     ts_array* a = (ts_array*)h;

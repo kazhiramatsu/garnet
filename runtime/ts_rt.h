@@ -829,21 +829,36 @@ _Static_assert(TS_CELL_ZERO_WORDS(ts_symbol), "a Symbol answers the class and sh
 typedef struct ts_obj_common ts_object;
 /* A class instance's prefix (docs/cell_header_design.md, H2): the common
    prefix's header, prototype, class word and shape at the same offsets, and
-   instead of the 24-byte property map one pointer to an owned sidecar
-   holding it, NULL until the instance's first own dynamic property. Every
-   generated class struct starts with it; its fields follow. */
+   instead of the 24-byte property map one word for an owned sidecar holding
+   it, NULL until the instance's first own dynamic property. Every generated
+   class struct starts with it; its fields follow.
+   The word points at the sidecar's values, the map in front of them
+   (ts_sidecar_map): it stands where a plain object's map has the address of
+   its value vector, so a shaped object's slot is the same two loads whether
+   its map is in place or in a sidecar (ts_obj_slot_ptr). Pointing at the map
+   it cost an array's named property a third load and a branch at every read. */
 typedef struct ts_sized_head {
   ts_gc_header h;
   tsv proto;
   uint32_t cls;
   uint32_t shape;
-  ts_propmap* dyn;
+  tsv* dyn_vals;
 } ts_sized_head;
 _Static_assert(sizeof(ts_sized_head) == 32, "a class instance's prefix is 32 bytes");
 _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) &&
                offsetof(ts_sized_head, cls) == offsetof(ts_obj_common, cls) &&
                offsetof(ts_sized_head, shape) == offsetof(ts_obj_common, shape),
                "both prefixes share the header, prototype, class word and shape");
+/* A sidecar: one payload of its object, the map and behind it the values of a
+   shaped object (an array's named properties; TS_SIDECAR_VALS of them to begin
+   with, which with the map fill a payload of 64 bytes; the payload grows as a
+   whole). While the object is shaped the map's `props` is that area. A
+   dictionary's entries are a vector of their own and nothing is read behind
+   its map (a class instance's own properties are a dictionary from the first;
+   an array's after a delete). */
+#define TS_SIDECAR_VALS 5u
+static inline ts_propmap* ts_sidecar_map(const tsv* dyn_vals){ return (ts_propmap*)dyn_vals - 1; }
+static inline int ts_sidecar_vals_in_place(const ts_propmap* m){ return m->props == (const ts_prop*)(m + 1); }
 /* An object's property map. Any object: obj_map, which for a sidecar object
    without a sidecar yet answers the shared empty map (read-only memory: a
    write through it faults; writers take obj_map_w). Only kinds whose map
@@ -853,8 +868,8 @@ extern const ts_propmap g_ts_empty_propmap;
 TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_abort_msg(const char* m);
 static inline ts_propmap* obj_map(const ts_object* o){
   if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_SIDECAR)){
-    ts_propmap* d = ((const ts_sized_head*)o)->dyn;
-    return d ? d : (ts_propmap*)&g_ts_empty_propmap;
+    const tsv* d = ((const ts_sized_head*)o)->dyn_vals;
+    return d ? ts_sidecar_map(d) : (ts_propmap*)&g_ts_empty_propmap;
   }
   return (ts_propmap*)&o->map;
 }
@@ -887,9 +902,21 @@ static inline void ts_obj_add_integrity(ts_object* o, uint32_t flags){
 #define TS_INLINE_SLOTS_DEFAULT 4u
 #define TS_INLINE_SLOTS_MAX 255u
 static inline tsv* ts_obj_inline_vals(ts_object* o){ return (tsv*)((char*)o + sizeof(ts_object)); }
+/* A shaped object's values outside its cell: the word after the shape, a
+   plain object's value vector or a sidecar's values, one load either way. The
+   word is read as bytes: it is two members of two structs (the map's `props`,
+   the prefix's `dyn_vals`), and a load through either would pass a store
+   through the other. */
+static inline tsv* ts_obj_ext_vals(const ts_object* o){
+  _Static_assert(offsetof(ts_sized_head, dyn_vals) == offsetof(ts_obj_common, props),
+                 "a sidecar's values are found where a plain object's value vector is");
+  tsv* v;
+  memcpy(&v, (const char*)o + offsetof(ts_obj_common, props), sizeof v);
+  return v;
+}
 static inline tsv* ts_obj_slot_ptr(ts_object* o, uint32_t slot){
   uint32_t ic = o->h.inline_cap;
-  return slot < ic ? &ts_obj_inline_vals(o)[slot] : &((tsv*)obj_map(o)->props)[slot - ic];
+  return slot < ic ? &ts_obj_inline_vals(o)[slot] : &ts_obj_ext_vals(o)[slot - ic];
 }
 /* A sized class instance (registered struct storage after the header) versus
    a plain object whose cell is the header plus its inline slots: the
@@ -1317,12 +1344,12 @@ TS_RT_ALWAYS_INLINE int ts_method_site_hit(tsv recv, const ts_method_site_ic* si
       if (sic->kind == TS_MSIC_FIELD){
         memcpy(&v, (const char*)o + sic->slot, sizeof v);
       } else if (sic->kind == TS_MSIC_DYN){
-        const ts_propmap* d = o->dyn;
+        const ts_propmap* d = o->dyn_vals ? ts_sidecar_map(o->dyn_vals) : NULL;
         if (!d || sic->slot >= d->len) return 0;
         const ts_prop* pr = &d->props[sic->slot];
         if (pr->key != sic->key || (pr->flags & TS_PROP_ACCESSOR)) return 0;
         v = pr->val;
-      } else if (sic->epoch == g_class_relink_epoch && !o->dyn){
+      } else if (sic->epoch == g_class_relink_epoch && !o->dyn_vals){
         const ts_object* hd = (const ts_object*)ts_obj_ptr(sic->holder);
         if (hd->shape != sic->holder_shape) return 0;
         v = *ts_obj_slot_ptr((ts_object*)hd, sic->slot);
@@ -2227,7 +2254,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
       ts_sized_head* sh = (ts_sized_head*)p;
       sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_YOUNG; sh->h.flags = 0; sh->h.spare = (uint16_t)site;
       ts_hdr_init_sized(&sh->h, size);   /* the flags and the extent (constants here) */
-      sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+      sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn_vals = NULL;
       s->allocs++; TS_SITE_STAT_TOTAL(s);
       return ts_obj(sh);
     }
@@ -4703,8 +4730,8 @@ tsv ts_forof_skip_slow(tsv it, tsv next_method);
 extern int g_array_iter_patched;   /* Array.prototype[Symbol.iterator] replaced or deleted */
 static inline int ts_forof_plain_array(tsv v){
   if (!ts_is_indexed_array_fast(v) || g_array_iter_patched) return 0;
-  const ts_propmap* m = ((ts_array*)ts_obj_ptr(v))->o.dyn;
-  return !m || m->len == 0;
+  const tsv* d = ((ts_array*)ts_obj_ptr(v))->o.dyn_vals;
+  return !d || ts_sidecar_map(d)->len == 0;
 }
 static inline tsv ts_forof_open_inline(tsv v){ return ts_forof_plain_array(v) ? v : ts_forof_open(v); }
 static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_forof_plain_array(v) ? v : ts_forof_open_limit(v, limit); }
