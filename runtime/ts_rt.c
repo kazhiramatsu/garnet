@@ -11407,19 +11407,22 @@ tsv ts_map_cursor_pair(tsv coll, double idx){
   ts_gc_unroot(2);
   return pair;
 }
+/* Map.prototype.forEach and Set.prototype.forEach walk the collection as a for..of does, by the cursor's
+   insertion-order ids (docs/map_cursor_forof_design.md): an entry the callback adds is visited, one it deletes
+   is not, and a delete that moves the entries behind it moves nothing of the walk. (Until Session 373 the walk
+   was by index over the length at the start: in a small collection, whose delete closes the gap, the entry
+   after a deleted one was skipped, and an added one was never seen. Silent.) Only the cursor's public
+   functions are used: what a collection keeps for them is theirs. */
 void ts_map_foreach(tsv mv, tsv cb){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))){ ts_collection_method_dynamic(mv, "forEach", &cb, 1); return; }
-  ts_map* m=ts_obj_ptr(mv);
-  uint32_t len=m->len;
   ts_gc_root(&mv); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
-  for (uint32_t i=0;i<len;i++){
-    m=ts_obj_ptr(mv);
-    if (i >= m->len) break; /* shrunk during iteration (linear-mode delete shifts) */
-    tsv val=m->vals[i];
-    tsv key=m->keys[i];
-    if (key == TS_MAPSET_HOLE) continue; /* deleted during/before iteration */
-    tsv args[3]={ val, key, mv };
+  double last = -1, at = -1;
+  while ((at = ts_map_cursor_next(mv, last, at)) >= 0){
+    last = ts_map_cursor_order(mv, at);
+    ts_map* m = ts_obj_ptr(mv);
+    uint32_t i = (uint32_t)at;
+    tsv args[3] = { m->vals[i], m->keys[i], mv };
     cb_call(&cbf, cb, args, 3);
   }
   ts_gc_unroot(2);
@@ -11615,18 +11618,15 @@ tsv ts_set_values(tsv sv){
 tsv ts_set_entries(tsv sv){
   return ts_map_iterator(sv, 4);
 }
-void ts_set_foreach(tsv sv, tsv cb){
+void ts_set_foreach(tsv sv, tsv cb){   /* (the walk of ts_map_foreach) */
   if (TS_RT_UNLIKELY(!ts_is_set(sv))){ ts_collection_method_dynamic(sv, "forEach", &cb, 1); return; }
-  ts_set_t* s=ts_obj_ptr(sv);
-  uint32_t len=s->len;
   ts_gc_root(&sv); ts_gc_root(&cb);
   ts_cb cbf; cb_resolve(&cbf, cb);
-  for (uint32_t i=0;i<len;i++){
-    s=ts_obj_ptr(sv);
-    if (i >= s->len) break; /* shrunk during iteration (linear-mode delete shifts) */
-    tsv elem=s->elems[i];
-    if (elem == TS_MAPSET_HOLE) continue; /* deleted during/before iteration */
-    tsv args[3]={ elem, elem, sv };
+  double last = -1, at = -1;
+  while ((at = ts_map_cursor_next(sv, last, at)) >= 0){
+    last = ts_map_cursor_order(sv, at);
+    tsv elem = ((ts_set_t*)ts_obj_ptr(sv))->elems[(uint32_t)at];
+    tsv args[3] = { elem, elem, sv };
     cb_call(&cbf, cb, args, 3);
   }
   ts_gc_unroot(2);

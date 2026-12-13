@@ -15620,3 +15620,29 @@ with nothing to fix in a script. The GC stress is two suites since (`gc`, `gc-kn
 budgets and the A/Bs (times), the tsc-ts builds (corpora of this machine), test262. Next: Linux as a second
 platform (the scripts say they support it; nothing has run there since the move to macOS), and test262 as a
 scheduled run in shards.
+
+### Session 373 (19): `Map.prototype.forEach` / `Set.prototype.forEach` under mutation (silent, on main); the review of codex/tsrs-perf
+
+**forEach.** `m.forEach((v, k) => { m.delete(k); })` over four entries visited 1 and 3 and left two entries in the
+map (V8: all four, an empty map); an entry the callback added was never visited; `clear()` then `set` in the
+callback ended the walk. `ts_map_foreach` and `ts_set_foreach` walked by index over the length at the start, and a
+small collection's delete closes the gap. They are the cursor's walk now (`ts_map_cursor_next` /
+`ts_map_cursor_order` around the callback, docs/map_cursor_forof_design.md), through its public functions only, so
+the rework of the cursor's internals on codex/tsrs-perf merges under it. Fixture `maps_sets/foreach_mutation` (22
+cases: delete the current entry, earlier and later ones, add, delete and set again, clear and set, a walk inside a
+walk, small and indexed collections, Set, `any`, the pruning idiom). Found by the reviewer of codex/tsrs-perf while
+reading the code beside the change. `gate.sh local` green; tsc-ts (upstream entry, one thread, 7 rounds, base =
+5b826ba's build): instructions compiler +0.06%, vue +0.02%, zod +0.05%, playwright -0.42%, hono +0.01%, outputs
+identical; a walked collection now gets the cursor's order buffer, which the implicit ids of codex/tsrs-perf remove.
+
+**The review** (Kaz: "codex/tsrs-perfブランチのレビューもしておいてください"). The branch has no commit of its own
+(its head is fa4912d): the work is its worktree's uncommitted tree, reviewed as a snapshot of 2026-12-13 10:35 by an
+agent that did not write it (30 files, +2,953 / -233: arrays' property map in a sidecar, small arrays 96 -> 80
+bytes; implicit insertion ids for Map and Set cursors; a fused `for..of` over a list producer; tsc-ts patches 0010
+to 0018). No correctness finding (twelve differential programs, strict, proof-check, GC stress, shared workers
+under publish-protect; the suites were not run). Two performance findings on kernels, neither measured on tsc-ts: a
+named property on an array costs a dependent load more (a `pos` / `end` loop 75 -> 94-105 ms, `exec().index` +9%);
+the fused loop is slower than the unfused one whenever the producer returns its existing list (8 elements: 79 ->
+93 ms; only the singleton arm wins). The snapshot merges with this branch but for the end of this file, and the
+merged runtime compiles without a diagnostic. To do there before it lands: rebase onto main and let the hosted run
+do the suites; the A/B of both findings under the production flags.

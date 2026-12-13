@@ -46,6 +46,15 @@ receiver that is not a Map or Set at run time (an `any` flow) throws a
 TypeError, as the protocol's `map.entries` did. Map and Set iterators
 have no observable `return`, so nothing closes on `break`.
 
+`Map.prototype.forEach` and `Set.prototype.forEach` are the same walk
+(`ts_map_foreach`, `ts_set_foreach`: `cursorNext` and `cursorOrder` around
+the callback's call) since Session 373. Before, they walked by index over
+the length at the start: an entry the callback added was never visited,
+and in a small collection, whose delete closes the gap, the entry after a
+deleted one was skipped (`m.forEach((v, k) => { if (old(v)) m.delete(k); })`
+left every second old entry in the map; silent). Fixture
+`maps_sets/foreach_mutation`.
+
 Not covered: iterators consumed elsewhere (spread, `Array.from`,
 `arrayFrom(iter)` in the compiler's `core.ts`, generators that take an
 iterable) still go through the protocol.
