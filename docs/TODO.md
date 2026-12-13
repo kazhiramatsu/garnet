@@ -15683,3 +15683,13 @@ profiles, the benchmark budgets). The suites, the GC stress among them, are the 
 Another agent (Gemini, at Kaz's request) has been working in this checkout since about 12:10 (emit_c.rs, ts_rt.c,
 ts_rt.h: parameter object facts, not committed yet): nothing of this entry's commits contains it, every commit
 names its paths.
+
+The hosted run of `review/tsrs-perf-fixes` (c9aab67: this branch, the reviewed tree, the two fixes) is green in all
+nine suites, 33 minutes from the push: conformance in its four profiles, unit, ci, misc, `gc` (the focused fixtures
+at -O2 and under ASan) and `gc-knobs` (protect mode, the string scale, the cell header's knobs). tsc-ts, upstream
+sources without the patches, one thread, five rounds, instructions against this branch (7c39fac's build), outputs
+identical: the reviewed tree compiler -0.23%, vue -0.73%, zod -2.00%, playwright -1.29%, hono -0.29%; with the
+two fixes -0.20 / -0.70 / -1.98 / -1.27 / -0.27% (the fixes are neutral there: tsc-ts hangs nothing on its arrays
+and its fused loops are singletons), the binary 40.96 MB against 43.54 MB (the slot's layout test was in line at
+every cached read). The three patches for the branch's own working tree, their kernels and the scripts that count
+them: `build/handoff_tsrs_review/` (not in the repository; they apply in order to `build/wt_tsrs` as it is).
