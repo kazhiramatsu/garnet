@@ -20,6 +20,12 @@
 #   iter                run_golden_iter.sh（96 iteration goldens）
 #   ir-parity [snap]    exporter IR の byte 不変ゲート（P1a exporter 分割用・下記）
 #   ci                  ci_fast.sh（cargo build + unit + negative 一式）
+#   real [name...]      benchmarks/real: the pinned clones (fetch.sh), each driver's output against Node's
+#   each <cmd>...       several of the commands above in turn; fails when one did, and says which
+#   local [filter]      the local set (docs/hosted_ci.md): build, a conformance smoke (and the fixtures a
+#                       filter names, default and strict), the benchmark budgets
+#   hosted [cmd]        the hosted run of a commit, where the heavy gates run (scripts/hosted_ci.sh):
+#                       status (default) | wait | logs | rerun | run [suite...] | suites
 #
 # ir-parity: exporter リファクタの回帰検出器。
 #   scripts/gate.sh ir-parity snap   … 現在の exporter 出力を build/ir_parity/snap に固定
@@ -33,7 +39,7 @@ cd "$ROOT"
 S="$ROOT/scripts"
 
 die() { echo "[gate] $*" >&2; exit 1; }
-usage() { sed -n '2,30p' "$S/gate.sh" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,35p' "$S/gate.sh" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # ---------------------------------------------------------------- ir-parity --
 IRP_DIR="$ROOT/build/ir_parity"
@@ -142,6 +148,44 @@ run_selfconf() {
   echo "[gate] selfconf PASS ($sum)"
 }
 
+# -------------------------------------------------------------------- real --
+# The real projects (docs/real_projects.md) as a gate: a plain build of each driver, one run, the output
+# against Node's. The times it prints are not a measurement here (TSAOT_REAL_RUNS=3 on a quiet machine are).
+run_real() {
+  local names=() name rc=0 failed=""
+  if [ $# -gt 0 ]; then names=("$@")
+  else while IFS= read -r name; do names+=("$name"); done < <(awk -F'\t' '!/^#/ && NF { print $1 }' "$ROOT/benchmarks/real/pins.tsv"); fi
+  bash "$ROOT/benchmarks/real/fetch.sh" "${names[@]}" || die "real: a clone is missing"
+  for name in "${names[@]}"; do
+    TSAOT_REAL_PGO="${TSAOT_REAL_PGO:-off}" bash "$ROOT/benchmarks/real/run.sh" "$name" "${TSAOT_REAL_RUNS:-1}" || { rc=1; failed="$failed $name"; }
+  done
+  [ $rc -eq 0 ] && echo "[gate] real PASS (${names[*]})" || die "real FAIL:$failed"
+}
+
+# ------------------------------------------------------------------- local --
+# What a change is checked with on this machine before it is pushed (docs/hosted_ci.md): the tools built from
+# the sources as they are, a smoke, and what only this machine can measure. The rest runs on GitHub's runners.
+run_local() {
+  local filter="${1:-}" rc=0 f stale=0
+  echo "[gate] local: build"
+  (cd "$ROOT/analyzer" && cargo build --release --quiet) || die "local: analyzer build FAILED"
+  for f in "$ROOT"/exporter/*.ts; do [ "$f" -nt "$ROOT/exporter/exporter.js" ] && stale=1; done
+  if [ $stale -eq 1 ]; then
+    (cd "$ROOT/exporter" && ./node_modules/.bin/tsc exporter.ts class_extract.ts --module commonjs --target es2020 \
+       --skipLibCheck --moduleResolution node --esModuleInterop) || die "local: exporter build FAILED"
+  fi
+  echo "[gate] local: conformance smoke"
+  bash "$S/run_conformance.sh" basic || rc=1
+  if [ -n "$filter" ]; then
+    bash "$S/run_conformance.sh" exhaustive "$filter" || rc=1
+    TSAOT_CONF_STRICT=1 bash "$S/run_conformance.sh" exhaustive "$filter" || rc=1
+  fi
+  echo "[gate] local: benchmark budgets"
+  bash "$S/run_benchmarks.sh" || rc=1
+  [ $rc -eq 0 ] || die "local FAIL"
+  echo "[gate] local PASS: push, and read the heavy gates with 'scripts/gate.sh hosted wait'"
+}
+
 # -------------------------------------------------------------------- main --
 cmd="${1:-help}"; shift 2>/dev/null || true
 case "$cmd" in
@@ -179,6 +223,17 @@ case "$cmd" in
                   *)    die "ir-parity: unknown subcommand '${1}' (use: snap / なし=比較)" ;;
                 esac ;;
   ci)           exec bash "$S/ci_fast.sh" ;;
+  real)         run_real "$@" ;;
+  each)         [ $# -gt 0 ] || die "each: name the commands"
+                rc=0; failed=""
+                for g in "$@"; do
+                  echo "=== gate: $g ==="
+                  bash "$S/gate.sh" "$g" || { rc=1; failed="$failed $g"; }
+                done
+                [ $rc -eq 0 ] && echo "[gate] each PASS ($*)" || die "each FAIL:$failed"
+                ;;
+  local)        run_local "${1:-}" ;;
+  hosted)       exec bash "$S/hosted_ci.sh" "$@" ;;
   help|-h|--help) usage 0 ;;
   *)            echo "[gate] unknown command: $cmd"; usage 1 ;;
 esac

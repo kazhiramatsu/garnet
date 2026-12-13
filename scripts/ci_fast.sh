@@ -7,8 +7,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="$ROOT/scripts"
 rc=0
 echo "=== tsaot CI [fast: build + unit + negative] ==="
-echo ">>> build analyzer (release)"
-(cd "$ROOT/analyzer" && cargo build --release --quiet) || { echo "analyzer build FAILED"; exit 1; }
+# TSAOT_PREBUILT=1: the analyzer binary was built elsewhere (the hosted run's build job, docs/hosted_ci.md)
+if [[ "${TSAOT_PREBUILT:-0}" == 1 && -x "$ROOT/analyzer/target/release/tsaot" ]]; then
+  echo ">>> analyzer (release): prebuilt"
+else
+  echo ">>> build analyzer (release)"
+  (cd "$ROOT/analyzer" && cargo build --release --quiet) || { echo "analyzer build FAILED"; exit 1; }
+fi
 echo ">>> runtime unit tests";  bash "$S/run_runtime_tests.sh" || rc=1
 echo ">>> static mimalloc link flags"; bash "$ROOT/tests/mimalloc_static_link_gate.sh" || rc=1
 echo ">>> analyzer unit-test suites"; bash "$S/run_unit_tests.sh" || rc=1

@@ -1,0 +1,160 @@
+# The heavy gates, on GitHub's runners (docs/hosted_ci.md).
+#
+# A push runs every correctness gate of the milestone set as parallel jobs on macOS/arm64, the platform garnet
+# is developed on. What has to be measured on a quiet machine stays local: the benchmark budgets and the
+# instruction A/B (`scripts/gate.sh local`). Read a commit's result with `scripts/gate.sh hosted status`
+# (`wait`, `logs`); the suites and their commands are scripts/ci_suites.tsv.
+name: ci
+
+on:
+  push:
+    branches-ignore:
+      - "attic/**"
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "all, or suite names of scripts/ci_suites.tsv separated by spaces"
+        default: all
+
+# a newer push of a branch replaces its run; main's runs each finish
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # the runner has three cores
+  TSAOT_CONF_JOBS: "3"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # What to run: nothing when this commit already has a green run (a fast-forward of main to a branch's tested
+  # head, a second branch at the same commit), else the suites asked for. A run started by hand always runs, and
+  # is never the green run of a commit (it may be a part of the suites). A pull request of a branch of this
+  # repository is its push's run; only a fork's has a run of its own.
+  plan:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUITES: ${{ inputs.suites || 'all' }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            # (a failed query runs everything)
+            green="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&per_page=20" \
+              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"workflow_dispatch\")][0].html_url // empty" 2>/dev/null || true)"
+            if [ -n "$green" ]; then
+              run=false
+              echo "This commit is green already: $green" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          want = os.environ["SUITES"].split()
+          rows = []
+          for line in open("scripts/ci_suites.tsv"):
+              line = line.rstrip("\n")
+              if not line or line.startswith("#"):
+                  continue
+              name, minutes, command = line.split("\t", 2)
+              if "all" in want or name in want:
+                  rows.append({"name": name, "minutes": int(minutes), "run": command})
+          if not rows:
+              sys.exit("no suite of scripts/ci_suites.tsv is named by: " + " ".join(want))
+          print("matrix=" + json.dumps({"include": rows}))
+          PY
+
+  # tsaot and the exporter, built once for every suite
+  build:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: exporter/package-lock.json
+      - name: versions
+        run: |
+          sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize
+          node --version; cargo --version; rustc --version; cc --version; bash --version | head -1; python3 --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            analyzer/target
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('analyzer/Cargo.lock') }}
+      - name: exporter
+        run: cd exporter && npm ci --no-audit --no-fund && npm run build
+      - name: analyzer
+        run: cd analyzer && cargo build --release
+      - name: pack
+        run: tar -czf toolchain.tgz analyzer/target/release/tsaot exporter/*.js
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: toolchain
+          path: toolchain.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  gate:
+    needs: [plan, build]
+    if: needs.plan.outputs.run == 'true'
+    name: ${{ matrix.name }}
+    runs-on: macos-26
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: exporter/package-lock.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: toolchain
+      - name: toolchain
+        run: |
+          tar -xzf toolchain.tgz && rm toolchain.tgz
+          cd exporter && npm ci --no-audit --no-fund
+      - name: ${{ matrix.name }}
+        env:
+          GATE: ${{ matrix.run }}
+        run: |
+          echo "+ $GATE"
+          eval "$GATE"

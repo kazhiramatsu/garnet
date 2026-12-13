@@ -55,6 +55,9 @@ for i in $(seq 1 "$runs"); do
   tg+=("$(grep -o '[0-9.]* ms' "$work/err_native.txt" | head -1 | cut -d' ' -f1)")
   tn+=("$(grep -o '[0-9.]* ms' "$work/err_node.txt" | head -1 | cut -d' ' -f1)")
 done
+same=0
 if cmp -s "$work/out_native.txt" "$work/out_node.txt"; then echo "[$name] outputs identical: $(head -c 120 "$work/out_native.txt" | tr '\n' ' ')"
-else echo "[$name] OUTPUTS DIFFER"; diff "$work/out_native.txt" "$work/out_node.txt" | head -6; fi
+else echo "[$name] OUTPUTS DIFFER"; diff "$work/out_native.txt" "$work/out_node.txt" | head -6; same=1; fi
 echo "[$name] garnet $(printf '%s\n' "${tg[@]}" | median) ms, node $(printf '%s\n' "${tn[@]}" | median) ms (median of $runs; all: garnet ${tg[*]} / node ${tn[*]})"
+# (a difference is the script's failure: the gate reads the status)
+exit $same

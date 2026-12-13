@@ -1,0 +1,11 @@
+# The suites of the hosted run (.github/workflows/ci.yml, docs/hosted_ci.md): name, the job's limit in minutes,
+# the command (run from the checkout's root, with tsaot and the exporter built). One job each, in parallel.
+# `scripts/gate.sh hosted suites` prints this table; a failing job is reproduced by running its command here.
+unit	40	scripts/gate.sh unit
+ci	60	TSAOT_PREBUILT=1 scripts/gate.sh ci
+conf	60	scripts/gate.sh conf all
+conf-strict	60	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+conf-units	90	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
+conf-proof	60	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+misc	60	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
+gc	120	scripts/gate.sh gc

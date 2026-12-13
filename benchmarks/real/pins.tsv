@@ -1,0 +1,9 @@
+# The real projects' clones (docs/real_projects.md): name, repository, commit. `benchmarks/real/fetch.sh` makes
+# build/real/<name> from a line; a name whose repository is `=<other>` is a link to that clone (two drivers over
+# one project). The commits are the ones the recorded numbers were measured on: move one with its numbers.
+hono	https://github.com/honojs/hono.git	bac5c4a8bcd76b165428ce757e1185753c7935bd
+hono_app	=hono
+vue	https://github.com/vuejs/core.git	ca034820b8288ab6da3a033626a7857401ee64a5
+zod	https://github.com/colinhacks/zod.git	afdac65e0f80c0ccf9e8909da97c411567908b57
+rxjs	https://github.com/ReactiveX/rxjs.git	e5351d02e225e275ac0e497c7b66eaa5f0c88791
+yaml	https://github.com/eemeli/yaml.git	1440ecd3d1bff41e4ac399f8f6839e810328bd16
