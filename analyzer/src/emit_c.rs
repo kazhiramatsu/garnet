@@ -6696,7 +6696,9 @@ fn array_locals(
         let Some(d) = inst_def_local(inst) else { continue };
         let def = match inst {
             Inst::AllocArray { .. } => Def::Level(ARR_ALWAYS),
-            Inst::CallBuiltinStatic { builtin, .. } if builtin == "forof.arraySource" => Def::Level(ARR_ALWAYS),
+            Inst::CallBuiltinStatic { builtin, .. } if builtin == "forof.arraySource" || builtin == "forof.fusedSource" => {
+                Def::Level(ARR_ALWAYS)
+            }
             Inst::Const { value: ConstVal::Undef | ConstVal::Null, .. } => Def::Level(ARR_MAYBE),
             Inst::Copy { src, .. } => Def::Copy(src.0),
             Inst::LoadField { obj, field, cls, .. } => Def::Level(
@@ -7239,7 +7241,9 @@ fn known_array_locals(f: &Function) -> BTreeSet<u32> {
     }
     for inst in &flat {
         match inst {
-            Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } if builtin == "forof.arraySource" && once(d.0) => {
+            Inst::CallBuiltinStatic { dst: Some(d), builtin, .. }
+                if (builtin == "forof.arraySource" || builtin == "forof.fusedSource") && once(d.0) =>
+            {
                 known.insert(d.0);
             }
             Inst::AllocArray { dst, .. } if known_array_literals_enabled() && once(dst.0) => {
@@ -26704,6 +26708,18 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             if builtin == "forof.arraySource" {
                 if let Some(d) = dst {
                     s.push_str(&ctx.set_val(d.0, &format!("ts_forof_array_source({})", ctx.val(args[0].0))));
+                }
+                return;
+            }
+            // the same for a loop fused with its list's producer (sroa/inline_lists.rs): on the singleton arm
+            // (the second argument) the loop reads its element and never the list, which is then an array
+            // that is always there, Array.prototype, so that the list is an array on every path
+            if builtin == "forof.fusedSource" {
+                if let Some(d) = dst {
+                    s.push_str(&ctx.set_val(
+                        d.0,
+                        &format!("({} ? g_array_proto_v : ts_forof_array_source({}))", ctx.truthy(args[1].0), ctx.val(args[0].0)),
+                    ));
                 }
                 return;
             }

@@ -249,6 +249,7 @@ fn fuse(
 
     let single = LocalId(fresh(next, locals, false));
     let element = LocalId(fresh(next, locals, true));
+    let picked = LocalId(fresh(next, locals, true));
     let mut names = BTreeMap::new();
     for l in &callee.locals {
         names.insert(
@@ -272,10 +273,9 @@ fn fuse(
                 dst: element,
                 src: m(src),
             },
-            Arm::Existing(src) => Inst::CallBuiltinStatic {
-                dst: Some(*source),
-                builtin: builtin.clone(),
-                args: vec![m(src)],
+            Arm::Existing(src) => Inst::Copy {
+                dst: picked,
+                src: m(src),
             },
         };
         vec![
@@ -310,6 +310,18 @@ fn fuse(
     } else {
         out.extend(select);
     }
+    // The list the loop reads is defined once, after both arms, by an instruction
+    // whose result is an array on either: the existing list's source, or for the
+    // singleton an array that is never read (forof.fusedSource). Defined in the
+    // existing arm alone it was no known array where the loop reads it (a
+    // definition in a branch does not reach what follows the branch), and the
+    // existing list paid the tested accessors where the unfused loop has the
+    // known ones.
+    out.push(Inst::CallBuiltinStatic {
+        dst: Some(*source),
+        builtin: "forof.fusedSource".to_string(),
+        args: vec![picked, single],
+    });
     // Keep one copy of the user's loop body. In particular, continue and
     // labeled break still target the same loop, and an existing array's
     // length is re-read after every iteration.
