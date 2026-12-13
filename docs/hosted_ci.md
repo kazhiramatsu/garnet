@@ -1,0 +1,92 @@
+# The heavy gates run on GitHub's runners
+
+Session 373 (18). Until then every gate ran on the development machine: the milestone set (unit, the
+conformance suite in four profiles, bundler, syntax, the real projects, ci, the GC stress) is fifty minutes of
+three cores there, a slice's subset twenty, and a set that is expensive is a set that is skipped: `gate.sh
+syntax` failed for months without anyone running it, and behind its stale fixtures sat a silent wrong value
+(`new.target` in a guarded construction). The correctness gates now run on GitHub's runners at every push, all
+of them, in parallel; the development machine keeps what only it can measure.
+
+## Who runs what
+
+| | where | when |
+|---|---|---|
+| the build, a conformance smoke, the fixtures the change is about, **the benchmark budgets** | local: `scripts/gate.sh local [filter]` | before a push, about a minute |
+| the tsc-ts instruction A/B, wall times, profiles | local | when the change is about speed |
+| unit, ci, conformance (default, strict, units, proof-check), syntax, bundler, the benchmarks' outputs, the real projects, the GC stress | hosted: `.github/workflows/ci.yml` | every push |
+
+A time is measured on the development machine and nowhere else: a runner is a three-core virtual machine with
+neighbours, its times say nothing. So the benchmark budgets (`gate.sh bench`) and every A/B stay local, and the
+hosted run checks the benchmarks' outputs only (`TSAOT_NO_BUDGET=1`).
+
+## The hosted run
+
+`.github/workflows/ci.yml`, three kinds of job:
+
+- **plan** (a few seconds) decides what runs. A commit that already has a green run runs nothing: main
+  fast-forwarded to a branch's tested head, a second branch at the same commit. A run started by hand always
+  runs, and never counts as a commit's green run (it may be a part of the suites).
+- **build** (about a minute) builds tsaot and the exporter once and hands them to the suites as an artifact.
+- **one job per suite** of `scripts/ci_suites.tsv` (name, limit in minutes, command), in parallel, each on a
+  fresh `macos-26` runner: macOS on arm64 with the Apple clang of the development machine, the platform garnet
+  is developed on. `scripts/gate.sh hosted suites` prints the table.
+
+A push to any branch starts a run, except a branch under `attic/` and a push that changes nothing but
+documentation (`docs/**`, `**/*.md`, `LICENSE`). A newer push of a branch cancels the branch's run in progress;
+main's runs each finish. A pull request from a fork has a run of its own; one from a branch of the repository is
+its push's run.
+
+Node is the version in `.node-version` on both sides: the conformance oracle is that V8, and a fixture that
+passes under one Node and fails under another is a difference of oracles, not of garnet. Rust is the runner's
+stable (newer than the development machine's, which is the point: a build that a current toolchain refuses is
+found here). The runner's `bash` is macOS's 3.2 where the development machine's may be Homebrew's 5: a script
+that needs more than 3.2 fails on the runner first, as it would for a user.
+
+## Reading a run
+
+```bash
+scripts/gate.sh hosted            # the run that covers HEAD and its jobs (status)
+scripts/gate.sh hosted wait       # the same when it has finished; exit status 0 = green; a red run's failed logs
+scripts/gate.sh hosted logs       # the failed steps' output again (HOSTED_LOG_LINES=N lines a job, default 120)
+scripts/gate.sh hosted rerun      # the failed jobs once more: a runner's failure, not the code's
+scripts/gate.sh hosted run gc     # a run by hand of some suites on the current branch as pushed (default: all)
+```
+
+Each takes a commit (default `HEAD`). The run that covers a commit is its own, or its nearest ancestor's when
+nothing but documentation changed since: a push of the progress log alone starts no run, and the commit under
+it is the one that was tested. `gh` must be logged in; when it holds several accounts the one named like the
+repository's owner is used.
+
+A failing job is reproduced with its command from `scripts/ci_suites.tsv`, run in the checkout: the jobs run
+the same `scripts/gate.sh` commands a developer does, with nothing of their own.
+
+## The rule
+
+- **Before a push**: `scripts/gate.sh local`, with a filter that names the fixtures of the change
+  (`scripts/gate.sh local '^array_fields'`). It builds, runs the smoke and the filter (default and strict) and
+  the benchmark budgets. A change about speed adds its A/B.
+- **Before main**: the hosted run that covers the commit is green (`scripts/gate.sh hosted wait`). Main is
+  fast-forwarded to a commit that was tested; the push to main then runs nothing.
+- A red hosted run is the next thing to fix, before more work lands on top of it. A run that is red for the
+  runner's reasons (a download, a cancelled job) is run again with `rerun`, and a test that is red there and
+  green here is a finding about the test or about the platform's version: it is investigated, not rerun until
+  it passes.
+- The local gates all still exist (`scripts/gate.sh conf all`, `unit`, `gc`, ...): they are how a hosted failure
+  is reproduced and how a fix is checked before the next push. They are no longer run as a set.
+
+## Adding a gate
+
+A gate is a `scripts/gate.sh` command. To run it hosted, add a line to `scripts/ci_suites.tsv` (a suite of its
+own when it takes minutes, a word in `misc`'s `each` list when it takes seconds). A gate that needs something
+outside the repository says how to fetch it at a pinned version, as `benchmarks/real/fetch.sh` does for the
+real projects (`benchmarks/real/pins.tsv`): the runner starts from a clone.
+
+What is not hosted, and why: the benchmark budgets and the A/Bs (times); the tsc-ts builds and their
+comparisons (corpora and a library tree that live on the development machine); test262 (hours, and its own
+schedule: `scripts/test262/`).
+
+## Costs and limits
+
+The repository is public: standard runners are free of charge. The limits that shape the workflow are the
+concurrency of macOS jobs (five at a time on the free plan, so eight suites run in two waves) and a job's six
+hours. An artifact (the built tools) is kept one day.

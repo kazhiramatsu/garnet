@@ -83,7 +83,8 @@ describe() { # <sha>: one line for the covering run
   local sha="$1" what
   if [ "$RUN_SHA" = "$sha" ]; then what="the run of this commit"
   else what="the run of ${RUN_SHA:0:7}; only documentation changed since"; fi
-  local verdict="$RUN_STATUS"
+  # (a run with jobs waiting for a runner says "queued" while others run: it is running either way)
+  local verdict="running"
   [ "$RUN_STATUS" = completed ] && verdict="$RUN_CONCLUSION"
   echo "[hosted] ${sha:0:7}: $verdict  $RUN_URL  ($what)"
 }
@@ -97,30 +98,24 @@ no_run() { # <sha>
   fi
 }
 
+# the end of each failed job's failing step (a job's log is there when the job ends, the run's only when the run does)
 failed_logs() { # <run id>
-  local lines="${HOSTED_LOG_LINES:-120}"
-  gh run view "$1" --repo "$REPO" --log-failed 2>/dev/null |
-    python3 -B -c '
+  local lines="${HOSTED_LOG_LINES:-120}" id name
+  while IFS=$'\t' read -r id name; do
+    [ -n "$id" ] || continue
+    gh api "repos/$REPO/actions/jobs/$id/logs" 2>/dev/null |
+      python3 -B -c '
 import sys, re
-keep = int(sys.argv[1])
-jobs = {}
-order = []
-for line in sys.stdin:
-    parts = line.rstrip("\n").split("\t", 2)
-    if len(parts) < 3:
-        continue
-    job, step, text = parts
-    text = re.sub(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", text)
-    if job not in jobs:
-        jobs[job] = []
-        order.append(job)
-    jobs[job].append((step, text))
-for job in order:
-    rows = jobs[job]
-    print("===== %s: %s (the last %d of %d lines) =====" % (job, rows[-1][0], min(keep, len(rows)), len(rows)))
-    for _, text in rows[-keep:]:
-        print(text)
-' "$lines"
+keep, name = int(sys.argv[1]), sys.argv[2]
+rows = [re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", line.rstrip("\n")) for line in sys.stdin]
+# the failing step ends at the first error annotation; what follows is the cleanup of the job
+end = next((i + 1 for i, row in enumerate(rows) if row.startswith("##[error]")), len(rows))
+rows = [re.sub(r"\x1b\[[0-9;]*m", "", row) for row in rows[max(0, end - keep):end]]
+print("===== %s (the last %d lines of its failing step) =====" % (name, len(rows)))
+print("\n".join(rows))
+' "$lines" "$name"
+  done < <(gh api "repos/$REPO/actions/runs/$1/jobs?per_page=100&filter=latest" \
+             --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | [.id, .name] | @tsv' 2>/dev/null)
 }
 
 cmd="${1:-status}"; shift 2>/dev/null || true

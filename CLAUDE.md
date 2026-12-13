@@ -35,6 +35,10 @@ Rust in §315; selfhost is kept as a performance metric).
   behind a single predictable branch).
 - Completion criteria: **all conformance green + ci_fast/unit + bench (perf budget) + bundler all
   green.** Add a minimal conformance test for each new feature.
+- **The heavy gates run on GitHub's runners, not on the development machine** (`docs/hosted_ci.md`, Session
+  373): before a push `scripts/gate.sh local '<filter>'` (build, a smoke, the change's fixtures, the benchmark
+  budgets: about a minute); the push starts every correctness gate in parallel; `scripts/gate.sh hosted wait`
+  reads the result, which is green before main. Times (budgets, A/Bs) are measured locally only.
 
 ## Layout
 - `exporter/` … TS→IR. The sole frontend implementation. A primary development target.

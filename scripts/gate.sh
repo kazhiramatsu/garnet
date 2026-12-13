@@ -167,18 +167,20 @@ run_real() {
 # the sources as they are, a smoke, and what only this machine can measure. The rest runs on GitHub's runners.
 run_local() {
   local filter="${1:-}" rc=0 f stale=0
+  # (the build and the tests at a low priority and on a few cores: the machine is someone's desk; the
+  # benchmarks at the priority their budgets were set at)
   echo "[gate] local: build"
-  (cd "$ROOT/analyzer" && cargo build --release --quiet) || die "local: analyzer build FAILED"
+  (cd "$ROOT/analyzer" && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" nice -n 12 cargo build --release --quiet) || die "local: analyzer build FAILED"
   for f in "$ROOT"/exporter/*.ts; do [ "$f" -nt "$ROOT/exporter/exporter.js" ] && stale=1; done
   if [ $stale -eq 1 ]; then
-    (cd "$ROOT/exporter" && ./node_modules/.bin/tsc exporter.ts class_extract.ts --module commonjs --target es2020 \
+    (cd "$ROOT/exporter" && nice -n 12 ./node_modules/.bin/tsc exporter.ts class_extract.ts --module commonjs --target es2020 \
        --skipLibCheck --moduleResolution node --esModuleInterop) || die "local: exporter build FAILED"
   fi
   echo "[gate] local: conformance smoke"
-  bash "$S/run_conformance.sh" basic || rc=1
+  nice -n 12 bash "$S/run_conformance.sh" basic || rc=1
   if [ -n "$filter" ]; then
-    bash "$S/run_conformance.sh" exhaustive "$filter" || rc=1
-    TSAOT_CONF_STRICT=1 bash "$S/run_conformance.sh" exhaustive "$filter" || rc=1
+    nice -n 12 bash "$S/run_conformance.sh" exhaustive "$filter" || rc=1
+    TSAOT_CONF_STRICT=1 nice -n 12 bash "$S/run_conformance.sh" exhaustive "$filter" || rc=1
   fi
   echo "[gate] local: benchmark budgets"
   bash "$S/run_benchmarks.sh" || rc=1

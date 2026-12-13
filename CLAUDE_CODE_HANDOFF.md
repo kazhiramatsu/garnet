@@ -157,7 +157,11 @@ Verdicts: `OK` = match / `DIFF` = wrong value (fix with top priority) / `REJECT`
 
 ## 5. full CI gate (after each fix, always pass all of it; all repo-relative)
 
-**Recommended: run all gates with a single parallel driver (about 2x faster, ~40s warm).**
+**Since Session 373 the full set runs on GitHub's runners at every push (`docs/hosted_ci.md`): locally run
+`scripts/gate.sh local '<filter>'`, push, and read the result with `scripts/gate.sh hosted wait`.** The drivers
+below remain for a machine without the hosted run and for reproducing one of its failures.
+
+**A single parallel driver for all gates (about 2x faster than the sequential list, ~40s warm).**
 ```bash
 cd "$ROOT"
 bash scripts/ci_par.sh        # exit 0 = all green. Builds once → correctness suites in parallel → perf measured alone. Prints a summary.

@@ -699,16 +699,23 @@ Garnet is tested against Node.js: the conformance suite compiles each test
 program with Garnet and compares its output with V8's.
 
 ```bash
+bash scripts/gate.sh local      # build, a conformance smoke, the benchmark budgets
 bash scripts/gate.sh conf all   # conformance against Node.js
 bash scripts/gate.sh unit       # unit tests
 bash scripts/gate.sh bundler    # multi-module programs
-bash scripts/ci_par.sh          # the full CI, including benchmark budgets
 ```
 
-The full CI is heavy. Forced-GC stress runs only when asked for, with
-`TSAOT_CI_GC_STRESS=1` or `bash scripts/gate.sh gc`. `TSAOT_PHASE_TIMINGS=1`
-makes the analyzer report its phase timings on standard error. The working
-handbook for contributors is [`docs/agent_workflow.md`](docs/agent_workflow.md).
+The full set is heavy, so it runs on GitHub's runners at every push
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml),
+[`docs/hosted_ci.md`](docs/hosted_ci.md)): the unit tests, conformance in four
+build profiles, the bundler and syntax suites, real projects against Node.js,
+and the garbage collector's stress run. `bash scripts/gate.sh hosted` shows the
+result for the current commit. Timings are measured on a quiet machine only:
+`bash scripts/gate.sh bench` checks the benchmark budgets, and
+`bash scripts/ci_par.sh` is the whole set on one machine.
+`TSAOT_PHASE_TIMINGS=1` makes the analyzer report its phase timings on standard
+error. The working handbook for contributors is
+[`docs/agent_workflow.md`](docs/agent_workflow.md).
 
 ## License
 

@@ -15578,3 +15578,35 @@ same in both, from 2026-07-30): `bigint_literal`, `import_meta` and `new_target`
 has supported since, and `using_declaration` / `await_using_declaration` stop at TypeScript's own error for
 `Symbol.dispose` under the gate's library target, not at an UNSUPPORTED. To do: move the three to fixtures that run,
 and give the two a library target that has the symbols.
+
+### Session 373 (18): the syntax gate fixed (it hid a wrong `new.target`); the heavy gates move to GitHub's runners (Kaz: "CIの重い処理はhostedへ移してローカルは軽くしてください")
+
+**The syntax gate.** The five reject fixtures that failed were features that had landed since the fixtures were
+written (BigInt literals, `import.meta`, `new.target`, `using`, `await using`): they are typed programs of the syntax
+layer now (`syntax/syntax_bigint_literals`, `syntax_meta_properties`, `syntax_using_declarations`; the earlier coverage
+of all five was `@ts-nocheck`), the legality check takes the exporter's own module options (`import.meta` is legal
+under them), and `tests/conformance/KNOWN_GAPS.md` lists the four rejects that remain (decorators, auto-accessors,
+import attributes, `import =`). `gate.sh syntax`: 18/18 fixtures, 4/4 rejects.
+
+**What the stale fixture hid.** The `new.target` reject fixture, run instead of expected to fail, printed false where
+V8 prints true: a constructor function with a `this` parameter, constructed at a guarded site
+(docs/guarded_construction_design.md: `construct.begin`, the body called directly, `construct.end`), found nothing
+left for its `newtarget.take` and read undefined, silently, on main. The site now leaves the function before the
+direct call (`newtarget.leave` -> `ts_leave_new_target`, what `ts_construct` does), only for a candidate that reads
+`new.target`, so no other program's code moves. Fixture `functions/new_target_guarded_construction` (a plain call
+between two constructions, a call before the read, a constructor constructing itself, the callable constructor, a
+loop); the generated IR has nine guarded sites with the leave. Lesson, in KNOWN_GAPS: a reject fixture of a feature
+that lands moves to a fixture that runs in the same commit, and a gate nothing runs goes stale.
+
+**The hosted run** (`docs/hosted_ci.md`, `.github/workflows/ci.yml`). Every correctness gate of the milestone set
+runs on GitHub's runners at each push, as parallel jobs on `macos-26` (arm64, Apple clang 21 as on the development
+machine, Node pinned by `.node-version`): `scripts/ci_suites.tsv` is the table (unit; ci; conformance default,
+strict, units and proof-check; `misc` = syntax + bundler + the benchmarks' outputs + the real projects; the GC
+stress). A `plan` job skips a commit that is green already (main fast-forwarded to a tested head), a `build` job
+builds tsaot and the exporter once (about a minute) and hands them over. A push of documentation alone starts no
+run. Locally: `scripts/gate.sh local [filter]` (build, a smoke, the change's fixtures in both profiles, the
+benchmark budgets: about a minute, at a low priority except the benchmarks) and the A/Bs, which need this machine's
+clock; `scripts/gate.sh hosted status|wait|logs|rerun|run` reads the run that covers a commit (its own, or its
+nearest ancestor's when only documentation changed since). New gates: `gate.sh real` (the real projects at the
+commits of `benchmarks/real/pins.tsv`, fetched by `benchmarks/real/fetch.sh`; `run.sh` now fails when the outputs
+differ, it printed and exited 0) and `gate.sh each`.

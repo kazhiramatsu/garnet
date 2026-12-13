@@ -207,6 +207,20 @@ Keep in mind the whole-program premise that module linking is nearly free thanks
 
 ## 5. Testing after a bug fix (the required gates depend on the kind of change)
 
+**Where the gates run (Session 373, `docs/hosted_ci.md`).** The heavy correctness gates run on GitHub's runners
+at every push; the development machine runs the light set and what only it can measure:
+
+```bash
+scripts/gate.sh local '<filter>'   # before a push: build, a smoke, the fixtures the filter names (default and
+                                   # strict), the benchmark budgets. About a minute.
+git push                           # starts the hosted run: unit, ci, conformance in four profiles, syntax,
+                                   # bundler, the benchmarks' outputs, the real projects, the GC stress
+scripts/gate.sh hosted wait        # its result; a red run prints the failed jobs' logs. Green before main.
+```
+
+A hosted failure is reproduced with the suite's command (`scripts/gate.sh hosted suites`), which is one of the
+commands below: they all still run locally, one at a time, when a fix needs checking before the next push.
+
 First determine **the kind of change**. This decides what validation you need:
 
 | Kind | Example | Generated C | Required gates |
@@ -241,7 +255,7 @@ When an exporter/analyzer change produces a new IR/optimization pattern, **the f
 
 ### Completion criteria (CLAUDE.md)
 
-**All conformance green + unit + bench (perf budget) + all bundler green + `gate.sh ci`** (the negative tests and the link gates; it had gone unrun for sessions until 358), plus gate gc if you touched GC, and selfconf/emitc_diff if you touched the exporter.
+**`gate.sh local` green on the development machine (the benchmark budgets are there) and the hosted run that covers the commit green** (`gate.sh hosted wait`: all conformance in its four profiles, unit, ci, syntax, bundler, the real projects, the GC stress; a gate that nothing runs goes stale, as `gate.sh ci` did until Session 358 and `gate.sh syntax` until 373), plus selfconf/emitc_diff if you touched the exporter.
 **Zero perf regression** (if you add a branch to the hot path, gate it behind a single predictable branch).
 
 ---
@@ -450,7 +464,7 @@ Two tools that look right are wrong on garnet's binaries, and one works:
 2. Compare node (V8) and garnet output with a bash probe → minimally reproduce the DIFF.
 3. Make a targeted fix in `runtime/ts_rt.c` or `exporter/exporter.ts` (verify with generated C / lldb / RT_STATS / temporary instrumentation).
 4. Add a regression test to `tests/conformance/exhaustive/…`.
-5. Depending on the kind of change, run `scripts/gate.sh conf all` + unit (+ gc / bundler / selfconf / emitc_diff).
+5. `scripts/gate.sh local '<the fixture>'`, push, `scripts/gate.sh hosted wait` (the full set runs on GitHub's runners, `docs/hosted_ci.md`).
 6. Append a session note to the end of `docs/TODO.md`. Commit on the user's instruction (English, with a `Verified:` line).
 
 ### Gotcha: a test that forks runs under a process cap and a time limit
