@@ -13,7 +13,7 @@
 #   selfconf [filter]   analyzer_conformance.sh（凍結TS の V8 差分）+ PASS/FAIL 判定
 #   bundler             run_bundler_tests.sh（40 fixture）
 #   unit                run_runtime_tests.sh + run_unit_tests.sh + tests/closed_receivers.sh + tests/proof_check_gate.sh + tests/array_fields_gate.sh + tests/typed_json_schema_gate.sh + tests/pgo_build_gate.sh
-#   gc                  run_gc_stress.sh
+#   gc                  run_gc_stress.sh (hosted only: refused on a development machine without TSAOT_GC_STRESS_LOCAL=1)
 #   bench [filter]      run_benchmarks.sh（correctness + time budget）
 #   bench-correct       ci_bench_correct1.sh + ci_bench_correct2.sh（budget なし全シャード）
 #   tsc <root> <mode>   run_tsc_conformance.sh <ts-root> <runtime|loud> [filter]
@@ -210,7 +210,11 @@ case "$cmd" in
                 bash "$S/../tests/math_v8_parity/run.sh" || rc=1
                 [ $rc -eq 0 ] && echo "[gate] unit PASS" || die "unit FAIL"
                 ;;
-  gc)           exec bash "$S/run_gc_stress.sh" ;;
+  gc)           # hosted only (docs/hosted_ci.md): half an hour of three cores, the suites `gc` and `gc-knobs`
+                if [ -z "${GITHUB_ACTIONS:-}" ] && [ "${TSAOT_GC_STRESS_LOCAL:-0}" != 1 ]; then
+                  die "gc: the GC stress runs on the hosted runners, not here: push and read it with 'scripts/gate.sh hosted wait' (TSAOT_GC_STRESS_LOCAL=1 runs it on this machine)"
+                fi
+                exec bash "$S/run_gc_stress.sh" ;;
   bench)        exec bash "$S/run_benchmarks.sh" "${1:-}" ;;
   bench-correct) rc=0
                 bash "$S/ci_bench_correct1.sh" || rc=1

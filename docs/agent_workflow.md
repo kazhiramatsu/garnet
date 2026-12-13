@@ -225,7 +225,7 @@ First determine **the kind of change**. This decides what validation you need:
 
 | Kind | Example | Generated C | Required gates |
 |---|---|---|---|
-| **A. Runtime only** | A behavior fix in `ts_rt.c` | **Unchanged** | conf + unit + gc (+ bench if affected). **parity is irrelevant** (emitc_diff compares generated C) |
+| **A. Runtime only** | A behavior fix in `ts_rt.c` | **Unchanged** | conf + unit + gc (+ bench if affected). **parity is irrelevant** (emitc_diff compares generated C). gc is hosted only: `gate.sh gc` refuses to run locally |
 | **B. exporter / output change** | A fix that changes the IR / generated C | Changes | conf + bundler + selfconf + **emitc_diff** (if it diverges from the frozen twin, move it to the allowlist) |
 | **C. Behavior-preserving Rust refactor** | A non-functional change to emit_c.rs | Byte-identical is the goal | **byte-parity via emitc_diff** is primary. conf/unit too |
 
@@ -234,7 +234,7 @@ Commands (single entry point `scripts/gate.sh <cmd>`):
 ```bash
 scripts/gate.sh conf all      # all conformance (V8 differential) ★ main gate
 scripts/gate.sh unit          # runtime unit + analyzer unit
-scripts/gate.sh gc            # GC stress (threshold=1 × O2/ASan/runtime)
+scripts/gate.sh gc            # GC stress (threshold=1 × O2/ASan/runtime): hosted only, refused on a development machine
 scripts/gate.sh bundler       # module bundling (multi-file fixtures; a .tsx beside entry.ts tests JSX: mf picks the transform by pragma)
 scripts/gate.sh bench [flt]   # correctness of 99 benchmarks + time budget
 scripts/gate.sh selfconf      # V8 differential of the frozen twin

@@ -711,8 +711,8 @@ The full set is heavy, so it runs on GitHub's runners at every push
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml),
 [`docs/hosted_ci.md`](docs/hosted_ci.md)): the unit tests, conformance in four
 build profiles, the bundler and syntax suites, real projects against Node.js,
-and the garbage collector's stress run. `bash scripts/gate.sh hosted` shows the
-result for the current commit. Timings are measured on a quiet machine only:
+and the garbage collector's stress run (hosted only: it is the heaviest).
+`bash scripts/gate.sh hosted` shows the result for the current commit. Timings are measured on a quiet machine only:
 `bash scripts/gate.sh bench` checks the benchmark budgets, and
 `bash scripts/ci_par.sh` is the whole set on one machine.
 `TSAOT_PHASE_TIMINGS=1` makes the analyzer report its phase timings on standard

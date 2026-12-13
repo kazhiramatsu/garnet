@@ -71,8 +71,14 @@ the same `scripts/gate.sh` commands a developer does, with nothing of their own.
   runner's reasons (a download, a cancelled job) is run again with `rerun`, and a test that is red there and
   green here is a finding about the test or about the platform's version: it is investigated, not rerun until
   it passes.
-- The local gates all still exist (`scripts/gate.sh conf all`, `unit`, `gc`, ...): they are how a hosted failure
+- The local gates all still exist (`scripts/gate.sh conf all`, `unit`, ...): they are how a hosted failure
   is reproduced and how a fix is checked before the next push. They are no longer run as a set.
+- **The GC stress is hosted only** (Kaz, 2026-12-13: "GCストレスは重いのでローカルから外せませんか"). It is the
+  heaviest gate (every allocation a collection, under ASan too), so `scripts/gate.sh gc` refuses to run on a
+  development machine (`TSAOT_GC_STRESS_LOCAL=1` is the way past, for a failure that only reproduces there). A
+  change to the collector, to rooting or to a cell's layout is pushed and read from the `gc` and `gc-knobs`
+  suites; what runs locally for it is the one program that shows the problem, under
+  `TSAOT_GC_YOUNG_THRESHOLD=1`, not the fixtures as a set.
 
 ## Adding a gate
 
