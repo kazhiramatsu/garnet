@@ -54,4 +54,20 @@ sys.exit(1 if bad else 0)
 PY
 done
 [ "$fail" = 0 ] || exit 1
+# A shaped object's slot is two loads in either layout: ts_obj_slot_ptr reads the one word and takes no
+# accessor that tests the layout (with obj_map there, an array's named property cost a third load and a
+# branch at every cached read: +21% of a loop's instructions).
+python3 - "$ROOT/runtime/ts_rt.h" <<'PY' || exit 1
+import re, sys
+s = open(sys.argv[1]).read()
+m = re.search(r"static inline tsv\* ts_obj_slot_ptr\(ts_object\* o, uint32_t slot\)\{(.*?)\n\}", s, re.S)
+if not m:
+    sys.exit("[propmap] FAIL: ts_obj_slot_ptr not found; update tests/propmap_access_gate.sh")
+body = m.group(1)
+for word in ("obj_map", "TS_HDR_SIDECAR", "dyn_vals"):
+    if word in body:
+        sys.exit("[propmap] FAIL: ts_obj_slot_ptr tests the layout (%s): a shaped slot is the word and an index" % word)
+if "ts_obj_ext_vals" not in body:
+    sys.exit("[propmap] FAIL: ts_obj_slot_ptr does not read the shared word (ts_obj_ext_vals)")
+PY
 echo "[propmap] PASS: the property map is read only through obj_map, obj_map_plain and ts_obj_ext_vals"
