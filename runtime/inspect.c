@@ -863,22 +863,10 @@ static int ins_iterator_preview(tsv v, ins_ctx* c, int rt, ins_list* out, char* 
   c->indentation += 2;
   if (!done){
     for (uint32_t i = 0; printed < (uint32_t)c->max_array; i++){
-      tsv key, val = TS_UNDEFINED;
-      uint64_t* order;
-      if (is_set){
-        ts_set_t* st = (ts_set_t*)ts_ptr(src);
-        if (i >= st->len) break;
-        key = st->elems[i];
-        order = st->iteration_order;
-        val = key;
-      } else {
-        ts_map* m = (ts_map*)ts_ptr(src);
-        if (i >= m->len) break;
-        key = m->keys[i];
-        order = m->iteration_order;
-        val = m->vals[i];
-      }
-      if (key == TS_MAPSET_HOLE || (double)(order ? order[i] : (uint64_t)i + 1u) <= last) continue;
+      mapset_view view = mapset_cursor_view(src);
+      if (i >= view.len) break;
+      tsv key = view.keys[i], val = view.vals[i];
+      if (key == TS_MAPSET_HOLE || mapset_order(view, i) <= last) continue;
       printed++;
       ts_gc_root(&val);
       if (entries){

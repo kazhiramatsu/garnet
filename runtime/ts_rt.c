@@ -335,8 +335,9 @@ static uint64_t* g_cage_bitmaps = NULL;
    collector knows; the allocator sets it, a death clears it, and after a
    collection the bits of the blocks allocated into are intersected with
    the marks (a dead young cell of a kind without side buffers is never
-   visited otherwise). Only maintained while g_conservative_roots. */
+   visited otherwise). Old cells can outlive a switch to precise roots. */
 static uint64_t* g_cage_alloc_bits = NULL;
+static int g_alloc_bits_pending = 0;  /* allocations tracked before the last switch off */
 static uint32_t* g_alloc_dirty = NULL;     /* cell blocks allocated into since the last collection */
 static size_t g_alloc_dirty_len = 0, g_alloc_dirty_cap = 0;
 static uint32_t g_free_blocks = 0;        /* single free blocks (index + 1) */
@@ -1016,7 +1017,7 @@ void ts_rt_stat_static_miss_slot(tsv obj, ts_key key){
     if (o->h.kind == TS_KIND_OBJECT && ts_obj_shape_id(o) != TS_SHAPE_NONE){
       idx = 16u;
       const ts_key* ks = g_ts_shape_keys[ts_obj_shape_id(o)];
-      for (uint32_t i = 0; i < obj_map_plain(o)->len; i++) if (ks[i] == key){ idx = i < 16u ? i : 16u; break; }
+      for (uint32_t i = 0; i < obj_map(o)->len; i++) if (ks[i] == key){ idx = i < 16u ? i : 16u; break; }
     }
   }
   g_ts_static_miss_slot[(uint32_t)key * 18u + idx]++;
@@ -2185,7 +2186,10 @@ int g_conservative_roots = 0;
 /* (the young classes' next allocations through the slow path, which sets the cells' bits) */
 void ts_gc_set_conservative_roots(int on){
   /* Runs handed out while the allocation bitmap was active still need their bits. */
-  if (g_conservative_roots && !on) gc_alloc_count_all();
+  if (g_conservative_roots && !on){
+    gc_alloc_count_all();
+    g_alloc_bits_pending = 1;
+  }
   g_conservative_roots = on;
   gc_alloc_limits_force();
 }
@@ -3167,8 +3171,7 @@ static tsv ts_new_array_impl(uint32_t len, int pretenured){
   ts_array* a = pretenured
     ? gc_alloc_pretenured(sizeof(ts_array), TS_KIND_ARRAY)
     : gc_alloc(sizeof(ts_array), TS_KIND_ARRAY);
-  a->o.proto = ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL;
-  a->o.shape = TS_SHAPE_EMPTY;   /* named properties (NodeArray's pos/end/...) are shaped: the caches apply */
+  ts_array_init_header(a, ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL);   /* named properties (NodeArray's pos/end/...) are shaped: the caches apply */
   array_init_storage(a, len);
   tsv arr = ts_obj(a);
   if (pretenured) ts_write_barrier(arr, a->o.proto);
@@ -3184,8 +3187,7 @@ tsv ts_new_array(uint32_t len){ return ts_new_array_impl(len, 0); }
 tsv ts_new_array_compact(uint32_t len){
   if (len <= TS_ARRAY_INLINE_CAP || len > TS_ARRAY_COMPACT_MAX) return ts_new_array(len);
   ts_array* a = gc_alloc(ts_array_cell_bytes(len), TS_KIND_ARRAY);
-  a->o.proto = ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL;
-  a->o.shape = TS_SHAPE_EMPTY;
+  ts_array_init_header(a, ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL);
   a->len = len; a->cap = len; a->data = ts_array_cell_elements(a);
   for (uint32_t i = 0; i < len; i++) a->data[i] = TS_ARRAY_HOLE;
   return ts_obj(a);
@@ -3214,8 +3216,7 @@ static tsv new_array_lit_impl(uint32_t n, const tsv* vals, int pretenured){
     array_init_storage(a, n);
     for (uint32_t i = 0; i < n; i++) a->data[i] = vals[i];
   }
-  a->o.proto = ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL;
-  a->o.shape = TS_SHAPE_EMPTY;
+  ts_array_init_header(a, ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL);
   a->len = n;
   tsv arr = ts_obj(a);
   if (pretenured){
@@ -3231,8 +3232,7 @@ static inline tsv new_array_lit4_impl(uint32_t n, tsv a, tsv b, tsv c, tsv d, in
   uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
   size_t size = ts_array_cell_bytes(cap);
   ts_array* arr = pretenured ? gc_alloc_pretenured(size, TS_KIND_ARRAY) : gc_alloc(size, TS_KIND_ARRAY);
-  arr->o.proto = ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL;
-  arr->o.shape = TS_SHAPE_EMPTY;
+  ts_array_init_header(arr, ts_proto_ref(g_array_proto_v) ? g_array_proto_v : TS_NULL);
   arr->len = n; arr->cap = cap;
   arr->data = ts_array_cell_elements(arr);
   arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
@@ -3264,8 +3264,7 @@ tsv ts_new_array_lit4_site(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site
       RT_STAT_INC(young_alloc);
       ts_array* arr = (ts_array*)p;
       arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.gen = TS_GEN_YOUNG; arr->o.h.spare = (uint16_t)site;
-      arr->o.proto = g_array_proto_v;
-      arr->o.shape = TS_SHAPE_EMPTY;
+      ts_array_init_header(arr, g_array_proto_v);
       arr->len = n; arr->cap = cap;
       arr->data = ts_array_cell_elements(arr);
       arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
@@ -3323,7 +3322,7 @@ void ts_array_set(tsv arr, uint32_t i, tsv v){
     return;
   }
   ts_array* a = ts_obj_ptr(arr);
-  uint32_t integ = ts_obj_integrity(&a->o);
+  uint32_t integ = ts_obj_integrity((ts_object*)a);
   if (TS_RT_UNLIKELY(integ)){
     /* strict: a frozen array's element writes throw; a sealed or
        non-extensible array (Object.seal, Object.preventExtensions) takes a
@@ -3743,8 +3742,8 @@ static void obj_to_dictionary(ts_object* o);
 static void shape_check(const ts_object* o){
   uint32_t id = ts_obj_shape_id(o);
   if (id == TS_SHAPE_NONE) return;
-  if (shape_depth(id) != obj_map_plain(o)->len){ fprintf(stderr, "tsaot: shape depth %u != len %u\n", shape_depth(id), obj_map_plain(o)->len); abort(); }
-  if (obj_map_plain(o)->len && !shape_keys(id)){ fprintf(stderr, "tsaot: shape %u has no key vector\n", id); abort(); }
+  if (shape_depth(id) != obj_map(o)->len){ fprintf(stderr, "tsaot: shape depth %u != len %u\n", shape_depth(id), obj_map(o)->len); abort(); }
+  if (obj_map(o)->len && !shape_keys(id)){ fprintf(stderr, "tsaot: shape %u has no key vector\n", id); abort(); }
 }
 #define SHAPE_CHECK(o) shape_check(o)
 #else
@@ -3930,7 +3929,8 @@ static void obj_to_dictionary(ts_object* o){
   if (o->h.gen == TS_GEN_OLD) gc_cards_all(&o->h); /* slots renumber: a remembered range would be stale */
   if (!obj_shaped(o)) return;
   uint32_t sid = ts_obj_shape_id(o);
-  uint32_t len = obj_map_plain(o)->len, oldcap = obj_map_plain(o)->cap;
+  ts_propmap* m = obj_map(o);
+  uint32_t len = m->len, oldcap = m->cap;
   ts_prop* v = NULL;
   uint32_t cap = 0;
   if (len){
@@ -3943,8 +3943,9 @@ static void obj_to_dictionary(ts_object* o){
   }
   /* the inline area stays allocated (inline_cap keeps the cell size honest)
      but a dictionary never reads it; the external vector is released. */
-  if (oldcap) gc_owned_free(obj_map_plain(o)->props);
-  obj_map_plain(o)->props = v; obj_map_plain(o)->cap = cap;
+  if (oldcap) gc_owned_free(m->props);
+  /* An empty array can become a dictionary before it acquires a map. */
+  if (oldcap || len){ m->props = v; m->cap = cap; }
   ts_obj_set_shape(o, TS_SHAPE_NONE);
   if (len >= TS_PROP_INDEX_MIN) prop_index_rebuild(o, len);
 }
@@ -3955,7 +3956,7 @@ static void obj_to_dictionary(ts_object* o){
 static ts_pref props_append_f(ts_object* o, ts_key key, uint32_t next_shape, uint8_t flags){
   int shaped = obj_shaped(o);
   if (shaped && next_shape == TS_SHAPE_NONE){ obj_to_dictionary(o); shaped = 0; }
-  ts_propmap* m = shaped ? obj_map_plain(o) : obj_map_w(o);   /* a sidecar object's sidecar, made on its first property */
+  ts_propmap* m = obj_map_w(o);   /* a sidecar object's sidecar, made on its first property */
   if (shaped){
     /* slots below inline_cap are in the cell; m->cap counts external slots. */
     uint32_t icap = o->h.inline_cap;
@@ -3992,7 +3993,7 @@ static ts_pref props_append(ts_object* o, ts_key key, uint32_t next_shape){
 static ts_pref prop_find(ts_object* o, ts_key key){
   RT_STAT_INC(find_prop_calls); RT_STAT_KEY(g_key_prop_find, key);
   if (obj_shaped(o)){
-    uint32_t len = obj_map_plain(o)->len;
+    uint32_t len = obj_map(o)->len;
     uint32_t sid = ts_obj_shape_id(o);
     if (len >= TS_PROP_INDEX_MIN && g_shapes[sid].vec && g_shapes[sid].vec->index){
       uint32_t probes = 0;
@@ -4349,11 +4350,11 @@ tsv ts_object_is_extensible(tsv v){
 }
 /* Frozen check used by the array mutators (pop/shift/sort/...): a frozen array
    must not be mutated. */
-static inline int ts_arr_frozen(tsv v){ return (ts_obj_integrity(&((ts_array*)ts_ptr(v))->o) & 1u) != 0; }
+static inline int ts_arr_frozen(tsv v){ return (ts_obj_integrity((ts_object*)ts_ptr(v)) & 1u) != 0; }
 /* An Array.prototype method writes with Set(..., true): on a frozen array, or a sealed one where it would
    delete, that is a TypeError, whatever the code's mode. */
 static void array_refused(void){ ts_throw_type_error_msg("Cannot assign to read only property 'length' of object '[object Array]'"); }
-static inline int ts_arr_sealed(tsv v){ return (ts_obj_integrity(&((ts_array*)ts_ptr(v))->o) & (1u|4u)) != 0; }
+static inline int ts_arr_sealed(tsv v){ return (ts_obj_integrity((ts_object*)ts_ptr(v)) & (1u|4u)) != 0; }
 static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out);
 static int sized_absent_cached(ts_object* o, ts_key key);     /* the absent-read cache of sized receivers (defined with the addition cache) */
 static void sized_absent_fill(ts_object* o, ts_key key);
@@ -4439,13 +4440,8 @@ tsv ts_get(tsv obj, ts_key key){
      ordinary path below.) */
   if (!ts_is_propbag(obj)) return TS_UNDEFINED;
   ts_object* o=ts_ptr(obj);
-  /* Unified object model (docs/unified_object_model.md): TS_KIND_OBJECT and
-     TS_KIND_ARRAY both begin with ts_obj_common at offset 0, so (ts_object*)p
-     aliases the common header (proto + named-property map) for either. Other
-     kinds (func/map/set/promise/coro) do NOT yet carry the common header (U-5),
-     so reading them as a prop map would overflow -> guard them out (dynamic get
-     yields undefined; caller's ts_is_callable turns a missing method into a loud,
-     safe error). */
+  /* The class and shape words are shared. Only property-bearing kinds
+     have a map, either in the cell or in a sidecar. */
   if (!kind_has_common_header(o->h.kind)) return TS_UNDEFINED;
   if (ts_is_indexed_array_fast(obj)){
     const char* nm = ts_field_name(key);
@@ -4838,7 +4834,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
       if ((double)u != d){ ts_throw_range_error_msg("Invalid array length"); return; }
       ts_array* a = (ts_array*)ts_ptr(obj);
       /* a sealed array's elements stay: the length stops above the last one */
-      if ((ts_obj_integrity(&a->o) & 4u) && u < a->len){
+      if ((ts_obj_integrity((ts_object*)a) & 4u) && u < a->len){
         uint32_t last = a->len;
         while (last > u && !ts_array_has_index(obj, last - 1u)) last--;
         if (last > u){
@@ -7969,7 +7965,7 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     for (uint32_t i=first;i<end;i++) gc_visit_slot(&a->data[i], mode, depth, stable);
     }
     /* unified model: also mark the common header's named-property map + proto. */
-    gc_mark_common_props(&a->o, mode, depth, stable);
+    gc_mark_common_props((ts_object*)a, mode, depth, stable);
     gc_visit_slot(&a->o.proto, mode, depth, stable);
   } else if (h->kind==TS_KIND_MAP){ ts_map* m=(ts_map*)h;
     gc_scan_payload(m->keys); gc_scan_payload(m->vals); gc_scan_payload(m->hashes);
@@ -8042,7 +8038,7 @@ static void gc_free_cell_payload(ts_gc_header* h){
   if (h->kind==TS_KIND_OBJECT){
     ts_object* o=(ts_object*)h; props_release_dead(o);
   } else if (h->kind==TS_KIND_ARRAY){
-    ts_array* a=(ts_array*)h; array_release_dead(a); props_release_dead(&a->o);
+    ts_array* a=(ts_array*)h; array_release_dead(a); props_release_dead((ts_object*)a);
   } else if (h->kind==TS_KIND_FUNC){
     ts_func* f=(ts_func*)h; props_release_dead(&f->o);   /* the environment is a payload */
   } else if (h->kind==TS_KIND_MAP){
@@ -8115,7 +8111,9 @@ static void gc_cell_quarantine_trim(void){
 /* A dead cell of the cell space: its side buffers go; the memory
    is free because no mark bit covers it (a large run is released). */
 static void gc_cell_die(ts_gc_header* h){
-  if (g_conservative_roots) gc_alloc_bit_clear(h);
+  /* Old blocks without new allocations are outside gc_alloc_bits_settle.
+     A later conservative scan must never see a dead cell in such a block. */
+  if (g_conservative_roots || g_alloc_bits_pending) gc_alloc_bit_clear(h);
   gc_free_cell_payload(h);
   gc_block* b = gc_cell_block(h);
   size_t size = gc_block_cell_capacity(b);
@@ -8238,7 +8236,7 @@ static void g0_count_fate(ts_gc_header* h, int fate){
       ts_sparse_elems* sp = array_sparse_table(a);
       if (sp) g0_payload(fate, G0_P_SPARSE, sizeof(ts_sparse_elems) + (unsigned long long)(sp->mask + 1u) * (sizeof(uint32_t) + sizeof(tsv)), &any);
     } else if (a->data && !array_uses_inline(a)) g0_payload(fate, G0_P_ELEMS, (unsigned long long)(a->cap + a->front) * sizeof(tsv), &any);
-    common = &a->o;
+    common = (ts_object*)a;
   } else if (kind == TS_KIND_FUNC){
     ts_func* f = (ts_func*)h;
     if (f->env && f->envlen) g0_payload(fate, G0_P_ENV, (unsigned long long)f->envlen * sizeof(tsv), &any);
@@ -10369,7 +10367,7 @@ static tsv ts_new_map_impl(int weak){
   m->direct=NULL; m->direct_cap=0;
   m->weak=(uint8_t)(weak != 0);
   m->bloom=0;
-  m->iteration_order=NULL; m->next_iteration_order=1;
+  m->iteration_order=NULL; m->next_iteration_order=0;
   return ts_obj(m);
 }
 static tsv ts_new_set_impl(int weak){
@@ -10381,7 +10379,7 @@ static tsv ts_new_set_impl(int weak){
   s->index=NULL; s->index_cap=0; s->tombs=0;
   s->weak=(uint8_t)(weak != 0);
   s->bloom=0;
-  s->iteration_order=NULL; s->next_iteration_order=1;
+  s->iteration_order=NULL; s->next_iteration_order=0;
   return ts_obj(s);
 }
 tsv ts_new_map(void){ return ts_new_map_impl(0); }
@@ -10648,10 +10646,28 @@ static void map_grow(ts_map* m){
   if (m->iteration_order) m->iteration_order = (uint64_t*)gc_owned_realloc(ow, m->iteration_order, sizeof(uint64_t) * m->cap, sizeof(uint64_t) * nc);
   m->cap = nc;
 }
+/* Map and Set iterators keep an insertion id across calls. Until a deletion
+   moves entries, the id is just first + dense index. Without an order array,
+   next_iteration_order holds that first id, or zero for a collection never
+   iterated. Clear advances the first id past all old entries. A published
+   collection is immutable, so its readers can use the implicit ids forever. */
+static inline void mapset_observe(const ts_gc_header* owner, uint64_t* next){
+  if (!*next && !(owner->flags & TS_HDR_PUBLISHED)) *next = 1;
+}
+static void mapset_before_move(const ts_gc_header* owner, uint32_t len, uint32_t cap,
+                               uint64_t** order, uint64_t* next){
+  if (*order || !*next) return;
+  uint64_t* ids = gc_owned_alloc(owner, sizeof(uint64_t) * cap);
+  if (!ids) abort();
+  for (uint32_t i = 0; i < len; i++) ids[i] = *next + i;
+  *order = ids;
+  *next += len;
+}
 /* Shift live entries down over the holes (order preserved) and rebuild the
    index. Delete-path only: iteration positions move, which is the same
    observable class as the pre-index implementation's immediate shift. */
 static void map_compact(ts_map* m){
+  mapset_before_move(&m->o.h, m->len, m->cap, &m->iteration_order, &m->next_iteration_order);
   if (m->o.h.gen == TS_GEN_OLD && (m->o.h.flags & TS_HDR_REMEMBERED)) m->gc_dirty_all = 1;
   uint32_t w = 0;
   for (uint32_t i = 0; i < m->len; i++){
@@ -10993,6 +11009,7 @@ static int map_delete_unchecked(tsv mv, tsv k){
   i = map_find(m, k);
   if (i < 0) return 0;
   if (m->o.h.gen == TS_GEN_OLD && (m->o.h.flags & TS_HDR_REMEMBERED)) m->gc_dirty_all = 1;
+  mapset_before_move(&m->o.h, m->len, m->cap, &m->iteration_order, &m->next_iteration_order);
   for (uint32_t j=(uint32_t)i; j+1<m->len; j++){
     m->keys[j]=m->keys[j+1]; m->vals[j]=m->vals[j+1];
     if (m->iteration_order) m->iteration_order[j]=m->iteration_order[j+1];
@@ -11009,9 +11026,28 @@ void ts_map_clear(tsv mv){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))){ ts_collection_method_dynamic(mv, "clear", NULL, 0); return; }
   TS_PUBLISHED_CHECK(mv, "Map");
   if (ts_is_map(mv)){
-    ts_map* m=ts_obj_ptr(mv); m->len=0; m->tombs=0; m->bloom=0;
-    if (m->index) memset(m->index, 0, sizeof(uint32_t)*m->index_cap);
-    if (m->direct) memset(m->direct, 0, sizeof(uint32_t)*m->direct_cap);
+    ts_map* m=ts_obj_ptr(mv);
+    if (!m->len) return;
+    if (!m->iteration_order && m->next_iteration_order) m->next_iteration_order += m->len;
+    if (m->index){
+      if (!m->tombs && m->len <= m->index_cap / 16u){
+        /* A reused index may be much larger than the current map. Without
+           tombstones each occupied run starts at a key's home slot. Clear
+           from every home to the first empty slot, including wraparound.
+           A slot already cleared ends the walk, so each is erased once. */
+        uint32_t mask = m->index_cap - 1u;
+        for (uint32_t i = 0; i < m->len; i++){
+          uint32_t slot = m->hashes[i] & mask;
+          while (m->index[slot]){ m->index[slot] = 0; slot = (slot + 1u) & mask; }
+        }
+      } else memset(m->index, 0, sizeof(uint32_t)*m->index_cap);
+    }
+    if (m->direct){
+      if (!m->tombs && m->len <= m->direct_cap / 16u){
+        for (uint32_t i = 0; i < m->len; i++) m->direct[(uint32_t)ts_to_num(m->keys[i])] = 0;
+      } else memset(m->direct, 0, sizeof(uint32_t)*m->direct_cap);
+    }
+    m->len=0; m->tombs=0; m->bloom=0;
   }
 }
 double ts_map_size(tsv mv){
@@ -11194,24 +11230,59 @@ static ts_key g_mi_source, g_mi_last, g_mi_kind, g_mi_next, g_mi_value, g_mi_don
 static ts_key g_mi_layout_keys[3];
 static ts_lit_layout g_mi_layout = { 0, 3, g_mi_layout_keys };
 static tsv ts_map_iterator_identity(tsv* args, int n){ return n ? args[0] : TS_UNDEFINED; }
-/* The iteration order of a published collection. A published cell is never
-   written by a reader (docs/published_graphs_design.md: it may be another
-   process's region, read in place; a pointer stored there would be this
-   process's), and its entries never change, so where no order was stored
-   before the publish the dense index + 1 is the order id: one table of
-   1..n per process, grown to the largest such collection. */
-static uint64_t* g_identity_order = NULL;
-static uint32_t g_identity_order_len = 0;
-static uint64_t* identity_order(uint32_t len){
-  if (TS_RT_UNLIKELY(len > g_identity_order_len)){
-    uint32_t n = g_identity_order_len ? g_identity_order_len : 256u;
-    while (n < len) n *= 2u;
-    uint64_t* tab = (uint64_t*)realloc(g_identity_order, sizeof(uint64_t) * n);
-    if (!tab) ts_abort_msg("out of memory growing the identity order");
-    for (uint32_t i = g_identity_order_len; i < n; i++) tab[i] = i + 1u;
-    g_identity_order = tab; g_identity_order_len = n;
+/* Read the collection afresh on each step. The loop body may have grown,
+   cleared or compacted it. The view never survives a call into user code. */
+typedef struct {
+  uint32_t len;
+  const tsv *keys, *vals;
+  const uint64_t* order;
+  uint64_t first;
+} mapset_view;
+static inline mapset_view mapset_cursor_view(tsv coll){
+  if (ts_is_map(coll)){
+    ts_map* m = ts_obj_ptr(coll);
+    return (mapset_view){ m->len, m->keys, m->vals, m->iteration_order, m->next_iteration_order };
   }
-  return g_identity_order;
+  if (ts_is_set(coll)){
+    ts_set_t* s = ts_obj_ptr(coll);
+    return (mapset_view){ s->len, s->elems, s->elems, s->iteration_order, s->next_iteration_order };
+  }
+  ts_throw_type_error_msg("for-of over a Map or Set requires a Map or Set receiver");
+  return (mapset_view){0};
+}
+static inline void mapset_start(tsv coll){
+  if (ts_is_map(coll)){
+    ts_map* m = ts_obj_ptr(coll);
+    mapset_observe(&m->o.h, &m->next_iteration_order);
+  } else if (ts_is_set(coll)){
+    ts_set_t* s = ts_obj_ptr(coll);
+    mapset_observe(&s->o.h, &s->next_iteration_order);
+  }
+}
+static inline uint64_t mapset_first(mapset_view v){ return v.first ? v.first : 1; }
+static inline double mapset_order(mapset_view v, uint32_t i){
+  return (double)(v.order ? v.order[i] : mapset_first(v) + i);
+}
+static inline uint32_t mapset_after(mapset_view v, double last, double prev){
+  uint32_t low = 0;
+  if (!v.order){
+    double first = (double)mapset_first(v);
+    if (last >= first){
+      double offset = last - first;
+      if (offset >= v.len) return v.len;
+      low = (uint32_t)offset + 1;
+    }
+  } else if (prev >= 0 && prev < v.len && (double)v.order[(uint32_t)prev] == last){
+    low = (uint32_t)prev + 1;
+  } else {
+    uint32_t high = v.len;
+    while (low < high){
+      uint32_t mid = low + (high - low) / 2u;
+      if ((double)v.order[mid] <= last) low = mid + 1u; else high = mid;
+    }
+  }
+  while (low < v.len && v.keys[low] == TS_MAPSET_HOLE) low++;
+  return low;
 }
 static tsv ts_map_iterator_next(tsv* args, int n){
   tsv iter = n ? args[0] : TS_UNDEFINED;
@@ -11227,25 +11298,14 @@ static tsv ts_map_iterator_next(tsv* args, int n){
   tsv value = TS_UNDEFINED; ts_gc_root(&value);
   int done = 1;
   if (ts_is_map(source) || ts_is_set(source)) {
-    int is_map = ts_is_map(source);
-    uint32_t len = is_map ? ((ts_map*)ts_ptr(source))->len : ((ts_set_t*)ts_ptr(source))->len;
-    uint64_t* order = is_map ? ((ts_map*)ts_ptr(source))->iteration_order : ((ts_set_t*)ts_ptr(source))->iteration_order;
-    if (!order) order = identity_order(len);   /* a published collection */
-    tsv* keys = is_map ? ((ts_map*)ts_ptr(source))->keys : ((ts_set_t*)ts_ptr(source))->elems;
     double last = ts_number_coerce(st ? st[1] : ts_get_ic(iter, g_mi_last, &ic_last));
-    uint32_t low = 0, high = len;
-    // Insertion IDs survive deletion, compaction, clear and reinsertion. Binary
-    // search avoids retaining dead iterators or disabling map compaction.
-    while (low < high) {
-      uint32_t mid = low + (high - low) / 2;
-      if ((double)order[mid] <= last) low = mid + 1;
-      else high = mid;
-    }
-    while (low < len && keys[low] == TS_MAPSET_HOLE) low++;
-    if (low < len) {
+    mapset_view view = mapset_cursor_view(source);
+    uint32_t low = mapset_after(view, last, -1);
+    if (low < view.len) {
       done = 0;
-      tsv key = keys[low], item = is_map ? ((ts_map*)ts_ptr(source))->vals[low] : key;
-      if (st) st[1] = ts_num((double)order[low]); else ts_set_ic(iter, g_mi_last, ts_num((double)order[low]), &ic_last);
+      tsv key = view.keys[low], item = view.vals[low];
+      tsv id = ts_num(mapset_order(view, low));
+      if (st) st[1] = id; else ts_set_ic(iter, g_mi_last, id, &ic_last);
       if (kind == 0 || kind == 3) value = key;
       else if (kind == 1) value = item;
       else {
@@ -11293,19 +11353,7 @@ tsv ts_map_iterator(tsv source, int kind){
   }
   ts_gc_root(&source);
   ts_map_iterator_proto_init(is_set);
-  uint32_t len = is_set ? ((ts_set_t*)ts_ptr(source))->len : ((ts_map*)ts_ptr(source))->len;
-  uint32_t cap = is_set ? ((ts_set_t*)ts_ptr(source))->cap : ((ts_map*)ts_ptr(source))->cap;
-  uint64_t** order = is_set ? &((ts_set_t*)ts_ptr(source))->iteration_order : &((ts_map*)ts_ptr(source))->iteration_order;
-  uint64_t* next = is_set ? &((ts_set_t*)ts_ptr(source))->next_iteration_order : &((ts_map*)ts_ptr(source))->next_iteration_order;
-  if (!*order && !(((const ts_gc_header*)ts_ptr(source))->flags & TS_HDR_PUBLISHED)) {   /* published: identity_order */
-    /* a payload of the collection, like mapset_cursor_view's (not malloc:
-       the collector frees a young collection without visiting it) */
-    const ts_gc_header* owner = is_set ? &((ts_set_t*)ts_ptr(source))->o.h : &((ts_map*)ts_ptr(source))->o.h;
-    *order = (uint64_t*)gc_owned_alloc(owner, sizeof(uint64_t) * (cap ? cap : 1));
-    if (!*order) abort();
-    for (uint32_t i = 0; i < len; i++) (*order)[i] = i + 1u;
-    *next = (uint64_t)len + 1u;
-  }
+  mapset_start(source);
   /* the three slots in one layout (the array iterator's note) */
   if (!g_mi_layout_keys[0]){ g_mi_layout_keys[0] = g_mi_source; g_mi_layout_keys[1] = g_mi_last; g_mi_layout_keys[2] = g_mi_kind; }
   tsv iter = ts_new_object_layout(&g_mi_layout); ts_gc_root(&iter);
@@ -11325,79 +11373,27 @@ tsv ts_map_entries(tsv mv){ return ts_map_iterator(mv, 2); }
    the iterator object, the result objects or the pair arrays. `last` is the
    order id of the entry visited last (-1 before the first); the next entry is
    the dense index of the first live entry with a greater id, or -1. */
-static int mapset_cursor_view(tsv coll, uint32_t* len, tsv** keys, tsv** vals, uint64_t** order){
-  if (ts_is_map(coll)){
-    ts_map* m = (ts_map*)ts_ptr(coll);
-    if (!m->iteration_order){
-      if (TS_RT_UNLIKELY(m->o.h.flags & TS_HDR_PUBLISHED)){   /* never written by a reader */
-        *len = m->len; *keys = m->keys; *vals = m->vals; *order = identity_order(m->len);
-        return 1;
-      }
-      uint32_t cap = m->cap ? m->cap : 1u;
-      m->iteration_order = (uint64_t*)gc_owned_alloc(&m->o.h, sizeof(uint64_t) * cap);
-      if (!m->iteration_order) abort();
-      for (uint32_t i = 0; i < m->len; i++) m->iteration_order[i] = i + 1u;
-      m->next_iteration_order = (uint64_t)m->len + 1u;
-    }
-    *len = m->len; *keys = m->keys; *vals = m->vals; *order = m->iteration_order;
-    return 1;
-  }
-  if (ts_is_set(coll)){
-    ts_set_t* st = (ts_set_t*)ts_ptr(coll);
-    if (!st->iteration_order){
-      if (TS_RT_UNLIKELY(st->o.h.flags & TS_HDR_PUBLISHED)){   /* never written by a reader */
-        *len = st->len; *keys = st->elems; *vals = st->elems; *order = identity_order(st->len);
-        return 1;
-      }
-      uint32_t cap = st->cap ? st->cap : 1u;
-      st->iteration_order = (uint64_t*)gc_owned_alloc(&st->o.h, sizeof(uint64_t) * cap);
-      if (!st->iteration_order) abort();
-      for (uint32_t i = 0; i < st->len; i++) st->iteration_order[i] = i + 1u;
-      st->next_iteration_order = (uint64_t)st->len + 1u;
-    }
-    *len = st->len; *keys = st->elems; *vals = st->elems; *order = st->iteration_order;
-    return 1;
-  }
-  ts_throw_type_error_msg("for-of over a Map or Set requires a Map or Set receiver");
-  return 0;
-}
 double ts_map_cursor_next(tsv coll, double last, double prev){
-  uint32_t len; tsv* keys; tsv* vals; uint64_t* order;
-  if (!mapset_cursor_view(coll, &len, &keys, &vals, &order)) return -1;
-  uint32_t low;
-  /* The usual step: the entry visited last still sits at `prev` (no compaction
-     since), so the next candidate is the following dense slot; otherwise the
-     binary search over the order ids. */
-  if (prev >= 0 && (uint32_t)prev < len && (double)order[(uint32_t)prev] == last){
-    low = (uint32_t)prev + 1u;
-  } else {
-    uint32_t high = len;
-    low = 0;
-    while (low < high){
-      uint32_t mid = low + (high - low) / 2u;
-      if ((double)order[mid] <= last) low = mid + 1u; else high = mid;
-    }
-  }
-  while (low < len && keys[low] == TS_MAPSET_HOLE) low++;
-  return low < len ? (double)low : -1.0;
+  if (last < 0) mapset_start(coll);
+  mapset_view v = mapset_cursor_view(coll);
+  uint32_t i = mapset_after(v, last, prev);
+  return i < v.len ? (double)i : -1.0;
 }
 double ts_map_cursor_order(tsv coll, double idx){
-  uint32_t len; tsv* keys; tsv* vals; uint64_t* order;
-  if (!mapset_cursor_view(coll, &len, &keys, &vals, &order)) return -1;
-  uint32_t i = (uint32_t)idx;
-  return i < len ? (double)order[i] : -1.0;
+  mapset_view v = mapset_cursor_view(coll);
+  return idx >= 0 && idx < v.len ? mapset_order(v, (uint32_t)idx) : -1.0;
 }
 tsv ts_map_cursor_key(tsv coll, double idx){
-  uint32_t len; tsv* keys; tsv* vals; uint64_t* order;
-  if (!mapset_cursor_view(coll, &len, &keys, &vals, &order)) return TS_UNDEFINED;
-  uint32_t i = (uint32_t)idx;
-  return (i < len && keys[i] != TS_MAPSET_HOLE) ? keys[i] : TS_UNDEFINED;
+  mapset_view v = mapset_cursor_view(coll);
+  if (!(idx >= 0 && idx < v.len)) return TS_UNDEFINED;
+  tsv key = v.keys[(uint32_t)idx];
+  return key != TS_MAPSET_HOLE ? key : TS_UNDEFINED;
 }
 tsv ts_map_cursor_val(tsv coll, double idx){
-  uint32_t len; tsv* keys; tsv* vals; uint64_t* order;
-  if (!mapset_cursor_view(coll, &len, &keys, &vals, &order)) return TS_UNDEFINED;
+  mapset_view v = mapset_cursor_view(coll);
+  if (!(idx >= 0 && idx < v.len)) return TS_UNDEFINED;
   uint32_t i = (uint32_t)idx;
-  return (i < len && keys[i] != TS_MAPSET_HOLE) ? vals[i] : TS_UNDEFINED;
+  return v.keys[i] != TS_MAPSET_HOLE ? v.vals[i] : TS_UNDEFINED;
 }
 tsv ts_map_cursor_pair(tsv coll, double idx){
   ts_gc_root(&coll);
@@ -11447,6 +11443,7 @@ static void set_grow(ts_set_t* s){
   s->cap = nc;
 }
 static void set_compact(ts_set_t* s){
+  mapset_before_move(&s->o.h, s->len, s->cap, &s->iteration_order, &s->next_iteration_order);
   uint32_t w = 0;
   for (uint32_t i = 0; i < s->len; i++){
     if (s->elems[i] == TS_MAPSET_HOLE) continue;
@@ -11581,6 +11578,7 @@ static int set_delete_unchecked(tsv sv, tsv v){
   }
   i = set_find(s, v);
   if (i < 0) return 0;
+  mapset_before_move(&s->o.h, s->len, s->cap, &s->iteration_order, &s->next_iteration_order);
   for (uint32_t j=(uint32_t)i; j+1<s->len; j++){
     s->elems[j]=s->elems[j+1];
     if (s->iteration_order) s->iteration_order[j]=s->iteration_order[j+1];
@@ -11597,7 +11595,9 @@ void ts_set_clear(tsv sv){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))){ ts_collection_method_dynamic(sv, "clear", NULL, 0); return; }
   TS_PUBLISHED_CHECK(sv, "Set");
   if (ts_is_set(sv)){
-    ts_set_t* s=ts_obj_ptr(sv); s->len=0; s->tombs=0; s->bloom=0;
+    ts_set_t* s=ts_obj_ptr(sv);
+    if (!s->iteration_order && s->next_iteration_order) s->next_iteration_order += s->len;
+    s->len=0; s->tombs=0; s->bloom=0;
     if (s->index) memset(s->index, 0, sizeof(uint32_t)*s->index_cap);
   }
 }
@@ -13028,7 +13028,7 @@ tsv ts_array_shift(tsv arr){
 double ts_array_unshift(tsv arr, tsv v){
   if (TS_RT_UNLIKELY(g_proto_elements) && array_species_custom(arr)) return ts_number_coerce(array_species_call(arr, "unshift", &v, 1));
   ts_array* a=as_arr(arr); if(!a) return TS_ARRAY_PROXY(arr) ? ts_number_coerce(ts_method_dynamic(arr, "unshift", &v, 1)) : 0;
-  if (TS_RT_UNLIKELY(ts_obj_integrity(&a->o) & (1u|2u|4u))) array_refused();
+  if (TS_RT_UNLIKELY(ts_obj_integrity((ts_object*)a) & (1u|2u|4u))) array_refused();
   if (a->front){   /* a slot shift() left before data: the element goes there */
     array_invalidate_dirty(a);
     a->data--; a->front--; a->cap++;
@@ -15007,6 +15007,48 @@ static int collection_add_catching(int kind, tsv target, tsv adder, int custom, 
   ts_eh_pop();
   return 1;
 }
+/* A new Map from another Map needs its own storage, but no [key, value]
+   arrays. Check both hooks of the source iterator before bypassing them.
+   A changed next (including a getter) stays on the iterator protocol. */
+static int map_builtin_entries(tsv method){
+  if (!ts_is_heap_func(method) || ((ts_func*)ts_ptr(method))->code != (void*)ts_mapproto_entries) return 0;
+  if (g_map_iterator_proto == TS_NULL) return 1;
+  ts_pref p = prop_find((ts_object*)ts_ptr(g_map_iterator_proto), g_mi_next);
+  if (!pref_ok(p) || pref_is_accessor(p)) return 0;
+  tsv next = *pref_valp(p);
+  return ts_is_heap_func(next) && ((ts_func*)ts_ptr(next))->code == (void*)ts_map_iterator_next;
+}
+static void* map_copy_buffer(ts_map* m, const void* data, size_t size, uint32_t len, uint32_t cap){
+  void* copy = gc_owned_alloc(&m->o.h, size * cap);
+  memcpy(copy, data, size * len);
+  return copy;
+}
+static void map_copy_entries(tsv target, tsv source){
+  ts_map* dst = ts_obj_ptr(target);
+  const ts_map* src = ts_obj_ptr(source);
+  uint32_t n = src->len;
+  if (!n) return;
+  /* No call into JS or collection point during the copy. Only a fresh young
+     destination can omit the write barriers. Don't inherit unused capacity
+     from a cleared table, holes, properties or the source's iterator state. */
+  if (dst->o.h.gen == TS_GEN_YOUNG && !dst->cap && !src->tombs &&
+      src->cap <= 2ull * n + 8 && src->index_cap <= 8ull * n + 32 &&
+      src->direct_cap <= 2ull * n * TS_MAP_DIRECT_SPARSITY + 128){
+    dst->keys = map_copy_buffer(dst, src->keys, sizeof(tsv), n, src->cap);
+    dst->vals = map_copy_buffer(dst, src->vals, sizeof(tsv), n, src->cap);
+    dst->hashes = map_copy_buffer(dst, src->hashes, sizeof(uint32_t), n, src->cap);
+    if (src->index) dst->index = map_copy_buffer(dst, src->index, sizeof(uint32_t), src->index_cap, src->index_cap);
+    if (src->direct) dst->direct = map_copy_buffer(dst, src->direct, sizeof(uint32_t), src->direct_cap, src->direct_cap);
+    dst->cap = src->cap;
+    dst->index_cap = src->index_cap;
+    dst->direct_cap = src->direct_cap;
+    dst->bloom = src->bloom;
+    dst->len = n;
+    return;
+  }
+  for (uint32_t i = 0; i < n; i++)
+    if (src->keys[i] != TS_MAPSET_HOLE) ts_map_set(target, src->keys[i], src->vals[i]);
+}
 static tsv collection_seed(int kind, tsv target, tsv iterable){
   static const char* const names[4] = { "set", "add", "set", "add" };
   static const ts_code codes[4] = { ts_mapproto_set, ts_setproto_add, ts_weakmapproto_set, ts_weaksetproto_add };
@@ -15019,16 +15061,23 @@ static tsv collection_seed(int kind, tsv target, tsv iterable){
     ts_throw_type_error_msg(msg);
   }
   int custom = !(ts_is_heap_func(adder) && ((ts_func*)ts_ptr(adder))->code == (void*)codes[kind]);
-  /* a source that cannot be told from its elements: read at once */
-  if (!custom && ((ts_is_plain_array(iterable) && !array_own_iterator(iterable) && !g_array_iter_patched) || ts_is_set(iterable) || ts_is_map(iterable) || ts_is_str(iterable))){
+  tsv m;
+  if (!custom && kind == 0 && ts_is_map(iterable)){
+    m = ts_get(iterable, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+    if (map_builtin_entries(m)){
+      TS_PUBLISHED_CHECK(target, "Map");
+      map_copy_entries(target, iterable);
+      ts_gc_unroot(3);
+      return target;
+    }
+  } else if (!custom && ((ts_is_plain_array(iterable) && !array_own_iterator(iterable) && !g_array_iter_patched) || ts_is_set(iterable) || ts_is_map(iterable) || ts_is_str(iterable))){
     tsv tmp = iterable;
     if (!ts_is_plain_array(iterable)){ tmp = ts_new_array(0); ts_gc_root(&tmp); ts_array_push_all(tmp, iterable); }
     else ts_gc_root(&tmp);
     for (uint32_t i = 0; i < ts_array_len(tmp); i++) collection_add(kind, target, adder, 0, ts_array_get(tmp, i));
     ts_gc_unroot(4);
     return target;
-  }
-  tsv m = ts_get(iterable, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
+  } else m = ts_get(iterable, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
   if (!ts_is_callable(m)) ts_throw_type_error_msg("object is not iterable (cannot read property Symbol(Symbol.iterator))");
   tsv it = ts_call_method(m, &iterable, 1); ts_gc_root(&it);
   if ((!ts_is_obj(it) && !ts_is_func(it)) || ts_is_prim_cell(it)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
@@ -16575,7 +16624,7 @@ static void ts_prop_own_enum(tsv obj, ts_prop_enum_cb cb, void* ud){
     }
     free(pairs);
     for (uint32_t i=0;;i++){
-      ts_obj_common* oc = &((ts_array*)ts_ptr(obj))->o;
+      ts_obj_common* oc = (ts_object*)ts_ptr(obj);
       if (i>=obj_map(oc)->len) break;
       if (!prop_enum_data_at(oc, i) || prop_key_is_array_index(obj_key_at(oc, i), &idx)) continue;
       cb(obj_key_at(oc, i), obj_val_read(oc, i), ud);
@@ -16601,9 +16650,9 @@ static void ts_prop_own_enum(tsv obj, ts_prop_enum_cb cb, void* ud){
       tsv v = a->data[i];
       cb(k, v, ud);
     }
-    /* named props live in the common header's prop map (a->o.props). */
+    /* The array's named properties follow its dense indices. */
     for (uint32_t i=0;;i++){
-      ts_obj_common* oc = &((ts_array*)ts_ptr(obj))->o;
+      ts_obj_common* oc = (ts_object*)ts_ptr(obj);
       if (i>=obj_map(oc)->len) break;
       if (!prop_enum_data_at(oc, i)) continue;
       uint32_t k = obj_key_at(oc, i);
@@ -17424,7 +17473,7 @@ tsv ts_json_parse_reviver(tsv text, tsv reviver){
 static int array_own_iterator(tsv v){
   ts_object* o = (ts_object*)ts_ptr(v);
   if (TS_RT_UNLIKELY(g_array_iter_patched)) return 1;
-  return TS_RT_UNLIKELY(obj_map_plain(o)->len != 0) && pref_ok(prop_find(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)));
+  return TS_RT_UNLIKELY(obj_map(o)->len != 0) && pref_ok(prop_find(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)));
 }
 /* A string's code points, at most `max` of them, as strings of one or two units. `dst` and `src` are
    the caller's rooted values. */
@@ -17453,7 +17502,7 @@ void ts_array_push_all(tsv dst, tsv src){
   if (s && !array_own_iterator(src)){
     uint32_t len = s->len, i = 0;
     /* the elements at once, up to a hole (which reads through the chain) */
-    if (ts_is_plain_array(dst) && !ts_obj_integrity(&((ts_array*)ts_obj_ptr(dst))->o)){
+    if (ts_is_plain_array(dst) && !ts_obj_integrity((ts_object*)ts_obj_ptr(dst))){
       ts_array* d = as_arr(dst);
       uint32_t at = d->len;
       if (len < 0x40000000u && at < 0x40000000u){
@@ -19318,7 +19367,7 @@ tsv ts_arrproto_pop(tsv* a, int n){ (void)n; if (arrproto_generic(a[0], "pop")) 
 double ts_array_touch_length(tsv arr){
   if (!ts_is_indexed_array_fast(arr)) return ts_number_coerce(ts_get(arr, ts_intern_field("length", 6)));
   ts_array* a = (ts_array*)ts_ptr(arr);
-  if ((ts_obj_integrity(&a->o) & 1u) || (a->kind_spare & TS_ARRAY_LENGTH_READONLY)) ts_throw_readonly_write(arr, ts_intern_field("length", 6));
+  if ((ts_obj_integrity((ts_object*)a) & 1u) || (a->kind_spare & TS_ARRAY_LENGTH_READONLY)) ts_throw_readonly_write(arr, ts_intern_field("length", 6));
   return (double)a->len;
 }
 tsv ts_arrproto_push(tsv* a, int n){ if (n == 1 && ts_is_indexed_array_fast(a[0])) return ts_num(ts_array_touch_length(a[0])); if (arrproto_generic(a[0], "push")) return arrlike_push(a[0], a + 1, n - 1); arrproto_mutating(a[0], "push"); for(int i=1;i<n;i++) ts_array_push(a[0], a[i]); return ts_num(ts_array_len(a[0])); }
@@ -23472,7 +23521,7 @@ static inline ts_prop_add_entry* prop_add_lookup(const ts_prop_ic* ic, ts_object
   if (!ic || ts_obj_is_sized(o)) return NULL;
   ts_prop_add_entry* e = &g_prop_add_cache[prop_add_slot(ic, o->shape)];
   if (e->site == ic && e->shape_before == o->shape && e->key == key &&
-      e->proto == o->proto && e->epoch == g_prop_add_epoch && e->slot == obj_map_plain(o)->len)
+      e->proto == o->proto && e->epoch == g_prop_add_epoch && e->slot == obj_map(o)->len)
     return e;
   return NULL;
 }
@@ -23490,7 +23539,7 @@ static void prop_add_fill(ts_prop_ic* ic, ts_object* o, ts_key key, ts_pref p,
   /* Only a plain append from a cacheable, extensible shape to another one. */
   if ((shape_before & TS_SHAPE_MAX) == TS_SHAPE_NONE || (shape_before >> 29) != 0) return;
   if (ts_obj_shape_id(o) == TS_SHAPE_NONE || ts_obj_integrity(o) != 0) return;
-  if (obj_map_plain(o)->len != len_before + 1u || p.i != len_before) return;
+  if (obj_map(o)->len != len_before + 1u || p.i != len_before) return;
   for (ts_object* q = ts_next_proto(o); q; q = ts_next_proto(q)) if (chain_link_exotic(q)) return;
   /* Only old prototypes are remembered: their handles stay bound to the same
      cell until a full collection, which bumps the epoch. A young prototype's
@@ -23690,12 +23739,13 @@ int ts_obj_adopt_layout(tsv obj, ts_lit_layout* L){
 int ts_array_adopt_layout(tsv arr, ts_lit_layout* L){
   if (!ts_is_indexed_array_fast(arr)) return 0;
   ts_object* o = (ts_object*)ts_ptr(arr);
-  ts_propmap* m = obj_map_plain(o);   /* an array's map is in its cell */
+  ts_propmap* m = obj_map(o);
   if (o->shape != TS_SHAPE_EMPTY || m->len != 0 || m->cap != 0 || o->h.inline_cap != 0) return 0;
   uint32_t sh = lit_layout_shape(L);
   uint32_t n = L->n;
   if (sh == UINT32_MAX || n == 0 || n > 4u || L->kinds) return 0;
   /* an array has no inline value slots: the small vector of four holds the layout's */
+  m = obj_map_w(o);
   tsv* slots = vals_alloc_small(&o->h);
   for (uint32_t i = 0; i < n; i++) slots[i] = TS_UNDEFINED;
   m->props = (ts_prop*)slots; m->cap = 4u; m->len = n;
@@ -23709,11 +23759,12 @@ int ts_array_adopt_layout(tsv arr, ts_lit_layout* L){
 int ts_array_adopt_layout_vals(tsv arr, ts_lit_layout* L, const tsv* vals){
   if (!ts_is_indexed_array_fast(arr)) return 0;
   ts_object* o = (ts_object*)ts_ptr(arr);
-  ts_propmap* m = obj_map_plain(o);
+  ts_propmap* m = obj_map(o);
   if (o->shape != TS_SHAPE_EMPTY || m->len != 0 || m->cap != 0 || o->h.inline_cap != 0) return 0;
   uint32_t sh = lit_layout_shape(L);
   uint32_t n = L->n;
   if (sh == UINT32_MAX || n == 0 || n > 4u || L->kinds) return 0;
+  m = obj_map_w(o);
   tsv* slots = vals_alloc_small(&o->h);
   for (uint32_t i = 0; i < 4u; i++) slots[i] = i < n ? vals[i] : TS_UNDEFINED;   /* four stores, no call */
   m->props = (ts_prop*)slots; m->cap = 4u; m->len = n;
@@ -23729,7 +23780,7 @@ void ts_lit_store_slow(tsv obj, uint32_t i, tsv v){
     *p = v;
     ts_write_barrier_ptr(obj, p, v);
   } else {
-    obj_map_plain(o)->props[i].val = v;
+    obj_map(o)->props[i].val = v;
     ts_write_barrier(obj, v);
   }
 }
@@ -23853,7 +23904,7 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
          (a constructor initializing a fresh object): the same conditions as
          the global addition cache, read from the site itself. */
       if (ic && ic->rec_epoch == g_prop_add_epoch && o->shape == ic->add_shape_before &&
-          obj_map_plain(o)->len == ic->add_slot && ic->add_key == key && o->proto == ic->add_proto &&
+          obj_map(o)->len == ic->add_slot && ic->add_key == key && o->proto == ic->add_proto &&
           !ts_obj_is_sized(o)){
         RT_STAT_INC(prop_add_site_hits);
         RT_STAT_KEY(g_key_add, key);
@@ -24528,7 +24579,7 @@ static int proxy_receiver_set(tsv r, ts_key key, tsv v){
 static int proxy_target_may_constrain(tsv target, tsv keyv){
   if (TS_TOP16(target) != TS_SEL_OBJECT) return 1;
   ts_object* o = (ts_object*)ts_ptr(target);
-  if (o->h.kind == TS_KIND_ARRAY) return ts_obj_integrity(&((ts_array*)o)->o) != 0;
+  if (o->h.kind == TS_KIND_ARRAY) return ts_obj_integrity(o) != 0;
   if (o->h.kind != TS_KIND_OBJECT) return 1;
   if (ts_obj_integrity(o) != 0) return 1;
   if (o->h.flags & TS_HDR_SIDECAR) return 1;          /* a field's attribute records live there */
@@ -27062,7 +27113,7 @@ static void publish_children(publish_walk* w, ts_gc_header* h){
     } else {
       for (uint32_t i = 0; i < a->len; i++) publish_push(w, a->data[i]);
     }
-    publish_common_props(w, &a->o);
+    publish_common_props(w, (ts_object*)a);
   } else if (h->kind == TS_KIND_MAP){
     ts_map* m = (ts_map*)h;
     for (uint32_t i = 0; i < m->len; i++){ publish_push(w, m->keys[i]); publish_push(w, m->vals[i]); }

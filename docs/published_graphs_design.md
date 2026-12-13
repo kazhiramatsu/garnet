@@ -293,8 +293,9 @@ mixed instances).
      into the region, the other read garbage order ids and saw a subset of
      an interface's members (`Property 'multiLine' does not exist on type
      'ObjectLiteralExpression'`). A published collection never changes, so
-     its order is the dense index + 1: `identity_order`, one table per
-     process, nothing stored (`mapset_cursor_view`, `ts_map_iterator`).
+     a reader uses the order saved at publication. Without an order
+     array it adds the first insertion id (default 1) to the dense index.
+     This needs no shared writes or per-process identity table.
      The 372 diagnostics that survived with young collections off were
      this.
   2. *The collector marking region cells.* A young collection reached

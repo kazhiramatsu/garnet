@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::escape_ir::*;
 
+mod inline_lists;
+
 pub fn run_sroa(program: &mut Program, result: &EscapeResult) {
     // field_types: (class id, field id) -> "number" when monomorphization resolved
     // the field to a concrete scalar. Numeric field scalars (and locals that copy
@@ -750,6 +752,88 @@ fn collect_local_refs(body: &[Inst], set: &mut BTreeSet<u32>) {
             l
         });
     }
+}
+
+/// At a direct call immediately following a dense literal, we know the actual
+/// argument is an ordinary array, including its length and initialized indices.
+/// Follow only length tests with a known outcome and a single read. No other
+/// instruction on the selected path may have observable effects.
+fn literal_projection(
+    mut body: &[Inst],
+    param: LocalId,
+    indices: &[LocalId],
+    array: LocalId,
+    dst: LocalId,
+) -> Option<Inst> {
+    loop {
+        match body {
+            [Inst::ArrayLen { dst: len, arr }, Inst::Return { src: Some(ret) }]
+                if *arr == param && len == ret =>
+            {
+                return Some(Inst::ArrayLen { dst, arr: array });
+            }
+            [Inst::Const { dst: key, value }, Inst::LoadIndex { dst: val, arr, index, elem: 0 },
+             Inst::Return { src: Some(ret) }]
+                if *arr == param && *key != param && key == index && val == ret =>
+            {
+                let index = *indices.get(const_array_index_value(value)? as usize)?;
+                return Some(Inst::LoadIndex { dst, arr: array, index, elem: 0 });
+            }
+            [Inst::ArrayLen { dst: len, arr }, Inst::Const { dst: key, value },
+             Inst::BinOp { dst: test, op, lhs, rhs },
+             Inst::If { cond, then_body, else_body }, tail @ ..]
+                if *arr == param && *len != param && *key != param && *test != param
+                    && len != key && lhs == len && rhs == key && cond == test && op == "===" =>
+            {
+                let equal = const_array_index_value(value)? as usize == indices.len();
+                let taken = if equal { then_body } else { else_body };
+                // A nonempty arm must itself end in a projected return. Never
+                // skip an effect in it on the way to a later return.
+                body = if taken.is_empty() { tail } else { taken };
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Expose a literal's only read to the existing per-body array escape checks.
+/// Keep all argument evaluation and the allocation itself until those checks
+/// prove that no alias, store or use in another block needs the array.
+fn inline_literal_reads(body: &[Inst], bodies: &BTreeMap<u32, Function>) -> Option<Vec<Inst>> {
+    let mut changed = None;
+    for (start, inst) in body.iter().enumerate() {
+        let Inst::AllocArray { dst: array, .. } = inst else { continue };
+        let mut indices = [LocalId(0); 4];
+        let mut pos = start + 1;
+        for n in 0..=indices.len() {
+            let Some(next) = body.get(pos) else { break };
+            if let Inst::Call {
+                dst: Some(dst), callee: CalleeRef::Direct { func }, recv: None, args, ..
+            } = next {
+                let Some(f) = bodies.get(&func.0) else { break };
+                if f.is_async || f.is_generator || f.takes_this || f.capture_count != 0
+                    || f.rest_param.is_some() || args.len() != f.params.len()
+                {
+                    break;
+                }
+                let Some(arg) = args.iter().position(|a| a == array) else { break };
+                if let Some(read) = literal_projection(&f.body, f.params[arg], &indices[..n], *array, *dst) {
+                    changed.get_or_insert_with(|| body.to_vec())[pos] = read;
+                }
+                break;
+            }
+            let [Inst::Const { dst: key, value }, Inst::StoreIndex { arr, index, src, elem: 0 }, ..] =
+                &body[pos..] else { break };
+            if n == indices.len() || arr != array || key != index || key == array || src == array
+                || indices[..n].contains(key) || const_array_index_value(value) != Some(n as u32)
+            {
+                break;
+            }
+            indices[n] = *key;
+            pos += 2;
+        }
+    }
+    changed
 }
 
 fn find_array_sroa_targets(
@@ -1588,6 +1672,10 @@ fn rewrite_body(
     // inside if/ternary/loop bodies; s316 silent-miscompile #2b).
     parent_alias: &BTreeMap<u32, u32>,
 ) -> Vec<Inst> {
+    let lists = inline_lists::inline_list_loops(body, bodies, outside, next, new_locals);
+    let body = lists.as_deref().unwrap_or(body);
+    let projected = inline_literal_reads(body, bodies);
+    let body = projected.as_deref().unwrap_or(body);
     let targets = find_sroa_targets(body, noescape, class_fields, class_funcs, bodies, outside);
     // allocate field scalars for each target receiver
     for (&recv, &cls) in &targets {

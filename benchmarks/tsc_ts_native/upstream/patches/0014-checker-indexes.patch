@@ -1,0 +1,144 @@
+Share file positions and the initial merged-symbol indexes across checkers
+
+The main checker already publishes the symbols after merging globals. Include
+the immutable file order in the same program snapshot. Keep the typed arrays
+of the id bitmap private. The first worker-local merge copies the symbol map
+before writing. Disposal only clears private tables. Library borrowers
+keep their existing change logs. No worker shares a resolved type, an inference
+cache, or a diagnostic log. The checking plan and file order are unchanged.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+index 7ac49bb..7046496 100644
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -887,6 +887,8 @@ export class LibGlobals {
+  * are shared, and a later merge into one merges into a copy.
+  */
+ export class MergedGlobals {
++  /** Stable for this program, including the exact order of its libraries. */
++  readonly fileIndex: ReadonlyMap<SourceFile, number>;
+   readonly globals: SymbolTable;
+   readonly mergedSymbols: Map<number, Symbol>;
+   readonly ambientModuleSymbols: Symbol[];
+@@ -901,6 +903,7 @@ export class MergedGlobals {
+   readonly diagnostics: Diagnostic[][] = [];
+ 
+   constructor(c: Checker) {
++    this.fileIndex = c.fileIndex;
+     this.globals = new Map(c.globals);
+     // Each checker sets its own `globalThis` and `undefined`, in the same places in the table.
+     this.globals.set(c.globalThisSymbol.name, new Symbol(SymbolFlags.None, 'globalThis'));
+@@ -1014,7 +1017,14 @@ export function setGlobal(c: Checker, name: string, symbol: Symbol): void {
+ 
+ function setMergedSymbol(c: Checker, id: number, target: Symbol): void {
+   if (c.mergedSymbolChanges !== undefined) c.mergedSymbolChanges.set(c.mergedSymbols, id, target);
+-  else c.mergedSymbols.set(id, target);
++  else {
++    // Copy only on the first write by a worker. The main checker's map is
++    // separate from the published one. Each checker has its own id bitmap.
++    if (c.mergedGlobals !== undefined && c.mergedSymbols === c.mergedGlobals.mergedSymbols) {
++      c.mergedSymbols = new Map(c.mergedSymbols);
++    }
++    c.mergedSymbols.set(id, target);
++  }
+   c.mergedSymbolIds.add(id);
+ }
+ 
+diff --git a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+index 4e2c0ad..a890111 100644
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -393,7 +393,7 @@ export class Checker implements TypeChecking {
+   readonly host: CheckerHost;
+   readonly compilerOptions: CompilerOptions;
+   readonly files: readonly SourceFile[];
+-  readonly fileIndex: Map<SourceFile, number>;
++  readonly fileIndex: ReadonlyMap<SourceFile, number>;
+   readonly languageVersion: ScriptTarget;
+   readonly strictNullChecks: boolean;
+   readonly strictFunctionTypes: boolean;
+@@ -498,7 +498,7 @@ export class Checker implements TypeChecking {
+   /** The resolved signature of a call-like node or a signature declaration. */
+   readonly resolvedSignatures = new CompactLinkTable<Signature>();
+   /** Merged symbols, indexed by the id of the symbol merged into them. */
+-  readonly mergedSymbols: Map<number, Symbol>;
++  mergedSymbols: Map<number, Symbol>;
+   /**
+    * The ids that `mergedSymbols` has, or had: most symbols are merged into none, and `getMergedSymbol`
+    * finds that here without probing the map.
+@@ -865,8 +865,6 @@ export class Checker implements TypeChecking {
+     const options = host.getCompilerOptions();
+     this.compilerOptions = options;
+     this.files = host.getSourceFiles();
+-    this.fileIndex = new Map<SourceFile, number>();
+-    for (let i = 0; i < this.files.length; i++) this.fileIndex.set(this.files[i]!, i);
+     this.languageVersion = getEmitScriptTarget(options);
+     this.strictNullChecks = getStrictOptionValue(options, options.strictNullChecks);
+     this.strictFunctionTypes = getStrictOptionValue(options, options.strictFunctionTypes);
+@@ -892,7 +890,7 @@ export class Checker implements TypeChecking {
+     this.libGlobals = libs;
+     if (merged !== undefined) {
+       this.globals = new Map(merged.globals);
+-      this.mergedSymbols = new Map(merged.mergedSymbols);
++      this.mergedSymbols = merged.mergedSymbols;
+     } else if (libs === undefined) {
+       this.globals = new Map<string, Symbol>();
+       this.mergedSymbols = new Map<number, Symbol>();
+@@ -904,6 +902,14 @@ export class Checker implements TypeChecking {
+       this.globals = libs.copyGlobals();
+       this.mergedSymbols = libs.copyMergedSymbols();
+     }
++    if (merged !== undefined) {
++      this.fileIndex = merged.fileIndex;
++    } else {
++      const index = new Map<SourceFile, number>();
++      for (let i = 0; i < this.files.length; i++) index.set(this.files[i]!, i);
++      this.fileIndex = index;
++    }
++    // PagedIdSet uses typed arrays, which stay local to a checker.
+     for (const id of this.mergedSymbols.keys()) this.mergedSymbolIds.add(id);
+     this.globalThisSymbol = this.newSymbol(SymbolFlags.Module, 'globalThis');
+     this.globalThisSymbol.checkFlags = CheckFlags.Readonly;
+@@ -1269,7 +1275,7 @@ export function disposeChecker(c: Checker): void {
+   c.spareRelater = undefined;
+   if (c.globalChanges !== undefined) returnLibGlobals(c);
+   else {
+-    c.mergedSymbols.clear();
++    if (c.mergedGlobals === undefined || c.mergedSymbols !== c.mergedGlobals.mergedSymbols) c.mergedSymbols.clear();
+     c.globals.clear();
+   }
+   c.mergedSymbolIds.clear();
+diff --git a/packages/tsc-ts/src/compiler/program-checker.ts b/packages/tsc-ts/src/compiler/program-checker.ts
+index 72be686..a7a62a9 100644
+--- a/packages/tsc-ts/src/compiler/program-checker.ts
++++ b/packages/tsc-ts/src/compiler/program-checker.ts
+@@ -431,6 +431,8 @@ export class CheckedProgram {
+ 
+   /** The index of `file` in the program's files. */
+   private indexOfFile(file: SourceFile): number {
++    const shared = this.program.mergedGlobals;
++    if (shared !== undefined) return shared.fileIndex.get(file)!;
+     let indexes = this.fileIndexes;
+     if (indexes === undefined) {
+       indexes = new Map<SourceFile, number>();
+diff --git a/packages/tsc-ts/src/compiler/shared-results.ts b/packages/tsc-ts/src/compiler/shared-results.ts
+index 37a8b35..0e56771 100644
+--- a/packages/tsc-ts/src/compiler/shared-results.ts
++++ b/packages/tsc-ts/src/compiler/shared-results.ts
+@@ -190,14 +190,14 @@ export class StoreWriter {
+   readonly numbers: Int32Array;
+   readonly strings: Uint16Array;
+   readonly table: Int32Array;
+-  readonly fileIndex: Map<SourceFile, number>;
++  readonly fileIndex: ReadonlyMap<SourceFile, number>;
+   /** The cursor in the number log, and in the string log. */
+   at = 0;
+   unitAt = 0;
+   /** Set when a record or a field didn't fit the store's configured capacity. */
+   full = false;
+ 
+-  constructor(numbers: Int32Array, strings: Uint16Array, table: Int32Array, fileIndex: Map<SourceFile, number>) {
++  constructor(numbers: Int32Array, strings: Uint16Array, table: Int32Array, fileIndex: ReadonlyMap<SourceFile, number>) {
+     this.numbers = numbers;
+     this.strings = strings;
+     this.table = table;

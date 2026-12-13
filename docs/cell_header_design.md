@@ -355,21 +355,16 @@ the runtime fails to compile at 128 places in 39 functions, 13 more under
 `TSAOT_RT_STATS`, a few in the unit tests, three emitter templates and the
 frozen template. They fall in two classes.
 
-- **Plain objects only** (no sidecar object reaches them; they keep the
-  in-place fields): the shaped paths (`ts_obj_slot_ptr`, the inline
-  property cache probes, `ts_write_barrier_at`'s slot computation, literal
-  layouts: `ts_lit_store`, `new_object_layout_impl`,
-  `ts_obj_adopt_layout`), prototype objects (`ts_clone_class_proto`),
-  function-constructed instances (`ts_construct`'s slot estimate,
-  `ts_construct_end`), typed arrays (`ts_ta_try_length`), the shape
-  statistics, and `obj_to_dictionary` past its early return for unshaped
-  objects.
+- **Objects with an in-place map** include plain object literals, class
+  prototypes, ordinary function-constructed instances and typed arrays.
+  Their dedicated paths can use `obj_map_plain`. The plain-object branch
+  of `ts_write_barrier_at` also checks the flags before using it.
 - **Any object** (they go through `ts_propmap* m = obj_map(o)` for reads,
   `obj_map_w(o)` for writes, which allocates the sidecar as a payload owned
   by the object): the dictionary accessors (`obj_key_at`, `obj_val_at`,
   `obj_flags_at`), the index (`prop_index_capacity`, `_put`, `_rebuild`,
   `_reserve`, `_lookup`, which take the map), `prop_find`, `props_define`,
-  `props_append_f`'s dictionary path, `props_delete_own`,
+  `props_append_f`, `props_delete_own`,
   `props_release_dead`, enumeration (`ts_prop_own_enum`,
   `count_own_enum_sym_props`, `inspect_own_sym_props`,
   `ts_get_own_property_descriptors`, `propbag_len` and `_prop`,
@@ -380,7 +375,26 @@ frozen template. They fall in two classes.
 
 `obj_map(o)` is `&o->map` for a plain object and `o->dyn` (or a shared
 empty map) for a sidecar object: one test of the header byte the paths
-already load. The shaped hot paths do not take it.
+already load. A shape alone cannot distinguish the two layouts. An array
+with named properties can use both a shape and a sidecar. Shared paths
+such as `ts_obj_slot_ptr`, the property caches, shape checks and
+`obj_to_dictionary` therefore use the general accessor.
+
+### Compact array cells
+
+An ordinary array uses the same 32-byte prefix as a class instance. It
+sets `TS_HDR_SIDECAR` and leaves `TS_HDR_SIZED` clear. Its class word and
+inline property capacity stay zero. The three inline **elements** still
+follow the dense storage and card metadata. The default cell is 80 bytes,
+down from 96. Longer compact literals extend the cell as before.
+
+Creation through a generated literal, a regular runtime allocation or a
+pretenured site initializes the same prefix. The first named property
+allocates a map owned by the array. Indexed writes need no map. Converting
+an empty shape into a dictionary must leave the read-only empty map
+untouched. The collector traces the sidecar, its slots and the prototype
+separately from dense or sparse elements. `scripts/run_runtime_tests.sh`
+checks that shaped and dictionary properties survive young and full GC.
 
 **A gate keeps it that way**: a script copies the runtime, renames the
 in-place fields, compiles it (also under `TSAOT_RT_STATS`) and fails when a

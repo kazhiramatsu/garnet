@@ -1,0 +1,55 @@
+Avoid materializing singleton declaration lists in two syntax tests
+
+The declaration kind, parent and syntactic modifiers do not change the
+declarations. Read them at their original positions. The other traversals
+which can reenter the checker retain their list. Measured together with 0013.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-inference.ts b/packages/tsc-ts/src/compiler/checker-inference.ts
+index 4e3916b..dd73e23 100644
+--- a/packages/tsc-ts/src/compiler/checker-inference.ts
++++ b/packages/tsc-ts/src/compiler/checker-inference.ts
+@@ -210,6 +210,7 @@ import { getContextualTypeForInference } from './checker-contextual.js';
+ import {
+   CheckFlags,
+   copyDeclarations,
++  declarationAt,
+   declarationCount,
+   getDeclarations,
+   getSymbolId,
+@@ -1924,7 +1925,9 @@ export function isConstTypeVariable(c: Checker, t: Type | undefined, depth: numb
+   if (depth >= 5 || t === undefined) return false;
+   if ((t.flags & TypeFlags.TypeParameter) !== 0) {
+     if (t.symbol === undefined) return false;
+-    for (const d of getDeclarations(t.symbol)) if (hasSyntacticModifier(d, ModifierFlags.Const)) return true;
++    const count = declarationCount(t.symbol);
++    for (let i = 0; i < count; i++)
++      if (hasSyntacticModifier(declarationAt(t.symbol, i), ModifierFlags.Const)) return true;
+     return false;
+   }
+   if ((t.flags & TypeFlags.UnionOrIntersection) !== 0) {
+diff --git a/packages/tsc-ts/src/compiler/name-resolver.ts b/packages/tsc-ts/src/compiler/name-resolver.ts
+index 71cc310..5b651f0 100644
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts
+@@ -57,7 +57,7 @@ import {
+ } from './options.js';
+ import { SyntaxKind } from './syntax-kind.js';
+ import { ScriptTarget } from './types.js';
+-import { getDeclarations, InternalSymbolName, Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
++import { declarationAt, declarationCount, getDeclarations, InternalSymbolName, Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
+ 
+ export class NameResolver {
+   readonly compilerOptions: CompilerOptions;
+@@ -706,8 +706,11 @@ function isDeferredContext(location: Node, lastLocation: Node | undefined): bool
+ }
+ 
+ function isTypeParameterSymbolDeclaredInContainer(symbol: Symbol, container: Node): boolean {
+-  for (const declaration of getDeclarations(symbol))
++  const count = declarationCount(symbol);
++  for (let i = 0; i < count; i++) {
++    const declaration = declarationAt(symbol, i);
+     if (declaration.kind === SyntaxKind.TypeParameter && declaration.parent === container) return true;
++  }
+   return false;
+ }
+ 

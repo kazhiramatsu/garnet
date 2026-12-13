@@ -15646,3 +15646,21 @@ the fused loop is slower than the unfused one whenever the producer returns its 
 93 ms; only the singleton arm wins). The snapshot merges with this branch but for the end of this file, and the
 merged runtime compiles without a diagnostic. To do there before it lands: rebase onto main and let the hosted run
 do the suites; the A/B of both findings under the production flags.
+
+### Session 373 (codex/tsrs-perf, round 3) — merged symbols and Map iteration
+
+- Patch `0018` shares merged-symbol lookup pages within one program. The first local merge detaches
+  the index, including on the publishing checker. The ordered map still supports library undo.
+- Map and Set cursors and iterators use implicit insertion ids until a deletion moves entries.
+  A Map copied with built-in hooks skips temporary pairs. Clearing a sparse, reused lookup table
+  with no tombstones touches only its occupied slots. See `docs/map_cursor_forof_design.md`.
+- Against the previous build through `0017`, instructions fell 1.20% on one thread and 1.73% across
+  processes with fixed assignments. Median time ratios averaged geometrically over five projects
+  improved 0.62% in 40 pairs and 1.88% across all 24 four-way orders. Compiler was slower in both.
+  See `benchmarks/tsc_ts_native/upstream/README.md` for the individual results and limitations.
+- The TypeScript corpus agreed with the previous build on all 12,444 files in both modes. The 30
+  thread and incremental cases agreed as well. Runtime, unit and bundler tests passed. V8 conformance
+  passed 921/921 in default and strict modes. All 102 benchmark outputs matched within budget.
+  Map and Set tests passed under ASan with frequent young collections and under GC protection.
+- In three separate timelines of this build, Zod took a median 65 ms after half the checker results
+  arrived. Investigate repeated work on expensive files before changing scheduling or diagnostic order.

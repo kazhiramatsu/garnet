@@ -393,8 +393,8 @@ typedef struct ts_gc_header {
 /* The flags byte: in the remembered set (for exactly one cycle; every
    remembered-set reset masks this bit alone); a sized
    class instance whose extent the two bytes above hold; an object whose
-   property map lives in its sidecar (a class instance, sized or header-only,
-   and one `delete` converted; docs/cell_header_design.md, H2). */
+   property map lives in a sidecar (arrays, class instances and instances
+   converted by `delete`, docs/cell_header_design.md, H2). */
 #define TS_HDR_REMEMBERED 1u
 #define TS_HDR_SIZED 2u
 #define TS_HDR_SIDECAR 4u
@@ -846,9 +846,9 @@ _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) 
                "both prefixes share the header, prototype, class word and shape");
 /* An object's property map. Any object: obj_map, which for a sidecar object
    without a sidecar yet answers the shared empty map (read-only memory: a
-   write through it faults; writers take obj_map_w). A shaped object, or one
-   of a kind that never moves its map out (arrays, functions, collections,
-   prototypes): obj_map_plain, which the checked builds verify. */
+   write through it faults; writers take obj_map_w). Only kinds whose map
+   stays in place can use obj_map_plain. Arrays can be shaped and still
+   keep their map in a sidecar. */
 extern const ts_propmap g_ts_empty_propmap;
 TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_abort_msg(const char* m);
 static inline ts_propmap* obj_map(const ts_object* o){
@@ -889,7 +889,7 @@ static inline void ts_obj_add_integrity(ts_object* o, uint32_t flags){
 static inline tsv* ts_obj_inline_vals(ts_object* o){ return (tsv*)((char*)o + sizeof(ts_object)); }
 static inline tsv* ts_obj_slot_ptr(ts_object* o, uint32_t slot){
   uint32_t ic = o->h.inline_cap;
-  return slot < ic ? &ts_obj_inline_vals(o)[slot] : &((tsv*)obj_map_plain(o)->props)[slot - ic];
+  return slot < ic ? &ts_obj_inline_vals(o)[slot] : &((tsv*)obj_map(o)->props)[slot - ic];
 }
 /* A sized class instance (registered struct storage after the header) versus
    a plain object whose cell is the header plus its inline slots: the
@@ -1463,7 +1463,7 @@ long long ts_str_split_join_metric3(tsv s, tsv sep, tsv join_sep,
 #define TS_ARRAY_INLINE_CAP 3u
 #endif
 typedef struct ts_array {
-  ts_obj_common o;   /* proto + lazily-allocated named-property map (unified model) */
+  ts_sized_head o;   /* proto + lazily-allocated named-property map (unified model) */
   tsv* data; uint32_t len, cap;   /* element fast path */
   uint8_t kind_spare;            /* spare (typed arrays are their own kind) */
   /* Minor-GC dirty cards fit in the existing padding before inline_data.
@@ -1480,8 +1480,16 @@ typedef struct ts_array {
   tsv inline_data[TS_ARRAY_INLINE_CAP];             /* avoids a second malloc for small arrays */
 } ts_array;
 #if TS_ARRAY_INLINE_CAP == 3u
-_Static_assert(sizeof(ts_array) == 96, "small arrays fit the 96-byte cell class");
+_Static_assert(sizeof(ts_array) == 80, "small arrays fit the 80-byte cell class");
 #endif
+
+/* A fresh array shares the class prefix and the lazy named-property map.
+   It has no class fields or extent. Its named properties still use shapes. */
+static inline void ts_array_init_header(ts_array* a, tsv proto){
+  a->o.h.flags |= TS_HDR_SIDECAR;
+  a->o.proto = proto;
+  a->o.shape = TS_SHAPE_EMPTY;
+}
 
 /* Compact literals extend the trailing element storage inside the same cell. */
 static inline size_t ts_array_cell_bytes(uint32_t n){
@@ -1734,7 +1742,7 @@ typedef struct ts_map {
   uint16_t gc_dirty_first, gc_dirty_end;
   uint32_t bloom;    /* 32-bit 2-bit bloom filter for linear-mode misses (occupies former padding) */
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
-  uint64_t next_iteration_order;
+  uint64_t next_iteration_order; /* next explicit id, or first implicit id (0 until observed) */
 } ts_map;
 
 /* A RegExp (docs/regexp_vm_design.md): the compiled program of runtime/regexp (a reference,
@@ -1761,7 +1769,7 @@ typedef struct ts_set_t {
   uint8_t weak;      /* WeakSet: elements are weak keys */
   uint32_t bloom;    /* 32-bit 2-bit bloom filter for linear-mode misses (occupies former padding) */
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
-  uint64_t next_iteration_order;
+  uint64_t next_iteration_order; /* next explicit id, or first implicit id (0 until observed) */
 } ts_set_t;
 
 /* a closure: code pointer + captured environment (array of cells) */
@@ -2240,7 +2248,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
     cl->ptr = p + csz;
     ts_array* arr = (ts_array*)p;
     arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.spare = (uint16_t)site;
-    arr->o.proto = g_array_proto_v; arr->o.shape = TS_SHAPE_EMPTY;
+    ts_array_init_header(arr, g_array_proto_v);
     arr->len = n; arr->cap = cap;
     arr->data = ts_array_cell_elements(arr);
     arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
@@ -2265,7 +2273,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, ui
       cl->ptr = p + csz;
       ts_array* arr = (ts_array*)p;
       arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.spare = (uint16_t)site;
-      arr->o.proto = g_array_proto_v; arr->o.shape = TS_SHAPE_EMPTY;
+      ts_array_init_header(arr, g_array_proto_v);
       arr->len = n; arr->cap = n; arr->data = ts_array_cell_elements(arr);
       for (uint32_t i = 0; i < n; i++) arr->data[i] = vals[i];
       s->allocs++; TS_SITE_STAT_TOTAL(s);
@@ -3180,7 +3188,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
       return ts_obj_slot_ptr(o, e0->slot & TS_PIC_SLOT_MASK);
     }
     uint32_t slot0 = e0->slot & TS_PIC_SLOT_MASK;
-    if (e0->shape != TS_SHAPE_NONE && slot0 < obj_map_plain(o)->len && g_ts_shape_keys[sid][slot0] == key){
+    if (e0->shape != TS_SHAPE_NONE && slot0 < obj_map(o)->len && g_ts_shape_keys[sid][slot0] == key){
       *flags = g_ts_shape_flags[sid][slot0];
       TS_RT_STAT_PIC_KEYVAL();
       return ts_obj_slot_ptr(o, slot0);
@@ -3212,7 +3220,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
   for (uint32_t i = 1; i < TS_PROP_IC_SIZE; i++){
     ts_prop_ic_entry* e = &ic->entries[i];
     uint32_t slot = e->slot & TS_PIC_SLOT_MASK;
-    if (e->shape != TS_SHAPE_NONE && slot < obj_map_plain(o)->len && g_ts_shape_keys[sid][slot] == key){
+    if (e->shape != TS_SHAPE_NONE && slot < obj_map(o)->len && g_ts_shape_keys[sid][slot] == key){
       *flags = g_ts_shape_flags[sid][slot];
       TS_RT_STAT_PIC_KEYVAL();
       return ts_obj_slot_ptr(o, slot);
@@ -4555,7 +4563,7 @@ static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
 static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){
   if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
-    if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity(&a->o) == 0u)){
+    if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity((ts_object*)a) == 0u)){
       uint32_t u = (uint32_t)i;
       a->data[u] = v;
       if (u >= a->len) a->len = u + 1u;
@@ -4574,7 +4582,7 @@ static inline void ts_array_push_inline(tsv arr, tsv v){
   if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     uint32_t u = a->len;
-    if (TS_RT_LIKELY(u < a->cap && ts_obj_integrity(&a->o) == 0u)){
+    if (TS_RT_LIKELY(u < a->cap && ts_obj_integrity((ts_object*)a) == 0u)){
       a->data[u] = v;
       a->len = u + 1u;
       ts_array_remember_inline(a, u, v);
@@ -4586,7 +4594,7 @@ static inline void ts_array_push_inline(tsv arr, tsv v){
 /* The store and the push of a value the compiler knows for an array (as ts_array_get_known). */
 static inline void ts_array_set_known(tsv arr, int64_t i, tsv v){
   ts_array* a = (ts_array*)ts_obj_ptr(arr);
-  if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity(&a->o) == 0u)){
+  if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity((ts_object*)a) == 0u)){
     uint32_t u = (uint32_t)i;
     a->data[u] = v;
     if (u >= a->len) a->len = u + 1u;
@@ -4598,7 +4606,7 @@ static inline void ts_array_set_known(tsv arr, int64_t i, tsv v){
 static inline void ts_array_push_known(tsv arr, tsv v){
   ts_array* a = (ts_array*)ts_obj_ptr(arr);
   uint32_t u = a->len;
-  if (TS_RT_LIKELY(u < a->cap && ts_obj_integrity(&a->o) == 0u)){
+  if (TS_RT_LIKELY(u < a->cap && ts_obj_integrity((ts_object*)a) == 0u)){
     a->data[u] = v;
     a->len = u + 1u;
     ts_array_remember_inline(a, u, v);
@@ -4641,7 +4649,7 @@ static inline int ts_array_set_length_try(tsv arr, tsv val){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     double d = ts_to_num(val);
     uint32_t old = a->len;
-    if (TS_RT_LIKELY(!a->sparse && ts_obj_integrity(&a->o) == 0u && !(a->kind_spare & TS_ARRAY_LENGTH_READONLY)
+    if (TS_RT_LIKELY(!a->sparse && ts_obj_integrity((ts_object*)a) == 0u && !(a->kind_spare & TS_ARRAY_LENGTH_READONLY)
                      && d >= 0.0 && d <= (double)old)){
       uint32_t n = (uint32_t)d;
       if (TS_RT_LIKELY((double)n == d)){
@@ -4693,7 +4701,11 @@ tsv ts_forof_next_slow(tsv it, tsv next_method);
 tsv ts_forof_skip_slow(tsv it, tsv next_method);
 /* An array needs no opening; the three tests of a pattern over one fold into one. */
 extern int g_array_iter_patched;   /* Array.prototype[Symbol.iterator] replaced or deleted */
-static inline int ts_forof_plain_array(tsv v){ return ts_is_indexed_array_fast(v) && obj_map_plain((ts_object*)ts_obj_ptr(v))->len == 0 && !g_array_iter_patched; }
+static inline int ts_forof_plain_array(tsv v){
+  if (!ts_is_indexed_array_fast(v) || g_array_iter_patched) return 0;
+  const ts_propmap* m = ((ts_array*)ts_obj_ptr(v))->o.dyn;
+  return !m || m->len == 0;
+}
 static inline tsv ts_forof_open_inline(tsv v){ return ts_forof_plain_array(v) ? v : ts_forof_open(v); }
 static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_forof_plain_array(v) ? v : ts_forof_open_limit(v, limit); }
 /* The next method of what ts_forof_open returned, read once per loop (GetIterator's record). */
