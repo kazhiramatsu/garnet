@@ -13,7 +13,7 @@ of them, in parallel; the development machine keeps what only it can measure.
 |---|---|---|
 | the build, a conformance smoke, the fixtures the change is about, **the benchmark budgets** | local: `scripts/gate.sh local [filter]` | before a push, about a minute |
 | the tsc-ts instruction A/B, wall times, profiles | local | when the change is about speed |
-| unit, ci, conformance (default, strict, units, proof-check), syntax, bundler, the benchmarks' outputs, the real projects, the GC stress | hosted: `.github/workflows/ci.yml` | every push |
+| unit, ci, conformance (default, strict, units, proof-check), syntax, bundler, the benchmarks' outputs, the real projects, the GC stress | hosted: `.github/workflows/ci.yml` | every push, about half an hour |
 
 A time is measured on the development machine and nowhere else: a runner is a three-core virtual machine with
 neighbours, its times say nothing. So the benchmark budgets (`gate.sh bench`) and every A/B stay local, and the
@@ -85,8 +85,31 @@ What is not hosted, and why: the benchmark budgets and the A/Bs (times); the tsc
 comparisons (corpora and a library tree that live on the development machine); test262 (hours, and its own
 schedule: `scripts/test262/`).
 
+## What a run takes
+
+The run of 7666db5 (2026-12-13, the first green one), on `macos-26` runners of three cores:
+
+| job | time | | job | time |
+|---|---|---|---|---|
+| plan | 6 s | | conf (default) | 12 min 19 s |
+| build | 1 min 23 s | | conf-strict | 11 min 09 s |
+| unit | 7 min 42 s | | conf-units | 14 min 58 s |
+| ci | 13 min 15 s | | conf-proof | 11 min 35 s |
+| misc | 13 min 49 s | | gc (one job then) | 27 min 23 s |
+
+Thirty minutes from the push to the last job, 112 minutes of runner time, none of the development machine's:
+there the same set is about fifty minutes of three cores. Five macOS jobs run at a time, so the suites run in
+two waves, and which suite starts first is the scheduler's choice: the GC stress, half an hour as one job, was
+split into its two halves (`gc`: the focused fixtures at -O2 and under ASan; `gc-knobs`: protect mode, the
+string scale, the cell header's knobs) so that no job is the run's length by itself.
+
+The first hosted run (fcf9971) failed one fixture of 937 in every profile, `modules/llama_metal_matmul`: a
+runner's GPU is a virtual one that compiles the Metal 4 tensor library and refuses to build its pipelines, a
+state the fixture's probe did not know (the library's own probe did). Everything else agreed with the
+development machine at the first attempt, under the runner's bash 3.2 and a Rust seven releases newer.
+
 ## Costs and limits
 
 The repository is public: standard runners are free of charge. The limits that shape the workflow are the
-concurrency of macOS jobs (five at a time on the free plan, so eight suites run in two waves) and a job's six
-hours. An artifact (the built tools) is kept one day.
+concurrency of macOS jobs (five at a time on the free plan, so the nine suites run in two waves) and a job's
+six hours. An artifact (the built tools) is kept one day.

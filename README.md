@@ -1,5 +1,7 @@
 # Garnet
 
+[![ci](https://github.com/kazhiramatsu/garnet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kazhiramatsu/garnet/actions/workflows/ci.yml)
+
 Garnet is an ahead-of-time compiler for TypeScript. It type-checks your program
 with the official TypeScript compiler, optimizes the whole program using those
 types, and turns it into C and then into a standalone native executable. The

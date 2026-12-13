@@ -1,11 +1,15 @@
 # The suites of the hosted run (.github/workflows/ci.yml, docs/hosted_ci.md): name, the job's limit in minutes,
 # the command (run from the checkout's root, with tsaot and the exporter built). One job each, in parallel.
 # `scripts/gate.sh hosted suites` prints this table; a failing job is reproduced by running its command here.
-unit	40	scripts/gate.sh unit
-ci	60	TSAOT_PREBUILT=1 scripts/gate.sh ci
-conf	60	scripts/gate.sh conf all
-conf-strict	60	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
-conf-units	90	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
-conf-proof	60	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
-misc	60	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
-gc	120	scripts/gate.sh gc
+# A limit is about three times what the suite takes on a runner (docs/hosted_ci.md has the times): a hang ends
+# there. The GC stress is two suites, its two halves of a quarter of an hour each: one job of half an hour was
+# the run's length whenever it started in the second wave.
+unit	25	scripts/gate.sh unit
+ci	40	TSAOT_PREBUILT=1 scripts/gate.sh ci
+conf	40	scripts/gate.sh conf all
+conf-strict	40	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+conf-units	45	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
+conf-proof	40	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+misc	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
+gc	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
+gc-knobs	40	TSAOT_GC_STRESS_BASE=0 scripts/gate.sh gc

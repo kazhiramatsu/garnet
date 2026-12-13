@@ -15610,3 +15610,13 @@ clock; `scripts/gate.sh hosted status|wait|logs|rerun|run` reads the run that co
 nearest ancestor's when only documentation changed since). New gates: `gate.sh real` (the real projects at the
 commits of `benchmarks/real/pins.tsv`, fetched by `benchmarks/real/fetch.sh`; `run.sh` now fails when the outputs
 differ, it printed and exited 0) and `gate.sh each`.
+
+The first hosted run (fcf9971): unit, ci and misc green; conformance 936 of 937 in each of its profiles, the one
+failure `modules/llama_metal_matmul` (a runner's GPU is virtual: the Metal 4 tensor library compiles, its pipelines
+do not build; the fixture's probe now is the library's own, compile and pipelines). The second (7666db5): green,
+thirty minutes from the push (plan 6 s, build 1 min 23 s, unit 7:42, ci 13:15, misc 13:49, conformance 12:19 /
+11:09 strict / 14:58 units / 11:35 proof-check, the GC stress 27:23), under the runner's bash 3.2 and Rust 1.100
+with nothing to fix in a script. The GC stress is two suites since (`gc`, `gc-knobs`). Not hosted: the benchmark
+budgets and the A/Bs (times), the tsc-ts builds (corpora of this machine), test262. Next: Linux as a second
+platform (the scripts say they support it; nothing has run there since the move to macOS), and test262 as a
+scheduled run in shards.
