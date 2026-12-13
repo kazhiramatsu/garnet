@@ -2581,6 +2581,7 @@ int ts_private_has_dyn(tsv obj, tsv keyv);
 tsv ts_fn_name_from_key(tsv fn, tsv key, const char* prefix);
 tsv ts_new_target_of(tsv self);
 tsv ts_take_new_target(ts_code code);
+tsv ts_leave_new_target(tsv ctorv);
 tsv ts_import_meta(uint32_t module, tsv path);
 void ts_register_primitive_ctors(tsv object, tsv number, tsv boolean);
 void ts_register_symbol_ctor(tsv symbol);

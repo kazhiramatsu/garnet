@@ -27547,6 +27547,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "object.markNamespace" => (format!("ts_mark_module_namespace({})", v(0)), false),
                 _ if builtin.starts_with("class.proto:") => (format!("CLASS_PROTO[{}]", &builtin["class.proto:".len()..]), false),
                 "newtarget.ofThis" => (format!("ts_new_target_of({})", v(0)), false),
+                // a guarded direct construction: what `new` leaves for a constructor that reads new.target
+                "newtarget.leave" => (format!("ts_leave_new_target({})", v(0)), false),
                 _ if builtin.starts_with("newtarget.take:") => (format!("ts_take_new_target((ts_code)FN_TABLE[{}])", &builtin["newtarget.take:".len()..]), false),
                 _ if builtin.starts_with("import.meta:") => (format!("ts_import_meta({}u, {})", &builtin["import.meta:".len()..], v(0)), false),
                 "function.keyName" => (format!("ts_fn_key_name({})", v(0)), false),

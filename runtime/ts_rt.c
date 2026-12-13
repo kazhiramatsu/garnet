@@ -22252,6 +22252,14 @@ tsv ts_take_new_target(ts_code code){
   g_new_target = TS_UNDEFINED;
   return v;
 }
+/* A guarded direct construction (ts_construct_begin, the constructor's body called directly) of a function
+   that reads new.target: what ts_construct leaves, left by the site (the function itself: a `new` expression
+   has no other target). */
+tsv ts_leave_new_target(tsv ctorv){
+  g_new_target = ctorv;
+  g_new_target_code = ((ts_func*)ts_ptr(ctorv))->code;
+  return TS_UNDEFINED;
+}
 /* import.meta: one object per module, kept for the program's run. */
 tsv ts_import_meta(uint32_t module, tsv path){
   typedef struct meta_entry { struct meta_entry* next; uint32_t module; int rooted; tsv v; } meta_entry;

@@ -14,17 +14,18 @@ checks every TypeScript 5.9 source-expressible node kind (excluding compiler
 recovery/transform nodes, the compiler-illegal `with` statement, and one legacy
 internal import-type wrapper), all operator families, and all modifier families.
 
-Current intentional legal-syntax rejects are:
+Current intentional legal-syntax rejects are (one fixture each in `rejects/`):
 
-- BigInt literals and arithmetic;
-- standard/experimental decorators;
-- `using` and `await using`;
+- decorators;
 - class auto-accessors;
-- `new.target` and `import.meta`;
-- dynamic `import()`;
-- import/export attributes;
-- CommonJS/namespace `import =`;
-- JSX namespaced names.
+- import attributes;
+- CommonJS/namespace `import =`.
+
+A reject fixture of a feature that lands moves to layer 1 as a typed program in the same commit: BigInt literals,
+`new.target`, `import.meta`, `using` and `await using` stayed in `rejects/` for months after they ran (the gate was
+not in any set that was run), and the `new.target` one, once moved, showed a silent wrong value
+(`syntax_meta_properties`, `functions/new_target_guarded_construction`, Session 373). Dynamic `import()` and JSX
+namespaced names left the list when they landed.
 
 Historical items below are retained as a record of bugs found by earlier
 conformance sweeps; many are already fixed.

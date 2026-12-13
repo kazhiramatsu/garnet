@@ -10642,6 +10642,12 @@ class Exporter {
       ctx.body.push({ kind: "CallBuiltinStatic", dst: inst, builtin: cap > 0 ? `construct.begin:${cap}` : "construct.begin", args: [callee] });
       const r = this.newLocal(ctx, "reference", "ctorResult");
       const cells = this.directCallCellArgs(ctx, fnId);
+      // a constructor that reads `new.target` takes what `new` left for it at its entry: the direct call leaves
+      // it as ts_construct does (it read undefined here, Session 373)
+      const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+      if (decl && ts.isFunctionDeclaration(decl) && decl.body && this.fnUsesNewTarget(decl.body)) {
+        ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "newtarget.leave", args: [callee] });
+      }
       if (cells.length > 0) ctx.body.push({ kind: "Call", dst: r, callee: { kind: "Direct", func: fnId }, args: [...cells, inst, ...dargs] });
       else ctx.body.push({ kind: "Call", dst: r, recv: inst, callee: { kind: "Direct", func: fnId }, args: dargs });
       const made = this.newLocal(ctx, "reference", "constructed");

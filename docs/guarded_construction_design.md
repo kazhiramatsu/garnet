@@ -48,6 +48,14 @@ a rebound variable or any other value keeps the generic semantics,
 including the catchable `TypeError`. A replaced `fn.prototype` is read at
 every construction (`begin` materializes it as `ts_construct` does).
 
+A candidate that reads `new.target` takes it at its entry from what `new`
+left (`newtarget.take`); a guarded site leaves it before the direct call
+(`newtarget.leave(value)`, the function itself: a `new` expression has no
+other target) as `ts_construct` does. Until Session 373 the site left
+nothing and the constructor read undefined, silently: the reject fixture
+of `new.target`, written before the feature existed, was this program and
+was never moved to a fixture that runs.
+
 Candidates are limited to module-level functions because their
 function-value globals exist from module initialization and the guard
 loads them without allocating.
@@ -65,6 +73,9 @@ the parameters. Identical to V8, also under `TSAOT_GC_YOUNG_THRESHOLD=1`;
 the knob reproduces the previous output. A `number`-typed parameter
 that receives no argument reads as 0 on both paths (a pre-existing
 deviation of the typed mode, recorded in the TODO and the known items).
+`functions/new_target_guarded_construction`: `new.target` in guarded
+constructors (a plain call between two constructions, a call made before
+the read, a constructor constructing itself, the callable constructor).
 
 ## Results
 

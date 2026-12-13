@@ -5,8 +5,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TSC="$ROOT/exporter/node_modules/.bin/tsc"
 
+# (the module options are the exporter's own, `import.meta` is legal under them)
 for file in "$ROOT"/tests/conformance/exhaustive/syntax/*.ts; do
-  "$TSC" --noEmit --strict --target es2022 --lib es2023,dom --skipLibCheck "$file"
+  "$TSC" --noEmit --strict --target es2022 --module esnext --moduleResolution bundler \
+    --lib es2023,dom --skipLibCheck "$file"
 done
 "$TSC" --noEmit --strict --target es2022 --module commonjs \
   --moduleResolution node --lib es2023,dom --skipLibCheck \
