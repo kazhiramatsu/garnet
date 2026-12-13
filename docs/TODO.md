@@ -15693,3 +15693,14 @@ two fixes -0.20 / -0.70 / -1.98 / -1.27 / -0.27% (the fixes are neutral there: t
 and its fused loops are singletons), the binary 40.96 MB against 43.54 MB (the slot's layout test was in line at
 every cached read). The three patches for the branch's own working tree, their kernels and the scripts that count
 them: `build/handoff_tsrs_review/` (not in the repository; they apply in order to `build/wt_tsrs` as it is).
+
+### Session 373 (21): merged to main (Kaz: "マージしてください")
+
+Nine commits since 418f959: the syntax gate and `new.target` in a guarded construction; the hosted run
+(`.github/workflows/ci.yml`, `scripts/gate.sh local | hosted | real | each`, docs/hosted_ci.md); the GC stress as
+two suites and hosted only; `Map.prototype.forEach` / `Set.prototype.forEach` under mutation. The commit merged is
+covered by the green hosted run of 0fe6b5e (nine suites; only this file changed after it), the first merge to main
+under the new rule: nothing but `gate.sh local`, the fixtures of each change and the tsc-ts A/B of the forEach
+fix ran on the development machine. Not merged: `review/tsrs-perf-fixes` (Codex's working tree of codex/tsrs-perf
+with the review's two fixes, green on the hosted run): it lands by its author. Another agent's uncommitted work
+(Gemini: parameter object facts) is in the checkout and in none of these commits.
