@@ -15646,3 +15646,39 @@ the fused loop is slower than the unfused one whenever the producer returns its 
 93 ms; only the singleton arm wins). The snapshot merges with this branch but for the end of this file, and the
 merged runtime compiles without a diagnostic. To do there before it lands: rebase onto main and let the hosted run
 do the suites; the A/B of both findings under the production flags.
+
+### Session 373 (20): the GC stress is hosted only; the two findings of the codex/tsrs-perf review fixed on `review/tsrs-perf-fixes`
+
+**GC stress** (Kaz: "GCストレスは重いのでローカルから外せませんか"). `scripts/gate.sh gc` stops on a development machine
+unless `TSAOT_GC_STRESS_LOCAL=1`; the hosted suites `gc` and `gc-knobs` run it at every push (the run of 0fe6b5e:
+both green behind the guard). What runs locally for a change to the collector or to a cell's layout is the one
+program that shows the problem (docs/hosted_ci.md, "The rule").
+
+**The review's two findings** (Kaz: "これはなんとかなりませんか"), reproduced with instruction counts and fixed in a
+worktree of the reviewed tree (`build/wt_tsrs_fix`; Codex's worktree untouched), then picked with that tree onto
+this branch as `review/tsrs-perf-fixes` (pushed with Kaz's word, for the hosted gates; the tree itself is Codex's
+to commit):
+
+- *A fused `for..of` slower than the unfused loop on an existing list.* The fused loop defined its list in the
+  existing arm only, so it was no known array where the loop reads it and took `ts_array_len_fast` /
+  `ts_array_get_inline`. The arms now pick the list and `forof.fusedSource` defines it once after them (the picked
+  list's source, or on the singleton arm Array.prototype, an array that is always there and never read).
+  Instructions per call (100 M calls, gcc -O2): eight elements 139 unfused / 173 fused before / 136 now; two
+  elements 55 / 65 / 52; a singleton 78 / 24 / 24; half singletons 67 / 45 / 38. On this branch the same rule is
+  in `array_locals` (the array-fields analysis), which the reviewed tree's base did not have.
+- *A named property of an array a third load and a branch.* With the map in a sidecar (the 80-byte array cell)
+  the prefix's word was the map's address. A sidecar is now one payload, the map and behind it a shaped object's
+  values, and the word (`dyn_vals`) points at the values, where a plain object's map has its value vector:
+  `ts_obj_slot_ptr` reads one word and indexes it in either layout. Kernels, instructions: `r.end - r.pos` over
+  arrays 15.027 G with the map in the cell, 18.239 G in the reviewed tree, 15.027 G now; a store 1.225 / 1.466 /
+  1.226 G; `exec()` and its `index` 3.443 / 3.673 / 3.504 G (a result's sidecar holds three values: 80 + 48 bytes
+  where the array and its vector were 96 + 32). Fixture `arrays/named_props_sidecar`; `tests/propmap_access_gate.sh`
+  admits `ts_obj_ext_vals` and refuses a `ts_obj_slot_ptr` that tests the layout.
+
+Checked in the worktree before the push: the runtime tests at -O2, under ASan with the young threshold and in
+protect mode (0 failures); the five fixtures of the change in default, strict, threshold, ASan and protect;
+conformance 922 / 922 on the reviewed tree's base; on the picked branch `gate.sh local` (eight fixtures in both
+profiles, the benchmark budgets). The suites, the GC stress among them, are the hosted run's.
+
+Codex was editing this checkout again from about 12:10 (emit_c.rs, ts_rt.c, ts_rt.h: parameter object facts, not
+committed): nothing of this entry's commits contains it, every commit names its paths.
