@@ -20,7 +20,7 @@ static void* big_alloc_scratch(size_t limbs){
 static tsv big_make(const uint64_t* d, uint32_t n, int neg){
   while (n && d[n - 1] == 0) n--;
   if (n > BIG_MAX_LIMBS) big_too_big();
-  g_has_bigint = 1;
+  TS_SET_PROT(g_has_bigint, g_has_bigint_any);
   ts_bigint* b = (ts_bigint*)gc_alloc(sizeof(ts_bigint) + (size_t)n * sizeof(uint64_t), TS_KIND_BIGINT);
   b->len = n; b->neg = n != 0 && neg;
   if (n) memcpy(b->limb, d, (size_t)n * sizeof(uint64_t));

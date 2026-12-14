@@ -223,16 +223,35 @@ static inline __attribute__((always_inline)) ts_iso* ts_iso_get(void){
 #endif
 #define g_ts_frame_top (TS_ISO()->frame_top)
 #define g_ts_cur_env (TS_ISO()->cur_env)
+/* Process-wide monotonic 0->1 protector shadows: read on hot inline fast paths without a
+   per-isolate TLS lookup (tpidrro_el0). When 0, no isolate has triggered the feature; when 1,
+   the slow path consults isolate-local state for exact isolation. */
+extern int g_proto_elements_any;
+extern int g_has_bigint_any;
+extern int g_has_proxies_any;
+extern int g_has_callable_proxies_any;
+extern int g_array_iter_patched_any;
+extern int g_class_relinked_any;
+#define TS_SET_PROT(flag, any_flag) do { (flag) = 1; __atomic_store_n(&(any_flag), 1, __ATOMIC_RELEASE); } while (0)
+#ifdef TS_RT_IMPL
 #define g_has_proxies (TS_ISO()->has_proxies)
 #define g_has_callable_proxies (TS_ISO()->has_callable_proxies)
 #define g_has_bigint (TS_ISO()->has_bigint)
-#define g_typed_slow (TS_ISO()->typed_slow)
-#define g_closed_receivers (TS_ISO()->closed_receivers)
 #define g_class_relinked (TS_ISO()->class_relinked)
-#define g_class_relink_epoch (TS_ISO()->class_relink_epoch)
-#define g_regexp_protocol (TS_ISO()->regexp_protocol)
 #define g_proto_elements (TS_ISO()->proto_elements)
 #define g_array_iter_patched (TS_ISO()->array_iter_patched)
+#else
+#define g_has_proxies g_has_proxies_any
+#define g_has_callable_proxies g_has_callable_proxies_any
+#define g_has_bigint g_has_bigint_any
+#define g_class_relinked g_class_relinked_any
+#define g_proto_elements g_proto_elements_any
+#define g_array_iter_patched g_array_iter_patched_any
+#endif
+#define g_typed_slow (TS_ISO()->typed_slow)
+#define g_closed_receivers (TS_ISO()->closed_receivers)
+#define g_class_relink_epoch (TS_ISO()->class_relink_epoch)
+#define g_regexp_protocol (TS_ISO()->regexp_protocol)
 #define g_iter_acquired_sync (TS_ISO()->iter_acquired_sync)
 #define g_ts_class_layout_epoch (TS_ISO()->ts_class_layout_epoch)
 #define g_object_proto_v (TS_ISO()->object_proto)
@@ -247,6 +266,14 @@ static inline __attribute__((always_inline)) ts_iso* ts_iso_get(void){
 #define g_ts_short_key_cache (TS_ISO()->short_key_cache)
 #define g_pretenure_ctors (TS_ISO()->pretenure_ctors)
 void ts_register_iso_hooks(void (*init_fn)(int is_worker), void (*cleanup_fn)(ts_iso* iso));
+#else
+#define g_proto_elements_any g_proto_elements
+#define g_has_bigint_any g_has_bigint
+#define g_has_proxies_any g_has_proxies
+#define g_has_callable_proxies_any g_has_callable_proxies
+#define g_array_iter_patched_any g_array_iter_patched
+#define g_class_relinked_any g_class_relinked
+#define TS_SET_PROT(flag, any_flag) do { (flag) = 1; } while (0)
 #endif
 
 /* value representation definitions: begin (tests/value_rep_gate.sh: what reads a word's bits is between these markers)
@@ -565,7 +592,7 @@ extern int g_has_callable_proxies;   /* a Proxy whose target is callable was mad
 #endif
 static inline int ts_is_proxy(tsv v){ return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_PROXY; }
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int ts_proxy_is_callable(tsv v);   /* a Proxy whose target is callable: typeof "function", callable (hono's client is a Proxy of a function at every path step) */
-static inline int ts_is_callable_proxy(tsv v){ return TS_RT_COLD_BRANCH(g_has_callable_proxies) && ts_is_proxy(v) && ts_proxy_is_callable(v); }
+static inline int ts_is_callable_proxy(tsv v){ return TS_RT_COLD_BRANCH(g_has_callable_proxies_any) && ts_is_proxy(v) && ts_proxy_is_callable(v); }
 static inline int ts_is_regexp(tsv v){ return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_REGEXP; }
 
 /* ---- property key space (property_model_redesign §3.6) ----
@@ -1851,7 +1878,7 @@ static inline uint32_t ts_array_len_fast(tsv arr){
 TS_RT_COLD_CALL int ts_array_is_array_slow(tsv v);
 static inline int ts_array_is_array(tsv v){
   if (ts_is_indexed_array_fast(v)) return 1;
-  return TS_RT_UNLIKELY(g_has_proxies) ? ts_array_is_array_slow(v) : 0;
+  return TS_RT_UNLIKELY(g_has_proxies_any) ? ts_array_is_array_slow(v) : 0;
 }
 /* A BigInt value (docs/bigint_design.md): OBJECT-tagged as a Symbol is, immutable. `0n` is false, so a
    truthiness test looks at an object's kind in a program that can make one (TS_PROGRAM_BIGINT, set by the
@@ -1897,7 +1924,7 @@ TS_RT_ALWAYS_INLINE int ts_truthy_fast(tsv v){
   if (ts_is_num(v)){ double d=ts_to_num(v); return d!=0 && !(d!=d); }
   uint16_t t = TS_TOP16(v);
 #ifdef TS_PROGRAM_BIGINT
-  if (t == TS_SEL_OBJECT) return !((!TSAOT_TYPED_TRUTHY || TS_RT_UNLIKELY(g_has_bigint)) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_BIGINT && ((ts_bigint*)ts_obj_ptr(v))->len == 0);
+  if (t == TS_SEL_OBJECT) return !((!TSAOT_TYPED_TRUTHY || TS_RT_UNLIKELY(g_has_bigint_any)) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_BIGINT && ((ts_bigint*)ts_obj_ptr(v))->len == 0);
   if (t == TS_SEL_FUNC) return 1;
 #else
   if (t == TS_SEL_OBJECT || t == TS_SEL_FUNC) return 1;
@@ -3218,7 +3245,7 @@ TS_RT_ALWAYS_INLINE int ts_strict_eq(tsv a, tsv b){
   if (ts_is_num(a) || ts_is_num(b)) return ts_is_num(a) && ts_is_num(b) && ts_to_num(a) == ts_to_num(b);
   if (ts_is_obj(a) || ts_is_func(a)){
 #ifdef TS_PROGRAM_BIGINT
-    if (TS_RT_COLD_BRANCH(g_has_bigint && ts_is_obj(a) && ts_is_obj(b)))
+    if (TS_RT_COLD_BRANCH(g_has_bigint_any && ts_is_obj(a) && ts_is_obj(b)))
       return ts_is_bigint(a) && ts_is_bigint(b) && ts_bigint_eq(a, b);
 #endif
     return 0;
@@ -4833,7 +4860,7 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_ref(tsv mv, tsv k, long* out){
   for (uint32_t i = 0, n = m->len; i < n; i++){
     if (m->keys[i] == k){ *out = (long)i; return 1; }
   }
-  if (TS_RT_UNLIKELY(g_has_bigint && ts_is_bigint(k))) return 0;
+  if (TS_RT_UNLIKELY(g_has_bigint_any && ts_is_bigint(k))) return 0;
   *out = -1; return 1;
 }
 TS_RT_ALWAYS_INLINE tsv ts_map_get_str(tsv mv, tsv k){
@@ -4918,7 +4945,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_ref(tsv sv, tsv k, long* out){
   for (uint32_t i = 0, n = s->len; i < n; i++){
     if (s->elems[i] == k){ *out = (long)i; return 1; }
   }
-  if (TS_RT_UNLIKELY(g_has_bigint && ts_is_bigint(k))) return 0;
+  if (TS_RT_UNLIKELY(g_has_bigint_any && ts_is_bigint(k))) return 0;
   *out = -1; return 1;
 }
 TS_RT_ALWAYS_INLINE int ts_set_has_str(tsv sv, tsv k){
@@ -5187,7 +5214,7 @@ void ts_set_linked(tsv obj, ts_key key, tsv value, ts_prop_ic* ic, ts_frame_hdr*
 extern int g_proto_elements;
 #endif
 TS_RT_COLD_CALL tsv ts_array_hole_read(tsv arr, int64_t i);
-static inline tsv ts_array_hole_value(tsv arr, int64_t i){ return TS_RT_UNLIKELY(g_proto_elements) ? ts_array_hole_read(arr, i) : TS_UNDEFINED; }
+static inline tsv ts_array_hole_value(tsv arr, int64_t i){ return TS_RT_UNLIKELY(g_proto_elements_any) ? ts_array_hole_read(arr, i) : TS_UNDEFINED; }
 /* Element read with the array case in line: a dense slot (below cap: every
    slot in [len, cap) is a hole) that is not a hole is the value, any other
    index of a dense array is undefined (ts_array_get agrees); a sparse array
@@ -5403,7 +5430,7 @@ tsv ts_forof_skip_slow(tsv it, tsv next_method);
 extern int g_array_iter_patched;   /* Array.prototype[Symbol.iterator] replaced or deleted */
 #endif
 static inline int ts_forof_plain_array(tsv v){
-  if (!ts_is_indexed_array_fast(v) || g_array_iter_patched) return 0;
+  if (!ts_is_indexed_array_fast(v) || g_array_iter_patched_any) return 0;
   return !(((const ts_array*)ts_obj_ptr(v))->o.shape & TS_SHAPE_HAS_EXT_BIT);
 }
 static inline tsv ts_forof_open_inline(tsv v){ return ts_forof_plain_array(v) ? v : ts_forof_open(v); }
@@ -5467,8 +5494,8 @@ tsv ts_array_get_linked_f64(tsv arr, double d, ts_frame_hdr* frame, uint32_t nsl
 static inline tsv ts_array_get_inline_lazy(tsv arr, int64_t i, ts_frame_hdr* frame, uint32_t nslots){
   if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
-    if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; if (TS_RT_LIKELY(!array_is_hole(v) || !g_proto_elements)) return TS_RT_COLD_BRANCH(array_is_hole(v)) ? TS_UNDEFINED : v; }
-    else if (TS_RT_HOT_BRANCH(!ts_array_sparse(a) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT && !g_proto_elements)) return TS_UNDEFINED;
+    if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; if (TS_RT_LIKELY(!array_is_hole(v) || !g_proto_elements_any)) return TS_RT_COLD_BRANCH(array_is_hole(v)) ? TS_UNDEFINED : v; }
+    else if (TS_RT_HOT_BRANCH(!ts_array_sparse(a) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT && !g_proto_elements_any)) return TS_UNDEFINED;
   }
   ts_frame_push(frame, nslots);
   tsv r = ts_array_get_key_i64(arr, i);

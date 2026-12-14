@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <unistd.h>   /* isatty: gate console.log colorization on a TTY (Node parity) */
 #define TS_PROGRAM_BIGINT 1
+#define TS_RT_IMPL 1
 #include "ts_rt.h"
 #include "ts_iso_state.h"
 #include "json_core.c"
@@ -10,6 +11,13 @@ static int g_has_atexit_hooks = 0;
 int ts_has_atexit_hooks(void){ return g_has_atexit_hooks; }
 
 #if TS_ISO_MODE
+/* Process-wide monotonic 0->1 protector shadows (declared in ts_rt.h). */
+int g_proto_elements_any = 0;
+int g_has_bigint_any = 0;
+int g_has_proxies_any = 0;
+int g_has_callable_proxies_any = 0;
+int g_array_iter_patched_any = 0;
+int g_class_relinked_any = 0;
 /* Process-wide locks & shared cage/table state for OS-thread isolates. */
 static pthread_mutex_t g_cage_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_shape_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -29,7 +37,9 @@ static pthread_once_t g_gen_keys_once = PTHREAD_ONCE_INIT;
 static uint32_t g_next_iso_id = 1u;
 static uint32_t g_global_free_blocks = 0u;
 static uint32_t g_global_fresh_blocks = 0u;
-static uint32_t* g_cage_block_owner = NULL; /* 0=free, 0xFFFFFFFFu=published-immortal, else iso_id */
+static uint32_t* g_cage_block_owner = NULL; /* 0=free, 0xFFFFFFFFu=published-immortal, else iso_id (| GC_BLK_OLD_ONLY_BIT) */
+#define GC_BLK_OLD_ONLY_BIT 0x40000000u
+#define GC_BLK_OWNER_ID(w) ((w) & ~GC_BLK_OLD_ONLY_BIT)
 static uint8_t* g_cage_block_pub = NULL;    /* 1 once any cell/payload in this block is published */
 static size_t g_dflt_young_threshold = 262144u;
 static size_t g_dflt_young_cap_bytes = (size_t)16u * 1024u * 1024u;
@@ -491,12 +501,22 @@ static void gc_cage_init_once(void){
   g_cage_block_owner = (uint32_t*)ow;
   g_cage_block_pub = (uint8_t*)pb;
 #endif
-  /* size classes: 16-byte steps to 256 B, then about 12.5% (multiples of 16) */
+  /* Size classes: exact 16-byte steps up to 256 B (matching the inline cell allocators in ts_rt.h),
+     then power-of-two aligned sub-steps (8/pow2 for 256..1024 B, 4/pow2 for 1024..32768 B -> 52 classes).
+     Aligning to powers of two eliminates internal waste and 64 KB block-tail waste on power-of-two
+     arrays/pages (512..32768 B) as well as ts_map buffers (20 * 2^k = 320, 640, 1280, 2560, 5120, ...). */
   uint32_t sz = 16u;
   while (g_pclass_n < GC_PAYLOAD_NCLASS){
     g_pclass_size[g_pclass_n++] = sz;
     if (sz >= GC_PAYLOAD_SMALL_MAX) break;
-    uint32_t next = sz < 256u ? sz + 16u : ((sz + sz / 8u + 15u) & ~15u);
+    uint32_t next;
+    if (sz < 256u){
+      next = sz + 16u;
+    } else {
+      uint32_t pow2 = 1u << (31u - (unsigned)__builtin_clz(sz));
+      uint32_t step = sz < 1024u ? (pow2 >> 3) : (pow2 >> 2);
+      next = sz + step;
+    }
     sz = next > GC_PAYLOAD_SMALL_MAX ? (uint32_t)GC_PAYLOAD_SMALL_MAX : next;
   }
   if (g_pclass_size[g_pclass_n - 1] != GC_PAYLOAD_SMALL_MAX) ts_abort_msg("payload size classes do not reach the small maximum");
@@ -597,7 +617,7 @@ static inline int region_holds(const void* p){
   if (off >= g_cage_bytes) return 0;
   uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
 #if TS_ISO_MODE
-  return __atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED) == ISO()->iso_id;
+  return GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED)) == ISO()->iso_id;
 #else
   return bi >= g_region_lo && bi < g_region_hi;
 #endif
@@ -658,6 +678,7 @@ static uint32_t gc_block_take(void){
   if (g_free_blocks){
     uint32_t bi = g_free_blocks - 1u;
     g_free_blocks = g_blocks[bi].next;
+    __atomic_store_n(&g_cage_block_owner[bi], iso->iso_id, __ATOMIC_RELEASE);
     g_block_take_fresh = 0;
     if (g_region_mode) iso->region_blocks_used++;
     return bi;
@@ -775,8 +796,21 @@ static void gc_payload_zap_run(char* p, size_t n){
   if (g_gc_zap) memset(p, 0xDD, n);
   GC_PAYLOAD_POISON(p, n);
 }
-static void gc_pclass_merge_full(gc_pclass* c){
+static void gc_pclass_merge_full(gc_pclass* c, int clear_old_only){
   if (!c->full) return;
+#if TS_ISO_MODE
+  if (clear_old_only){
+    uint32_t my_id = ISO()->iso_id;
+    uint32_t old_w = my_id | GC_BLK_OLD_ONLY_BIT;
+    for (uint32_t l = c->full; l; l = g_blocks[l - 1u].next){
+      uint32_t bi = l - 1u;
+      if (__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED) == old_w)
+        __atomic_store_n(&g_cage_block_owner[bi], my_id, __ATOMIC_RELEASE);
+    }
+  }
+#else
+  (void)clear_old_only;
+#endif
   if (!c->head){ c->head = c->full; c->full = 0; return; }
   uint32_t tail = c->full;
   while (g_blocks[tail - 1u].next) tail = g_blocks[tail - 1u].next;
@@ -822,6 +856,11 @@ static char* gc_space_refill_z(gc_pclass* classes, uint8_t state, unsigned cls, 
   }
   c->scan_prev = 0;
   uint32_t bi = gc_block_take();
+#if TS_ISO_MODE
+  if (state == GC_BLK_CELL && (classes == g_cclass_old || classes == g_cclass_old_sized)){
+    __atomic_store_n(&g_cage_block_owner[bi], ISO()->iso_id | GC_BLK_OLD_ONLY_BIT, __ATOMIC_RELEASE);
+  }
+#endif
   gc_block* b = &g_blocks[bi];
   if (!g_block_take_fresh){
     memset(b, 0, sizeof(*b));
@@ -1057,7 +1096,7 @@ static inline void gc_payload_mark(const void* p){
   if (!p || off >= g_cage_bytes) return;
   uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
 #if TS_ISO_MODE
-  if (TS_RT_UNLIKELY(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED) != ISO()->iso_id)) return;
+  if (TS_RT_UNLIKELY(GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED)) != ISO()->iso_id)) return;
 #endif
   gc_block* b = &g_blocks[bi];
   if (b->state == GC_BLK_PAYLOAD) gc_payload_mark_small(bi, off & (GC_BLOCK_BYTES - 1u));
@@ -1109,7 +1148,7 @@ static void* gc_owned_alloc(const ts_gc_header* owner, size_t bytes){
 #if TS_ISO_MODE
   {
     uint32_t bi = (uint32_t)(((uintptr_t)owner - (uintptr_t)g_cage_base) >> GC_BLOCK_SHIFT);
-    if (TS_RT_UNLIKELY(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED) != ISO()->iso_id ||
+    if (TS_RT_UNLIKELY(GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED)) != ISO()->iso_id ||
                        __atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED))){
       gc_note_payload(bytes); return malloc(bytes);
     }
@@ -1150,7 +1189,7 @@ static inline void gc_owned_release_dead(void* p){
 static void gc_payload_begin_full(void){
   if (!g_cage_base) return;
   for (int cls = 0; cls < g_pclass_n; cls++){
-    gc_pclass_merge_full(&g_pclass[cls]);
+    gc_pclass_merge_full(&g_pclass[cls], 0);
     for (uint32_t l = g_pclass[cls].head; l; l = g_blocks[l - 1u].next){
 #if TS_ISO_MODE
       if (__atomic_load_n(&g_cage_block_pub[l - 1u], __ATOMIC_RELAXED)) continue;
@@ -3522,9 +3561,9 @@ tsv ts_set_proto_user(tsv obj, tsv proto){
     if (cur_proto == proto) return obj;   /* no change of chain */
     if (obj_may_be_proto(obj) && g_class_relink_epoch < TS_RELINK_EPOCH_EXHAUSTED) g_class_relink_epoch++;
     if (o->cls == TS_CLS_PROTO){
-      if (cur_proto != g_object_proto_v || chain_holds_class_part(proto)) g_class_relinked = 1;
+      if (cur_proto != g_object_proto_v || chain_holds_class_part(proto)) TS_SET_PROT(g_class_relinked, g_class_relinked_any);
     } else if (o->cls) o->cls |= TS_CLS_RELINKED;
-    else if ((o->h.flags & TS_HDR_IS_PROTO) && chain_holds_class_part(proto)) g_class_relinked = 1;
+    else if ((o->h.flags & TS_HDR_IS_PROTO) && chain_holds_class_part(proto)) TS_SET_PROT(g_class_relinked, g_class_relinked_any);
   }
   tsv r = ts_set_proto(obj, proto);
   if (!(g_typed_slow & TS_TYPED_SLOW_ANY) && !(g_has_proxies && ts_is_proxy(obj))) typed_slow_check_relink(obj, proto);
@@ -4189,6 +4228,7 @@ static int g_proto_tracking = 0;
 #endif
 static int lookup_prop_chain(tsv receiver, ts_object* o, ts_key key, tsv* out);
 tsv ts_array_hole_read(tsv arr, int64_t i){
+  if (TS_RT_LIKELY(!g_proto_elements)) return TS_UNDEFINED;
   ts_object* o = ts_next_proto((ts_object*)ts_obj_ptr(arr));
   tsv found;
   if (o && (uint64_t)i < TS_ARRAY_INDEX_LIMIT){
@@ -4203,7 +4243,7 @@ tsv ts_array_hole_read(tsv arr, int64_t i){
 static inline void proto_element_note(ts_object* o, ts_key key){
   uint32_t idx;
   if (TS_RT_UNLIKELY(g_proto_tracking) && (o == ts_proto_ptr(g_array_proto_v) || o == ts_proto_ptr(g_object_proto_v)) &&
-      prop_key_is_array_index(key, &idx)) g_proto_elements = 1;
+      prop_key_is_array_index(key, &idx)) TS_SET_PROT(g_proto_elements, g_proto_elements_any);
 }
 #if !TS_ISO_MODE
 static int g_has_wrappers;   /* a Number, Boolean or String object exists: the tests for one stay off the paths otherwise */
@@ -6455,7 +6495,7 @@ static int ts_key_from_value_slow(tsv keyv, ts_key* out){
         uintptr_t xoff = (uintptr_t)&x->h - (uintptr_t)g_cage_base;
         int xshared = (x->h.flags & TS_HDR_PUBLISHED) != 0 ||
                       (xoff < g_cage_bytes &&
-                       (__atomic_load_n(&g_cage_block_owner[xoff >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED) != ISO()->iso_id ||
+                       (GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[xoff >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED)) != ISO()->iso_id ||
                         __atomic_load_n(&g_cage_block_pub[xoff >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED)));
         if (TS_RT_UNLIKELY(xshared)){
           uint64_t rx = (uint64_t)keyv ^ ((uint64_t)keyv >> 17);
@@ -7418,7 +7458,7 @@ static uint32_t ts_str_hash_of(tsv s){
     } else {
       uintptr_t xoff = (uintptr_t)&x->h - (uintptr_t)g_cage_base;
       if (xoff < g_cage_bytes &&
-          __atomic_load_n(&g_cage_block_owner[xoff >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED) == ISO()->iso_id &&
+          GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[xoff >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED)) == ISO()->iso_id &&
           !__atomic_load_n(&g_cage_block_pub[xoff >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED)){
         __atomic_store_n(&x->hash, h, __ATOMIC_RELAXED);
         x->flags |= TS_STR_FLAG_HASHED;
@@ -8200,7 +8240,7 @@ int g_array_iter_patched = 0;
 #endif
 void ts_set_symkey(tsv obj, tsv sym, tsv val){
   if (!ts_is_propbag(obj) || !ts_is_prim_cell(sym)) return;
-  if (TS_RT_UNLIKELY(obj == g_array_proto_v) && ts_symbol_key(sym) == TS_KEY_WKSYM(TS_WKSYM_ITERATOR)) g_array_iter_patched = 1;
+  if (TS_RT_UNLIKELY(obj == g_array_proto_v) && ts_symbol_key(sym) == TS_KEY_WKSYM(TS_WKSYM_ITERATOR)) TS_SET_PROT(g_array_iter_patched, g_array_iter_patched_any);
   ts_set(obj, ts_symbol_key(sym), val);
 }
 tsv ts_get_symkey(tsv obj, tsv sym){
@@ -9534,7 +9574,12 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
   ts_gc_header* h = (ts_gc_header*)payload;
 #if TS_ISO_MODE
   uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
-  if (TS_RT_UNLIKELY(__atomic_load_n(&ctx.block_owner[bi], __ATOMIC_RELAXED) != ctx.iso_id)) return;
+  uint32_t ow = __atomic_load_n(&ctx.block_owner[bi], __ATOMIC_RELAXED);
+  if (mode == GC_MARK_YOUNG){
+    if (TS_RT_UNLIKELY(ow != ctx.iso_id)) return;
+  } else {
+    if (TS_RT_UNLIKELY(GC_BLK_OWNER_ID(ow) != ctx.iso_id)) return;
+  }
 #endif
   if (mode == GC_MARK_YOUNG){
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -9620,7 +9665,10 @@ static void gc_mark_conservative_word(uint64_t w, gc_mark_mode mode){
   if (off >= g_cage_bytes) return;
   uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
 #if TS_ISO_MODE
-  if (TS_RT_UNLIKELY(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED) != ISO()->iso_id)) return;
+  {
+    uint32_t ow = __atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED);
+    if (TS_RT_UNLIKELY((mode == GC_MARK_YOUNG ? ow : GC_BLK_OWNER_ID(ow)) != ISO()->iso_id)) return;
+  }
 #endif
   gc_block* b = &g_blocks[bi];
   ts_gc_header* h;
@@ -10074,7 +10122,7 @@ static void gc_cells_sweep_old(void){
   for (int cls = 0; cls < g_pclass_n; cls++){
     uint32_t size = g_pclass_size[cls];
     for (int set = 0; set < GC_RUN_PAYLOAD; set++){
-    gc_pclass_merge_full(&g_run_classes[set][cls]);
+    gc_pclass_merge_full(&g_run_classes[set][cls], set < 2);
     for (uint32_t l = g_run_classes[set][cls].head; l; l = g_blocks[l - 1u].next){
       uint32_t bi = l - 1u;
 #if TS_ISO_MODE
@@ -10211,7 +10259,7 @@ static void g0_dump(FILE* out){
   if (g0_fates_on() && g_cage_base){
     for (int cls = 0; cls < g_pclass_n; cls++)
       for (int set = 0; set < GC_RUN_PAYLOAD; set++){
-        gc_pclass_merge_full(&g_run_classes[set][cls]);
+        gc_pclass_merge_full(&g_run_classes[set][cls], set < 2);
         for (uint32_t l = g_run_classes[set][cls].head; l; l = g_blocks[l - 1u].next){
         const uint64_t* bm = gc_block_bitmap(l - 1u);
         for (uint32_t w = 0; w < GC_BLOCK_BITMAP_WORDS; w++)
@@ -10366,6 +10414,25 @@ void ts_gc_collect_young(void){
   }
   G0_PHASE(g0_minor_ns, 2);
   gc_promote_survivors();
+#if TS_ISO_MODE
+  /* Saturated young blocks on c->full now hold only promoted old survivors and will not receive
+     young runs until full GC merges c->full back: mark them old-only so future minor GCs skip
+     all edges into them without touching DRAM. Walk stops at the first already-marked block. */
+  {
+    uint32_t my_id = ISO()->iso_id;
+    uint32_t old_w = my_id | GC_BLK_OLD_ONLY_BIT;
+    for (int cls = 0; cls < g_pclass_n; cls++){
+      for (int set = 0; set < 2; set++){
+        for (uint32_t l = g_run_classes[set][cls].full; l; l = g_blocks[l - 1u].next){
+          uint32_t bi = l - 1u;
+          uint32_t ow = __atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED);
+          if (ow != my_id) break;
+          __atomic_store_n(&g_cage_block_owner[bi], old_w, __ATOMIC_RELEASE);
+        }
+      }
+    }
+  }
+#endif
   gc_young_log_sweep();
   if (g_site_touched_len) gc_sites_digest(0);
   g_heap_bytes = g_old_bytes;
@@ -10440,6 +10507,25 @@ void ts_gc_collect(void){
      bit), then the young cells of the cycle through the log. */
   gc_cells_sweep_old();
   gc_promote_survivors();
+#if TS_ISO_MODE
+  /* Saturated young blocks on c->full now hold only promoted old survivors and will not receive
+     young runs until full GC merges c->full back: mark them old-only so future minor GCs skip
+     all edges into them without touching DRAM. Walk stops at the first already-marked block. */
+  {
+    uint32_t my_id = ISO()->iso_id;
+    uint32_t old_w = my_id | GC_BLK_OLD_ONLY_BIT;
+    for (int cls = 0; cls < g_pclass_n; cls++){
+      for (int set = 0; set < 2; set++){
+        for (uint32_t l = g_run_classes[set][cls].full; l; l = g_blocks[l - 1u].next){
+          uint32_t bi = l - 1u;
+          uint32_t ow = __atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED);
+          if (ow != my_id) break;
+          __atomic_store_n(&g_cage_block_owner[bi], old_w, __ATOMIC_RELEASE);
+        }
+      }
+    }
+  }
+#endif
   gc_young_log_sweep();
   if (g_site_touched_len) gc_sites_digest(1);
   g_heap_bytes = g_old_bytes;
@@ -20783,7 +20869,7 @@ static int fn_delete(tsv obj, ts_key key, int strict){
 }
 int ts_delete_prop(tsv obj, ts_key key){
   g_for_in_changes++;
-  if (TS_RT_UNLIKELY(obj == g_array_proto_v) && key == TS_KEY_WKSYM(TS_WKSYM_ITERATOR)) g_array_iter_patched = 1;
+  if (TS_RT_UNLIKELY(obj == g_array_proto_v) && key == TS_KEY_WKSYM(TS_WKSYM_ITERATOR)) TS_SET_PROT(g_array_iter_patched, g_array_iter_patched_any);
   if (ts_is_null(obj) || ts_is_undef(obj)) ts_throw_type_error_msg("Cannot convert undefined or null to object");
   if (ts_is_obj(obj)){ ts_gc_header* _dh = (ts_gc_header*)ts_ptr(obj); if (_dh->gen == TS_GEN_OLD) gc_cards_all(_dh); }
   if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_delete_v(obj, ts_key_to_value(key));
@@ -21133,7 +21219,7 @@ static void array_to_dict(tsv arr){
   }
   a = (ts_array*)ts_ptr(arr);
   ts_array_set_sparse(a, TS_ARRAY_DICT);
-  g_has_proxies = 1;   /* the array methods' test for a receiver that is not plain */
+  TS_SET_PROT(g_has_proxies, g_has_proxies_any);   /* the array methods' test for a receiver that is not plain */
   ts_gc_unroot(1);
 }
 static int cmp_u32_desc(const void* x, const void* y){
@@ -27187,8 +27273,8 @@ tsv ts_proxy_new(tsv target, tsv handler){
   tsv pv = ts_obj(px);
   ts_write_barrier(pv, target); ts_write_barrier(pv, handler);
   typed_slow_raise("a Proxy");
-  g_has_proxies = 1;
-  if (ts_is_func(target) || (ts_is_proxy(target) && ts_proxy_is_callable(target))) g_has_callable_proxies = 1;
+  TS_SET_PROT(g_has_proxies, g_has_proxies_any);
+  if (ts_is_func(target) || (ts_is_proxy(target) && ts_proxy_is_callable(target))) TS_SET_PROT(g_has_callable_proxies, g_has_callable_proxies_any);
   ts_gc_unroot(2);
   return pv;
 }
@@ -31780,7 +31866,7 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
   /* Seal any already-old blocks (e.g. if a young GC occurred during init) and large blocks */
   for (int cls = 0; cls < g_pclass_n; cls++){
     for (int fam = 0; fam < GC_RUN_FAMILIES; fam++){
-      gc_pclass_merge_full(&iso->run_classes[fam][cls]);
+      gc_pclass_merge_full(&iso->run_classes[fam][cls], 0);
       for (uint32_t l = iso->run_classes[fam][cls].head; l; l = g_blocks[l - 1u].next){
         uint32_t bi = l - 1u;
         if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED) == 2u) continue;
@@ -34951,7 +35037,7 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
     /* 2. Old small cells in unpublished blocks */
     for (int cls = 0; cls < g_pclass_n; cls++){
       for (int fam = 0; fam < GC_RUN_FAMILIES; fam++){
-        gc_pclass_merge_full(&iso->run_classes[fam][cls]);
+        gc_pclass_merge_full(&iso->run_classes[fam][cls], 0);
       }
       for (int set = 0; set < GC_RUN_PAYLOAD; set++){
         for (uint32_t l = iso->run_classes[set][cls].head; l; l = g_blocks[l - 1u].next){

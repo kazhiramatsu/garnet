@@ -1,0 +1,323 @@
+diff --git a/packages/tsc-ts/src/compiler/checker-narrowing.ts b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+@@ -389,8 +389,9 @@
+     const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(node);
+     return i === undefined ? -1 : i;
+   }
++  const nodes = c.sharedFlowNodes;
+   for (let i = start; i < count; i++) {
+-    if (c.sharedFlowNodes[i]! === node) return i;
++    if (nodes[i]! === node) return i;
+   }
+   return -1;
+ }
+@@ -858,22 +859,12 @@
+     const flags = flow.flags;
+     if ((flags & FlowFlags.Shared) !== 0) {
+       // Shared nodes are cached for the duration of one walk.
+-      if (c.sharedFlowCount - f.sharedFlowStart >= sharedFlowIndexThreshold) {
+-        const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
+-        if (i !== undefined) {
+-          takeSharedFlowHit(c, f, i);
+-          if (memo) {
+-            if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
+-            if (positional) f.positional = true;
+-            if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
+-          }
+-          f.depth--;
+-          f.incomplete = c.sharedFlowIncomplete[i]!;
+-          return c.sharedFlowTypes[i]!;
+-        }
+-      } else
+-        for (let i = f.sharedFlowStart; i < c.sharedFlowCount; i++) {
+-          if (c.sharedFlowNodes[i]! === flow) {
++      const sharedCount = c.sharedFlowCount;
++      const sharedStart = f.sharedFlowStart;
++      if (sharedCount > sharedStart) {
++        if (sharedCount - sharedStart >= sharedFlowIndexThreshold) {
++          const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
++          if (i !== undefined) {
+             takeSharedFlowHit(c, f, i);
+             if (memo) {
+               if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
+@@ -884,7 +875,23 @@
+             f.incomplete = c.sharedFlowIncomplete[i]!;
+             return c.sharedFlowTypes[i]!;
+           }
++        } else {
++          const sharedNodes = c.sharedFlowNodes;
++          for (let i = sharedStart; i < sharedCount; i++) {
++            if (sharedNodes[i]! === flow) {
++              takeSharedFlowHit(c, f, i);
++              if (memo) {
++                if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
++                if (positional) f.positional = true;
++                if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
++              }
++              f.depth--;
++              f.incomplete = c.sharedFlowIncomplete[i]!;
++              return c.sharedFlowTypes[i]!;
++            }
++          }
+         }
++      }
+       sharedFlow = flow;
+       frameClearedShared = true;
+     }
+diff --git a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -371,6 +371,7 @@
+   isUse: boolean,
+   excludeGlobals: boolean,
+ ): Symbol | undefined {
++  meaning = meaning | 0;
+   const r = c.resolver;
+   const result = r.resolve(location, name, meaning, nameNotFoundMessage, isUse, excludeGlobals);
+   const pending = r.resolvedPendingFlags | 0;
+diff --git a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+@@ -664,8 +664,20 @@
+   if (m1 === m2) return 0;
+   if (m1 === undefined) return 1;
+   if (m2 === undefined) return -1;
+-  const k1 = m1.mapperKind === TypeMapperKind.ArrayToSingle ? TypeMapperKind.Unknown : m1.mapperKind;
+-  const k2 = m2.mapperKind === TypeMapperKind.ArrayToSingle ? TypeMapperKind.Unknown : m2.mapperKind;
++  const r1 = m1.mapperKind;
++  const r2 = m2.mapperKind;
++  const k1 =
++    r1 === TypeMapperKind.ArrayToSingle
++      ? TypeMapperKind.Unknown
++      : r1 === TypeMapperKind.ThisArgument || r1 === TypeMapperKind.IndexedArray
++        ? TypeMapperKind.Array
++        : r1;
++  const k2 =
++    r2 === TypeMapperKind.ArrayToSingle
++      ? TypeMapperKind.Unknown
++      : r2 === TypeMapperKind.ThisArgument || r2 === TypeMapperKind.IndexedArray
++        ? TypeMapperKind.Array
++        : r2;
+   if (k1 !== k2) return k1 - k2;
+   switch (k1) {
+     case TypeMapperKind.Simple: {
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -2267,7 +2267,67 @@
+     (t.flags & TypeFlags.TypeParameter) !== 0 && (t.objectFlags & ObjectFlags.IsDistributed) !== 0
+       ? (t as TypeParameter).constraint!
+       : t;
+-  if (mapper instanceof SimpleTypeMapper) return k === mapper.source ? mapper.target : k;
++  const mk = mapper.mapperKind | 0;
++  if (mk === TypeMapperKind.Simple) {
++    const sm = mapper as SimpleTypeMapper;
++    return k === sm.source ? sm.target : k;
++  }
++  if (mk === TypeMapperKind.Array) {
++    const am = mapper as ArrayTypeMapper;
++    const sources = am.sources;
++    const len = sources.length;
++    if (len === 2) return k === sources[0] ? am.targets[0]! : k === sources[1] ? am.targets[1]! : k;
++    if (len === 3)
++      return k === sources[0] ? am.targets[0]! : k === sources[1] ? am.targets[1]! : k === sources[2] ? am.targets[2]! : k;
++    return getMappedTypeSlow(k, mapper, mk);
++  }
++  if (mk === TypeMapperKind.ThisArgument) {
++    const tm = mapper as ThisArgumentTypeMapper;
++    const sources = tm.sources;
++    const len = sources.length;
++    if (len === 2) return k === sources[0] ? tm.targets[0]! : k === sources[1] ? tm.thisTarget : k;
++    if (len === 3)
++      return k === sources[0]
++        ? tm.targets[0]!
++        : k === sources[1]
++          ? tm.targets[1]!
++          : k === sources[2]
++            ? tm.thisTarget
++            : k;
++    return tm.map(k);
++  }
++  return getMappedTypeSlow(k, mapper, mk);
++}
++
++function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
++  mk = mk | 0;
++  if (mk === TypeMapperKind.Simple) {
++    const sm = mapper as SimpleTypeMapper;
++    return k === sm.source ? sm.target : k;
++  }
++  if (mk === TypeMapperKind.Array) {
++    const am = mapper as ArrayTypeMapper;
++    const sources = am.sources;
++    const targets = am.targets;
++    for (let i = 0; i < sources.length; i++) if (k === sources[i]) return targets[i]!;
++    return k;
++  }
++  if (mk === TypeMapperKind.ThisArgument) {
++    const tm = mapper as ThisArgumentTypeMapper;
++    const sources = tm.sources;
++    const last = sources.length - 1;
++    for (let i = 0; i < last; i++) if (k === sources[i]) return tm.targets[i]!;
++    return k === sources[last] ? tm.thisTarget : k;
++  }
++  if (mk === TypeMapperKind.Merged) {
++    const mm = mapper as MergedTypeMapper;
++    const m1 = mm.m1;
++    const m2 = mm.m2;
++    const mid = getMappedTypeSlow(k, m1, m1.mapperKind | 0);
++    return getMappedTypeSlow(mid, m2, m2.mapperKind | 0);
++  }
++  if (mk === TypeMapperKind.ArrayToSingle) return (mapper as ArrayToSingleTypeMapper).map(k);
++  if (mk === TypeMapperKind.IndexedArray) return (mapper as IndexedArrayTypeMapper).map(k);
+   return mapper.map(k);
+ }
+ 
+@@ -2672,6 +2732,8 @@
+   Array = 2,
+   Merged = 3,
+   ArrayToSingle = 4,
++  ThisArgument = 5,
++  IndexedArray = 6,
+ }
+ 
+ /** Maps type parameters to types. Subclasses replace tsgo's function mappers. */
+@@ -2768,6 +2830,7 @@
+ 
+   constructor(sources: Type[], typeArguments: Type[], thisTarget: Type) {
+     super(sources, typeArguments);
++    this.mapperKind = TypeMapperKind.ThisArgument;
+     this.thisTarget = thisTarget;
+   }
+ 
+@@ -2778,6 +2841,10 @@
+     return type === sources[last]! ? this.thisTarget : type;
+   }
+ 
++  kind(): TypeMapperKind {
++    return TypeMapperKind.Array;
++  }
++
+   targetCount(): number {
+     return this.targets.length + 1;
+   }
+@@ -2801,6 +2868,11 @@
+   /** The number of sources `index` was built from. */
+   indexedLength = 0;
+ 
++  constructor(sources: Type[], targets: Type[]) {
++    super(sources, targets);
++    this.mapperKind = TypeMapperKind.IndexedArray;
++  }
++
+   map(type: Type): Type {
+     const sources = this.sources;
+     let index = this.index;
+@@ -2812,6 +2884,10 @@
+     }
+     const i = index.get(type);
+     return i !== undefined ? this.targets[i]! : type;
++  }
++
++  kind(): TypeMapperKind {
++    return TypeMapperKind.Array;
+   }
+ }
+ 
+diff --git a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts
++++ b/packages/tsc-ts/src/compiler/instantiation.ts
+@@ -49,6 +49,8 @@
+   newTypeMapper,
+   SimpleTypeMapper,
+   ArrayTypeMapper,
++  ThisArgumentTypeMapper,
++  IndexedArrayTypeMapper,
+   ActiveMapperCache,
+   TypeListCache,
+   typeListHash2,
+@@ -234,13 +236,13 @@
+   }
+   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
+     return instantiateTypeWithAliasLimit(c);
+-  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array mappers skip
++  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array/ThisArgument mappers skip
+   // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
+   if (isTypeParam && c.fastMode) {
+     const mk = mapper.mapperKind | 0;
++    const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+     if (mk === TypeMapperKind.Simple) {
+       const sm = mapper as SimpleTypeMapper;
+-      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+       return tp === sm.source ? sm.target : tp;
+     }
+     if (mk === TypeMapperKind.Array) {
+@@ -248,19 +250,12 @@
+       const sources = am.sources;
+       const targets = am.targets;
+       const slen = sources.length;
+-      if (targets.length === slen) {
+-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-        if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+-        if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
+-        if (slen === 3)
+-          return tp === sources[0]
+-            ? targets[0]!
+-            : tp === sources[1]
+-              ? targets[1]!
+-              : tp === sources[2]
+-                ? targets[2]!
+-                : tp;
+-      }
++      if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
++      if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
++    } else if (mk === TypeMapperKind.ThisArgument) {
++      const tm = mapper as ThisArgumentTypeMapper;
++      const sources = tm.sources;
++      if (sources.length === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+     }
+   }
+   const index = mapper.activeSlot | 0;
+@@ -332,7 +327,13 @@
+   index = index | 0;
+   if (isTypeParam && c.fastMode) {
+     const mk = mapper.mapperKind | 0;
+-    if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) return getMappedType(type, mapper);
++    if (
++      mk === TypeMapperKind.Array ||
++      mk === TypeMapperKind.ThisArgument ||
++      mk === TypeMapperKind.IndexedArray ||
++      mk === TypeMapperKind.ArrayToSingle
++    )
++      return getMappedType(type, mapper);
+   }
+   let depth = 0;
+   let aliasCacheKey: string | undefined = undefined;
+@@ -368,9 +369,25 @@
+         const sources = am.sources;
+         const targets = am.targets;
+         const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-        if (sources.length === 2 && targets.length === 2)
++        if (sources.length === 2)
+           return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+         return am.map(tp);
++      }
++      if (mk === TypeMapperKind.ThisArgument) {
++        c.instantiationCount++;
++        c.totalInstantiations++;
++        const tm = mapper as ThisArgumentTypeMapper;
++        const sources = tm.sources;
++        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
++        if (sources.length === 2)
++          return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
++        return tm.map(tp);
++      }
++      if (mk === TypeMapperKind.IndexedArray) {
++        c.instantiationCount++;
++        c.totalInstantiations++;
++        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
++        return (mapper as IndexedArrayTypeMapper).map(tp);
+       }
+       if (mk === TypeMapperKind.ArrayToSingle) {
+         c.instantiationCount++;
