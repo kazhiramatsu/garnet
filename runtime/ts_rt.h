@@ -173,6 +173,7 @@ typedef struct ts_iso {
   void* class_word_cache;
   struct ts_short_key_entry* short_key_cache;
   void* rx_state;
+  int pretenure_ctors;
 } ts_iso;
 #if TS_ISO_MODE == 1
 extern __thread ts_iso* ts_iso_cur;
@@ -244,6 +245,7 @@ static inline __attribute__((always_inline)) ts_iso* ts_iso_get(void){
 #define g_alloc_sites (TS_ISO()->alloc_sites)
 #define g_class_word_cache ((ts_class_word_cache_entry*)(TS_ISO()->class_word_cache))
 #define g_ts_short_key_cache (TS_ISO()->short_key_cache)
+#define g_pretenure_ctors (TS_ISO()->pretenure_ctors)
 void ts_register_iso_hooks(void (*init_fn)(int is_worker), void (*cleanup_fn)(ts_iso* iso));
 #endif
 
@@ -2413,6 +2415,7 @@ extern ts_gc_pclass g_cclass[];           /* the young runs, zeroed when a class
 extern ts_gc_pclass g_cclass_old[];       /* the tenured runs, zeroed when a class takes them */
 extern ts_gc_pclass g_cclass_sized[];     /* the young class instances' runs, not zeroed */
 extern ts_gc_pclass g_cclass_old_sized[]; /* the tenured class instances' runs, not zeroed */
+extern int g_pretenure_ctors;
 #endif
 /* An allocation site's pretenuring state (docs/site_pretenuring_design.md). */
 typedef struct ts_alloc_site {
@@ -2490,6 +2493,29 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
     }
   }
   tsv r = ts_new_compact_site(size, site, cls_word);
+  if (!ts_is_obj(r)) __builtin_unreachable();
+  return r;
+}
+/* Static pretenured compact class allocation (16-byte ts_compact_head): bumps inline
+   from g_cclass_old_sized when g_pretenure_ctors is active, or g_cclass_sized otherwise. */
+static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
+  if (size > sizeof(ts_compact_head) && size <= 256u && (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
+    size_t csz = (size + 15u) & ~(size_t)15u;
+    int old = g_pretenure_ctors != 0;
+    ts_gc_pclass* c = old ? &g_cclass_old_sized[(size + 15u) / 16u - 1u]
+                          : &g_cclass_sized[(size + 15u) / 16u - 1u];
+    char* p = c->ptr;
+    if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
+      c->ptr = p + csz;
+      ts_compact_head* ch = (ts_compact_head*)p;
+      ch->h.kind = TS_KIND_OBJECT; ch->h.mark = 0; ch->h.gen = (uint8_t)old; ch->h.flags = 0;
+      ch->h.pin_word = 0; ch->h.spare = 0;
+      ts_hdr_init_compact(&ch->h, size);
+      ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
+      return ts_obj(ch);
+    }
+  }
+  tsv r = ts_new_compact_pretenured(size, cls_word, TS_UNDEFINED);
   if (!ts_is_obj(r)) __builtin_unreachable();
   return r;
 }
@@ -2750,62 +2776,45 @@ tsv    ts_array_sort(tsv arr, tsv cb);
 int    ts_str_startswith_slow(tsv s, tsv pre, double pos, int has_pos);
 int    ts_str_endswith(tsv s, tsv suf, double endpos, int has_endpos);
 TS_RT_ALWAYS_INLINE int ts_str_startswith_i64_pure_try(tsv s, tsv pre, long long pos, int* out){
-  const char* xd = NULL; const uint16_t* xu = NULL; uint32_t xlen = 0; char xbuf[8];
   if (TS_RT_LIKELY(ts_is_heap_str(s))){
     const ts_string* x = ts_str_ptr_typed(s);
-    xlen = x->len;
-    if (TS_RT_LIKELY(!(x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) xd = x->data;
-    else if (!(x->flags & TS_STR_FLAG_VIEW)) xu = (const uint16_t*)x->data;
-    else if (ts_is_heap_str(x->parent)){
-      const ts_string* par = ts_str_ptr_typed(x->parent);
-      if (TS_RT_LIKELY(!(par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) xd = par->data + x->offset;
-      else return 0;
-    } else return 0;
-  } else if (ts_is_short_str(s)){
-    xlen = ts_short_str_len(s);
-    uint64_t pl = ts_payload(s);
-    for (uint32_t k = 0; k < xlen; k++) xbuf[k] = (char)((pl >> (k * 8u)) & 0xFFu);
-    xd = xbuf;
-  } else return 0;
-  uint32_t start = pos <= 0 ? 0u : ((uint64_t)pos > xlen ? xlen : (uint32_t)pos);
-  uint32_t rem = xlen - start;
-  const char* pd = NULL; uint32_t plen = 0; char pbuf[8];
-  if (ts_is_heap_str(pre)){
-    const ts_string* p = ts_str_ptr_typed(pre);
-    plen = p->len;
-    if (TS_RT_LIKELY(!(p->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) pd = p->data;
-    else if (!(p->flags & TS_STR_FLAG_UTF16) && ts_is_heap_str(p->parent)){
-      const ts_string* par = ts_str_ptr_typed(p->parent);
-      if (TS_RT_LIKELY(!(par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) pd = par->data + p->offset;
-      else return 0;
-    } else return 0;
-  } else if (ts_is_short_str(pre)){
-    plen = ts_short_str_len(pre);
-    if (TS_RT_LIKELY(xd != NULL)){ *out = plen <= rem && (plen == 0 || ts_short_str_eq_bytes(pre, xd + start, plen)); return 1; }
-    uint64_t pl = ts_payload(pre);
-    for (uint32_t k = 0; k < plen; k++) pbuf[k] = (char)((pl >> (k * 8u)) & 0xFFu);
-    pd = pbuf;
-  } else return 0;
-  if (plen > rem){ *out = 0; return 1; }
-  if (TS_RT_LIKELY(xd != NULL)){
-    if (plen > 16u){
-      const char* a = xd + start;
-      uint32_t k = 0;
-      for (; k + 8u <= plen; k += 8u){
-        uint64_t u, v; memcpy(&u, a + k, 8); memcpy(&v, pd + k, 8);
-        if (u != v){ *out = 0; return 1; }
-      }
-      uint64_t u, v; memcpy(&u, a + plen - 8u, 8); memcpy(&v, pd + plen - 8u, 8);
-      *out = (u == v);
+    if (TS_RT_UNLIKELY(x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16))) return 0;
+    uint32_t xlen = x->len;
+    uint32_t start = pos <= 0 ? 0u : ((uint64_t)pos > xlen ? xlen : (uint32_t)pos);
+    uint32_t rem = xlen - start;
+    if (ts_is_short_str(pre)){
+      uint32_t plen = ts_short_str_len(pre);
+      *out = plen <= rem && (plen == 0 || ts_short_str_eq_bytes(pre, x->data + start, plen));
       return 1;
     }
-    *out = plen == 0 || ts_str_bytes_eq(xd + start, pd, plen);
+    if (TS_RT_LIKELY(ts_is_heap_str(pre))){
+      const ts_string* p = ts_str_ptr_typed(pre);
+      uint32_t plen = p->len;
+      const char* pd;
+      if (TS_RT_LIKELY(!(p->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))){
+        pd = p->data;
+      } else if (!(p->flags & TS_STR_FLAG_UTF16) && ts_is_heap_str(p->parent)){
+        const ts_string* par = ts_str_ptr_typed(p->parent);
+        if (TS_RT_LIKELY(!(par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) pd = par->data + p->offset;
+        else return 0;
+      } else return 0;
+      if (plen > rem){ *out = 0; return 1; }
+      *out = plen == 0 || (plen <= 16u ? ts_str_bytes_eq(x->data + start, pd, plen) : memcmp(x->data + start, pd, plen) == 0);
+      return 1;
+    }
+    return 0;
+  }
+  if (ts_is_short_str(s) && ts_is_short_str(pre)){
+    uint32_t xlen = ts_short_str_len(s);
+    uint32_t start = pos <= 0 ? 0u : ((uint64_t)pos > xlen ? xlen : (uint32_t)pos);
+    uint32_t plen = ts_short_str_len(pre);
+    if (plen > xlen - start){ *out = 0; return 1; }
+    if (plen == 0){ *out = 1; return 1; }
+    uint64_t mask = (1ULL << (plen * 8u)) - 1ULL;
+    *out = (((ts_payload(s) >> (start * 8u)) ^ ts_payload(pre)) & mask) == 0ULL;
     return 1;
   }
-  const uint16_t* u = xu + start;
-  for (uint32_t k = 0; k < plen; k++) if (u[k] != (uint8_t)pd[k]){ *out = 0; return 1; }
-  *out = 1;
-  return 1;
+  return 0;
 }
 static inline int ts_str_startswith_i64(tsv s, tsv pre, long long pos){
   int out;

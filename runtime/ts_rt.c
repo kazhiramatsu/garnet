@@ -107,7 +107,7 @@ static uint32_t g_site_tenure_pct = 80u;   /* TSAOT_GC_SITE_TENURE_PCT: the surv
 static uint32_t g_site_min_allocs = 32u;   /* TSAOT_GC_SITE_MIN_ALLOCS: the allocations a decision window needs */
 static int g_site_log = 0;                 /* TSAOT_GC_SITE_LOG=1: each site decision on stderr */
 #if !TS_ISO_MODE
-static int g_pretenure_ctors = 1;       /* TSAOT_PRETENURE_CTORS=0: guarded constructions allocate young (docs/pretenured_construction_design.md) */
+int g_pretenure_ctors = 1;              /* TSAOT_PRETENURE_CTORS=0: guarded constructions allocate young (docs/pretenured_construction_design.md) */
 #endif
 static int g_remembered_slots = 1;      /* TSAOT_REMEMBERED_SLOTS=0: whole-cell rescans */
 static int g_empty_class_plain = 1;     /* TSAOT_EMPTY_CLASS_PLAIN=0: field-less class instances stay dictionary cells */
@@ -3872,9 +3872,9 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
    prototype (indexed by `cls_word` in g_class_proto_by_word). */
 static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_override, gc_pclass* old_classes){
   (void)ts_compact_extent_words(size);
-  tsv def_proto = ts_class_default_proto_of_word(cls_word);
-  tsv eff_proto = ts_is_undef(proto_override) ? def_proto : proto_override;
   if (size == sizeof(ts_compact_head) && g_empty_class_plain){
+    tsv def_proto = ts_class_default_proto_of_word(cls_word);
+    tsv eff_proto = ts_is_undef(proto_override) ? def_proto : proto_override;
     tsv v = ts_new_object_impl(old_classes != NULL, TS_EMPTY_CLASS_SLOTS);
     ts_object* o = (ts_object*)ts_obj_ptr(v);
     o->proto = ts_proto_ref(eff_proto) ? eff_proto : TS_NULL;
@@ -3890,7 +3890,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
     ch = (ts_compact_head*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(size)
                             : gc_small_cell(GC_CELL_RUNS_ZEROED ? g_cclass_sized : g_cclass, size, 0));
     ch->h.kind = TS_KIND_OBJECT; ch->h.mark = 0; ch->h.gen = TS_GEN_YOUNG; ch->h.flags = 0;
-    ch->h.pin_word = 0;
+    ch->h.pin_word = 0; ch->h.spare = 0;
     ts_hdr_init_compact(&ch->h, size);
     ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
     if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_once(&ch->h);
@@ -3898,14 +3898,17 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
   } else {
     ch = (ts_compact_head*)gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
     if (old_classes == g_cclass_old_sized){
-      ch->h.mark = 0; ch->h.flags = 0; ch->h.pin_word = 0;
+      ch->h.mark = 0; ch->h.flags = 0; ch->h.pin_word = 0; ch->h.spare = 0;
     }
     ts_hdr_init_compact(&ch->h, size);
     ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
   }
   tsv v = ts_obj((ts_object*)ch);
-  if (!ts_is_undef(proto_override) && (cls_word == 0u || ts_is_undef(def_proto) || proto_override != def_proto)){
-    ts_compact_set_proto_init(v, proto_override);
+  if (TS_RT_UNLIKELY(!ts_is_undef(proto_override))){
+    tsv def_proto = ts_class_default_proto_of_word(cls_word);
+    if (cls_word == 0u || ts_is_undef(def_proto) || proto_override != def_proto){
+      ts_compact_set_proto_init(v, proto_override);
+    }
   }
   return v;
 }
@@ -3913,7 +3916,14 @@ tsv ts_new_compact(size_t size, uint32_t cls_word, tsv proto){
   return ts_new_compact_impl(size, cls_word, proto, NULL);
 }
 tsv ts_new_compact_pretenured(size_t size, uint32_t cls_word, tsv proto){
-  return ts_new_compact_impl(size, cls_word, proto, g_pretenure_ctors ? g_cclass_old : NULL);
+  gc_pclass* old_classes = NULL;
+  if (g_pretenure_ctors){
+    old_classes = (GC_CELL_RUNS_ZEROED && g_tenured_inline && !g_alloc_every_slow &&
+                   size > sizeof(ts_compact_head) && size <= 256u &&
+                   (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u)
+                  ? g_cclass_old_sized : g_cclass_old;
+  }
+  return ts_new_compact_impl(size, cls_word, proto, old_classes);
 }
 static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, uint32_t cls_word){
   if (site > TS_ALLOC_SITE_MAX) site = 0;
@@ -4213,6 +4223,22 @@ static void array_put_hole(ts_array* a, uint32_t i){
     if (h != ARRAY_SPARSE_EMPTY) sparse_vals(s)[h] = TS_ARRAY_HOLE;
   }
 }
+static inline void array_fill_holes(tsv* d, uint32_t n){
+  if (TS_RT_LIKELY(n <= 8u)){
+    switch (n){
+      case 8: d[7] = TS_ARRAY_HOLE; /* fallthrough */
+      case 7: d[6] = TS_ARRAY_HOLE; /* fallthrough */
+      case 6: d[5] = TS_ARRAY_HOLE; /* fallthrough */
+      case 5: d[4] = TS_ARRAY_HOLE; /* fallthrough */
+      case 4: d[3] = TS_ARRAY_HOLE; /* fallthrough */
+      case 3: d[2] = TS_ARRAY_HOLE; /* fallthrough */
+      case 2: d[1] = TS_ARRAY_HOLE; /* fallthrough */
+      case 1: d[0] = TS_ARRAY_HOLE; /* fallthrough */
+      default: return;
+    }
+  }
+  for (uint32_t i = 0; i < n; i++) d[i] = TS_ARRAY_HOLE;
+}
 static void array_init_storage(ts_array* a, uint32_t len){
   a->len = len;
   if (len <= TS_ARRAY_INLINE_CAP){
@@ -4222,7 +4248,7 @@ static void array_init_storage(ts_array* a, uint32_t len){
     if (TS_ARRAY_INLINE_CAP == 4u) d[3] = TS_ARRAY_HOLE;
   } else {
     a->cap = len; a->data = (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * len);
-    for (uint32_t i = 0; i < len; i++) a->data[i] = TS_ARRAY_HOLE;
+    array_fill_holes(a->data, len);
   }
 }
 static void array_ensure_cap(ts_array* a, uint32_t need){
@@ -4241,7 +4267,7 @@ static void array_ensure_cap(ts_array* a, uint32_t need){
   }
   /* The grown tail is holes: readers bound by cap, so [len, cap) must hold
      holes (a store past len then needs no fill; truncation refills). */
-  for (uint32_t i=old;i<nc;i++) a->data[i] = TS_ARRAY_HOLE;
+  array_fill_holes(a->data + old, nc - old);
   a->cap=nc;
 }
 /* `arr.length = n`: truncate (drop the tail) or extend (new slots are holes,
@@ -4292,7 +4318,7 @@ tsv ts_new_array_compact(uint32_t len){
   ts_array* a = gc_alloc(ts_array_cell_bytes(len), TS_KIND_ARRAY);
   ts_array_init_header(a);
   a->len = len; a->cap = len; a->data = ts_array_cell_elements(a);
-  for (uint32_t i = 0; i < len; i++) a->data[i] = TS_ARRAY_HOLE;
+  array_fill_holes(a->data, len);
   return ts_obj(a);
 }
 tsv ts_new_array_pretenured(uint32_t len){ return ts_new_array_impl(len, g_pretenure_ctors != 0); }
@@ -7713,7 +7739,7 @@ static tsv ts_string_slice_copy(tsv src, uint32_t start, uint32_t len){
   x = ts_str_view_typed(src);
   out->len = len;
   ts_str_copy_units(out->data, flags, 0, x, start, len);
-  out->flags = strflags_storage(out->data, flags, len);
+  out->flags = (x.flags & TS_STR_FLAG_ASCII) ? (flags | TS_STR_FLAG_ASCII) : strflags_storage(out->data, flags, len);
   out->parent = TS_UNDEFINED;
   out->offset = 0;
   ts_gc_unroot(1);
@@ -7732,17 +7758,70 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
       if (len <= TS_SHORTSTR_MAX) return ts_short_str_ascii(sp->data + start, len);
       if (len == n) return src;
       if (len < 13u){
+        size_t req = sizeof(ts_string) + (size_t)len + 1u;
+        size_t csz = (req + 15u) & ~(size_t)15u;
+        gc_pclass* c = &g_cclass[(csz >> 4) - 1u];
+        char* p = c->ptr;
+        if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && (uintptr_t)p + csz <= (uintptr_t)c->limit && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
+          c->ptr = p + csz;
+          G0_ALLOC(TS_KIND_STRING, req);
+          RT_STAT_INC(kind_alloc[TS_KIND_STRING]); RT_STAT_ADD(kind_bytes[TS_KIND_STRING], req);
+          RT_STAT_INC(young_alloc);
+          ts_string* out = (ts_string*)p;
+          out->h.kind = TS_KIND_STRING; out->h.gen = TS_GEN_YOUNG;
+          out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_ASCII;
+          out->parent = TS_UNDEFINED; out->offset = 0;
+          ts_copy_small(out->data, sp->data + start, len);
+          out->data[len] = 0;
+          return ts_str_v(out);
+        }
         char tmp[13];
         ts_copy_small(tmp, sp->data + start, len);
-        ts_string* out = gc_alloc(sizeof(ts_string) + (size_t)len + 1u, TS_KIND_STRING);
+        ts_string* out = gc_alloc(req, TS_KIND_STRING);
         out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_ASCII;
         out->parent = TS_UNDEFINED; out->offset = 0;
         ts_copy_small(out->data, tmp, len);
         out->data[len] = 0;
         return ts_str_v(out);
       }
-      if (n > 65536u && len * 8u < n)
+      if (n > 65536u && len * 8u < n){
+        size_t req = sizeof(ts_string) + (size_t)len + 1u;
+        if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && req <= 256u && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
+          size_t csz = (req + 15u) & ~(size_t)15u;
+          gc_pclass* c = &g_cclass[(csz >> 4) - 1u];
+          char* p = c->ptr;
+          if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
+            c->ptr = p + csz;
+            G0_ALLOC(TS_KIND_STRING, req);
+            RT_STAT_INC(kind_alloc[TS_KIND_STRING]); RT_STAT_ADD(kind_bytes[TS_KIND_STRING], req);
+            RT_STAT_INC(young_alloc);
+            ts_string* out = (ts_string*)p;
+            out->h.kind = TS_KIND_STRING; out->h.gen = TS_GEN_YOUNG;
+            out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_ASCII;
+            out->parent = TS_UNDEFINED; out->offset = 0;
+            memcpy(out->data, sp->data + start, len);
+            out->data[len] = 0;
+            return ts_str_v(out);
+          }
+        }
         return ts_string_slice_copy(src, start, len);
+      }
+      {
+        size_t csz = (sizeof(ts_string) + 15u) & ~(size_t)15u;
+        gc_pclass* c = &g_cclass[(csz >> 4) - 1u];
+        char* p = c->ptr;
+        if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && (uintptr_t)p + csz <= (uintptr_t)c->limit && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
+          c->ptr = p + csz;
+          G0_ALLOC(TS_KIND_STRING, sizeof(ts_string));
+          RT_STAT_INC(kind_alloc[TS_KIND_STRING]); RT_STAT_ADD(kind_bytes[TS_KIND_STRING], sizeof(ts_string));
+          RT_STAT_INC(young_alloc);
+          ts_string* out = (ts_string*)p;
+          out->h.kind = TS_KIND_STRING; out->h.gen = TS_GEN_YOUNG;
+          out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_VIEW | TS_STR_FLAG_ASCII;
+          out->parent = src; out->offset = start;
+          return ts_str_v(out);
+        }
+      }
       ts_gc_root(&src);
       ts_string* out = gc_alloc(sizeof(ts_string), TS_KIND_STRING);
       out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_VIEW | TS_STR_FLAG_ASCII;
@@ -12243,7 +12322,25 @@ __attribute__((noinline)) int ts_mapset_key_eq_slow(tsv key, tsv k){
       size_t bytes = (fa & TS_STR_FLAG_UTF16) ? (size_t)a->len * 2u : (size_t)a->len;
       return memcmp(a->data, b->data, bytes) == 0;
     }
+    if (!((fa | fb) & TS_STR_FLAG_UTF16)){
+      const char* da = a->data;
+      const char* db = b->data;
+      if (fa & TS_STR_FLAG_VIEW){
+        if (!ts_is_heap_str(a->parent)) goto fallback;
+        const ts_string* pa = ts_str_ptr_typed(a->parent);
+        if (pa->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)) goto fallback;
+        da = pa->data + a->offset;
+      }
+      if (fb & TS_STR_FLAG_VIEW){
+        if (!ts_is_heap_str(b->parent)) goto fallback;
+        const ts_string* pb = ts_str_ptr_typed(b->parent);
+        if (pb->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)) goto fallback;
+        db = pb->data + b->offset;
+      }
+      return memcmp(da, db, a->len) == 0;
+    }
   }
+fallback:
   return same_value_zero(key, k);
 }
 static inline long mapset_probe(const uint32_t* index, uint32_t index_cap, const tsv* keys,
@@ -12383,6 +12480,15 @@ static void map_direct_build(ts_map* m, uint32_t maxk){
 /* the direct table given up: the hash index over the same entries */
 static void map_direct_to_hash(ts_map* m){
   gc_owned_free(m->index); m->index = NULL; m->index_cap = 0; m->is_direct = 0;
+  uint32_t bloom = 0;
+  for (uint32_t i = 0; i < m->len; i++){
+    tsv k = m->keys[i];
+    if (k == TS_MAPSET_HOLE) continue;
+    uint32_t h = sv0_hash(k);
+    m->hashes[i] = h;
+    bloom |= ts_mapset_bloom32(h);
+  }
+  m->bloom = bloom;
   if (m->len - m->tombs >= TS_MAPSET_LINEAR_MAX){
     m->index = mapset_index_build(&m->o.h, m->keys, m->hashes, m->len, &m->index_cap);
   }
@@ -12437,7 +12543,7 @@ static void map_grow(ts_map* m){
     if (m->len){
       memcpy(nk, m->keys, sizeof(tsv) * m->len);
       memcpy(nv, m->vals, sizeof(tsv) * m->len);
-      memcpy(nh, m->hashes, sizeof(uint32_t) * m->len);
+      if (!m->is_direct) memcpy(nh, m->hashes, sizeof(uint32_t) * m->len);
     }
     gc_owned_free(m->keys);
   }
@@ -12542,9 +12648,7 @@ static tsv map_set_unchecked(tsv mv, tsv k, tsv v){
       }
       map_grow(m);
       if (m->iteration_order) m->iteration_order[m->len] = m->next_iteration_order++;
-      uint32_t dh = sv0_hash(k);
-      m->keys[m->len] = k; m->vals[m->len] = v; m->hashes[m->len] = dh; m->len++;
-      m->bloom |= ts_mapset_bloom32(dh);
+      m->keys[m->len] = k; m->vals[m->len] = v; m->len++;
       m->index[u] = m->len;
       map_write_barrier(m, m->len - 1u, k); map_write_barrier(m, m->len - 1u, v);
       return mv;
@@ -12622,9 +12726,7 @@ tsv ts_map_set_num(tsv mv, double d, tsv v){
         uint32_t idx = m->len++;
         if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
         double du = (double)u;
-        uint32_t dh = sv0_hash_num_d(du);
-        m->keys[idx] = ts_num_nonnan(du); m->vals[idx] = v; m->hashes[idx] = dh;
-        m->bloom |= ts_mapset_bloom32(dh);
+        m->keys[idx] = ts_num_nonnan(du); m->vals[idx] = v;
         m->index[u] = idx + 1u;
         if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, idx, v);
         return mv;
@@ -17085,7 +17187,7 @@ static void map_copy_entries(tsv target, tsv source){
     uint32_t* nh = (uint32_t*)(nv + src->cap);
     memcpy(nk, src->keys, sizeof(tsv) * n);
     memcpy(nv, src->vals, sizeof(tsv) * n);
-    memcpy(nh, src->hashes, sizeof(uint32_t) * n);
+    if (!src->is_direct) memcpy(nh, src->hashes, sizeof(uint32_t) * n);
     dst->keys = nk; dst->vals = nv; dst->hashes = nh;
     if (src->index) dst->index = map_copy_buffer(dst, src->index, sizeof(uint32_t), src->index_cap, src->index_cap);
     dst->cap = src->cap;
@@ -31431,8 +31533,8 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
 
   pthread_once(&g_gc_config_once, gc_config_init_once);
   iso->gc_config_inited = 1;
-  iso->pretenure_ctors = (self_w != NULL && (shared || young_mb >= 128u)) ? 0 : g_dflt_pretenure_ctors;
-  if (iso->pretenure_ctors){
+  iso->pub.pretenure_ctors = (self_w != NULL && (shared || young_mb >= 128u)) ? 0 : g_dflt_pretenure_ctors;
+  if (iso->pub.pretenure_ctors){
     iso->alloc_sites = (ts_alloc_site*)calloc(TS_ALLOC_SITE_MAX + 1u, sizeof(ts_alloc_site));
     if (!iso->alloc_sites) ts_abort_msg("out of memory allocating per-isolate alloc_sites");
   } else {

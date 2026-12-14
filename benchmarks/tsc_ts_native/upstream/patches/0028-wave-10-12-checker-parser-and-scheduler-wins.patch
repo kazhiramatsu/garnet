@@ -1,0 +1,2189 @@
+Wave 10-12: UnionFrontCache, FastInferMemo, PendingInstantiatedMembers shrink &
+inherited lookup fast path, conditional 1/2-arg fast paths, simpleMapperCache
+2048, Symbol.copyDeclarationsFrom, Scanner/Parser/Diagnostic/getDeclarations
+allocation reductions, int32 isDeeplyNestedInRange, and P-core-first spawnOrder.
+
+--- a/packages/tsc-ts/src/compiler/checker-calls.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-calls.ts	2026-12-14 21:06:50
+@@ -222,8 +222,8 @@
+ import { isCommonJSRequire, resolveExternalModuleTypeByLiteral } from './checker-javascript.js';
+ import {
+   copyDeclarations,
++  declarationAt,
+   declarationCount,
+-  getDeclarations,
+   InternalSymbolName,
+   type Symbol,
+   SymbolFlags,
+@@ -1278,7 +1278,10 @@
+     getMinTypeArgumentCount(c, typeParameters),
+     isInJSFile(signature.declaration),
+   );
+-  const mapper = newTypeMapper(typeParameters, typeArgumentTypes);
++  const mapper =
++    typeParameters.length === 1
++      ? c.getSimpleTypeMapper(typeParameters[0]!, typeArgumentTypes[0]!)
++      : newTypeMapper(typeParameters, typeArgumentTypes);
+   for (let i = 0; i < typeArgumentNodes.length; i++) {
+     const constraint = getConstraintOfTypeParameter(c, typeParameters[i]!);
+     if (constraint === undefined) continue;
+@@ -1798,7 +1801,8 @@
+   const symbol = failed.declaration !== undefined ? getSymbol(failed.declaration) : undefined;
+   if (symbol === undefined || declarationCount(symbol) <= 1) return;
+   let implementation: Node | undefined;
+-  for (const d of getDeclarations(symbol)) {
++  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++    const d = declarationAt(symbol, i);
+     if (isFunctionLikeDeclarationKind(d.kind) && nodeIsPresent(getBody(d))) {
+       implementation = d;
+       break;
+--- a/packages/tsc-ts/src/compiler/checker-declarations.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-declarations.ts	2026-12-14 21:06:57
+@@ -145,6 +145,7 @@
+ import { checkAliasSymbol } from './checker-modules.js';
+ import { checkDecorators } from './checker-decorators.js';
+ import {
++  declarationAt,
+   declarationCount,
+   getDeclarations,
+   getSymbolId,
+@@ -870,16 +871,20 @@
+   const links = c.symbolLinks(symbol);
+   if (links.enumChecked) return;
+   links.enumChecked = true;
+-  if (declarationCount(symbol) > 1) {
++  const declCount = declarationCount(symbol);
++  if (declCount > 1) {
+     // Reported against the first enum declaration, whichever declaration is checked first.
+     const enumIsConst = isEnumConst(getDeclarationOfKind(symbol, SyntaxKind.EnumDeclaration)!);
+-    for (const d of getDeclarations(symbol))
++    for (let i = 0; i < declCount; i++) {
++      const d = declarationAt(symbol, i);
+       if (d.kind === SyntaxKind.EnumDeclaration && isEnumConst(d) !== enumIsConst)
+         c.error(getNameOfDeclaration(d), Diagnostics.Enum_declarations_must_all_be_const_or_non_const);
++    }
+   }
+   // Only one declaration of a merged enum may continue automatic numbering from zero.
+   let seenEnumMissingInitialInitializer = false;
+-  for (const d of getDeclarations(symbol)) {
++  for (let i = 0; i < declCount; i++) {
++    const d = declarationAt(symbol, i);
+     if (d.kind !== SyntaxKind.EnumDeclaration) continue;
+     const members = (d as EnumDeclaration).members;
+     if (members.length === 0 || getInitializer(members.slots[members.start + 0]!) !== undefined) continue;
+--- a/packages/tsc-ts/src/compiler/checker-declared-types.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-declared-types.ts	2026-12-14 21:06:29
+@@ -317,6 +317,11 @@
+ }
+ 
+ export function getLocalTypeParametersOfClassOrInterfaceOrTypeAlias(c: Checker, symbol: Symbol): Type[] {
++  const existing = c.existingSymbolLinks(symbol);
++  if (existing !== undefined) {
++    const cached = existing.localTypeParameters;
++    if (cached !== undefined) return cached;
++  }
+   let result: Type[] | undefined;
+   for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+     const node = declarationAt(symbol, i);
+@@ -333,7 +338,9 @@
+       }
+     }
+   }
+-  return result ?? emptyTypes;
++  const params = result ?? emptyTypes;
++  if (params.length !== 0) c.symbolLinks(symbol).localTypeParameters = params;
++  return params;
+ }
+ 
+ function appendLocalTypeParameters(c: Checker, types: Type[], symbol: Symbol): Type[] {
+--- a/packages/tsc-ts/src/compiler/checker-deprecation.ts	2026-12-11 02:29:15
++++ b/packages/tsc-ts/src/compiler/checker-deprecation.ts	2026-12-14 21:06:40
+@@ -218,7 +218,10 @@
+       node.kind === SyntaxKind.Identifier &&
+       hasMatchingArgument(c, parent, node)
+     );
+-  for (const d of getDeclarations(symbol)) if (isFunctionLikeKind(d.kind) && !isDeprecatedDeclaration(d)) return false;
++  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++    const d = declarationAt(symbol, i);
++    if (isFunctionLikeKind(d.kind) && !isDeprecatedDeclaration(d)) return false;
++  }
+   return true;
+ }
+ 
+--- a/packages/tsc-ts/src/compiler/checker-grammar.ts	2026-12-11 02:29:15
++++ b/packages/tsc-ts/src/compiler/checker-grammar.ts	2026-12-14 21:06:13
+@@ -414,7 +414,7 @@
+ }
+ 
+ function addRelated(diagnostic: Diagnostic, node: Node, message: DiagnosticMessage): void {
+-  diagnostic.relatedInformation.push(createDiagnosticForNode(node, message, []));
++  diagnostic.addRelatedInfo(createDiagnosticForNode(node, message, []));
+ }
+ 
+ // ---- Dispatch
+@@ -3985,7 +3985,7 @@
+       start === lastError.pos &&
+       length === lastError.end - lastError.pos
+     ) {
+-      lastError.relatedInformation.push(new Diagnostic(undefined, start, start + length, message, args));
++      lastError.addRelatedInfo(new Diagnostic(undefined, start, start + length, message, args));
+     } else if (lastError === undefined || start !== lastError.pos) {
+       const diagnostic = new Diagnostic(this.g.file.diagnosticFile(), start, start + length, message, args);
+       this.lastError = diagnostic;
+--- a/packages/tsc-ts/src/compiler/checker-inference.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-inference.ts	2026-12-14 21:06:49
+@@ -471,8 +471,10 @@
+ function hasTypeParameterDefault(tp: Type): boolean {
+   const symbol = tp.symbol;
+   if (symbol === undefined) return false;
+-  for (const d of getDeclarations(symbol))
++  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++    const d = declarationAt(symbol, i);
+     if (d.kind === SyntaxKind.TypeParameter && (d as TypeParameterDeclaration).defaultType !== undefined) return true;
++  }
+   return false;
+ }
+ 
+@@ -503,10 +505,123 @@
+   }
+ }
+ 
+-const FastInferSlots = 2048;
+-const FastInferMask = FastInferSlots - 1;
+-const FastInferStride = 16;
++const FastInferMaxInfos = 8;
++const FastInferMaxKeyWords = 128;
+ 
++/**
++ * Exact open-addressed word-arena hash table for `--fast` inference memoization (ported from tsrs
++ * `infermemo.rs`): supports up to 8 inference infos and non-empty initial candidate lists without
++ * string key allocation or direct-mapped evictions.
++ */
++export class FastInferMemo {
++  private slots = new Int32Array(256);
++  private mask = 255;
++  private growAt = 128;
++  private words = new Int32Array(1024);
++  private wordsLen = 0;
++  private starts = new Int32Array(128);
++  private lens = new Int32Array(128);
++  private hashes = new Int32Array(128);
++  private entries: (FastInferEntry | undefined)[] = [];
++  readonly keyPool: Int32Array[] = [];
++
++  lookup(hash: number, key: Int32Array, keyLen: number): number {
++    const h = hash | 0;
++    const slots = this.slots;
++    const mask = this.mask;
++    const hashes = this.hashes;
++    const lens = this.lens;
++    const starts = this.starts;
++    const words = this.words;
++    let i = (h ^ (h >>> 15)) & mask;
++    for (;;) {
++      const e1 = slots[i]! | 0;
++      if (e1 === 0) return -1;
++      const idx = (e1 - 1) | 0;
++      if ((hashes[idx]! | 0) === h && (lens[idx]! | 0) === keyLen) {
++        const st = starts[idx]! | 0;
++        let k = 0;
++        for (; k < keyLen; k = (k + 1) | 0) {
++          if ((words[(st + k) | 0]! | 0) !== (key[k]! | 0)) break;
++        }
++        if (k === keyLen) return idx;
++      }
++      i = (i + 1) & mask;
++    }
++  }
++
++  entryAt(idx: number): FastInferEntry | undefined {
++    return this.entries[idx];
++  }
++
++  invalidate(idx: number): void {
++    this.entries[idx] = undefined;
++  }
++
++  set(hash: number, key: Int32Array, keyLen: number, entry: FastInferEntry): void {
++    const h = hash | 0;
++    const existing = this.lookup(h, key, keyLen);
++    if (existing >= 0) {
++      this.entries[existing] = entry;
++      return;
++    }
++    const idx = this.entries.length | 0;
++    if (idx === this.starts.length) {
++      const ncap = idx << 1;
++      const ns = new Int32Array(ncap);
++      ns.set(this.starts);
++      this.starts = ns;
++      const nl = new Int32Array(ncap);
++      nl.set(this.lens);
++      this.lens = nl;
++      const nh = new Int32Array(ncap);
++      nh.set(this.hashes);
++      this.hashes = nh;
++    }
++    const need = (this.wordsLen + keyLen) | 0;
++    if (need > this.words.length) {
++      let ncap = this.words.length << 1;
++      while (ncap < need) ncap <<= 1;
++      const nw = new Int32Array(ncap);
++      nw.set(this.words);
++      this.words = nw;
++    }
++    const st = this.wordsLen | 0;
++    const words = this.words;
++    for (let k = 0; k < keyLen; k = (k + 1) | 0) words[(st + k) | 0] = key[k]! | 0;
++    this.wordsLen = need;
++    this.starts[idx] = st;
++    this.lens[idx] = keyLen | 0;
++    this.hashes[idx] = h;
++    this.entries.push(entry);
++    const slots = this.slots;
++    const mask = this.mask;
++    let i = (h ^ (h >>> 15)) & mask;
++    while ((slots[i]! | 0) !== 0) i = (i + 1) & mask;
++    slots[i] = (idx + 1) | 0;
++    if (this.entries.length > this.growAt) this.grow();
++  }
++
++  private grow(): void {
++    const oldSlots = this.slots;
++    const newCap = oldSlots.length << 1;
++    const slots = new Int32Array(newCap);
++    const mask = (newCap - 1) | 0;
++    const hashes = this.hashes;
++    for (let j = 0; j < oldSlots.length; j = (j + 1) | 0) {
++      const e1 = oldSlots[j]! | 0;
++      if (e1 === 0) continue;
++      const h = hashes[(e1 - 1) | 0]! | 0;
++      let i = (h ^ (h >>> 15)) & mask;
++      while ((slots[i]! | 0) !== 0) i = (i + 1) & mask;
++      slots[i] = e1;
++    }
++    this.slots = slots;
++    this.mask = mask;
++    this.growAt = newCap >> 1;
++  }
++}
++
+ /** Infers from `source` to `target` for the type parameters of `inferences`. */
+ export function inferTypes(
+   c: Checker,
+@@ -522,7 +637,7 @@
+     c.varianceStack.length !== 0 ||
+     c.flowTypeCache !== undefined ||
+     n === 0 ||
+-    n > 3
++    n > FastInferMaxInfos
+   ) {
+     const state = new InferenceState(c, inferences, target, priority, contravariant);
+     state.inferFromTypes(source, target);
+@@ -536,92 +651,86 @@
+     if (caches.inferSteps - steps0 >= 16) caches.longInferTargets.add(target);
+     return;
+   }
+-  const i0 = inferences[0]!;
+-  if (i0.candidates.length !== 0 || i0.contraCandidates.length !== 0) {
+-    const state = new InferenceState(c, inferences, target, priority, contravariant);
+-    state.inferFromTypes(source, target);
+-    return;
+-  }
+-  const tp0 = i0.typeParameter.id | 0;
+-  const p0 = i0.priority | 0;
+-  const f0 = ((i0.topLevel ? 1 : 0) | (i0.isFixed ? 2 : 0)) | 0;
+-  const a0 = i0.impliedArity | 0;
+-  let tp1 = 0;
+-  let p1 = 0;
+-  let f1 = 0;
+-  let a1 = 0;
+-  let tp2 = 0;
+-  let p2 = 0;
+-  let f2 = 0;
+-  let a2 = 0;
+-  if (n >= 2) {
+-    const i1 = inferences[1]!;
+-    if (i1.candidates.length !== 0 || i1.contraCandidates.length !== 0) {
++  let memo = caches.fastInferMemo;
++  const key = memo !== undefined && memo.keyPool.length !== 0 ? memo.keyPool.pop()! : new Int32Array(FastInferMaxKeyWords);
++  const sid = source.id | 0;
++  const tid = target.id | 0;
++  const pri = priority | 0;
++  const meta = ((contravariant ? 1 : 0) | (n << 1)) | 0;
++  key[0] = sid;
++  key[1] = tid;
++  key[2] = pri;
++  key[3] = meta;
++  let h = Math.imul(sid, 0x9e3779b1 | 0) ^ Math.imul(tid, 0x85ebca6b | 0) ^ Math.imul(pri ^ meta, 0xc2b2ae35 | 0);
++  let pos = 4;
++  for (let k = 0; k < n; k = (k + 1) | 0) {
++    const info = inferences[k]!;
++    const cands = info.candidates;
++    const ccands = info.contraCandidates;
++    const clen = cands.length | 0;
++    const cclen = ccands.length | 0;
++    if (pos + 6 + clen + cclen > FastInferMaxKeyWords) {
++      if (memo !== undefined) memo.keyPool.push(key);
+       const state = new InferenceState(c, inferences, target, priority, contravariant);
+       state.inferFromTypes(source, target);
+       return;
+     }
+-    tp1 = i1.typeParameter.id | 0;
+-    p1 = i1.priority | 0;
+-    f1 = ((i1.topLevel ? 1 : 0) | (i1.isFixed ? 2 : 0)) | 0;
+-    a1 = i1.impliedArity | 0;
+-    if (n === 3) {
+-      const i2 = inferences[2]!;
+-      if (i2.candidates.length !== 0 || i2.contraCandidates.length !== 0) {
+-        const state = new InferenceState(c, inferences, target, priority, contravariant);
+-        state.inferFromTypes(source, target);
+-        return;
+-      }
+-      tp2 = i2.typeParameter.id | 0;
+-      p2 = i2.priority | 0;
+-      f2 = ((i2.topLevel ? 1 : 0) | (i2.isFixed ? 2 : 0)) | 0;
+-      a2 = i2.impliedArity | 0;
++    const tp = info.typeParameter.id | 0;
++    const ip = info.priority | 0;
++    const fl = ((info.topLevel ? 1 : 0) | (info.isFixed ? 2 : 0)) | 0;
++    const ar = info.impliedArity | 0;
++    key[pos] = tp;
++    key[pos + 1] = ip;
++    key[pos + 2] = fl;
++    key[pos + 3] = ar;
++    key[pos + 4] = clen;
++    key[pos + 5] = cclen;
++    h = Math.imul(h ^ tp, 0x9e3779b1 | 0) ^ Math.imul(ip ^ fl ^ (ar << 2), 0x85ebca6b | 0) ^ (clen | (cclen << 16));
++    pos = (pos + 6) | 0;
++    for (let j = 0; j < clen; j = (j + 1) | 0) {
++      const id = cands[j]!.id | 0;
++      key[pos] = id;
++      h = Math.imul(h ^ id, 0x9e3779b1 | 0);
++      pos = (pos + 1) | 0;
+     }
++    for (let j = 0; j < cclen; j = (j + 1) | 0) {
++      const id = ccands[j]!.id | 0;
++      key[pos] = id;
++      h = Math.imul(h ^ id, 0xc2b2ae35 | 0);
++      pos = (pos + 1) | 0;
++    }
+   }
+-  const sid = source.id | 0;
+-  const tid = target.id | 0;
+-  const pri = priority | 0;
+-  const meta = ((contravariant ? 1 : 0) | (n << 1)) | 0;
+-  let h = Math.imul(sid, 0x9e3779b1) ^ Math.imul(tid, 0x85ebca6b) ^ Math.imul(pri ^ tp0, 0xc2b2ae35) ^ meta;
+-  h = (h ^ (h >>> 16)) & FastInferMask;
+-  const base = h << 4;
+-  let keys = caches.fastInferKeys;
+-  let vals = caches.fastInferVals;
+-  if (keys !== undefined && vals !== undefined) {
+-    const known = vals[h];
+-    if (
+-      known !== undefined &&
+-      keys[base] === sid &&
+-      keys[base + 1] === tid &&
+-      keys[base + 2] === pri &&
+-      keys[base + 3] === meta &&
+-      keys[base + 4] === tp0 &&
+-      keys[base + 5] === p0 &&
+-      keys[base + 6] === f0 &&
+-      keys[base + 7] === a0 &&
+-      (n < 2 || (keys[base + 8] === tp1 && keys[base + 9] === p1 && keys[base + 10] === f1 && keys[base + 11] === a1)) &&
+-      (n < 3 || (keys[base + 12] === tp2 && keys[base + 13] === p2 && keys[base + 14] === f2 && keys[base + 15] === a2))
+-    ) {
+-      if (!havePropertiesResolved(c, known.searched)) {
+-        for (let k = 0; k < n; k++) {
+-          const info = inferences[k]!;
+-          const saved = known.infos[k]!;
+-          info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
+-          info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
+-          info.priority = saved.priority;
+-          info.topLevel = saved.topLevel;
++  if (memo !== undefined) {
++    const hitIdx = memo.lookup(h, key, pos);
++    if (hitIdx >= 0) {
++      const known = memo.entryAt(hitIdx);
++      if (known !== undefined) {
++        if (!havePropertiesResolved(c, known.searched)) {
++          for (let k = 0; k < n; k = (k + 1) | 0) {
++            const info = inferences[k]!;
++            const saved = known.infos[k]!;
++            info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
++            info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
++            info.priority = saved.priority;
++            info.topLevel = saved.topLevel;
++            info.impliedArity = saved.impliedArity;
++          }
++          if (known.cleared) clearCachedInferences(inferences);
++          const outer = c.unresolvedPropertySearches;
++          if (outer !== undefined) for (let i = 0; i < known.searched.length; i++) outer.push(known.searched[i]!);
++          c.reliabilityFlags |= known.reliabilityFlags;
++          memo.keyPool.push(key);
++          return;
+         }
+-        if (known.cleared) clearCachedInferences(inferences);
+-        const outer = c.unresolvedPropertySearches;
+-        if (outer !== undefined) for (let i = 0; i < known.searched.length; i++) outer.push(known.searched[i]!);
+-        c.reliabilityFlags |= known.reliabilityFlags;
+-        return;
++        memo.invalidate(hitIdx);
+       }
+-      vals[h] = undefined;
+     }
+   }
+   const steps0 = caches.inferSteps;
+   const saveDepth = c.instantiationDepth;
++  const saveActiveMappers = c.activeMapperDepth;
++  const saveResDepth = c.resolutionDepth;
++  const saveExplicitSize = c.resolvingExplicitTypeOfSymbol.size;
+   const saveTypes = c.typeCount;
+   const saveSigs = c.signatureCount;
+   const saveSyms = c.symbolCount;
+@@ -630,6 +739,9 @@
+   const saveImpure = c.unionImpureCount;
+   const saveReports = c.reports;
+   const saveCycles = c.resolutionCycleCount;
++  const saveFlowTransients = c.flowTransients;
++  const saveFlowOneShot = c.flowOneShotWrites;
++  const saveFlowInstResets = c.flowInstResets;
+   const saveRel = c.reliabilityFlags;
+   const outerSearches = c.unresolvedPropertySearches;
+   const searches: Type[] = [];
+@@ -641,8 +753,12 @@
+   c.reliabilityFlags = saveRel | walkFlags;
+   c.unresolvedPropertySearches = outerSearches;
+   if (outerSearches !== undefined) for (let i = 0; i < searches.length; i++) outerSearches.push(searches[i]!);
++  memo = caches.fastInferMemo;
+   if (
+     saveDepth === 0 &&
++    saveActiveMappers === 0 &&
++    saveResDepth === 0 &&
++    saveExplicitSize === 0 &&
+     caches.inferSteps - steps0 >= 16 &&
+     c.typeCount === saveTypes &&
+     c.signatureCount === saveSigs &&
+@@ -652,35 +768,21 @@
+     c.unionImpureCount === saveImpure &&
+     c.reports === saveReports &&
+     c.resolutionCycleCount === saveCycles &&
++    c.flowTransients === saveFlowTransients &&
++    c.flowOneShotWrites === saveFlowOneShot &&
++    c.flowInstResets === saveFlowInstResets &&
+     c.flowTypeCache === undefined
+   ) {
+-    if (keys === undefined || vals === undefined) {
+-      keys = new Int32Array(FastInferSlots * FastInferStride);
+-      vals = new Array<FastInferEntry | undefined>(FastInferSlots);
+-      caches.fastInferKeys = keys;
+-      caches.fastInferVals = vals;
++    if (memo === undefined) {
++      memo = new FastInferMemo();
++      caches.fastInferMemo = memo;
+     }
+     const snapshot: InferenceInfo[] = [];
+-    for (let k = 0; k < n; k++) snapshot.push(inferences[k]!.clone());
++    for (let k = 0; k < n; k = (k + 1) | 0) snapshot.push(inferences[k]!.clone());
+     const uniqSearched = searches.length <= 1 ? searches : [...new Set(searches)];
+-    keys[base] = sid;
+-    keys[base + 1] = tid;
+-    keys[base + 2] = pri;
+-    keys[base + 3] = meta;
+-    keys[base + 4] = tp0;
+-    keys[base + 5] = p0;
+-    keys[base + 6] = f0;
+-    keys[base + 7] = a0;
+-    keys[base + 8] = tp1;
+-    keys[base + 9] = p1;
+-    keys[base + 10] = f1;
+-    keys[base + 11] = a1;
+-    keys[base + 12] = tp2;
+-    keys[base + 13] = p2;
+-    keys[base + 14] = f2;
+-    keys[base + 15] = a2;
+-    vals[h] = new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched);
++    memo.set(h, key, pos, new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched));
+   }
++  if (memo !== undefined) memo.keyPool.push(key);
+ }
+ 
+ /** Whether no inference has a candidate or an inferred type, or is fixed, as in a new context. */
+@@ -2105,7 +2207,8 @@
+     declarationCount(symbol) === 0
+   )
+     return false;
+-  for (const d of getDeclarations(symbol)) {
++  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++    const d = declarationAt(symbol, i);
+     if (
+       d.kind !== SyntaxKind.ClassDeclaration &&
+       d.kind !== SyntaxKind.InterfaceDeclaration &&
+@@ -3321,8 +3424,7 @@
+   /** `--fast` general inference memo state (`inferTypes`). */
+   inferSteps = 0;
+   readonly longInferTargets = new Set<Type>();
+-  fastInferKeys: Int32Array | undefined = undefined;
+-  fastInferVals: (FastInferEntry | undefined)[] | undefined = undefined;
++  fastInferMemo: FastInferMemo | undefined = undefined;
+ }
+ 
+ // ---- Constraints of `infer` type parameters
+@@ -3375,7 +3477,8 @@
+   const inferences: Type[] = [];
+   const symbol = t.symbol;
+   if (symbol !== undefined)
+-    for (const declaration of getDeclarations(symbol)) {
++    for (let di = 0, dn = declarationCount(symbol); di < dn; di++) {
++      const declaration = declarationAt(symbol, di);
+       if (declaration.parent === undefined || declaration.parent.kind !== SyntaxKind.InferType) continue;
+       let child: Node = declaration.parent;
+       let parent = child.parent;
+--- a/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-14 20:49:51
+@@ -282,7 +282,9 @@
+     mapper =
+       thisArgument !== undefined
+         ? newThisArgumentTypeMapper(typeParameters, typeArguments, thisArgument)
+-        : newTypeMapper(typeParameters, typeArguments);
++        : typeParameters.length === 1
++          ? c.getSimpleTypeMapper(typeParameters[0]!, typeArguments[0]!)
++          : newTypeMapper(typeParameters, typeArguments);
+     pending = pendingInstantiatedTable(c, source, mapper);
+     members = pending === undefined ? instantiateSymbolTable(c, declared.declaredMembers, mapper) : undefined;
+     callSignatures = instantiateSignatures(c, declared.declaredCallSignatures, mapper);
+@@ -295,7 +297,6 @@
+   if (c.fastMode && instantiated && pending === undefined && members === undefined && baseTypes.length !== 0) {
+     pending = new PendingInstantiatedMembers(
+       c,
+-      undefined,
+       emptySymbols,
+       mapper!,
+       emptyStateWords,
+@@ -397,8 +398,6 @@
+ 
+ export class PendingInstantiatedMembers extends PendingMembers {
+   readonly c: Checker;
+-  /** References: the declared members of the class or interface, by name. */
+-  readonly sourceTable: SymbolTable | undefined;
+   /** Anonymous properties in their original list, or the declared members in table order. */
+   readonly sourceMembers: Symbol[];
+   readonly mapper: TypeMapper;
+@@ -409,13 +408,10 @@
+   /** Position of each member of the source by name (shared by all instantiations of the source). */
+   readonly positions: Map<string, number>;
+   /**
+-   * What a reference inherits, per base type as far as resolution has come (`baseCount` bases): a
+-   * base whose own pending table is complete (its properties are read on demand), or an intersection
+-   * base in `--fast` mode, or else the base's properties as read when tsgo reads them.
++   * Low 8 bits: `PendingFlags`; upper 24 bits: `baseCount` (number of inherited bases recorded).
++   * Packing both into one int32 shrinks `PendingInstantiatedMembers` from 144B to 128B.
+    */
+-  baseCount: number;
+-  /** Packed PendingFlags bitfield (replaces boxed boolean fields). */
+-  pendingFlags: number;
++  baseAndFlags: number;
+   /** Base 0: `Type` when `PendingFlags.FirstBaseIsType` is set, else `Symbol[]` properties. */
+   firstBase: Type | Symbol[] | undefined;
+   /** Bases 1+ and `--fast` cached orderedProperties, allocated on demand. */
+@@ -431,7 +427,6 @@
+ 
+   constructor(
+     c: Checker,
+-    sourceTable: SymbolTable | undefined,
+     sourceMembers: Symbol[],
+     mapper: TypeMapper,
+     states: Int32Array,
+@@ -442,17 +437,15 @@
+   ) {
+     super();
+     this.sourceMembers = sourceMembers;
+-    this.pendingFlags =
++    this.baseAndFlags =
+       ((hasOwnMembers ? PendingFlags.HasOwnMembers : 0) |
+         (hasRequiredOwnMembers ? PendingFlags.HasRequiredOwnMembers : 0)) |
+       0;
+     this.c = c;
+-    this.sourceTable = sourceTable;
+     this.mapper = mapper;
+     this.states = states;
+     this.state0 = state0 | 0;
+     this.positions = positions;
+-    this.baseCount = 0;
+     this.firstBase = undefined;
+     this.extraBases = undefined;
+     this.firstPos = -1;
+@@ -469,14 +462,16 @@
+ 
+   /** Records the next base: `base` where its pending table is complete (or lazy intersection), else its `properties`. */
+   addBase(base: Type | undefined, properties: Symbol[] | undefined): void {
+-    const count = this.baseCount;
++    const bf = this.baseAndFlags;
++    const count = bf >>> 8;
++    let nextBf = bf;
+     if (count === 0) {
+       if (base !== undefined) {
+         this.firstBase = base;
+-        this.pendingFlags |= PendingFlags.FirstBaseIsType;
++        nextBf |= PendingFlags.FirstBaseIsType;
+       } else {
+         this.firstBase = properties;
+-        this.pendingFlags &= ~PendingFlags.FirstBaseIsType;
++        nextBf &= ~PendingFlags.FirstBaseIsType;
+       }
+     } else if (count === 1) {
+       const ex = this.ensureExtra();
+@@ -491,12 +486,12 @@
+       ex.otherBases.push(base);
+       ex.otherBaseProperties.push(properties);
+     }
+-    this.baseCount = (count + 1) | 0;
++    this.baseAndFlags = (nextBf + 256) | 0;
+   }
+ 
+   /** The base at `index` where its pending table is complete (or lazy intersection), else undefined. */
+   private baseAt(index: number): Type | undefined {
+-    if (index === 0) return (this.pendingFlags & PendingFlags.FirstBaseIsType) !== 0 ? (this.firstBase as Type) : undefined;
++    if (index === 0) return (this.baseAndFlags & PendingFlags.FirstBaseIsType) !== 0 ? (this.firstBase as Type) : undefined;
+     const ex = this.extraBases!;
+     return index === 1 ? ex.secondBase : ex.otherBases[index - 2];
+   }
+@@ -572,7 +567,7 @@
+     return source;
+   }
+ 
+-  private ownMemberInstantiate(pos: number, source: Symbol): Symbol {
++  ownMemberInstantiate(pos: number, source: Symbol): Symbol {
+     pos = pos | 0;
+     const symbol = newInstantiatedSymbol(this.c, source, this.mapper);
+     if (this.firstInstantiated === undefined) {
+@@ -601,17 +596,29 @@
+     if (first !== undefined && first.name === name) return first;
+     const second = this.secondInstantiated;
+     if (second !== undefined && second.name === name) return second;
+-    if (this.baseCount === 0) return this.ownMember(name);
++    if ((this.baseAndFlags >>> 8) === 0) return this.ownMember(name);
+     return this.getSlow(name);
+   }
+ 
+-  private getSlow(name: string): Symbol | undefined {
+-    let existing = this.ownMember(name);
+-    // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
+-    if (existing !== undefined) return existing;
+-    const count = this.baseCount;
+-    // addInheritedMembers: a base property replaces a missing or non-value member.
+-    for (let i = 0; i < count; i++) {
++  /** Looks up `name` in inherited bases only, after the caller already proved no own member matches. */
++  getInheritedOnly(name: string): Symbol | undefined {
++    const bf = this.baseAndFlags | 0;
++    const count = bf >>> 8;
++    if (count === 1) {
++      let inherited: Symbol | undefined;
++      if ((bf & PendingFlags.FirstBaseIsType) !== 0) {
++        const base = this.firstBase as Type;
++        inherited =
++          (base.flags & TypeFlags.Object) !== 0
++            ? getInheritedProperty(this.c, base as StructuredType, name)
++            : getPropertyOfTypeEx(this.c, base, name, true, false);
++      } else {
++        inherited = findProperty(this.c, this.firstBase as Symbol[], name);
++      }
++      return inherited !== undefined && !isStaticPrivateIdentifierProperty(inherited) ? inherited : undefined;
++    }
++    let existing: Symbol | undefined;
++    for (let i = 0; i < count; i = (i + 1) | 0) {
+       if (existing !== undefined && (existing.flags & SymbolFlags.Value) !== 0) break;
+       const base = this.baseAt(i);
+       const inherited =
+@@ -625,6 +632,13 @@
+     return existing;
+   }
+ 
++  private getSlow(name: string): Symbol | undefined {
++    const existing = this.ownMember(name);
++    // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
++    if (existing !== undefined) return existing;
++    return this.getInheritedOnly(name);
++  }
++
+   /**
+    * Existence check without instantiating any own or inherited pending member (`--fast` L10).
+    * Own members in `PendingInstantiatedMembers` are guaranteed to have `SymbolFlags.Value`.
+@@ -638,7 +652,7 @@
+       const position = this.positions.get(name);
+       if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
+     }
+-    const count = this.baseCount;
++    const count = this.baseAndFlags >>> 8;
+     if (count === 0) return false;
+     for (let i = 0; i < count; i++) {
+       const base = this.baseAt(i);
+@@ -666,15 +680,15 @@
+    * or when no lazy ordering is available.
+    */
+   lazyPropertiesInOrder(t: StructuredType): Symbol[] | undefined {
+-    if ((this.pendingFlags & PendingFlags.Resolving) !== 0) return undefined;
+-    if ((this.pendingFlags & PendingFlags.HasBases) === 0) {
++    if ((this.baseAndFlags & PendingFlags.Resolving) !== 0) return undefined;
++    if ((this.baseAndFlags & PendingFlags.HasBases) === 0) {
+       const order = this.namedMemberOrder(t.symbol);
+       return order !== undefined ? order.declaredProperties : undefined;
+     }
+     const ex = this.extraBases;
+     if (ex !== undefined && ex.orderedProperties !== undefined) return ex.orderedProperties;
+     const c = this.c;
+-    const count = this.baseCount;
++    const count = this.baseAndFlags >>> 8;
+     // Fast single-base reuse across instantiations of the same generic class/interface:
+     // when the base returns the same cached property array reference, the sorted order is identical.
+     let singleBaseProps: Symbol[] | undefined;
+@@ -762,7 +776,8 @@
+   ownTable(): SymbolTable {
+     const table = new Map<string, Symbol>();
+     if (this.sourceMembers.length === 0) return table;
+-    if (this.sourceTable === undefined) {
++    const sourceTable = this.owner !== undefined ? this.owner.declaredMembers : undefined;
++    if (sourceTable === undefined) {
+       const list = this.sourceMembers;
+       for (let i = 0; i < list.length; i++) {
+         const source = list[i]!;
+@@ -779,7 +794,7 @@
+       return table;
+     }
+     let i = 0;
+-    for (const [id, source] of this.sourceTable) {
++    for (const [id, source] of sourceTable) {
+       if (this.state(i) !== MemberState.Skipped) table.set(id, this.memberAt(i, source));
+       i++;
+     }
+@@ -789,7 +804,7 @@
+   materialize(t: StructuredType): void {
+     const c = this.c;
+     t.pendingMembers = undefined;
+-    const hasBases = (this.pendingFlags & PendingFlags.HasBases) !== 0;
++    const hasBases = (this.baseAndFlags & PendingFlags.HasBases) !== 0;
+     if (!hasBases) {
+       // The properties are the source's named members, in the order cached for the source
+       // (`NamedMemberOrder`), and they are all of the table, which is built only when asked for.
+@@ -826,9 +841,10 @@
+     }
+     // While the bases are resolved, tsgo's `properties` holds the own members and its table
+     // grows by each base as it is resolved; the rest of resolution continues eagerly.
+-    const resolving = (this.pendingFlags & PendingFlags.Resolving) !== 0;
++    const resolving = (this.baseAndFlags & PendingFlags.Resolving) !== 0;
+     const ownProperties = resolving ? getNamedMembers(c, members, t.symbol) : undefined;
+-    for (let i = 0; i < this.baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
++    const baseCount = this.baseAndFlags >>> 8;
++    for (let i = 0; i < baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
+     t.membersValue = members;
+     t.propertiesValue = ownProperties ?? getNamedMembers(c, members, t.symbol);
+   }
+@@ -1107,7 +1123,6 @@
+   }
+   const pending = new PendingInstantiatedMembers(
+     c,
+-    table,
+     members,
+     mapper,
+     states,
+@@ -1169,7 +1184,6 @@
+     }
+     return new PendingInstantiatedMembers(
+       c,
+-      undefined,
+       list,
+       mapper,
+       emptyStateWords,
+@@ -1194,7 +1208,6 @@
+   if ((len & 15) !== 0) states[len >> 4] = word;
+   return new PendingInstantiatedMembers(
+     c,
+-    undefined,
+     list,
+     mapper,
+     states,
+@@ -1282,7 +1295,7 @@
+   if (pending !== undefined && pending.materializedProperties === undefined) {
+     // Own members are all properties; with none, what the bases add decides.
+     if (pending instanceof PendingInstantiatedMembers) {
+-      const pf = pending.pendingFlags;
++      const pf = pending.baseAndFlags;
+       if ((pf & PendingFlags.Resolving) === 0) {
+         if ((pf & PendingFlags.HasOwnMembers) !== 0) return true;
+         if ((pf & PendingFlags.HasBases) === 0) return false;
+@@ -1336,7 +1349,7 @@
+   const pending = t.pendingMembers;
+   if (pending !== undefined && pending.materializedProperties === undefined) {
+     if (pending instanceof PendingInstantiatedMembers) {
+-      const pf = pending.pendingFlags;
++      const pf = pending.baseAndFlags;
+       if ((pf & PendingFlags.Resolving) === 0) {
+         // A required own member is in the table whatever the bases add.
+         if ((pf & PendingFlags.HasRequiredOwnMembers) !== 0) return false;
+@@ -1377,7 +1390,7 @@
+     return;
+   }
+   // The members are set once the bases are added: a recursive request for them resolves them again.
+-  pending.pendingFlags = (pending.pendingFlags | PendingFlags.HasBases | PendingFlags.Resolving) | 0;
++  pending.baseAndFlags = (pending.baseAndFlags | PendingFlags.HasBases | PendingFlags.Resolving) | 0;
+   for (const baseType of baseTypes) {
+     const instantiatedBaseType =
+       thisArgument !== undefined
+@@ -1395,7 +1408,7 @@
+         if (
+           basePending !== undefined &&
+           basePending.materializedProperties === undefined &&
+-          !(basePending instanceof PendingInstantiatedMembers && (basePending.pendingFlags & PendingFlags.Resolving) !== 0)
++          !(basePending instanceof PendingInstantiatedMembers && (basePending.baseAndFlags & PendingFlags.Resolving) !== 0)
+         )
+           lazyBase = resolved;
+       }
+@@ -1422,7 +1435,7 @@
+       if (added !== undefined) indexInfos = indexInfos.concat(added);
+     }
+   }
+-  pending.pendingFlags = (pending.pendingFlags & ~PendingFlags.Resolving) | 0;
++  pending.baseAndFlags = (pending.baseAndFlags & ~PendingFlags.Resolving) | 0;
+   setPendingStructuredTypeMembers(c, t, pending, callSignatures, constructSignatures, indexInfos);
+ }
+ 
+@@ -2465,10 +2478,8 @@
+     if (hit === undefined) {
+       const position = pending.positions.get(name);
+       if (position === undefined) {
+-        if (pending.baseCount === 0) {
+-          if (skipObjectFunctionPropertyAugment) return undefined;
+-          const allAug = c.augmentMemberNames;
+-          if (allAug !== undefined && !allAug.has(name)) return undefined;
++        if ((pending.baseAndFlags >>> 8) !== 0) {
++          hit = pending.getInheritedOnly(name);
+         }
+       } else {
+         const pos = position | 0;
+@@ -2486,10 +2497,9 @@
+         } else if (st === MemberState.Instantiated) {
+           const byPos = pending.instantiatedByPos;
+           if (byPos !== undefined) hit = byPos[pos];
+-        } else if (st === MemberState.Skipped && pending.baseCount === 0) {
+-          if (skipObjectFunctionPropertyAugment) return undefined;
+-          const allAug = c.augmentMemberNames;
+-          if (allAug !== undefined && !allAug.has(name)) return undefined;
++          if (hit === undefined) hit = pending.ownMemberInstantiate(pos, pending.sourceMembers[pos]!);
++        } else if ((pending.baseAndFlags >>> 8) !== 0) {
++          hit = pending.getInheritedOnly(name);
+         }
+       }
+     }
+@@ -2498,6 +2508,10 @@
+       const tSym = t.symbol;
+       if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+         return hit;
++    } else {
++      if (skipObjectFunctionPropertyAugment) return undefined;
++      const allAug = c.augmentMemberNames;
++      if (allAug !== undefined && !allAug.has(name)) return undefined;
+     }
+   } else if (pending instanceof PropertyMembers) {
+     const names = pending.names;
+@@ -2516,6 +2530,18 @@
+         if (allAug !== undefined && !allAug.has(name)) return undefined;
+       }
+     }
++  } else {
++    const hit = pending.get(name);
++    if (hit !== undefined) {
++      if (includeTypeOnlyMembers) return hit;
++      const tSym = t.symbol;
++      if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
++        return hit;
++    } else {
++      if (skipObjectFunctionPropertyAugment) return undefined;
++      const allAug = c.augmentMemberNames;
++      if (allAug !== undefined && !allAug.has(name)) return undefined;
++    }
+   }
+   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+ }
+@@ -2539,7 +2565,7 @@
+       pending === undefined
+         ? resolved.membersValue?.get(name)
+         : pending instanceof PendingInstantiatedMembers
+-          ? pending.baseCount === 0
++          ? (pending.baseAndFlags >>> 8) === 0
+             ? pending.ownMember(name)
+             : pending.get(name)
+           : pending instanceof PropertyMembers
+@@ -3218,10 +3244,16 @@
+ }
+ 
+ export function getSignaturesOfStructuredType(c: Checker, t: Type, kind: SignatureKind): Signature[] {
+-  if ((t.flags & TypeFlags.StructuredType) === 0) return emptySignatures;
++  const flags = t.flags;
++  if ((flags & TypeFlags.StructuredType) === 0) return emptySignatures;
++  const oflags = t.objectFlags;
+   // Mapped types never have call or construct signatures; in `--fast` mode avoid resolving their
+   // members solely to answer a signature query.
+-  if (c.fastMode && (t.objectFlags & ObjectFlags.Mapped) !== 0) return emptySignatures;
++  if (c.fastMode && (oflags & ObjectFlags.Mapped) !== 0) return emptySignatures;
++  if ((flags & TypeFlags.Object) !== 0 && (oflags & (ObjectFlags.MembersResolved | ObjectFlags.SideState)) === ObjectFlags.MembersResolved) {
++    const st = t as StructuredType;
++    return kind === SignatureKind.Call ? st.callSignatures : st.constructSignatures;
++  }
+   const resolved = resolveStructuredTypeMembers(c, t);
+   return kind === SignatureKind.Call ? resolved.callSignatures : resolved.constructSignatures;
+ }
+@@ -3510,7 +3542,9 @@
+   const skipped = getCostliestConstituent(c, t);
+   // The other constituents' properties by name, without repeating a symbol.
+   // Most names appear in a single constituent: keep a single Symbol directly to avoid 1-element arrays.
+-  const byName = new Map<string, Symbol | Symbol[]>();
++  let byName = c.neverPropByName;
++  if (byName !== undefined) c.neverPropByName = undefined;
++  else byName = new Map<string, Symbol | Symbol[]>();
+   for (const current of t.types) {
+     if (current === skipped) continue;
+     for (const prop of getPropertiesOfType(c, current)) {
+@@ -3529,6 +3563,7 @@
+     skippedType = getApparentType(c, skipped);
+     if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
+   }
++  let foundNever = false;
+   for (const [name, entry] of byName) {
+     let hasLiteralOrPrivate = false;
+     if (Array.isArray(entry)) {
+@@ -3545,9 +3580,14 @@
+     }
+     if (!hasLiteralOrPrivate) continue;
+     const combined = getPropertyOfUnionOrIntersectionType(c, t, name, true);
+-    if (combined !== undefined && isNeverReducedProperty(c, combined)) return true;
++    if (combined !== undefined && isNeverReducedProperty(c, combined)) {
++      foundNever = true;
++      break;
++    }
+   }
+-  return false;
++  byName.clear();
++  if (c.neverPropByName === undefined) c.neverPropByName = byName;
++  return foundNever;
+ }
+ 
+ function isLiteralOrPrivateProperty(c: Checker, prop: Symbol): boolean {
+@@ -3584,9 +3624,9 @@
+         costliestPending = size;
+       }
+     } else if (pending !== undefined && pending.materializedProperties === undefined) {
+-      if (16 > costliestPending) {
++      if (64 > costliestPending) {
+         costliest = current;
+-        costliestPending = 16;
++        costliestPending = 64;
+       }
+     } else if (costliestPending === 0 && resolved.propertiesValue.length > costliestProperties) {
+       costliest = current;
+--- a/packages/tsc-ts/src/compiler/checker-property-access.ts	2026-12-11 02:29:15
++++ b/packages/tsc-ts/src/compiler/checker-property-access.ts	2026-12-14 21:06:49
+@@ -101,7 +101,7 @@
+   getResolvedSymbol,
+ } from './checker-expressions.js';
+ import { isJSLiteralType, isThisPropertyAccessInConstructor } from './checker-javascript.js';
+-import { CheckFlags, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
++import { CheckFlags, declarationAt, declarationCount, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+ 
+ export function checkPropertyAccessExpressionOrQualifiedName(
+   c: Checker,
+@@ -612,7 +612,7 @@
+ }
+ 
+ function hasClassInstancePropertyDeclaration(symbol: Symbol): boolean {
+-  for (const d of getDeclarations(symbol)) if (isClassInstanceProperty(d)) return true;
++  for (let i = 0, n = declarationCount(symbol); i < n; i++) if (isClassInstanceProperty(declarationAt(symbol, i))) return true;
+   return false;
+ }
+ 
+--- a/packages/tsc-ts/src/compiler/checker-signatures.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-signatures.ts	2026-12-14 20:04:43
+@@ -799,7 +799,11 @@
+ export function createSignatureInstantiation(c: Checker, sig: Signature, typeArguments: Type[]): Signature {
+   const typeParameters: Type[] = [];
+   for (const tp of sig.typeParameters) typeParameters.push(instantiateType(c, tp, (tp as TypeParameter).mapper));
+-  return instantiateSignatureEx(c, sig, newTypeMapper(typeParameters, typeArguments), true);
++  const mapper =
++    typeParameters.length === 1
++      ? c.getSimpleTypeMapper(typeParameters[0]!, typeArguments[0]!)
++      : newTypeMapper(typeParameters, typeArguments);
++  return instantiateSignatureEx(c, sig, mapper, true);
+ }
+ 
+ export function getErasedSignature(c: Checker, signature: Signature): Signature {
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-14 21:06:40
+@@ -157,8 +157,8 @@
+       if (id < sharedRef.length) {
+         if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
+       } else {
+-        for (const d of getDeclarations(symbol)) {
+-          const s = getSymbol(d);
++        for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++          const s = getSymbol(declarationAt(symbol, i));
+           if (s !== undefined) {
+             const sid = getSymbolId(s);
+             if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning)
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-14 20:06:20
+@@ -1263,6 +1263,10 @@
+   return type === c.errorType || ((type.flags & TypeFlags.Any) !== 0 && type.alias !== undefined);
+ }
+ 
++const UnionFrontSlots = 1024;
++const UnionFrontMask = UnionFrontSlots - 1;
++const UnionFrontStride = 8; // [meta, w0..w6]
++
+ export function getUnionType(c: Checker, types: Type[]): Type {
+   return getUnionTypeEx(c, types, UnionReduction.Literal, undefined, undefined);
+ }
+@@ -1274,15 +1278,174 @@
+   alias: TypeAlias | undefined,
+   origin: Type | undefined,
+ ): Type {
+-  if (types.length === 0) return c.neverType;
+-  if (types.length === 1) return types[0]!;
++  const len = types.length | 0;
++  if (len === 0) return c.neverType;
++  if (len === 1) return types[0]!;
++  // Direct-mapped front cache (`tsrs` `unioncache.rs`): answers repeated short unions (2..7 key
++  // words including optional alias symbol + type arguments) without Map/TypeListCache probing,
++  // string key building, or `types.slice()`. Exactness guard ensures no difference in type counts,
++  // instantiation counts, impure reductions, or error reporting.
++  if (origin === undefined) {
++    if (len === 2 && alias === undefined) {
++      const id0 = types[0]!.id | 0;
++      const id1 = types[1]!.id | 0;
++      const meta = (1 | (unionReduction << 1) | (2 << 3)) | 0;
++      let h = Math.imul(meta ^ id0, 0x9e3779b1 | 0) ^ Math.imul(id1, 0x85ebca6b | 0);
++      const slot = (h ^ (h >>> 16)) & UnionFrontMask;
++      const base = slot << 3;
++      let fkeys = c.unionFrontKeys;
++      let fvals = c.unionFrontVals;
++      if (
++        fkeys !== undefined &&
++        fkeys[base] === meta &&
++        fkeys[base + 1] === id0 &&
++        fkeys[base + 2] === id1
++      ) {
++        return fvals![slot]!;
++      }
++      const saveTypes = c.typeCount;
++      const saveInst = c.instantiationCount;
++      const saveTotalInst = c.totalInstantiations;
++      const saveImpure = c.unionImpureCount;
++      const result = getUnionTypeExMiss(c, types, unionReduction, undefined);
++      if (
++        result !== c.errorType &&
++        (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
++        c.instantiationCount === saveInst &&
++        c.totalInstantiations === saveTotalInst &&
++        c.unionImpureCount === saveImpure
++      ) {
++        if (fkeys === undefined) {
++          fkeys = new Int32Array(UnionFrontSlots * UnionFrontStride);
++          fvals = new Array<Type | undefined>(UnionFrontSlots);
++          c.unionFrontKeys = fkeys;
++          c.unionFrontVals = fvals;
++        }
++        fkeys[base] = meta;
++        fkeys[base + 1] = id0;
++        fkeys[base + 2] = id1;
++        fvals![slot] = result;
++      }
++      return result;
++    }
++    const aliasArgs = alias !== undefined ? alias.typeArguments : undefined;
++    const totalWords = (len + (alias !== undefined ? 1 + aliasArgs!.length : 0)) | 0;
++    if (totalWords <= 7) {
++      return getUnionTypeExFront(c, types, len, unionReduction, alias, aliasArgs, totalWords);
++    }
++    return getUnionTypeExMiss(c, types, unionReduction, alias);
++  }
++  return getUnionTypeWorker(c, types, unionReduction, alias, origin);
++}
++
++function getUnionTypeExFront(
++  c: Checker,
++  types: Type[],
++  len: number,
++  unionReduction: UnionReduction,
++  alias: TypeAlias | undefined,
++  aliasArgs: Type[] | undefined,
++  totalWords: number,
++): Type {
++  const hasAlias = alias !== undefined;
++  const alen = hasAlias ? (aliasArgs!.length | 0) : 0;
++  const meta = (1 | (unionReduction << 1) | (len << 3) | (hasAlias ? 128 : 0) | (alen << 8)) | 0;
++  let h = meta;
++  for (let i = 0; i < len; i = (i + 1) | 0) {
++    h = Math.imul(h ^ (types[i]!.id | 0), 0x9e3779b1 | 0);
++  }
++  let aliasSymId = 0;
++  if (hasAlias) {
++    aliasSymId = getSymbolId(alias!.symbol) | 0;
++    h = Math.imul(h ^ aliasSymId, 0x9e3779b1 | 0);
++    const alen = aliasArgs!.length | 0;
++    for (let i = 0; i < alen; i = (i + 1) | 0) {
++      h = Math.imul(h ^ (aliasArgs![i]!.id | 0), 0x9e3779b1 | 0);
++    }
++  }
++  const slot = (h ^ (h >>> 16)) & UnionFrontMask;
++  const base = slot << 3;
++  let fkeys = c.unionFrontKeys;
++  let fvals = c.unionFrontVals;
++  if (fkeys !== undefined && fkeys[base] === meta) {
++    let match = true;
++    let p = (base + 1) | 0;
++    for (let i = 0; i < len; i = (i + 1) | 0) {
++      if (fkeys[p] !== (types[i]!.id | 0)) {
++        match = false;
++        break;
++      }
++      p = (p + 1) | 0;
++    }
++    if (match && hasAlias) {
++      if (fkeys[p] !== aliasSymId) {
++        match = false;
++      } else {
++        p = (p + 1) | 0;
++        const alen = aliasArgs!.length | 0;
++        for (let i = 0; i < alen; i = (i + 1) | 0) {
++          if (fkeys[p] !== (aliasArgs![i]!.id | 0)) {
++            match = false;
++            break;
++          }
++          p = (p + 1) | 0;
++        }
++      }
++    }
++    if (match) return fvals![slot]!;
++  }
++  const saveTypes = c.typeCount;
++  const saveInst = c.instantiationCount;
++  const saveTotalInst = c.totalInstantiations;
++  const saveImpure = c.unionImpureCount;
++  const result = getUnionTypeExMiss(c, types, unionReduction, alias);
++  if (
++    result !== c.errorType &&
++    (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
++    c.instantiationCount === saveInst &&
++    c.totalInstantiations === saveTotalInst &&
++    c.unionImpureCount === saveImpure
++  ) {
++    if (fkeys === undefined) {
++      fkeys = new Int32Array(UnionFrontSlots * UnionFrontStride);
++      fvals = new Array<Type | undefined>(UnionFrontSlots);
++      c.unionFrontKeys = fkeys;
++      c.unionFrontVals = fvals;
++    }
++    fkeys[base] = meta;
++    let p = (base + 1) | 0;
++    for (let i = 0; i < len; i = (i + 1) | 0) {
++      fkeys[p] = types[i]!.id | 0;
++      p = (p + 1) | 0;
++    }
++    if (hasAlias) {
++      fkeys[p] = aliasSymId;
++      p = (p + 1) | 0;
++      const alen = aliasArgs!.length | 0;
++      for (let i = 0; i < alen; i = (i + 1) | 0) {
++        fkeys[p] = aliasArgs![i]!.id | 0;
++        p = (p + 1) | 0;
++      }
++    }
++    for (let i = totalWords; i < 7; i = (i + 1) | 0) fkeys[(base + 1 + i) | 0] = 0;
++    fvals![slot] = result;
++  }
++  return result;
++}
++
++function getUnionTypeExMiss(
++  c: Checker,
++  types: Type[],
++  unionReduction: UnionReduction,
++  alias: TypeAlias | undefined,
++): Type {
+   // Unioning two types is the common case, both a union with some other type, like `undefined`, and
+   // two constituents of a list, and the same pairs recur. The union is a function of the two types,
+   // the reduction and the alias, so the result is cached by the pair. A union that exceeded the
+   // complexity limit was reported at the expression that needed it and comes back as the error
+   // type: caching that would silence the report at the next expression with the same input list, so
+   // an error result is not cached.
+-  if (types.length === 2 && origin === undefined) {
++  if (types.length === 2) {
+     const t0 = types[0]!;
+     const t1 = types[1]!;
+     let id1 = t0.id;
+@@ -1322,17 +1485,14 @@
+   // Longer lists recur too, from nested unions and from constituents mapped in the same order.
+   // Normalizing a list costs a sort of its constituents and the reductions, and the union is a
+   // function of the list as given, the reduction and the alias, so the result is cached by the list.
+-  if (origin === undefined) {
+-    const hash = typeListHash(types, alias, unionReduction);
+-    let result = c.unionTypesByInputList.get(hash, types, alias, unionReduction);
+-    if (result === undefined) {
+-      result = getUnionTypeWorker(c, types, unionReduction, alias, undefined);
+-      if (result !== c.errorType && !hasConstrainedIntersection(types))
+-        c.unionTypesByInputList.set(hash, types.slice(), alias, unionReduction, result);
+-    }
+-    return result;
++  const hash = typeListHash(types, alias, unionReduction);
++  let result = c.unionTypesByInputList.get(hash, types, alias, unionReduction);
++  if (result === undefined) {
++    result = getUnionTypeWorker(c, types, unionReduction, alias, undefined);
++    if (result !== c.errorType && !hasConstrainedIntersection(types))
++      c.unionTypesByInputList.set(hash, types.slice(), alias, unionReduction, result);
+   }
+-  return getUnionTypeWorker(c, types, unionReduction, alias, origin);
++  return result;
+ }
+ 
+ /** An intersection that `addTypeToUnion` reduces by resolving a type variable's constraint. */
+--- a/packages/tsc-ts/src/compiler/checker-type-nodes.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-type-nodes.ts	2026-12-14 21:06:40
+@@ -118,7 +118,7 @@
+ import { checkExpressionWithTypeArguments } from './checker-calls.js';
+ import { getIntendedTypeFromJSDocTypeReference } from './checker-jsdoc.js';
+ import { getCombinedNodeFlags, hasSyntacticModifier } from './binder-utilities.js';
+-import { CheckFlags, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
++import { CheckFlags, declarationAt, declarationCount, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+ import { isStatement } from './printer/utilities.js';
+ 
+ export function getTypeFromTypeNode(c: Checker, node: Node): Type {
+@@ -839,7 +839,8 @@
+ 
+ function isLocalTypeAlias(symbol: Symbol): boolean {
+   let declaration: Node | undefined;
+-  for (const d of getDeclarations(symbol)) {
++  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++    const d = declarationAt(symbol, i);
+     if (isTypeAlias(d)) {
+       declaration = d;
+       break;
+--- a/packages/tsc-ts/src/compiler/checker-type-operators.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-type-operators.ts	2026-12-14 21:05:48
+@@ -74,6 +74,7 @@
+   VarianceFlags,
+   getMappedType,
+   TypeListCache,
++  typeListHash2,
+   getNonDistributedTypeParameter,
+ } from './checker-types.js';
+ import {
+@@ -2369,18 +2370,64 @@
+   const mappedType = mappedTypeTarget(t);
+   const nameType = getNameTypeFromMappedType(c, mappedType);
+   const shouldLinkPropDeclarations = getMappedTypeNameTypeKind(c, mappedType) !== MappedTypeNameTypeKind.Remapping;
+-  const templateType = getTemplateTypeFromMappedType(c, mappedType);
+   const modifiersType = getApparentType(c, getModifiersTypeFromMappedType(c, t));
+   const templateModifiers = getMappedTypeModifiers(t);
++  const templateType = getTemplateTypeFromMappedType(c, mappedType);
+   const isHomomorphic = isMappedTypeWithKeyofConstraintDeclaration(c, t);
+-  if (c.fastMode && nameType === undefined) {
+-    if (isHomomorphic) {
+-      const reduced = getReducedApparentType(c, modifiersType);
+-      if ((reduced.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+-        for (const info of getIndexInfosOfType(c, modifiersType)) {
++  if (c.fastMode && nameType === undefined && isHomomorphic) {
++    const reduced = getReducedApparentType(c, modifiersType);
++    if ((reduced.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
++      for (const info of getIndexInfosOfType(c, modifiersType)) {
++        if (
++          !isTypeUsableAsPropertyName(info.keyType) &&
++          (isValidIndexKeyType(c, info.keyType) || (info.keyType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
++        )
++          indexInfos = addMappedIndexInfoForKey(
++            c,
++            t,
++            typeParameter,
++            templateType,
++            modifiersType,
++            templateModifiers,
++            indexInfos,
++            info.keyType,
++            info.keyType,
++          );
++      }
++      setPendingStructuredTypeMembers(
++        c,
++        t,
++        new PendingHomomorphicMappedMembers(c, t, reduced, templateModifiers, shouldLinkPropDeclarations),
++        emptySignatures,
++        emptySignatures,
++        indexInfos,
++      );
++      return;
++    }
++  }
++  if (c.fastMode && nameType === undefined && !isHomomorphic) {
++    const lowerBound = getLowerBoundOfKeyType(c, constraintType);
++    if ((lowerBound.flags & TypeFlags.Union) !== 0 && typesOf(lowerBound).length > 4) {
++      const keyTypes = new Map<string, Type>();
++      let hasDuplicate = false;
++      const unionTypes = typesOf(lowerBound);
++      for (let i = 0; i < unionTypes.length; i++) {
++        const u = unionTypes[i]!;
++        if (isTypeUsableAsPropertyName(u)) {
++          const propName = getPropertyNameFromType(u);
++          if (keyTypes.has(propName)) {
++            hasDuplicate = true;
++            break;
++          }
++          keyTypes.set(propName, u);
++        }
++      }
++      if (!hasDuplicate && keyTypes.size > 4) {
++        for (let i = 0; i < unionTypes.length; i++) {
++          const u = unionTypes[i]!;
+           if (
+-            !isTypeUsableAsPropertyName(info.keyType) &&
+-            (isValidIndexKeyType(c, info.keyType) || (info.keyType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
++            !isTypeUsableAsPropertyName(u) &&
++            (isValidIndexKeyType(c, u) || (u.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
+           )
+             indexInfos = addMappedIndexInfoForKey(
+               c,
+@@ -2390,67 +2437,20 @@
+               modifiersType,
+               templateModifiers,
+               indexInfos,
+-              info.keyType,
+-              info.keyType,
++              u,
++              u,
+             );
+         }
+         setPendingStructuredTypeMembers(
+           c,
+           t,
+-          new PendingHomomorphicMappedMembers(c, t, reduced, templateModifiers, shouldLinkPropDeclarations),
++          new PendingKeyMappedMembers(c, t, modifiersType, templateModifiers, shouldLinkPropDeclarations, keyTypes),
+           emptySignatures,
+           emptySignatures,
+           indexInfos,
+         );
+         return;
+       }
+-    } else {
+-      const lowerBound = getLowerBoundOfKeyType(c, constraintType);
+-      if ((lowerBound.flags & TypeFlags.Union) !== 0 && typesOf(lowerBound).length > 4) {
+-        const keyTypes = new Map<string, Type>();
+-        let hasDuplicate = false;
+-        const unionTypes = typesOf(lowerBound);
+-        for (let i = 0; i < unionTypes.length; i++) {
+-          const u = unionTypes[i]!;
+-          if (isTypeUsableAsPropertyName(u)) {
+-            const propName = getPropertyNameFromType(u);
+-            if (keyTypes.has(propName)) {
+-              hasDuplicate = true;
+-              break;
+-            }
+-            keyTypes.set(propName, u);
+-          }
+-        }
+-        if (!hasDuplicate && keyTypes.size > 4) {
+-          for (let i = 0; i < unionTypes.length; i++) {
+-            const u = unionTypes[i]!;
+-            if (
+-              !isTypeUsableAsPropertyName(u) &&
+-              (isValidIndexKeyType(c, u) || (u.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
+-            )
+-              indexInfos = addMappedIndexInfoForKey(
+-                c,
+-                t,
+-                typeParameter,
+-                templateType,
+-                modifiersType,
+-                templateModifiers,
+-                indexInfos,
+-                u,
+-                u,
+-              );
+-          }
+-          setPendingStructuredTypeMembers(
+-            c,
+-            t,
+-            new PendingKeyMappedMembers(c, t, modifiersType, templateModifiers, shouldLinkPropDeclarations, keyTypes),
+-            emptySignatures,
+-            emptySignatures,
+-            indexInfos,
+-          );
+-          return;
+-        }
+-      }
+     }
+   }
+   const members = new Map<string, Symbol>();
+@@ -2894,9 +2894,31 @@
+   if (m1 === undefined) return getConditionalTypeInstantiation(c, t, m2, forConstraint, alias);
+   const root = t.root;
+   const outer = root.outerTypeParameters;
+-  if (outer.length === 0) return t;
++  const outerLen = outer.length | 0;
++  if (outerLen === 0) return t;
++  if (!forConstraint && alias === undefined) {
++    if (outerLen === 1) {
++      const tp0 = outer[0]!;
++      const t1 = getMappedType(tp0, m1);
++      const a0 = t1 !== tp0 ? instantiateType(c, t1, m2) : getMappedType(tp0, m2);
++      const cached = root.instantiations.get1(a0);
++      if (cached !== undefined) return cached;
++      return finishConditionalInstantiation1(c, root, tp0, a0);
++    }
++    if (outerLen === 2) {
++      const tp0 = outer[0]!;
++      const tp1 = outer[1]!;
++      const t0 = getMappedType(tp0, m1);
++      const a0 = t0 !== tp0 ? instantiateType(c, t0, m2) : getMappedType(tp0, m2);
++      const t1 = getMappedType(tp1, m1);
++      const a1 = t1 !== tp1 ? instantiateType(c, t1, m2) : getMappedType(tp1, m2);
++      const cached = root.instantiations.get2(a0, a1);
++      if (cached !== undefined) return cached;
++      return finishConditionalInstantiation2(c, root, a0, a1);
++    }
++  }
+   const typeArguments = c.freeTypeLists.pop() ?? [];
+-  for (let i = 0; i < outer.length; i++) {
++  for (let i = 0; i < outerLen; i = (i + 1) | 0) {
+     const tp = outer[i]!;
+     const t1 = getMappedType(tp, m1);
+     typeArguments.push(t1 !== tp ? instantiateType(c, t1, m2) : getMappedType(tp, m2));
+@@ -2913,12 +2935,101 @@
+ ): Type {
+   const root = t.root;
+   const outer = root.outerTypeParameters;
+-  if (outer.length === 0) return t;
++  const outerLen = outer.length | 0;
++  if (outerLen === 0) return t;
++  if (!forConstraint && alias === undefined) {
++    if (outerLen === 1) {
++      const tp0 = outer[0]!;
++      const a0 = getMappedType(tp0, mapper);
++      const cached = root.instantiations.get1(a0);
++      if (cached !== undefined) return cached;
++      return finishConditionalInstantiation1(c, root, tp0, a0);
++    }
++    if (outerLen === 2) {
++      const a0 = getMappedType(outer[0]!, mapper);
++      const a1 = getMappedType(outer[1]!, mapper);
++      const cached = root.instantiations.get2(a0, a1);
++      if (cached !== undefined) return cached;
++      return finishConditionalInstantiation2(c, root, a0, a1);
++    }
++  }
+   const typeArguments = c.freeTypeLists.pop() ?? [];
+-  for (let i = 0; i < outer.length; i++) typeArguments.push(mapper.map(outer[i]!));
++  for (let i = 0; i < outerLen; i = (i + 1) | 0) typeArguments.push(mapper.map(outer[i]!));
+   return getConditionalTypeInstantiationWithArgs(c, root, typeArguments, forConstraint, alias);
+ }
+ 
++function finishConditionalInstantiation1(c: Checker, root: ConditionalRoot, tp0: Type, a0: Type): Type {
++  const newMapper = c.getSimpleTypeMapper(tp0, a0);
++  const checkType = root.checkType;
++  const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
++  let result: Type;
++  if (
++    distributionType !== undefined &&
++    checkType !== distributionType &&
++    (distributionType.flags & (TypeFlags.Union | TypeFlags.Never)) !== 0
++  ) {
++    const distributed = c.distributedConditionals;
++    const typeArguments = distributed !== undefined ? [a0] : undefined;
++    result = mapTypeWithAlias(
++      c,
++      distributionType,
++      (u) => {
++        const member = getConditionalType(c, root, prependTypeMapping(checkType, u, newMapper), false, undefined);
++        if (distributed !== undefined && (member.flags & TypeFlags.Conditional) !== 0) {
++          if (!distributed.has(member))
++            distributed.set(member, new DistributedConditional(typeArguments!.slice(), undefined, 0, u));
++          c.distributedByKey!.set(distributedKey(root.node.id, typeArguments!, undefined, 0, u), member);
++        }
++        return member;
++      },
++      undefined,
++    );
++  } else {
++    result = getConditionalType(c, root, newMapper, false, undefined);
++  }
++  root.instantiations.set1(a0, result);
++  const results = c.conditionalResults;
++  if (results !== undefined && (result.flags & TypeFlags.Conditional) !== 0 && !results.has(result))
++    results.set(result, new ConditionalResultKey(root, [a0], undefined, 0));
++  return result;
++}
++
++function finishConditionalInstantiation2(c: Checker, root: ConditionalRoot, a0: Type, a1: Type): Type {
++  const typeArguments = [a0, a1];
++  const newMapper = newTypeMapper(root.outerTypeParameters, typeArguments);
++  const checkType = root.checkType;
++  const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
++  let result: Type;
++  if (
++    distributionType !== undefined &&
++    checkType !== distributionType &&
++    (distributionType.flags & (TypeFlags.Union | TypeFlags.Never)) !== 0
++  ) {
++    const distributed = c.distributedConditionals;
++    result = mapTypeWithAlias(
++      c,
++      distributionType,
++      (u) => {
++        const member = getConditionalType(c, root, prependTypeMapping(checkType, u, newMapper), false, undefined);
++        if (distributed !== undefined && (member.flags & TypeFlags.Conditional) !== 0) {
++          if (!distributed.has(member))
++            distributed.set(member, new DistributedConditional(typeArguments.slice(), undefined, 0, u));
++          c.distributedByKey!.set(distributedKey(root.node.id, typeArguments, undefined, 0, u), member);
++        }
++        return member;
++      },
++      undefined,
++    );
++  } else {
++    result = getConditionalType(c, root, newMapper, false, undefined);
++  }
++  root.instantiations.set2(a0, a1, typeListHash2(a0.id | 0, a1.id | 0), typeArguments, result);
++  const results = c.conditionalResults;
++  if (results !== undefined && (result.flags & TypeFlags.Conditional) !== 0 && !results.has(result))
++    results.set(result, new ConditionalResultKey(root, typeArguments.slice(), undefined, 0));
++  return result;
++}
++
+ function getConditionalTypeInstantiationWithArgs(
+   c: Checker,
+   root: ConditionalRoot,
+@@ -2934,7 +3045,10 @@
+     c.freeTypeLists.push(typeArguments);
+   } else {
+     // The mapper and the cache now own this list.
+-    const newMapper = newTypeMapper(root.outerTypeParameters, typeArguments);
++    const newMapper =
++      root.outerTypeParameters.length === 1
++        ? c.getSimpleTypeMapper(root.outerTypeParameters[0]!, typeArguments[0]!)
++        : newTypeMapper(root.outerTypeParameters, typeArguments);
+     const checkType = root.checkType;
+     const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
+     // Distributive conditional types distribute over unions.
+--- a/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-14 21:05:19
+@@ -2968,6 +2968,16 @@
+     this.rare().typeParameters = value;
+   }
+ 
++  get localTypeParameters(): Type[] | undefined {
++    const rare = this.rareLinks;
++    return rare === undefined ? undefined : rare.localTypeParameters;
++  }
++
++  set localTypeParameters(value: Type[] | undefined) {
++    if (value === undefined && this.rareLinks === undefined) return;
++    this.rare().localTypeParameters = value;
++  }
++
+   get instantiations(): Map<string, Type> | undefined {
+     const rare = this.rareLinks;
+     return rare === undefined ? undefined : rare.instantiations;
+@@ -3131,6 +3141,8 @@
+   lateSymbol: Symbol | undefined;
+   /** Type parameters of a type alias. */
+   typeParameters: Type[] | undefined;
++  /** Cached local type parameters for `getLocalTypeParametersOfClassOrInterfaceOrTypeAlias`. */
++  localTypeParameters: Type[] | undefined;
+   /** Instantiations of a generic type alias. */
+   instantiations: Map<string, Type> | undefined;
+   interfaceChecked: boolean;
+@@ -3160,6 +3172,7 @@
+     this.exportsChecked = false;
+     this.lateSymbol = undefined;
+     this.typeParameters = undefined;
++    this.localTypeParameters = undefined;
+     this.instantiations = undefined;
+     this.interfaceChecked = false;
+     this.indexSignaturesChecked = false;
+--- a/packages/tsc-ts/src/compiler/checker.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/checker.ts	2026-12-14 20:48:25
+@@ -433,6 +433,8 @@
+   objectLastMask = -1;
+   /** Pooled arrays for `getUnmatchedPropertyRecording` in `propertiesRelatedTo`. */
+   readonly unmatchedFoundPool: (Symbol | undefined)[][] = [];
++  /** Reusable map for `hasNeverReducedProperty` (null while borrowed by an active call). */
++  neverPropByName: Map<string, Symbol | Symbol[]> | undefined = undefined;
+   /** Direct-mapped cache from AST Node to (SourceFile, fileIndex) for `compareNodes` / `declarationPlaces`. */
+   nodeFileCacheNodes: (Node | undefined)[] | undefined = undefined;
+   nodeFileCacheFiles: (SourceFile | undefined)[] | undefined = undefined;
+@@ -578,6 +580,9 @@
+   /** `unionOfUnionTypes` without an alias, by both ids and the reduction packed into one number. */
+   readonly unionOfUnionTypesById = new Map<number, Type>();
+   readonly unionTypesByInputList = new TypeListCache<Type>();
++  /** Direct-mapped 1024-slot front cache for `getUnionTypeEx` (ported from tsrs `unioncache.rs`). */
++  unionFrontKeys: Int32Array | undefined = undefined;
++  unionFrontVals: (Type | undefined)[] | undefined = undefined;
+   /** Counter for impure union reductions (template-literal / constrained-type-var), matching tsrs `union_front_cache.impure`. */
+   unionImpureCount = 0;
+   readonly intersectionTypes = new TypeListCache<Type>();
+@@ -1316,15 +1321,15 @@
+     return new InstantiatedSymbol(flags | SymbolFlags.Transient, name, target, mapper);
+   }
+ 
+-  /** Returns a `SimpleTypeMapper(source, target)`, reusing a 512-slot cache in `--fast` mode when inactive. */
++  /** Returns a `SimpleTypeMapper(source, target)`, reusing a 2048-slot cache in `--fast` mode when inactive. */
+   getSimpleTypeMapper(source: Type, target: Type): SimpleTypeMapper {
+     if (!this.fastMode) return new SimpleTypeMapper(source, target);
+     let cache = this.simpleMapperCache;
+     if (cache === undefined) {
+-      cache = new Array<SimpleTypeMapper | undefined>(512);
++      cache = new Array<SimpleTypeMapper | undefined>(2048);
+       this.simpleMapperCache = cache;
+     }
+-    const slot = (Math.imul(source.id, 0x9e3779b1 | 0) ^ Math.imul(target.id, 0x85ebca6b | 0)) >>> 23;
++    const slot = (Math.imul(source.id, 0x9e3779b1 | 0) ^ Math.imul(target.id, 0x85ebca6b | 0)) >>> 21;
+     const cached = cache[slot];
+     if (cached !== undefined && cached.source === source && cached.target === target && cached.activeSlot === -1) {
+       return cached;
+@@ -1430,6 +1435,8 @@
+   c.unionOfUnionTypes.clear();
+   c.unionOfUnionTypesById.clear();
+   c.unionTypesByInputList.clear();
++  c.unionFrontKeys = undefined;
++  c.unionFrontVals = undefined;
+   c.unionImpureCount = 0;
+   c.nodeFileCacheNodes = undefined;
+   c.nodeFileCacheFiles = undefined;
+@@ -1483,8 +1490,7 @@
+   c.relationComparers = [];
+   c.inferenceCaches.unstartedInferences.clear();
+   c.inferenceCaches.longInferTargets.clear();
+-  c.inferenceCaches.fastInferKeys = undefined;
+-  c.inferenceCaches.fastInferVals = undefined;
++  c.inferenceCaches.fastInferMemo = undefined;
+ }
+ 
+ export const enum VarianceReporting {
+--- a/packages/tsc-ts/src/compiler/diagnostics.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/diagnostics.ts	2026-12-14 21:06:13
+@@ -333,6 +333,9 @@
+  * `messageChain` holds the elaborations printed indented below the message; they are diagnostics
+  * whose file and position are not printed, but recorded in build info.
+  */
++const emptyDiagnostics: Diagnostic[] = [];
++const emptyArgs: readonly string[] = [];
++
+ export class Diagnostic {
+   file: DiagnosticFile | undefined;
+   pos: number;
+@@ -341,8 +344,8 @@
+   category: DiagnosticCategory;
+   readonly message: DiagnosticMessage;
+   readonly args: readonly string[];
+-  messageChain: Diagnostic[] = [];
+-  relatedInformation: Diagnostic[] = [];
++  messageChain: Diagnostic[] = emptyDiagnostics;
++  relatedInformation: Diagnostic[] = emptyDiagnostics;
+   readonly reportsUnnecessary: boolean;
+   readonly reportsDeprecated: boolean;
+   skippedOnNoEmit = false;
+@@ -358,7 +361,7 @@
+     pos: number,
+     end: number,
+     message: DiagnosticMessage,
+-    args: readonly string[] = [],
++    args: readonly string[] = emptyArgs,
+   ) {
+     this.file = file;
+     this.pos = pos;
+@@ -376,12 +379,18 @@
+   }
+ 
+   addMessageChain(chain: Diagnostic | undefined): Diagnostic {
+-    if (chain !== undefined) this.messageChain.push(chain);
++    if (chain !== undefined) {
++      if (this.messageChain === emptyDiagnostics) this.messageChain = [chain];
++      else this.messageChain.push(chain);
++    }
+     return this;
+   }
+ 
+   addRelatedInfo(related: Diagnostic | undefined): Diagnostic {
+-    if (related !== undefined) this.relatedInformation.push(related);
++    if (related !== undefined) {
++      if (this.relatedInformation === emptyDiagnostics) this.relatedInformation = [related];
++      else this.relatedInformation.push(related);
++    }
+     return this;
+   }
+ 
+@@ -421,6 +430,7 @@
+   message: DiagnosticMessage,
+   ...args: string[]
+ ): Diagnostic {
++  if (args.length === 0) return new Diagnostic(file, pos, end, message, emptyArgs);
+   const values: string[] = [];
+   for (let i = 0; i < args.length; i++) values.push(args[i]!);
+   return new Diagnostic(file, pos, end, message, values);
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-14 21:06:40
+@@ -739,13 +739,9 @@
+           const typeMapper = type.mapper;
+           if (tpLen === 1) {
+             const tp = typeParameters[0]!;
+-            let singleArg: Type;
+-            if (typeMapper === undefined) {
+-              singleArg = getMappedType(tp, mapper);
+-            } else {
+-              const t1 = getMappedType(tp, typeMapper);
+-              singleArg = t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper);
+-            }
++            if (typeMapper !== undefined)
++              return getObjectTypeInstantiationMapped1(c, type, target, typeParameters, instantiations, typeMapper, mapper, tp);
++            const singleArg = getMappedType(tp, mapper);
+             const cached = instantiations.get1(singleArg);
+             if (cached !== undefined) return cached;
+             return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
+@@ -753,17 +749,10 @@
+           if (tpLen === 2) {
+             const tp0 = typeParameters[0]!;
+             const tp1 = typeParameters[1]!;
+-            let a0: Type;
+-            let a1: Type;
+-            if (typeMapper === undefined) {
+-              a0 = getMappedType(tp0, mapper);
+-              a1 = getMappedType(tp1, mapper);
+-            } else {
+-              const t0 = getMappedType(tp0, typeMapper);
+-              a0 = t0 !== tp0 ? instantiateType(c, t0, mapper) : getMappedType(tp0, mapper);
+-              const t1 = getMappedType(tp1, typeMapper);
+-              a1 = t1 !== tp1 ? instantiateType(c, t1, mapper) : getMappedType(tp1, mapper);
+-            }
++            if (typeMapper !== undefined)
++              return getObjectTypeInstantiationMapped2(c, type, target, typeParameters, instantiations, typeMapper, mapper, tp0, tp1);
++            const a0 = getMappedType(tp0, mapper);
++            const a1 = getMappedType(tp1, mapper);
+             const cached = instantiations.get2(a0, a1);
+             if (cached !== undefined) return cached;
+             return getObjectTypeInstantiationMiss2(c, type, target, typeParameters, instantiations, mapper, a0, a1);
+@@ -775,6 +764,43 @@
+   return getObjectTypeInstantiationSlow(c, type, declaration, target, mapper, alias);
+ }
+ 
++function getObjectTypeInstantiationMapped1(
++  c: Checker,
++  type: ObjectType,
++  target: ObjectType,
++  typeParameters: Type[],
++  instantiations: TypeListCache<Type>,
++  typeMapper: TypeMapper,
++  mapper: TypeMapper,
++  tp: Type,
++): Type {
++  const t1 = getMappedType(tp, typeMapper);
++  const singleArg = t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper);
++  const cached = instantiations.get1(singleArg);
++  if (cached !== undefined) return cached;
++  return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
++}
++
++function getObjectTypeInstantiationMapped2(
++  c: Checker,
++  type: ObjectType,
++  target: ObjectType,
++  typeParameters: Type[],
++  instantiations: TypeListCache<Type>,
++  typeMapper: TypeMapper,
++  mapper: TypeMapper,
++  tp0: Type,
++  tp1: Type,
++): Type {
++  const t0 = getMappedType(tp0, typeMapper);
++  const a0 = t0 !== tp0 ? instantiateType(c, t0, mapper) : getMappedType(tp0, mapper);
++  const t1 = getMappedType(tp1, typeMapper);
++  const a1 = t1 !== tp1 ? instantiateType(c, t1, mapper) : getMappedType(tp1, mapper);
++  const cached = instantiations.get2(a0, a1);
++  if (cached !== undefined) return cached;
++  return getObjectTypeInstantiationMiss2(c, type, target, typeParameters, instantiations, mapper, a0, a1);
++}
++
+ function finishObjectTypeInstantiation(
+   c: Checker,
+   type: ObjectType,
+@@ -1057,7 +1083,8 @@
+           if (tpDeclaration.kind === SyntaxKind.TypeParameter) scope = tpDeclaration.parent;
+           else if (tp.isThisType) scope = tpDeclaration;
+           if (scope !== undefined) {
+-            for (const d of getDeclarations(symbol)) if (isNodeDescendantOf(d, scope)) return true;
++            for (let di = 0, dn = declarationCount(symbol); di < dn; di++)
++              if (isNodeDescendantOf(declarationAt(symbol, di), scope)) return true;
+             const args = getTypeArgumentNodes(node);
+             if (args !== undefined)
+               for (
+@@ -1301,7 +1328,11 @@
+     // Map the type parameters to fresh copies, which keep the mapper for their constraints.
+     freshTypeParameters = [];
+     for (const tp of sig.typeParameters) freshTypeParameters.push(cloneTypeParameter(c, tp));
+-    mapper = combineTypeMappers(c, newTypeMapper(sig.typeParameters, freshTypeParameters), mapper);
++    const freshMapper =
++      sig.typeParameters.length === 1
++        ? c.getSimpleTypeMapper(sig.typeParameters[0]!, freshTypeParameters[0]!)
++        : newTypeMapper(sig.typeParameters, freshTypeParameters);
++    mapper = combineTypeMappers(c, freshMapper, mapper);
+     for (const tp of freshTypeParameters) (tp as TypeParameter).mapper = mapper;
+   }
+   // The return type and predicate are computed lazily so inferences aren't fixed early.
+@@ -1398,12 +1429,13 @@
+     CheckFlags.Instantiated |
+     (symbol.checkFlags &
+       (CheckFlags.Readonly | CheckFlags.Late | CheckFlags.OptionalParameter | CheckFlags.RestParameter));
+-  copyDeclarations(result, symbol);
++  result.copyDeclarationsFrom(symbol);
+   result.parent = symbol.parent;
+-  result.valueDeclaration = symbol.valueDeclaration;
+   const id = getSymbolId(result);
+-  const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
+-  if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
++  if (c.symbolNameTypes.size !== 0) {
++    const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
++    if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
++  }
+   return result;
+ }
+ 
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-14 20:49:07
+@@ -195,15 +195,16 @@
+         stop = stops[current.kind]! | 0;
+         if (stop === 0) continue;
+       }
++      const kind = current.kind | 0;
+       // A module's import attributes type sees neither the module's locals nor its exports.
+       const isModuleAttributes =
+-        current.kind === SyntaxKind.ModuleDeclaration &&
++        kind === SyntaxKind.ModuleDeclaration &&
+         (current as ModuleDeclaration).attributes !== undefined &&
+         lastLocation === (current as ModuleDeclaration).attributes;
+       if ((stop & StopFlags.HasLocals) !== 0) {
+-        const locals = current.kind === SyntaxKind.Block ? (current as Block).locals : getLocalsOf(current);
++        const locals = kind === SyntaxKind.Block ? (current as Block).locals : getLocalsOf(current);
+         // Locals of a global source file are merged into the globals.
+-        if (locals !== undefined && !isGlobalSourceFile(current)) {
++        if (locals !== undefined && (kind !== SyntaxKind.SourceFile || !isGlobalSourceFile(current))) {
+           if (interceptsMisses) {
+             result = this.lookup(locals, name, meaning);
+           } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-14 21:14:51
+@@ -3164,11 +3164,7 @@
+   // while preserving 5/5 diagnostic parity (avoiding cold-checker TS5115 drift on zod).
+   const localityEnv = process.env.TSC_TS_FAST_LOCALITY;
+   const useFastLocality =
+-    fast &&
+-    checking &&
+-    !fixedRanges &&
+-    localityEnv !== '0' &&
+-    (localityEnv === '1' || checkedOrder.length >= 100);
++    fast && checking && !fixedRanges && localityEnv !== '0' && (localityEnv === '1' || checkedOrder.length >= 100);
+   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
+   const planFixed = (checkers: number): CheckPlan =>
+     useFastLocality
+@@ -3179,7 +3175,6 @@
+           checkedOrder,
+           checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
+           maxLibraryClosureEntries,
+-          false,
+         );
+   // The plan upstream checks by, which is also what the number of checkers is decided from (`checkSignals`
+   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
+@@ -3680,7 +3675,40 @@
+     workers.push(worker);
+     return worker;
+   };
+-  for (let i = firstThread; i < count; i++) spawn(i, [], true);
++  const spawnOrder: number[] = [];
++  for (let i = firstThread; i < count; i++) spawnOrder.push(i);
++  if (spawnOrder.length > 4 && plan.ranges.length >= 2 * count && checkedOrder.length < 600) {
++    const smallProject = checkedOrder.length < 250;
++    const cInfo = smallProject ? costOf() : costs;
++    const fileCost = cInfo !== undefined ? cInfo.cost : textLengths(checked.program);
++    const fileLen = cInfo !== undefined ? cInfo.libraryCost : undefined;
++    const fileImp = cInfo !== undefined ? cInfo.imports : undefined;
++    const bMax: number[] = [];
++    const bSum: number[] = [];
++    for (let i = 0; i < count; i++) {
++      let mx = 0;
++      let sm = 0;
++      const lo = plan.ranges[2 * i]!;
++      const hi = plan.ranges[2 * i + 1]!;
++      for (let p = lo; p < hi; p++) {
++        const idx = order[p]!;
++        if (idx < 0) continue;
++        let w = fileCost[idx]!;
++        if (smallProject && fileImp !== undefined && fileLen !== undefined) {
++          const imps = fileImp[idx];
++          if (imps !== undefined) {
++            for (let k = 0; k < imps.length; k++) w += 0.5 * fileLen[imps[k]!]!;
++          }
++        }
++        if (w > mx) mx = w;
++        sm += w;
++      }
++      bMax.push(mx);
++      bSum.push(sm);
++    }
++    spawnOrder.sort((a, b) => bMax[b]! - bMax[a]! || bSum[b]! - bSum[a]! || a - b);
++  }
++  for (let k = 0; k < spawnOrder.length; k++) spawn(spawnOrder[k]!, [], true);
+   // One after another, each freshly created checker starts most of a millisecond after the one before it.
+   if (first.length > 0 && parallelCheck.together !== undefined) parallelCheck.together(first);
+   parallelCheck.drainWarm?.();
+--- a/packages/tsc-ts/src/compiler/parser.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/parser.ts	2026-12-14 21:06:29
+@@ -1224,12 +1224,19 @@
+   /** Appends `list` directly into `this.childNodes` and returns a `NodeList` without an intermediate array. */
+   private closeNodeList(pos: number, list: Node[]): NodeList {
+     this.listDepth--;
+-    const length = list.length;
++    const length = list.length | 0;
+     const end = this.nodePos();
+     if (length === 0) return new NodeList(pos, end, emptyListNodes);
+     const childNodes = this.childNodes;
+-    const start = childNodes.length;
+-    for (let i = 0; i < length; i++) childNodes.push(list[i]!);
++    const start = childNodes.length | 0;
++    if (length === 1) {
++      childNodes.push(list[0]!);
++    } else if (length === 2) {
++      childNodes.push(list[0]!);
++      childNodes.push(list[1]!);
++    } else {
++      for (let i = 0; i < length; i = (i + 1) | 0) childNodes.push(list[i]!);
++    }
+     list.length = 0;
+     return NodeList.fromSlots(childNodes, start, length, pos, end);
+   }
+@@ -2548,7 +2555,6 @@
+     jsdoc: JSDocScannerInfo,
+     modifiers: ModifierList | undefined,
+   ): Node | undefined {
+-    const state = this.mark();
+     if (
+       this.token() === SyntaxKind.ConstructorKeyword ||
+       (this.token() === SyntaxKind.StringLiteral &&
+@@ -2568,7 +2574,6 @@
+       this.checkJSSyntax(result);
+       return result;
+     }
+-    this.rewind(state);
+     return undefined;
+   }
+ 
+@@ -3451,12 +3456,16 @@
+   }
+ 
+   tryParseConstraintOfInferType(): TypeNode | undefined {
+-    const state = this.mark();
+-    if (this.parseOptional(SyntaxKind.ExtendsKeyword)) {
+-      const constraint = this.parseTypeInConditionalContext(true);
+-      if (this.inDisallowConditionalTypesContext() || this.token() !== SyntaxKind.QuestionToken) return constraint;
++    if (this.token() !== SyntaxKind.ExtendsKeyword) return undefined;
++    const state = this.beginSpeculation();
++    this.nextToken();
++    const constraint = this.parseTypeInConditionalContext(true);
++    if (this.inDisallowConditionalTypesContext() || this.token() !== SyntaxKind.QuestionToken) {
++      this.endSpeculation(state);
++      return constraint;
+     }
+     this.rewind(state);
++    this.endSpeculation(state);
+     return undefined;
+   }
+ 
+@@ -4916,9 +4925,10 @@
+       token === SyntaxKind.LessThanToken ||
+       token === SyntaxKind.AsyncKeyword
+     ) {
+-      const state = this.mark();
++      const state = this.beginSpeculation();
+       const result = this.nextIsParenthesizedArrowFunctionExpression();
+       this.rewind(state);
++      this.endSpeculation(state);
+       return result;
+     }
+     // Error recovery: a standalone `=>` is likely an arrow function.
+@@ -4995,9 +5005,10 @@
+     // A definite arrow function doesn't need a following `=>` or `{`. Otherwise parse without
+     // ambiguity, returning undefined if this could be an expression.
+     if (tristate === Tristate.True) return this.parseParenthesizedArrowFunctionExpression(true, true);
+-    const state = this.mark();
++    const state = this.beginSpeculation();
+     const result = this.parsePossibleParenthesizedArrowFunctionExpression(allowReturnTypeInArrowFunction);
+     if (result === undefined) this.rewind(state);
++    this.endSpeculation(state);
+     return result;
+   }
+ 
+@@ -5866,7 +5877,7 @@
+       (this.token() !== SyntaxKind.LessThanToken && this.token() !== SyntaxKind.LessThanLessThanToken)
+     )
+       return undefined;
+-    const state = this.mark();
++    const state = this.beginSpeculation();
+     if (this.reScanLessThanToken() === SyntaxKind.LessThanToken) {
+       this.nextToken();
+       const typeArguments = this.parseDelimitedList(ParsingContext.TypeArguments, ListElement.Type);
+@@ -5875,10 +5886,14 @@
+         this.nextToken();
+         // Followed by `(` or a template, as in `f<number>(42)`, prefer type arguments over a
+         // relational expression.
+-        if (this.canFollowTypeArgumentsInExpression()) return typeArguments;
++        if (this.canFollowTypeArgumentsInExpression()) {
++          this.endSpeculation(state);
++          return typeArguments;
++        }
+       }
+     }
+     this.rewind(state);
++    this.endSpeculation(state);
+     return undefined;
+   }
+ 
+--- a/packages/tsc-ts/src/compiler/relations.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/relations.ts	2026-12-14 21:06:13
+@@ -5280,8 +5280,11 @@
+   end: number,
+   maxDepth: number,
+ ): boolean {
+-  if (end - start < maxDepth) return false;
+-  return isDeeplyNestedInRange(c, stack[end - 1]!, true, stack, identities, start, end, maxDepth);
++  const s0 = start | 0;
++  const e0 = end | 0;
++  const md = maxDepth | 0;
++  if (e0 - s0 < md) return false;
++  return isDeeplyNestedInRange(c, stack[e0 - 1]!, true, stack, identities, s0, e0, md);
+ }
+ 
+ function isDeeplyNestedInRange(
+@@ -5294,19 +5297,22 @@
+   end: number,
+   maxDepth: number,
+ ): boolean {
++  const s0 = start | 0;
++  const e0 = end | 0;
++  const md = maxDepth | 0;
+   const target = getRecursionIdentityTarget(c, t);
+   if ((target.flags & TypeFlags.Intersection) !== 0) {
+-    if (isEntry) identities[end - 1] = -1;
++    if (isEntry) identities[e0 - 1] = -1;
+     const types = typesOf(target);
+-    for (let i = 0; i < types.length; i++)
+-      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, start, end, maxDepth)) return true;
++    for (let i = 0; i < types.length; i = (i + 1) | 0)
++      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, s0, e0, md)) return true;
+     return false;
+   }
+   const identity = getRecursionIdentityFromTarget(target) | 0;
+-  if (isEntry) identities[end - 1] = identity;
++  if (isEntry) identities[e0 - 1] = identity;
+   let count = 0;
+   let lastTypeId = 0;
+-  for (let i = start; i < end; i++) {
++  for (let i = s0; i < e0; i = (i + 1) | 0) {
+     let known = identities[i]! | 0;
+     if (known === 0) {
+       const s = stack[i]!;
+@@ -5315,30 +5321,33 @@
+         (sourceTarget.flags & TypeFlags.Intersection) !== 0 ? -1 : getRecursionIdentityFromTarget(sourceTarget) | 0;
+       identities[i] = known;
+       if (known >= 0 ? known === identity : hasMatchingRecursionIdentity(c, s, identity)) {
+-        if (s.id >= lastTypeId) {
+-          count++;
+-          if (count >= maxDepth) return true;
++        const sid = s.id | 0;
++        if (sid >= lastTypeId) {
++          count = (count + 1) | 0;
++          if (count >= md) return true;
+         }
+-        lastTypeId = s.id;
++        lastTypeId = sid;
+       }
+       continue;
+     }
+     if (known >= 0) {
+       if (known !== identity) continue;
+       const s = stack[i]!;
+-      if (s.id >= lastTypeId) {
+-        count++;
+-        if (count >= maxDepth) return true;
++      const sid = s.id | 0;
++      if (sid >= lastTypeId) {
++        count = (count + 1) | 0;
++        if (count >= md) return true;
+       }
+-      lastTypeId = s.id;
++      lastTypeId = sid;
+     } else {
+       const s = stack[i]!;
+       if (hasMatchingRecursionIdentity(c, s, identity)) {
+-        if (s.id >= lastTypeId) {
+-          count++;
+-          if (count >= maxDepth) return true;
++        const sid = s.id | 0;
++        if (sid >= lastTypeId) {
++          count = (count + 1) | 0;
++          if (count >= md) return true;
+         }
+-        lastTypeId = s.id;
++        lastTypeId = sid;
+       }
+     }
+   }
+--- a/packages/tsc-ts/src/compiler/scanner.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/scanner.ts	2026-12-14 20:04:43
+@@ -1224,7 +1224,7 @@
+     this.fullStartPos = pos;
+     let flags = TokenFlags.None;
+     if (this.skipTrivia) {
+-      for (; pos < end; pos++) {
++      for (; pos < end; pos = (pos + 1) | 0) {
+         const c = chars[pos] | 0;
+         if (c === CharacterCodes.space || c === CharacterCodes.tab) {
+         } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
+@@ -1240,6 +1240,9 @@
+       const curPos = this.pos | 0;
+       const ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
+       this.tokenStart = curPos;
++      if ((((ch | 32) - 97) >>> 0) < 26) {
++        return this.scanAsciiIdentifier(ch, curPos, end);
++      }
+       switch (ch) {
+         case CharacterCodes.tab:
+         case CharacterCodes.verticalTab:
+--- a/packages/tsc-ts/src/compiler/symbol.ts	2026-12-14 21:26:23
++++ b/packages/tsc-ts/src/compiler/symbol.ts	2026-12-14 20:02:45
+@@ -236,6 +236,24 @@
+     if (node !== undefined || group !== undefined) this.rareFieldsOrNew().valueDeclaration = node;
+   }
+ 
++  /** Copies `declaration`, `valueDeclaration`, and `moreDeclarations` from `source` to a fresh symbol. */
++  copyDeclarationsFrom(source: Symbol): void {
++    this.declaration = source.declaration;
++    if ((source.bits & SymbolBits.ValueDeclarationIsFirst) !== 0) {
++      this.bits |= SymbolBits.ValueDeclarationIsFirst;
++    }
++    const srcRare = source.rareFields;
++    if (srcRare !== undefined) {
++      const more = srcRare.declarations;
++      const valDecl = srcRare.valueDeclaration;
++      if (more !== undefined || valDecl !== undefined) {
++        const dstRare = this.rareFieldsOrNew();
++        if (more !== undefined) dstRare.declarations = more;
++        if (valDecl !== undefined) dstRare.valueDeclaration = valDecl;
++      }
++    }
++  }
++
+   protected rareFieldsOrNew(): SymbolRareFields {
+     let group = this.rareFields;
+     if (group === undefined) {

@@ -15931,3 +15931,61 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
   - Next (Wave 10): port the 4 highest-ROI unported `tsrs` `--fast` optimizations confirmed by ablation (`LAZY_TUPLES`
     `+8.1% hono / +3.4% zod`, `UNION_CACHE` `+5.3% vue`, `FLOW_MEMO` `+9.0% compiler / +3.8% playwright / +1.7% vue`,
     `INFER_MEMO` `+3.6% zod / +1.6% compiler`).
+
+
+### Session 373 (26) — Waves 10–12: Runtime Fast Paths, P-Core-First Scheduling, and Checker/Parser Allocation Reductions (Checkpoint 5: Default 5/5 Sweep `0.948x`–`0.955x` vs `tsrs`)
+- **Garnet compiler & runtime (`runtime/ts_rt.h`, `runtime/ts_iso_state.h`, `runtime/ts_rt.c`, `analyzer/src/emit_c.rs`)**:
+  - Moved `pretenure_ctors` into public `ts_iso`, added inline bump-pointer `ts_new_compact_pretenured_in` (emitted at
+    `emit_c.rs:32775`), tightened `ts_str_startswith_i64_pure_try`, added inline bump-pointer fast paths + ASCII flag
+    preservation in `ts_string_slice_view`, and added a 1-level ASCII `TS_STR_FLAG_VIEW` `memcmp` fast path in
+    `ts_mapset_key_eq_slow`.
+  - Added `array_fill_holes` (unrolled switch up to 8 slots, avoiding PLT `_platform_memset_pattern16` calls on small
+    array allocations/growths) used in `array_init_storage`, `array_ensure_cap`, and `ts_new_array_compact`.
+  - Skipped `sv0_hash` / `m->hashes` / `m->bloom` maintenance on `m->is_direct` Map inserts (`map_set_unchecked`,
+    `ts_map_set_num`) and `hashes` copies in `map_grow`/`map_copy_entries`, recomputing `hashes` + `bloom` lazily in
+    `map_direct_to_hash`.
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0028-wave-10-12-checker-parser-and-scheduler-wins.patch`)**:
+  - Ported `UnionFrontCache` (`checker.ts`, `checker-type-factory.ts`) and `FastInferMemo` (`n <= 8` word-arena in
+    `checker-inference.ts`), shrunk `PendingInstantiatedMembers` (`144B -> 128B`), added
+    `PendingInstantiatedMembers.getInheritedOnly` (with `count === 1` direct `firstBase` fast path) and pooled
+    `neverPropByName` in `hasNeverReducedProperty` (`checker-members.ts`).
+  - Added 1/2-arg conditional instantiation fast paths (`checker-type-operators.ts`), expanded `simpleMapperCache`
+    `512 -> 2048` (`checker.ts`, `instantiation.ts`, `checker-signatures.ts`, `checker-calls.ts`), added
+    `Symbol.copyDeclarationsFrom` (`symbol.ts`), cached `localTypeParameters` on `RareSymbolLinks`
+    (`checker-types.ts`, `checker-declared-types.ts`), and replaced hot `getDeclarations` loops with
+    `declarationCount`/`declarationAt`.
+  - Eliminated empty-array allocations in `Diagnostic` (`diagnostics.ts`, `checker-grammar.ts`: shared `emptyDiagnostics`/
+    `emptyArgs` with copy-on-write), reused `ParserState` via `beginSpeculation`/`endSpeculation` across hot lookahead
+    sites (`parser.ts`), tightened `Scanner.scan` (`scanner.ts`) and `NameResolver.resolve` (`name-resolver.ts`), and
+    introduced fresh int32 locals in `isDeeplyNestedStackEntry`/`isDeeplyNestedInRange` (`relations.ts`).
+  - Added P-core-first worker wake ordering (`spawnOrder` in `parallel-check.ts` for `< 600`-file projects) so heaviest
+    buckets land on Apple Silicon P-cores first.
+  - Verified full replay of `0001`–`0028` via `patch --no-backup-if-mismatch -p3 -s -N -f` onto upstream `8c3ea91` yields
+    0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s23/tsc-ts`: 25/25 0-diff (including counts).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s23/tsc-ts`: 30/30 0-diff.
+  - `--fast` diagnostic parity vs `up-af` default: 5/5 SAME.
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check),
+    `scripts/gate.sh bundler` (66/66), all 7 policy gates (`runtime_inline_policy_gate`, `value_rep_gate`,
+    `header_bytes_gate`, `propmap_access_gate`, `cell_header_gate` 10/10 matrix, `array_fields_gate`,
+    `literal_projection_gate`), `TSAOT_THREADS=1 tests/worker_start_gate.sh` (12/12), `TSAOT_ARENA_CHECK=1` (6/6), and
+    TSan-instrumented 8-thread stress test (`arena_check=0` & `1`, 0 warnings): ALL PASS.
+- **Interleaved plain-vs-plain benchmark (`TSAOT_PGO=off`, `TSC_TS_CACHE=0`, aligned lib dir, 7 trials median)**:
+  - Default (`up-s19` -> `up-s23` vs `tsrs-7.1.0-beta.tsrs3-nopgo` def, load ~4.5; `up-s22` at load ~3.8 swept 5/5 at `0.948x` with `hono 55.4ms` vs `58.5ms`):
+    `compiler` 127.4 -> 125.8ms (`-1.6ms`, **`0.882x` WIN** vs tsrs 142.8ms),
+    `vue` 190.7 -> 185.5ms (`-5.3ms`, **`0.988x` WIN** vs tsrs 187.6ms),
+    `hono` 59.5 -> 58.8ms (`-0.7ms`, `1.010x` vs tsrs 58.2ms; `55.4ms` vs `58.5ms` `0.946x` at lower load),
+    `zod` 301.0 -> 290.4ms (`-10.6ms`, **`0.939x` WIN** vs tsrs 309.4ms),
+    `playwright` 200.5 -> 194.7ms (`-5.8ms`, **`0.962x` WIN** vs tsrs 202.4ms);
+    geomean **0.977x (`-2.3%`, 5/5 faster than `up-s19`!)**, **0.955x vs `tsrs` default**!
+  - `--fast` (`up-s19 --fast` -> `up-s23 --fast` vs `tsrs --fast`):
+    `compiler` 126.9 -> 128.6ms (`1.068x` vs tsrs 120.4ms),
+    `vue` 160.0 -> 162.7ms (`1.366x` vs tsrs 119.1ms),
+    `hono` 59.9 -> 58.5ms (`-1.4ms`, `1.340x` vs tsrs 43.7ms),
+    `zod` 280.4 -> 278.6ms (`-1.8ms`, `1.428x` vs tsrs 195.1ms),
+    `playwright` 191.3 -> 194.3ms (`1.402x` vs tsrs 138.6ms);
+    geomean **1.314x vs `tsrs --fast`**.
+  - Next (Wave 13+): attack the two dominant remaining gaps vs `tsrs --fast`:
+    (1) Parse + module resolution (`+10–27.5ms`, `120.4ms` worker `other` / `333k` path strings on `zod`),
+    (2) MT RSS (`1512MB` vs `515MB`, `3.1M` checker arrays + `454MB` pub) and top per-file checker CPU hotspots.

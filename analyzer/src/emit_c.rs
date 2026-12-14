@@ -32771,6 +32771,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                     let _ = writeln!(s, "  {} = ts_new_compact_proto_site(sizeof({}), {}u, {}u, {});", dst_name, cn, id, cls_word, proto_expr);
                                 }
                                 let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
+                            } else if st == AllocStrategy::PretenuredHeap && has_default_proto && inline_alloc_enabled() {
+                                let _ = writeln!(s, "  {} = ts_new_compact_pretenured_in(sizeof({}), {}u);", dst_name, cn, cls_word);
+                                let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
                             } else {
                                 let alloc = if st == AllocStrategy::PretenuredHeap {
                                     "ts_new_compact_pretenured"

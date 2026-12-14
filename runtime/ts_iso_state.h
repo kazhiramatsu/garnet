@@ -172,7 +172,6 @@ typedef struct ts_iso_full {
 
   /* ---- GC & Heap Allocator ---- */
   int gc_config_inited;
-  int pretenure_ctors;
   size_t young_threshold;
   size_t heap_bytes;
   size_t old_bytes;
@@ -435,7 +434,6 @@ typedef struct ts_iso_full {
 
 /* Per-isolate global redirections (active only when TS_ISO_MODE != 0) */
 #define g_gc_config_inited (ISO()->gc_config_inited)
-#define g_pretenure_ctors (ISO()->pretenure_ctors)
 #define g_young_threshold (ISO()->young_threshold)
 #define g_heap_bytes (ISO()->heap_bytes)
 #define g_old_bytes (ISO()->old_bytes)
