@@ -1101,10 +1101,12 @@ enum {
 typedef struct ts_string {
   ts_gc_header h;
   uint32_t len, hash, flags;
-  tsv parent;       /* VIEW refers directly to a flat string or a builder buffer */
   uint32_t offset;  /* VIEW's UTF-16 code-unit offset, or a flat string's cached key or byte length */
+  tsv parent;       /* VIEW refers directly to a flat string or a builder buffer */
   char data[];
 } ts_string;
+_Static_assert(sizeof(ts_string) == 32 && offsetof(ts_string, data) == 32,
+               "string cells pack offset before parent with no padding");
 
 typedef struct ts_strview {
   const char* data;
@@ -1670,7 +1672,7 @@ long long ts_str_split_join_metric3(tsv s, tsv sep, tsv join_sep,
 #define TS_ARRAY_INLINE_CAP 3u
 #endif
 typedef struct ts_array {
-  ts_sized_head o;   /* proto + lazily-allocated named-property map (unified model) */
+  ts_compact_head o;   /* compact prefix (16B): default proto is Array.prototype; rare own props/custom proto live in compact_ext */
   tsv* data; uint32_t len, cap;   /* element fast path */
   uint8_t kind_spare;            /* spare (typed arrays are their own kind) */
   /* Minor-GC dirty cards fit in the existing padding before inline_data.
@@ -1687,15 +1689,14 @@ typedef struct ts_array {
   tsv inline_data[TS_ARRAY_INLINE_CAP];             /* avoids a second malloc for small arrays */
 } ts_array;
 #if TS_ARRAY_INLINE_CAP == 3u
-_Static_assert(sizeof(ts_array) == 80, "small arrays fit the 80-byte cell class");
+_Static_assert(sizeof(ts_array) == 64, "small arrays fit the 64-byte cell class");
 #endif
 
-/* A fresh array shares the class prefix and the lazy named-property map.
-   It has no class fields or extent. Its named properties still use shapes. */
-static inline void ts_array_init_header(ts_array* a, tsv proto){
+/* A fresh array uses the 16-byte compact prefix; named properties (if ever added)
+   still use shapes via the compact extension table. */
+static inline void ts_array_init_header(ts_array* a){
   a->o.h.flags |= TS_HDR_SIDECAR;
-  a->o.proto = proto;
-  a->o.shape = TS_SHAPE_EMPTY;
+  a->o.shape = TS_SHAPE_COMPACT_BIT | TS_SHAPE_EMPTY;
 }
 
 /* Compact literals extend the trailing element storage inside the same cell. */
@@ -1936,7 +1937,7 @@ static inline int ts_is_undefined_fast(tsv v){ return ts_is_undef(v); }
    slots to dense positions and holds no tsv, so the collector ignores it.
    Small maps (few live entries) skip the index and probe linearly. */
 typedef struct ts_map {
-  ts_sized_head o;   /* proto + sidecar named-prop map (TS_HDR_SIDECAR) */
+  ts_compact_head o;   /* compact prefix (16B): default proto is Map/WeakMap.prototype */
   tsv* keys; tsv* vals; uint32_t len, cap;
   uint32_t* hashes;  /* cached SameValueZero hash parallel to keys */
   uint32_t* index;   /* when !is_direct: hash slots (0=empty, 1=tombstone, else dense idx+2
@@ -1953,7 +1954,7 @@ typedef struct ts_map {
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
   uint64_t next_iteration_order; /* next explicit id, or first implicit id (0 until observed) */
 } ts_map;
-_Static_assert(sizeof(ts_map) == 112, "Map cells fit the 112-byte cell class");
+_Static_assert(sizeof(ts_map) == 96, "Map cells fit the 96-byte cell class");
 
 /* A RegExp (docs/regexp_vm_design.md): the compiled program of runtime/regexp (a reference,
    released by the sweep through the adapter's hook), the pattern source, the flag mask
@@ -1970,7 +1971,7 @@ typedef struct ts_regexp {
 /* JS Set: insertion-ordered element array, SameValueZero membership; same
    dense + side-index scheme as ts_map. */
 typedef struct ts_set_t {
-  ts_sized_head o;   /* proto + sidecar named-prop map (TS_HDR_SIDECAR) */
+  ts_compact_head o;   /* compact prefix (16B): default proto is Set/WeakSet.prototype */
   tsv* elems; uint32_t len, cap;
   uint32_t* hashes;  /* cached SameValueZero hash parallel to elems */
   uint32_t* index;   /* slot words as in ts_map */
@@ -1981,7 +1982,7 @@ typedef struct ts_set_t {
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
   uint64_t next_iteration_order; /* next explicit id, or first implicit id (0 until observed) */
 } ts_set_t;
-_Static_assert(sizeof(ts_set_t) == 96, "Set cells fit the 96-byte cell class");
+_Static_assert(sizeof(ts_set_t) == 80, "Set cells fit the 80-byte cell class");
 
 /* a closure: code pointer + captured environment (array of cells) */
 typedef struct ts_func {
@@ -2514,7 +2515,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
     cl->ptr = p + csz;
     ts_array* arr = (ts_array*)p;
     arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.gen = (uint8_t)old; arr->o.h.spare = (uint16_t)site;
-    ts_array_init_header(arr, g_array_proto_v);
+    ts_array_init_header(arr);
     arr->len = n; arr->cap = cap;
     arr->data = ts_array_cell_elements(arr);
     arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
@@ -2540,7 +2541,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, ui
       cl->ptr = p + csz;
       ts_array* arr = (ts_array*)p;
       arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.spare = (uint16_t)site;
-      ts_array_init_header(arr, g_array_proto_v);
+      ts_array_init_header(arr);
       arr->len = n; arr->cap = n; arr->data = ts_array_cell_elements(arr);
       for (uint32_t i = 0; i < n; i++) arr->data[i] = vals[i];
       if (as){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -5320,8 +5321,7 @@ extern int g_array_iter_patched;   /* Array.prototype[Symbol.iterator] replaced 
 #endif
 static inline int ts_forof_plain_array(tsv v){
   if (!ts_is_indexed_array_fast(v) || g_array_iter_patched) return 0;
-  const ts_propmap* m = ((ts_array*)ts_obj_ptr(v))->o.dyn;
-  return !m || m->len == 0;
+  return !(((const ts_array*)ts_obj_ptr(v))->o.shape & TS_SHAPE_HAS_EXT_BIT);
 }
 static inline tsv ts_forof_open_inline(tsv v){ return ts_forof_plain_array(v) ? v : ts_forof_open(v); }
 static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_forof_plain_array(v) ? v : ts_forof_open_limit(v, limit); }

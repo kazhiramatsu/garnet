@@ -1207,7 +1207,7 @@ int main(){
                           ts_new_array_lit4_pretenured(1, values[0], TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE);
       ts_gc_root(&a);
       ts_array* cell = ts_ptr(a);
-      lazy &= (cell->o.h.flags & TS_HDR_SIDECAR) && !cell->o.dyn && !ts_obj_is_sized((ts_object*)cell);
+      lazy &= (cell->o.h.flags & TS_HDR_SIDECAR) && !ts_obj_has_ext((ts_object*)cell) && !ts_obj_is_sized((ts_object*)cell);
       ts_array_set(a, 0, ts_num(91));
       ts_set(a, extra, ts_num(1));
       tsv child = ts_new_object(); ts_gc_root(&child);
@@ -2656,6 +2656,44 @@ int main(){
     ts_map_clear(m); ts_map_set(m, ts_num(7), ts_num(1));
     CK("map direct: clear then reuse", (int)ts_map_size(m) == 1 && ts_to_num(ts_map_get(m, ts_num(7))) == 1 && ts_is_undef(ts_map_get(m, ts_num(6))));
     ts_gc_unroot(3);
+  }
+  /* Compact Array/Map/Set/WeakMap/WeakSet prototypes and custom prototype GC survival. */
+  {
+    tsv op = ts_new_proto_pretenured();
+    ts_install_object_proto(op);
+    ts_array_proto_init();
+    ts_map_proto_init();
+    ts_set_proto_init();
+    ts_weakmap_proto_init();
+    ts_weakset_proto_init();
+    tsv ap = ts_array_proto();
+    CK("compact Array/Map/Set/String cell sizes",
+       sizeof(ts_array) == 64 && sizeof(ts_map) == 96 && sizeof(ts_set_t) == 80 && sizeof(ts_string) == 32);
+    CK("Array.prototype is an Array inheriting from Object.prototype",
+       ts_is_array(ap) && ts_strict_eq(ts_get_proto(ap), ts_object_proto()));
+    tsv a = ts_new_array(0), m = ts_new_map(), wm = ts_new_weakmap(), s = ts_new_set(), ws = ts_new_weakset();
+    ts_gc_root(&a); ts_gc_root(&m); ts_gc_root(&wm); ts_gc_root(&s); ts_gc_root(&ws);
+    int def_ok = ts_strict_eq(ts_get_proto(a), ts_array_proto())
+              && ts_strict_eq(ts_get_proto(m), ts_map_proto())
+              && ts_strict_eq(ts_get_proto(wm), ts_weakmap_proto())
+              && ts_strict_eq(ts_get_proto(s), ts_set_proto_obj())
+              && ts_strict_eq(ts_get_proto(ws), ts_weakset_proto_obj());
+    tsv custom = ts_new_object(); ts_gc_root(&custom);
+    ts_key ktag = ts_intern_field("ctag", 4);
+    ts_set(custom, ktag, ts_num(42));
+    ts_set_proto(a, custom);
+    ts_set_proto(m, custom);
+    ts_set_proto(s, custom);
+    custom = TS_UNDEFINED;
+    ts_gc_collect_young();
+    ts_gc_collect();
+    int custom_ok = ts_to_num(ts_get(a, ktag)) == 42
+                 && ts_to_num(ts_get(m, ktag)) == 42
+                 && ts_to_num(ts_get(s, ktag)) == 42;
+    ts_set_proto(a, ts_array_proto());
+    int restore_ok = ts_strict_eq(ts_get_proto(a), ts_array_proto());
+    ts_gc_unroot(6);
+    CK("compact Array/Map/Set default and custom prototypes", def_ok && custom_ok && restore_ok);
   }
   printf("\n%s\n", fail==0?"ALL RUNTIME TESTS PASS":"FAILURES");
   return fail?1:0;

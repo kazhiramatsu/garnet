@@ -22279,7 +22279,7 @@ fn emit_static_string_literals(s: &mut String, literals: &BTreeMap<Vec<u16>, usi
         let (len, storage) = c_string_storage_bytes_units(units);
         let _ = writeln!(
             s,
-            "static struct {{ ts_gc_header h; uint32_t len, hash, flags; tsv parent; uint32_t offset; char data[{}]; }} TS_STRLIT_{} = {{ {{ TS_KIND_STRING, 0, TS_GEN_NONHEAP, 0, 0 }}, {}u, {}u, {}, TS_UNDEFINED, 0u, {} }};",
+            "static struct {{ ts_gc_header h; uint32_t len, hash, flags, offset; tsv parent; char data[{}]; }} TS_STRLIT_{} = {{ {{ TS_KIND_STRING, 0, TS_GEN_NONHEAP, 0, 0 }}, {}u, {}u, {}, 0u, TS_UNDEFINED, {} }};",
             storage.len(),
             id,
             len,

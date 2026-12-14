@@ -15870,3 +15870,64 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
     `zod` 283.0 -> 286.2ms (`1.452x` vs tsrs 197.1ms),
     `playwright` 204.1 -> 191.4ms (`-12.7ms`, `1.376x` vs tsrs 139.1ms);
     geomean **0.972x (`-2.8%`)** over `up-s14 --fast`, **1.307x** vs `tsrs --fast`.
+
+### Session 373 (25) — Wave 9: Compact Array/Map/Set/String Cells + `TypeExtra` & Checker/Parser Hot Paths (`up-s19`, Default **0.959x** vs `tsrs` with `vue` WIN!)
+- **Garnet runtime & compiler (`runtime/ts_rt.h`, `runtime/ts_rt.c`, `runtime/ts_rt_test.c`, `analyzer/src/emit_c.rs`)**:
+  - Converted `ts_array` (`80B -> 64B`, single 64B cache line), `ts_map` (`112B -> 96B`), and `ts_set_t` (`96B -> 80B`)
+    from `ts_sized_head` (32B) to `ts_compact_head` (16B): default prototypes are resolved via `ts_compact_default_proto`
+    (respecting `weak` for `WeakMap`/`WeakSet`), rare own named properties and custom prototypes live in `compact_ext`,
+    `Array.prototype` sets `TS_HDR_IS_PROTO` + custom `g_object_proto_v`, `prop_add_lookup`/`prop_add_fill`/`ts_set_pic`
+    read `ts_obj_proto(o)`, `ts_forof_plain_array` tests `TS_SHAPE_HAS_EXT_BIT` directly without chasing `o.dyn`,
+    `gc_scan_cell_impl` shares `gc_mark_compact_ext` across compact `OBJECT`/`ARRAY`/`MAP`/`SET`, `gc_arena_stamp` logs
+    `compact_ext` for all compact kinds, and 5 per-allocation `a->o.proto` write barriers are eliminated (`-46.5MB` arrays
+    and `-5.1MB` maps on `zod --fast`).
+  - Packed `struct ts_string` by placing `uint32_t offset` before `tsv parent` (`40B -> 32B`, `offsetof(data)` `36 -> 32`,
+    eliminating 4B alignment padding) and shrank `TS_STR_FLAG_VIEW` allocations from `sizeof(ts_string) + 1` (48B class) to
+    `sizeof(ts_string)` (32B class), updating `TS_TYPEOF_STATIC`, `TS_TAG_STATIC`, and `TS_STRLIT_*` in `emit_c.rs`
+    (`-6.8MB` strings on `zod --fast`, total `-85MB` committed heap on `zod --fast`).
+  - Added compact `Array`/`Map`/`Set`/`WeakMap`/`WeakSet`/`String` size, `Array.prototype`, and custom-prototype GC survival
+    tests to `runtime/ts_rt_test.c`.
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0027-wave-9b-type-extra-and-checker-parser-hot-paths.patch`)**:
+  - Moved `Type.resolvedBaseConstraint` (only 3 call sites) into `TypeExtra` (`checker-types.ts`), shrinking `TypeReference`
+    (`128B -> 112B`, `-9.2MB` on `zod`), `IntersectionType` (`96B -> 80B`), `TypeParameter` (`112B -> 96B`), and `MappedType`.
+  - Split `getObjectTypeInstantiation` (`instantiation.ts`) to handle `existingNodeLinks`, `tpLen === 0`, and 1/2-arg cache
+    hits directly before outlining slow/miss creation (`-50%` samples in `getObjectTypeInstantiation_d__full` on `zod`).
+  - Rewrote `isSimpleTypeRelatedTo` (`relations.ts`) with a frameless `simpleStructuredFlags` + enum-member literal mismatch
+    fast path (eliminating `isSimpleTypeRelatedTo_d__full` from top profiles), added `TypeFlags.Singleton` fast exit to the
+    identity path in `isTypeRelatedTo`, and unrolled probe 0 in `Relation.set`.
+  - Added fast paths in `getPropertyOfTypeEx` (`checker-members.ts`) for already-reduced/apparent `IntersectionType`, inline
+    caching of `MemberState.Kept` in `getPropertyOfPendingMembers` (eliminating `getPropertyOfTypeExSlow_d__full`), and
+    direct non-Mapped `Object` constituent handling in `createUnionOrIntersectionProperty`.
+  - Accelerated `Parser.trySkipObjectTypeMembers` (`parser.ts`) with a 128-byte `Uint8Array` char-kind dispatch table and
+    tight `int32` inner scan skipping plain ASCII and whitespace (`-1.54%` 1T `--noCheck` insns on `playwright`).
+  - Verified full replay of `0001`–`0027` via `patch --no-backup-if-mismatch -p3 -s -N` onto upstream `8c3ea91` yields
+    0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s19/tsc-ts`: 25/25 0-diff (including counts).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s19/tsc-ts`: 30/30 0-diff.
+  - `--fast` diagnostic parity vs `up-af` default: 5/5 SAME.
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check),
+    `scripts/gate.sh bundler` (66/66), `tests/value_rep_gate.sh`, `tests/header_bytes_gate.sh`,
+    `tests/runtime_inline_policy_gate.sh`, `tests/cell_header_gate.sh` (10/10 matrix), `tests/array_fields_gate.sh`,
+    `tests/literal_projection_gate.sh`, `TSAOT_THREADS=1 tests/worker_start_gate.sh` (12/12),
+    `TSAOT_ARENA_CHECK=1` (`compiler`/`vue`/`zod` def & `--fast`), and 8-thread TSan stress test
+    (`arena_check=0` & `1`, exercising compact Array/Map/Set/WeakMap/WeakSet, custom prototypes, own properties, and string
+    views): ALL PASS.
+- **Interleaved plain-vs-plain benchmark (`TSAOT_PGO=off`, `TSC_TS_CACHE=0`, aligned lib dir, 5 trials median, load ~2.3)**:
+  - Default (`up-s18` -> `up-s19` vs `tsrs-7.1.0-beta.tsrs3-nopgo` def):
+    `compiler` 125.0 -> 125.3ms (**`0.887x` WIN** vs tsrs 141.3ms),
+    `vue` 187.1 -> 184.2ms (`-2.8ms`, **`0.990x` WIN** vs tsrs 186.0ms!),
+    `hono` 61.3 -> 59.5ms (`-1.8ms`, `1.019x` vs tsrs 58.4ms),
+    `zod` 294.1 -> 287.5ms (`-6.6ms`, **`0.972x` WIN** vs tsrs 295.7ms),
+    `playwright` 187.8 -> 183.5ms (`-4.3ms`, **`0.932x` WIN** vs tsrs 196.8ms);
+    geomean **0.983x (`-1.7%`)** over `up-s18`, **0.959x vs `tsrs` default**!
+  - `--fast` (`up-s18 --fast` -> `up-s19 --fast` vs `tsrs --fast`):
+    `compiler` 126.0 -> 124.3ms (`1.052x` vs tsrs 118.1ms),
+    `vue` 164.1 -> 162.2ms (`1.366x` vs tsrs 118.7ms),
+    `hono` 53.5 -> 53.2ms (`1.264x` vs tsrs 42.1ms),
+    `zod` 277.4 -> 273.4ms (`-4.0ms`, `1.470x` vs tsrs 186.0ms),
+    `playwright` 184.2 -> 183.6ms (`1.397x` vs tsrs 131.4ms);
+    geomean **0.990x (`-1.0%`)** over `up-s18 --fast`, **1.301x** vs `tsrs --fast`.
+  - Next (Wave 10): port the 4 highest-ROI unported `tsrs` `--fast` optimizations confirmed by ablation (`LAZY_TUPLES`
+    `+8.1% hono / +3.4% zod`, `UNION_CACHE` `+5.3% vue`, `FLOW_MEMO` `+9.0% compiler / +3.8% playwright / +1.7% vue`,
+    `INFER_MEMO` `+3.6% zod / +1.6% compiler`).
