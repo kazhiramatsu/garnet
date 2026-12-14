@@ -9193,7 +9193,7 @@ const ENTRY_PURE_CALLS: &[&str] = &[
     "ts_str_charcodeat_pure_try", "ts_str_charcodeat_i64_pure_try", "ts_str_startswith_i64_pure_try",
     "ts_map_get_str_pure_try", "ts_map_get_num_pure_try", "ts_map_get_ref_pure_try",
     "ts_map_has_str_pure_try", "ts_map_has_num_pure_try", "ts_map_has_ref_pure_try", "ts_map_size_pure_try",
-    "ts_set_has_str_pure_try", "ts_set_has_ref_pure_try", "ts_set_size_pure_try",
+    "ts_set_has_str_pure_try", "ts_set_has_num_pure_try", "ts_set_has_ref_pure_try", "ts_set_size_pure_try",
     "ts_typeof_is_number", "ts_typeof_is_string", "ts_typeof_is_boolean", "ts_typeof_is_undefined",
     "ts_bool", "ts_num", "ts_num_nonnan", "ts_to_num", "ts_to_int32", "ts_to_uint32",
     "ts_truthy_fast", "ts_truthy_ref", "ts_truthy_str", "ts_truthy_bool", "ts_eq_num",
@@ -17726,6 +17726,14 @@ mod to_int32_fact_tests {
         assert!(!fact_subsumed_by_to_int32(&NumFact { const_i64: Some(42), ..wide_i32.clone() }));
         assert!(!fact_subsumed_by_to_int32(&NumFact { min_i64: Some(-10), ..wide_i32.clone() }));
         assert!(!fact_subsumed_by_to_int32(&NumFact { max_i64: Some(100), ..wide_i32 }));
+    }
+
+    #[test]
+    fn entry_pure_accepts_set_has_num_pure_try() {
+        assert!(super::entry_text_pure(
+            "  { int _sb; if (TS_RT_UNLIKELY(!ts_set_has_num_pure_try(v0, (double)d1, &_sb))) { return fn_1_f_d__full(v0, d1); } d2 = _sb; }",
+            "fn_1_f_d__full"
+        ));
     }
 }
 
@@ -35382,6 +35390,12 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         let _ = writeln!(s, "  }}");
                         return;
                     }
+                    "set.has" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ int _sb; if (TS_RT_UNLIKELY(!ts_set_has_num_pure_try({}, {}, &_sb))) {{ {} }}", r, ctx.numc_double(args[0].0), leave);
+                        emit_bool(s, "_sb");
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
                     "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => {
                         let _ = writeln!(s, "  {{ int _sb; if (TS_RT_UNLIKELY(!ts_set_has_str_pure_try({}, {}, &_sb))) {{ {} }}", r, v(0), leave);
                         emit_bool(s, "_sb");
@@ -36151,6 +36165,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     false,
                 ),
                 "set.add" => (format!("ts_set_add({}, {})", r, v(0)), false),
+                "set.has" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => wrap_bool(
+                    format!("ts_set_has_num({}, {})", r, ctx.numc_double(args[0].0)),
+                ),
                 "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => wrap_bool(
                     format!("ts_set_has_str({}, {})", r, v(0)),
                 ),

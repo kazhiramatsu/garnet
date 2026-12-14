@@ -1994,6 +1994,7 @@ typedef struct ts_map {
   uint8_t is_direct; /* 1 when `index` holds the direct small-integer lookup table */
   /* Minor-GC dirty-card span as for arrays. */
   uint8_t gc_dirty_all;
+  uint8_t no_direct; /* 1 once a non-small-integer key is present (skips map_direct_eligible scans) */
   uint16_t gc_dirty_first, gc_dirty_end;
   uint64_t* iteration_order; /* lazily allocated stable insertion IDs */
   uint64_t next_iteration_order; /* next explicit id, or first implicit id (0 until observed) */
@@ -4977,7 +4978,12 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_num(tsv mv, double d, long* out){
     if (!m->len){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
     uint32_t b = ts_mapset_bloom32(sv0_hash_num_d(d));
     if ((m->bloom & b) != b){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
-    return 0;
+    if (TS_RT_UNLIKELY(d != d)) return 0;
+    tsv k = ts_num(d == 0 ? 0.0 : d);
+    for (uint32_t i = 0, n = m->len; i < n; i++){
+      if (m->keys[i] == k){ TS_RT_STAT_MAPPROBE(2); *out = (long)i; return 1; }
+    }
+    TS_RT_STAT_MAPPROBE(3); *out = -1; return 1;
   }
   tsv k = ts_num(d == 0 ? 0.0 : d);
   uint32_t h = sv0_hash_num_d(d);
@@ -5004,6 +5010,40 @@ TS_RT_ALWAYS_INLINE int ts_map_has_num(tsv mv, double d){
   if (TS_RT_LIKELY(ts_map_probe_num(mv, d, &i))) return i >= 0;
   TS_RT_STAT_MAPPROBE(4);
   return ts_map_has(mv, ts_num(d));
+}
+TS_RT_ALWAYS_INLINE int ts_set_probe_num(tsv sv, double d, long* out){
+  if (TS_RT_UNLIKELY(!ts_is_obj(sv))) return 0;
+  ts_set_t* s = (ts_set_t*)ts_obj_ptr(sv);
+  if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || s->weak)) return 0;
+  if (TS_RT_UNLIKELY(!s->index)){
+    if (!s->len){ *out = -1; return 1; }
+    uint32_t b = ts_mapset_bloom32(sv0_hash_num_d(d));
+    if ((s->bloom & b) != b){ *out = -1; return 1; }
+    if (TS_RT_UNLIKELY(d != d)) return 0;
+    tsv k = ts_num(d == 0 ? 0.0 : d);
+    for (uint32_t i = 0, n = s->len; i < n; i++){
+      if (s->elems[i] == k){ *out = (long)i; return 1; }
+    }
+    *out = -1; return 1;
+  }
+  tsv k = ts_num(d == 0 ? 0.0 : d);
+  uint32_t h = sv0_hash_num_d(d);
+  uint32_t mask = s->index_cap - 1u, slot = h & mask;
+  for (;;){
+    uint32_t w = s->index[slot];
+    if (w == 0u){ *out = -1; return 1; }
+    if (w != 1u && ((w ^ h) & ~mask) == 0u){
+      uint32_t di = (w & mask) - 2u;
+      if (s->elems[di] == k){ *out = (long)di; return 1; }
+      return 0;
+    }
+    slot = (slot + 1u) & mask;
+  }
+}
+TS_RT_ALWAYS_INLINE int ts_set_has_num(tsv sv, double d){
+  long i;
+  if (TS_RT_LIKELY(ts_set_probe_num(sv, d, &i))) return i >= 0;
+  return ts_set_has(sv, ts_num(d));
 }
 /* Call-free Map/Set pure-try helpers for frameless entry splits: return 1 with *out set on
    fast paths (hit or definite miss), 0 to bail to __full without any external call. */
@@ -5115,6 +5155,11 @@ TS_RT_ALWAYS_INLINE int ts_set_has_str_pure_try(tsv sv, tsv k, int* out){
 TS_RT_ALWAYS_INLINE int ts_set_has_ref_pure_try(tsv sv, tsv k, int* out){
   long i;
   if (TS_RT_LIKELY(ts_set_probe_ref(sv, k, &i))){ *out = i >= 0; return 1; }
+  return 0;
+}
+TS_RT_ALWAYS_INLINE int ts_set_has_num_pure_try(tsv sv, double d, int* out){
+  long i;
+  if (TS_RT_LIKELY(ts_set_probe_num(sv, d, &i))){ *out = i >= 0; return 1; }
   return 0;
 }
 TS_RT_ALWAYS_INLINE int ts_map_size_pure_try(tsv mv, double* out){

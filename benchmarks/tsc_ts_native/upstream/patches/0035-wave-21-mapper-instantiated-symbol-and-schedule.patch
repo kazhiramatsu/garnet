@@ -1,0 +1,425 @@
+diff -ruN --exclude=.git --exclude=node_modules /tmp/replay-s63/packages/tsc-ts/src/compiler/checker-members.ts /Users/hiramatsu/dev/garnet/build/tsc-ts-up-garnet/packages/tsc-ts/src/compiler/checker-members.ts
+--- a/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-15 07:24:55
++++ b/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-15 07:19:49
+@@ -48,6 +48,7 @@
+   LiteralType,
+   PendingMembers,
+   getMappedType,
++  mapperMapsThisOnly,
+ } from './checker-types.js';
+ import {
+   UnionReduction,
+@@ -1050,7 +1051,7 @@
+   const members = plan.members;
+   const named = plan.named;
+   const count = members.length;
+-  const thisOnly = mapper.mapsThisOnly();
++  const thisOnly = mapperMapsThisOnly(mapper);
+   let states = thisOnly ? plan.thisOnlyStates : plan.normalStates;
+   const pendingList = thisOnly ? plan.thisOnlyPending : plan.normalPending;
+   if (states === undefined) {
+diff -ruN --exclude=.git --exclude=node_modules /tmp/replay-s63/packages/tsc-ts/src/compiler/checker-types.ts /Users/hiramatsu/dev/garnet/build/tsc-ts-up-garnet/packages/tsc-ts/src/compiler/checker-types.ts
+--- a/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-15 07:24:55
++++ b/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-15 07:19:48
+@@ -2299,36 +2299,84 @@
+   return getMappedTypeSlow(k, mapper, mk);
+ }
+ 
++/** Devirtualized equivalent of `mapper.mapsThisOnly()`. */
++export function mapperMapsThisOnly(mapper: TypeMapper): boolean {
++  const mk = mapper.mapperKind | 0;
++  if (mk === TypeMapperKind.Simple) return isThisTypeParameter((mapper as SimpleTypeMapper).source);
++  if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ThisArgument || mk === TypeMapperKind.IndexedArray) {
++    const sources = (mapper as ArrayTypeMapper).sources;
++    return sources.length === 1 && isThisTypeParameter(sources[0]!);
++  }
++  if (mk === TypeMapperKind.ArrayToSingle) {
++    const sources = (mapper as ArrayToSingleTypeMapper).sources;
++    return sources.length === 1 && isThisTypeParameter(sources[0]!);
++  }
++  return false;
++}
++
+ function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
+   mk = mk | 0;
+-  if (mk === TypeMapperKind.Simple) {
+-    const sm = mapper as SimpleTypeMapper;
+-    return k === sm.source ? sm.target : k;
++  for (;;) {
++    if (mk === TypeMapperKind.Merged) {
++      const mm = mapper as MergedTypeMapper;
++      const m1 = mm.m1;
++      const mk1 = m1.mapperKind | 0;
++      if (mk1 === TypeMapperKind.Simple) {
++        const sm = m1 as SimpleTypeMapper;
++        if (k === sm.source) k = sm.target;
++      } else if (mk1 === TypeMapperKind.Array) {
++        const am = m1 as ArrayTypeMapper;
++        const sources = am.sources;
++        const len = sources.length;
++        for (let i = 0; i < len; i = (i + 1) | 0) {
++          if (k === sources[i]) {
++            k = am.targets[i]!;
++            break;
++          }
++        }
++      } else {
++        k = getMappedTypeSlow(k, m1, mk1);
++      }
++      mapper = mm.m2;
++      mk = mapper.mapperKind | 0;
++      continue;
++    }
++    if (mk === TypeMapperKind.Simple) {
++      const sm = mapper as SimpleTypeMapper;
++      return k === sm.source ? sm.target : k;
++    }
++    if (mk === TypeMapperKind.Array) {
++      const am = mapper as ArrayTypeMapper;
++      const sources = am.sources;
++      const len = sources.length;
++      for (let i = 0; i < len; i = (i + 1) | 0) if (k === sources[i]) return am.targets[i]!;
++      return k;
++    }
++    if (mk === TypeMapperKind.ThisArgument) {
++      const tm = mapper as ThisArgumentTypeMapper;
++      const sources = tm.sources;
++      const last = (sources.length - 1) | 0;
++      for (let i = 0; i < last; i = (i + 1) | 0) if (k === sources[i]) return tm.targets[i]!;
++      return k === sources[last] ? tm.thisTarget : k;
++    }
++    if (mk === TypeMapperKind.ArrayToSingle) {
++      const am = mapper as ArrayToSingleTypeMapper;
++      const sources = am.sources;
++      const len = sources.length;
++      for (let i = 0; i < len; i = (i + 1) | 0) if (k === sources[i]) return am.target;
++      return k;
++    }
++    if (mk === TypeMapperKind.IndexedArray) {
++      const im = mapper as IndexedArrayTypeMapper;
++      const index = im.index;
++      if (index !== undefined && im.indexedLength === im.sources.length) {
++        const idx = index.get(k);
++        return idx !== undefined ? im.targets[idx]! : k;
++      }
++      return im.map(k);
++    }
++    return mapper.map(k);
+   }
+-  if (mk === TypeMapperKind.Array) {
+-    const am = mapper as ArrayTypeMapper;
+-    const sources = am.sources;
+-    const targets = am.targets;
+-    for (let i = 0; i < sources.length; i++) if (k === sources[i]) return targets[i]!;
+-    return k;
+-  }
+-  if (mk === TypeMapperKind.ThisArgument) {
+-    const tm = mapper as ThisArgumentTypeMapper;
+-    const sources = tm.sources;
+-    const last = sources.length - 1;
+-    for (let i = 0; i < last; i++) if (k === sources[i]) return tm.targets[i]!;
+-    return k === sources[last] ? tm.thisTarget : k;
+-  }
+-  if (mk === TypeMapperKind.Merged) {
+-    const mm = mapper as MergedTypeMapper;
+-    const m1 = mm.m1;
+-    const m2 = mm.m2;
+-    const mid = getMappedTypeSlow(k, m1, m1.mapperKind | 0);
+-    return getMappedTypeSlow(mid, m2, m2.mapperKind | 0);
+-  }
+-  if (mk === TypeMapperKind.ArrayToSingle) return (mapper as ArrayToSingleTypeMapper).map(k);
+-  if (mk === TypeMapperKind.IndexedArray) return (mapper as IndexedArrayTypeMapper).map(k);
+-  return mapper.map(k);
+ }
+ 
+ /** `keyof T`. */
+diff -ruN --exclude=.git --exclude=node_modules /tmp/replay-s63/packages/tsc-ts/src/compiler/instantiation.ts /Users/hiramatsu/dev/garnet/build/tsc-ts-up-garnet/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-15 07:24:55
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-15 07:19:48
+@@ -56,6 +56,7 @@
+   typeListHash2,
+   getMappedType,
+   getNonDistributedTypeParameter,
++  mapperMapsThisOnly,
+ } from './checker-types.js';
+ import { isFastMode } from './fast-mode.js';
+ import {
+@@ -1419,7 +1420,7 @@
+  * is resolved yet, so lazily instantiated members record it when tsgo would instantiate them.
+  */
+ export function keepsSymbolUnderInstantiation(c: Checker, symbol: Symbol, mapper: TypeMapper): boolean {
+-  if (mapper.mapsThisOnly() && isThisless(symbol)) {
++  if (mapperMapsThisOnly(mapper) && isThisless(symbol)) {
+     getSymbolId(symbol);
+     return true;
+   }
+@@ -1440,7 +1441,9 @@
+     }
+     return false;
+   }
+-  const type = c.symbolTypes.get(getSymbolId(symbol));
++  const sid = symbol.id | 0;
++  if (sid === 0) return false;
++  const type = c.symbolTypes.get(sid);
+   if (type !== undefined && !couldContainTypeVariables(c, type)) {
+     if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return true;
+     const writeType = c.existingSymbolLinks(symbol)?.writeType;
+@@ -1464,7 +1467,9 @@
+     if (writeType === undefined) return 0;
+     return couldContainTypeVariables(c, writeType) ? -1 : 1;
+   }
+-  const type = c.symbolTypes.get(getSymbolId(symbol));
++  const sid = symbol.id | 0;
++  if (sid === 0) return 0;
++  const type = c.symbolTypes.get(sid);
+   if (type === undefined) return 0;
+   if (couldContainTypeVariables(c, type)) return -1;
+   if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return 1;
+@@ -1485,15 +1490,13 @@
+     mapper = combineTypeMappers(c, c.symbolMappers.get(symbolId), mapper);
+   }
+   const result = c.newInstantiatedSymbol(symbol.flags, symbol.name, symbol, mapper);
+-  result.checkFlags =
+-    CheckFlags.Instantiated |
+-    (symbol.checkFlags &
+-      (CheckFlags.Readonly | CheckFlags.Late | CheckFlags.OptionalParameter | CheckFlags.RestParameter));
+-  result.copyDeclarationsFrom(symbol);
+-  result.parent = symbol.parent;
++  result.initInstantiatedFrom(symbol);
+   if (c.symbolNameTypes.size !== 0) {
+-    const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
+-    if (nameType !== undefined) c.symbolNameTypes.set(getSymbolId(result), nameType);
++    const sid = symbol.id | 0;
++    if (sid !== 0) {
++      const nameType = c.symbolNameTypes.get(sid);
++      if (nameType !== undefined) c.symbolNameTypes.set(getSymbolId(result), nameType);
++    }
+   }
+   return result;
+ }
+diff -ruN --exclude=.git --exclude=node_modules /tmp/replay-s63/packages/tsc-ts/src/compiler/parallel-check.ts /Users/hiramatsu/dev/garnet/build/tsc-ts-up-garnet/packages/tsc-ts/src/compiler/parallel-check.ts
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-15 07:24:55
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-15 07:19:49
+@@ -924,10 +924,13 @@
+   return new CheckStructure(order, libraries, edges);
+ }
+ 
+-function costOrder(checked: CheckedProgram): CheckCosts {
+-  const structure = checkStructure(checked);
+-  const order = structure.order;
+-  const costs = checkCosts(checked, structure);
++function costOrder(
++  checked: CheckedProgram,
++  structure: CheckStructure = checkStructure(checked),
++  closureBudget = maxLibraryClosureEntries,
++): CheckCosts {
++  const order = structure.order.slice();
++  const costs = checkCosts(checked, structure, closureBudget, order);
+   const cost = costs.cost;
+   order.sort((a, b) => cost[b]! - cost[a]! || a - b);
+   return costs;
+@@ -956,10 +959,10 @@
+   checked: CheckedProgram,
+   structure: CheckStructure,
+   closureBudget = maxLibraryClosureEntries,
++  order: number[] = structure.order,
+ ): CheckCosts {
+   const program = checked.program;
+   const files = program.getSourceFiles();
+-  const order = structure.order;
+   const librariesOf = structure.libraries;
+   const cost: number[] = [];
+   const libraryReachCost: number[] = [];
+@@ -969,12 +972,14 @@
+   }
+   const length = textLengths(program);
+   for (const i of order) cost[i] = length[i]!;
+-  const checkedFile: boolean[] = [];
+-  for (let i = 0; i < files.length; i++) checkedFile.push(false);
+-  for (const i of order) checkedFile[i] = true;
++  const checkedFile = new Uint8Array(files.length);
++  for (const i of order) checkedFile[i] = 1;
+   // Libraries: unchecked modules that are not default libraries (globals every checker has).
+-  const isLibrary = (i: number): boolean =>
+-    !checkedFile[i]! && !program.isSourceFileDefaultLibrary(files[i]!.path) && isExternalModuleFile(files[i]!);
++  const isLib = new Uint8Array(files.length);
++  for (let i = 0; i < files.length; i++) {
++    if (checkedFile[i] === 0 && isExternalModuleFile(files[i]!) && !program.isSourceFileDefaultLibrary(files[i]!.path))
++      isLib[i] = 1;
++  }
+   // The files each file imports: those it added to the program (`ProcessedFiles.addedFiles`).
+   const edges = structure.imports;
+   const importers = new Map<number, number>();
+@@ -983,7 +988,7 @@
+   const reach = new Map<number, number>();
+   const libraryReach = new Map<number, Int32Array>();
+   let closureEntries = 0;
+-  let closureExceeded = false;
++  let closureExceeded = closureBudget <= 0;
+   const reachOf = (root: number): number => {
+     let total = reach.get(root);
+     if (total !== undefined) return total;
+@@ -994,7 +999,7 @@
+       const k = stack.pop()!;
+       total += length[k]!;
+       for (const t of edges[k]!)
+-        if (!seen.has(t) && isLibrary(t)) {
++        if (!seen.has(t) && isLib[t] !== 0) {
+           seen.add(t);
+           stack.push(t);
+         }
+@@ -3168,15 +3173,6 @@
+   const checkedOrder = checkedFiles(checked);
+   let structure: CheckStructure | undefined = undefined;
+   const structureOf = (): CheckStructure => (structure ??= checkStructure(checked, checkedOrder));
+-  let costs: CheckCosts | undefined = undefined;
+-  const costOf = (): CheckCosts => (costs ??= costOrder(checked));
+-  // Checking and emitting take files from the shared queue (`planSchedule`): the costliest files first, groups of
+-  // files that share costly declarations as a whole, then a range of neighboring files of its own, then the end of
+-  // other checkers' ranges where that makes them finish earlier, so an idle checker takes the last heavy files of
+-  // the slowest one. Checking's output does not depend on that order: diagnostics are a function of the program,
+-  // except the ones an instantiation limit reports, which depend on what the checker resolved before (`finish`
+-  // checks the program again on the fixed ranges when one is reported), and the declarations checkers share are
+-  // resolved before checking starts. `TSC_TS_CHECK_DYNAMIC=0` keeps each checker's fixed range instead.
+   const fast = isFastMode();
+   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
+   // In `--fast` mode: use directory-subtree locality + helped ranges (`planLocalityStaticSchedule`)
+@@ -3185,6 +3181,9 @@
+   const localityEnv = process.env.TSC_TS_FAST_LOCALITY;
+   const useFastLocality =
+     fast && checking && !fixedRanges && localityEnv !== '0' && (localityEnv === '1' || checkedOrder.length >= 100);
++  let costs: CheckCosts | undefined = undefined;
++  const costOf = (): CheckCosts =>
++    (costs ??= costOrder(checked, structureOf(), useFastLocality ? 0 : maxLibraryClosureEntries));
+   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
+   const planFixed = (checkers: number): CheckPlan =>
+     useFastLocality
+diff -ruN --exclude=.git --exclude=node_modules /tmp/replay-s63/packages/tsc-ts/src/compiler/relations.ts /Users/hiramatsu/dev/garnet/build/tsc-ts-up-garnet/packages/tsc-ts/src/compiler/relations.ts
+--- a/packages/tsc-ts/src/compiler/relations.ts	2026-12-15 07:24:55
++++ b/packages/tsc-ts/src/compiler/relations.ts	2026-12-15 07:19:49
+@@ -5411,6 +5411,7 @@
+   start: number,
+   end: number,
+   maxDepth: number,
++  allKnown = false,
+ ): boolean {
+   const s0 = start | 0;
+   const e0 = end | 0;
+@@ -5419,14 +5420,41 @@
+   if ((target.flags & TypeFlags.Intersection) !== 0) {
+     if (isEntry) identities[e0 - 1] = -1;
+     const types = typesOf(target);
+-    for (let i = 0; i < types.length; i = (i + 1) | 0)
+-      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, s0, e0, md)) return true;
++    for (let i = 0; i < types.length; i = (i + 1) | 0) {
++      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, s0, e0, md, allKnown || i > 0)) return true;
++    }
+     return false;
+   }
+   const identity = getRecursionIdentityFromTarget(target) | 0;
+   if (isEntry) identities[e0 - 1] = identity;
+   let count = 0;
+   let lastTypeId = 0;
++  if (allKnown) {
++    for (let i = s0; i < e0; i = (i + 1) | 0) {
++      if (((count + (e0 - i)) | 0) < md) return false;
++      const known = identities[i]! | 0;
++      if (known >= 0) {
++        if (known !== identity) continue;
++        const sid = stack[i]!.id | 0;
++        if (sid >= lastTypeId) {
++          count = (count + 1) | 0;
++          if (count >= md) return true;
++        }
++        lastTypeId = sid;
++      } else {
++        const s = stack[i]!;
++        if (hasMatchingRecursionIdentity(c, s, identity)) {
++          const sid = s.id | 0;
++          if (sid >= lastTypeId) {
++            count = (count + 1) | 0;
++            if (count >= md) return true;
++          }
++          lastTypeId = sid;
++        }
++      }
++    }
++    return false;
++  }
+   for (let i = s0; i < e0; i = (i + 1) | 0) {
+     let known = identities[i]! | 0;
+     if (known === 0) {
+@@ -5435,7 +5463,7 @@
+       known =
+         (sourceTarget.flags & TypeFlags.Intersection) !== 0 ? -1 : getRecursionIdentityFromTarget(sourceTarget) | 0;
+       identities[i] = known;
+-      if (known >= 0 ? known === identity : hasMatchingRecursionIdentity(c, s, identity)) {
++      if (known >= 0 ? known === identity : hasMatchingRecursionIdentityTarget(c, sourceTarget, identity)) {
+         const sid = s.id | 0;
+         if (sid >= lastTypeId) {
+           count = (count + 1) | 0;
+@@ -5447,8 +5475,7 @@
+     }
+     if (known >= 0) {
+       if (known !== identity) continue;
+-      const s = stack[i]!;
+-      const sid = s.id | 0;
++      const sid = stack[i]!.id | 0;
+       if (sid >= lastTypeId) {
+         count = (count + 1) | 0;
+         if (count >= md) return true;
+@@ -5509,8 +5536,7 @@
+   }
+ }
+ 
+-function hasMatchingRecursionIdentity(c: Checker, t: Type, identity: RecursionId): boolean {
+-  const target = getRecursionIdentityTarget(c, t);
++function hasMatchingRecursionIdentityTarget(c: Checker, target: Type, identity: RecursionId): boolean {
+   if ((target.flags & TypeFlags.Intersection) !== 0) {
+     const types = typesOf(target);
+     for (let i = 0; i < types.length; i++)
+@@ -5518,6 +5544,10 @@
+     return false;
+   }
+   return getRecursionIdentityFromTarget(target) === identity;
++}
++
++function hasMatchingRecursionIdentity(c: Checker, t: Type, identity: RecursionId): boolean {
++  return hasMatchingRecursionIdentityTarget(c, getRecursionIdentityTarget(c, t), identity);
+ }
+ 
+ /** An identity shared by instantiations of a type, so infinitely expanding instantiations can be detected. */
+diff -ruN --exclude=.git --exclude=node_modules /tmp/replay-s63/packages/tsc-ts/src/compiler/symbol.ts /Users/hiramatsu/dev/garnet/build/tsc-ts-up-garnet/packages/tsc-ts/src/compiler/symbol.ts
+--- a/packages/tsc-ts/src/compiler/symbol.ts	2026-12-15 07:24:55
++++ b/packages/tsc-ts/src/compiler/symbol.ts	2026-12-15 07:19:48
+@@ -236,6 +236,30 @@
+     if (node !== undefined || group !== undefined) this.rareFieldsOrNew().valueDeclaration = node;
+   }
+ 
++  /** Copies instantiated checkFlags, declaration, valueDeclaration, and parent from `source` to a fresh symbol. */
++  initInstantiatedFrom(source: Symbol): void {
++    this.bits =
++      CheckFlags.Instantiated |
++      (source.bits &
++        (CheckFlags.Readonly |
++          CheckFlags.Late |
++          CheckFlags.OptionalParameter |
++          CheckFlags.RestParameter |
++          SymbolBits.ValueDeclarationIsFirst));
++    this.declaration = source.declaration;
++    this.parent = source.parent;
++    const srcRare = source.rareFields;
++    if (srcRare !== undefined) {
++      const more = srcRare.declarations;
++      const valDecl = srcRare.valueDeclaration;
++      if (more !== undefined || valDecl !== undefined) {
++        const dstRare = this.rareFieldsOrNew();
++        if (more !== undefined) dstRare.declarations = more;
++        if (valDecl !== undefined) dstRare.valueDeclaration = valDecl;
++      }
++    }
++  }
++
+   /** Copies `declaration`, `valueDeclaration`, and `moreDeclarations` from `source` to a fresh symbol. */
+   copyDeclarationsFrom(source: Symbol): void {
+     this.declaration = source.declaration;

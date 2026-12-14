@@ -12613,6 +12613,35 @@ static inline long mapset_scan(const tsv* keys, const uint32_t* hashes, uint32_t
   RT_STAT_ADD(map_find_probes, len); RT_STAT_HIST(map_find_hist, len+1);
   return -1;
 }
+static inline long mapset_probe_ident(const uint32_t* index, uint32_t index_cap, const tsv* keys,
+                                      tsv k, uint32_t h, uint32_t* slot_out){
+  uint32_t mask = index_cap - 1u;
+  uint32_t slot = h & mask;
+  long ins = -1;
+  for (;;){
+    uint32_t w = index[slot];
+    if (w == 0u){
+      if (slot_out) *slot_out = (ins >= 0) ? (uint32_t)ins : slot;
+      return -1;
+    }
+    if (w == 1u){
+      if (ins < 0) ins = (long)slot;
+    } else if (((w ^ h) & ~mask) == 0u){
+      uint32_t di = (w & mask) - 2u;
+      if (keys[di] == k){
+        if (slot_out) *slot_out = slot;
+        return (long)di;
+      }
+    }
+    slot = (slot + 1u) & mask;
+  }
+}
+static inline long mapset_scan_ident(const tsv* keys, uint32_t len, tsv k){
+  for (uint32_t i = 0; i < len; i++){
+    if (keys[i] == k) return (long)i;
+  }
+  return -1;
+}
 static void mapset_index_insert(uint32_t* index, uint32_t index_cap,
                                 uint32_t dense_idx, uint32_t h){
   uint32_t mask = index_cap - 1u;
@@ -12728,10 +12757,12 @@ static void map_index_maintain(ts_map* m){
   } else if ((uint64_t)(m->len + 2u) * 4u <= (uint64_t)m->index_cap * 3u){
     return;
   }
-  uint32_t maxk;
-  if (map_direct_eligible(m, &maxk)){
-    map_direct_build(m, maxk);
-    return;
+  if (!m->no_direct){
+    uint32_t maxk;
+    if (map_direct_eligible(m, &maxk)){
+      map_direct_build(m, maxk);
+      return;
+    }
   }
   uint32_t* nw = mapset_index_build(&m->o.h, m->keys, m->hashes, m->len, &m->index_cap);
   gc_owned_free(m->index); m->index = nw; m->is_direct = 0;
@@ -12744,10 +12775,28 @@ static inline long map_direct_find(const ts_map* m, tsv k){
 }
 /* find key index in a map, or -1 (holes never match: probe skips them by
    slot state, and the linear fallback compares the sentinel bit-exactly first) */
-static inline long map_find(ts_map* m, tsv k){
+static long map_find(ts_map* m, tsv k){
   RT_STAT_INC(map_find_calls);
   if (m->is_direct) return map_direct_find(m, k);
   if (!m->len) return -1;
+  if (TS_RT_LIKELY(ts_is_str(k))){
+    uint32_t h = ts_str_hash_fast(k);
+    if (m->index){ RT_STAT_INC(map_indexed); return mapset_probe(m->index, m->index_cap, m->keys, k, h, NULL); }
+    RT_STAT_INC(map_linear);
+    uint32_t b = ts_mapset_bloom32(h);
+    if ((m->bloom & b) != b) return -1;
+    return mapset_scan(m->keys, m->hashes, m->len, k, h);
+  }
+  if (ts_is_obj(k) || ts_is_func(k)){
+    if (TS_RT_LIKELY(!(TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k)))){
+      uint32_t h = ts_ref_hash(k);
+      if (m->index){ RT_STAT_INC(map_indexed); return mapset_probe_ident(m->index, m->index_cap, m->keys, k, h, NULL); }
+      RT_STAT_INC(map_linear);
+      uint32_t b = ts_mapset_bloom32(h);
+      if ((m->bloom & b) != b) return -1;
+      return mapset_scan_ident(m->keys, m->len, k);
+    }
+  }
   uint32_t h = sv0_hash(k);
   if (m->index){ RT_STAT_INC(map_indexed); return mapset_probe(m->index, m->index_cap, m->keys, k, h, NULL); }
   RT_STAT_INC(map_linear);
@@ -12758,7 +12807,7 @@ static inline long map_find(ts_map* m, tsv k){
 static void map_grow(ts_map* m){
   if (m->len < m->cap) return;
   uint32_t old_cap = m->cap;
-  uint32_t nc = old_cap ? old_cap * 2 : 8;
+  uint32_t nc = old_cap ? old_cap * 2 : 4;
   const ts_gc_header* ow = &m->o.h;
   size_t new_bytes = (sizeof(tsv) * 2 + sizeof(uint32_t)) * (size_t)nc;
   tsv* nk = (tsv*)gc_owned_alloc(ow, new_bytes);
@@ -12807,7 +12856,7 @@ static void map_compact(ts_map* m){
     if (m->iteration_order) m->iteration_order[w] = m->iteration_order[i];
     m->hashes[w] = m->hashes[i]; w++;
   }
-  m->len = w; m->tombs = 0;
+  m->len = w; m->tombs = 0; m->no_direct = 0;
   if (m->is_direct){
     uint32_t maxk;
     if (map_direct_eligible(m, &maxk)) map_direct_build(m, maxk); else map_direct_to_hash(m);
@@ -12838,95 +12887,30 @@ static tsv map_set_hashed(ts_map* m, tsv mv, tsv k, tsv v){
   if (m->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot); }
   else if (!m->len || (m->bloom & b) != b){ i = -1; }
   else { RT_STAT_INC(map_find_calls); i = mapset_scan(m->keys, m->hashes, m->len, k, h); }
-  if (i >= 0){ m->vals[i] = v; map_write_barrier(m, (uint32_t)i, v); return mv; }   /* update existing, keep order */
-  map_grow(m);
-  if (m->iteration_order) m->iteration_order[m->len] = m->next_iteration_order++;
-  m->keys[m->len]=k; m->vals[m->len]=v; m->hashes[m->len]=h; m->len++;
-  m->bloom |= b;
-  if (m->index){
-    /* reuse the probe's slot (tomb or empty); maintain slack afterwards */
-    m->index[slot] = TS_MAPSET_SLOT(m->len - 1u, h, m->index_cap - 1u);
-    map_index_maintain(m);
-  } else {
-    map_index_maintain(m);
+  if (i >= 0){
+    m->vals[i] = v;
+    if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
+    return mv;
   }
-  map_write_barrier(m, m->len - 1u, k); map_write_barrier(m, m->len - 1u, v);
+  if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
+  uint32_t idx = m->len++;
+  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
+  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  m->bloom |= b; m->no_direct = 1;
+  if (m->index){
+    m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
+    if (TS_RT_UNLIKELY((uint64_t)(m->len + 2u) * 4u > (uint64_t)m->index_cap * 3u))
+      mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+  } else if (TS_RT_UNLIKELY(m->len - m->tombs >= TS_MAPSET_LINEAR_MAX)){
+    mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+  }
+  if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)){
+    map_write_barrier(m, idx, k);
+    map_write_barrier(m, idx, v);
+  }
   return mv;
 }
-static tsv map_set_unchecked(tsv mv, tsv k, tsv v){
-  ts_map* m = ts_obj_ptr(mv);
-  if (k == TS_MAPSET_NEG_ZERO) k = ts_num(0);   /* a -0 key is stored as +0 */
-  if (m->is_direct){
-    uint32_t u;
-    if (map_direct_key(k, &u)){
-      if (u < m->index_cap){
-        uint32_t di = m->index[u];
-        if (di){ m->vals[di - 1u] = v; map_write_barrier(m, di - 1u, v); return mv; }   /* update, order kept */
-      } else if (u < TS_MAP_DIRECT_MAX && (uint64_t)u + 1u <= (uint64_t)(m->len - m->tombs + 1u) * TS_MAP_DIRECT_SPARSITY + 64u){
-        uint32_t cap = m->index_cap;
-        while (cap < u + 1u) cap <<= 1;
-        uint32_t* nd = (uint32_t*)gc_owned_realloc(&m->o.h, m->index, sizeof(uint32_t) * m->index_cap, sizeof(uint32_t) * cap);
-        memset(nd + m->index_cap, 0, sizeof(uint32_t) * (cap - m->index_cap));
-        m->index = nd; m->index_cap = cap;
-      } else {
-        map_direct_to_hash(m);
-        return map_set_hashed(m, mv, k, v);
-      }
-      map_grow(m);
-      if (m->iteration_order) m->iteration_order[m->len] = m->next_iteration_order++;
-      m->keys[m->len] = k; m->vals[m->len] = v; m->len++;
-      m->index[u] = m->len;
-      map_write_barrier(m, m->len - 1u, k); map_write_barrier(m, m->len - 1u, v);
-      return mv;
-    }
-    map_direct_to_hash(m);
-  }
-  return map_set_hashed(m, mv, k, v);
-}
-TS_RT_NORETURN static void ts_throw_published_collection(const char* what){
-  char buf[96];
-  snprintf(buf, sizeof buf, "Cannot modify a published %s", what);
-  ts_throw_type_error_msg(buf);
-}
-#define TS_PUBLISHED_CHECK(v, what) do { if (TS_RT_UNLIKELY(((const ts_gc_header*)ts_ptr(v))->flags & TS_HDR_PUBLISHED)) ts_throw_published_collection(what); } while (0)
-tsv ts_map_set(tsv mv, tsv k, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_map(mv))){ tsv a[2] = { k, v }; return ts_collection_method_dynamic(mv, "set", a, 2); }
-  TS_PUBLISHED_CHECK(mv, "Map");
-  return map_set_unchecked(mv, k, v);
-}
-static inline long mapset_probe_ident(const uint32_t* index, uint32_t index_cap, const tsv* keys,
-                                      tsv k, uint32_t h, uint32_t* slot_out){
-  uint32_t mask = index_cap - 1u;
-  uint32_t slot = h & mask;
-  long ins = -1;
-  for (;;){
-    uint32_t w = index[slot];
-    if (w == 0u){
-      if (slot_out) *slot_out = (ins >= 0) ? (uint32_t)ins : slot;
-      return -1;
-    }
-    if (w == 1u){
-      if (ins < 0) ins = (long)slot;
-    } else if (((w ^ h) & ~mask) == 0u){
-      uint32_t di = (w & mask) - 2u;
-      if (keys[di] == k){
-        if (slot_out) *slot_out = slot;
-        return (long)di;
-      }
-    }
-    slot = (slot + 1u) & mask;
-  }
-}
-static inline long mapset_scan_ident(const tsv* keys, uint32_t len, tsv k){
-  for (uint32_t i = 0; i < len; i++){
-    if (keys[i] == k) return (long)i;
-  }
-  return -1;
-}
-tsv ts_map_set_num(tsv mv, double d, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_map(mv))){ tsv a[2] = { ts_num(d), v }; return ts_collection_method_dynamic(mv, "set", a, 2); }
-  TS_PUBLISHED_CHECK(mv, "Map");
-  ts_map* m = ts_obj_ptr(mv);
+static inline tsv map_set_num_body(ts_map* m, tsv mv, double d, tsv v){
   if (m->is_direct){
     if (TS_RT_LIKELY(d >= 0.0 && d < (double)TS_MAP_DIRECT_MAX)){
       uint32_t u = (uint32_t)d;
@@ -12983,6 +12967,7 @@ hashed_num:;
     if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
     return mv;
   }
+  if (!(d >= 0.0 && d < (double)TS_MAP_DIRECT_MAX && (double)(uint32_t)d == d)) m->no_direct = 1;
   if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
   uint32_t idx = m->len++;
   if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
@@ -12997,10 +12982,7 @@ hashed_num:;
   if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, idx, v);
   return mv;
 }
-tsv ts_map_set_str(tsv mv, tsv k, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_map(mv) || !ts_is_str(k))) return ts_map_set(mv, k, v);
-  TS_PUBLISHED_CHECK(mv, "Map");
-  ts_map* m = ts_obj_ptr(mv);
+static inline tsv map_set_str_body(ts_map* m, tsv mv, tsv k, tsv v){
   if (TS_RT_UNLIKELY(m->is_direct)) map_direct_to_hash(m);
   uint32_t h = ts_str_hash_fast(k);
   uint32_t b = ts_mapset_bloom32(h);
@@ -13018,7 +13000,7 @@ tsv ts_map_set_str(tsv mv, tsv k, tsv v){
   uint32_t idx = m->len++;
   if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
   m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
-  m->bloom |= b;
+  m->bloom |= b; m->no_direct = 1;
   if (m->index){
     m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(m->len + 2u) * 4u > (uint64_t)m->index_cap * 3u))
@@ -13032,11 +13014,7 @@ tsv ts_map_set_str(tsv mv, tsv k, tsv v){
   }
   return mv;
 }
-tsv ts_map_set_ref(tsv mv, tsv k, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_map(mv) || !(ts_is_obj(k) || ts_is_func(k)) ||
-                     (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(k)))) return ts_map_set(mv, k, v);
-  TS_PUBLISHED_CHECK(mv, "Map");
-  ts_map* m = ts_obj_ptr(mv);
+static inline tsv map_set_ref_body(ts_map* m, tsv mv, tsv k, tsv v){
   if (TS_RT_UNLIKELY(m->is_direct)) map_direct_to_hash(m);
   uint32_t h = ts_ref_hash(k);
   uint32_t b = ts_mapset_bloom32(h);
@@ -13054,7 +13032,7 @@ tsv ts_map_set_ref(tsv mv, tsv k, tsv v){
   uint32_t idx = m->len++;
   if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
   m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
-  m->bloom |= b;
+  m->bloom |= b; m->no_direct = 1;
   if (m->index){
     m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(m->len + 2u) * 4u > (uint64_t)m->index_cap * 3u))
@@ -13067,6 +13045,45 @@ tsv ts_map_set_ref(tsv mv, tsv k, tsv v){
     map_write_barrier(m, idx, v);
   }
   return mv;
+}
+static tsv map_set_unchecked(tsv mv, tsv k, tsv v){
+  ts_map* m = ts_obj_ptr(mv);
+  if (TS_RT_LIKELY(ts_is_str(k))) return map_set_str_body(m, mv, k, v);
+  if (ts_is_obj(k) || ts_is_func(k)){
+    if (TS_RT_LIKELY(!(TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k))))
+      return map_set_ref_body(m, mv, k, v);
+  } else if (ts_is_num(k)){
+    return map_set_num_body(m, mv, ts_to_num(k), v);
+  }
+  if (TS_RT_UNLIKELY(m->is_direct)) map_direct_to_hash(m);
+  return map_set_hashed(m, mv, k, v);
+}
+TS_RT_NORETURN static void ts_throw_published_collection(const char* what){
+  char buf[96];
+  snprintf(buf, sizeof buf, "Cannot modify a published %s", what);
+  ts_throw_type_error_msg(buf);
+}
+#define TS_PUBLISHED_CHECK(v, what) do { if (TS_RT_UNLIKELY(((const ts_gc_header*)ts_ptr(v))->flags & TS_HDR_PUBLISHED)) ts_throw_published_collection(what); } while (0)
+tsv ts_map_set(tsv mv, tsv k, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv))){ tsv a[2] = { k, v }; return ts_collection_method_dynamic(mv, "set", a, 2); }
+  TS_PUBLISHED_CHECK(mv, "Map");
+  return map_set_unchecked(mv, k, v);
+}
+tsv ts_map_set_num(tsv mv, double d, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv))){ tsv a[2] = { ts_num(d), v }; return ts_collection_method_dynamic(mv, "set", a, 2); }
+  TS_PUBLISHED_CHECK(mv, "Map");
+  return map_set_num_body((ts_map*)ts_obj_ptr(mv), mv, d, v);
+}
+tsv ts_map_set_str(tsv mv, tsv k, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv) || !ts_is_str(k))) return ts_map_set(mv, k, v);
+  TS_PUBLISHED_CHECK(mv, "Map");
+  return map_set_str_body((ts_map*)ts_obj_ptr(mv), mv, k, v);
+}
+tsv ts_map_set_ref(tsv mv, tsv k, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_map(mv) || !(ts_is_obj(k) || ts_is_func(k)) ||
+                     (TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k)))) return ts_map_set(mv, k, v);
+  TS_PUBLISHED_CHECK(mv, "Map");
+  return map_set_ref_body((ts_map*)ts_obj_ptr(mv), mv, k, v);
 }
 /* The common lookup, without a call: an indexed map and a number key, found
    by the key's very bits (a stored number key is canonical: +0, one NaN) or
@@ -13183,7 +13200,7 @@ void ts_map_clear(tsv mv){
         }
       } else memset(m->index, 0, sizeof(uint32_t)*m->index_cap);
     }
-    m->len=0; m->tombs=0; m->bloom=0;
+    m->len=0; m->tombs=0; m->bloom=0; m->no_direct=0;
   }
 }
 double ts_map_size(tsv mv){
@@ -13648,6 +13665,22 @@ void ts_map_foreach(tsv mv, tsv cb){
 static long set_find(ts_set_t* s, tsv v){
   RT_STAT_INC(map_find_calls);
   if (!s->len) return -1;
+  if (TS_RT_LIKELY(ts_is_str(v))){
+    uint32_t h = ts_str_hash_fast(v);
+    if (s->index) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
+    uint32_t b = ts_mapset_bloom32(h);
+    if ((s->bloom & b) != b) return -1;
+    return mapset_scan(s->elems, s->hashes, s->len, v, h);
+  }
+  if (ts_is_obj(v) || ts_is_func(v)){
+    if (TS_RT_LIKELY(!(TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(v)))){
+      uint32_t h = ts_ref_hash(v);
+      if (s->index) return mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, NULL);
+      uint32_t b = ts_mapset_bloom32(h);
+      if ((s->bloom & b) != b) return -1;
+      return mapset_scan_ident(s->elems, s->len, v);
+    }
+  }
   uint32_t h = sv0_hash(v);
   if (s->index) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
   uint32_t b = ts_mapset_bloom32(h);
@@ -13657,7 +13690,7 @@ static long set_find(ts_set_t* s, tsv v){
 static void set_grow(ts_set_t* s){
   if (s->len < s->cap) return;
   uint32_t old_cap = s->cap;
-  uint32_t nc = old_cap ? old_cap * 2 : 8;
+  uint32_t nc = old_cap ? old_cap * 2 : 4;
   const ts_gc_header* ow = &s->o.h;
   size_t new_bytes = (sizeof(tsv) + sizeof(uint32_t)) * (size_t)nc;
   tsv* ne = (tsv*)gc_owned_alloc(ow, new_bytes);
@@ -13690,34 +13723,7 @@ static void set_compact(ts_set_t* s){
     gc_owned_free(s->index); s->index = nw;
   }
 }
-static tsv set_add_unchecked(tsv sv, tsv v){
-  ts_set_t* s = ts_obj_ptr(sv);
-  uint32_t slot = 0;
-  if (v == TS_MAPSET_NEG_ZERO) v = ts_num(0);   /* a -0 element is stored as +0 */
-  uint32_t h = sv0_hash(v);
-  uint32_t b = ts_mapset_bloom32(h);
-  long i;
-  if (s->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot); }
-  else if (!s->len || (s->bloom & b) != b){ i = -1; }
-  else { RT_STAT_INC(map_find_calls); i = mapset_scan(s->elems, s->hashes, s->len, v, h); }
-  if (i >= 0) return sv;                   /* dedup */
-  set_grow(s);
-  if (s->iteration_order) s->iteration_order[s->len] = s->next_iteration_order++;
-  s->elems[s->len]=v; s->hashes[s->len]=h; s->len++;
-  s->bloom |= b;
-  if (s->index) s->index[slot] = TS_MAPSET_SLOT(s->len - 1u, h, s->index_cap - 1u);
-  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
-  ts_write_barrier(sv, v); return sv;
-}
-tsv ts_set_add(tsv sv, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_set(sv))) return ts_collection_method_dynamic(sv, "add", &v, 1);
-  TS_PUBLISHED_CHECK(sv, "Set");
-  return set_add_unchecked(sv, v);
-}
-tsv ts_set_add_num(tsv sv, double d){
-  if (TS_RT_UNLIKELY(!ts_is_set(sv))){ tsv v = ts_num(d); return ts_collection_method_dynamic(sv, "add", &v, 1); }
-  TS_PUBLISHED_CHECK(sv, "Set");
-  ts_set_t* s = ts_obj_ptr(sv);
+static inline tsv set_add_num_body(ts_set_t* s, tsv sv, double d){
   if (d == 0.0) d = 0.0;
   tsv v = ts_num(d);
   uint32_t h = sv0_hash_num_d(d);
@@ -13741,14 +13747,16 @@ tsv ts_set_add_num(tsv sv, double d){
   if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
   s->elems[idx] = v; s->hashes[idx] = h;
   s->bloom |= b;
-  if (s->index) s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
-  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  if (s->index){
+    s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+    if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
+      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
+    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  }
   return sv;
 }
-tsv ts_set_add_str(tsv sv, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_set(sv) || !ts_is_str(v))) return ts_set_add(sv, v);
-  TS_PUBLISHED_CHECK(sv, "Set");
-  ts_set_t* s = ts_obj_ptr(sv);
+static inline tsv set_add_str_body(ts_set_t* s, tsv sv, tsv v){
   uint32_t h = ts_str_hash_fast(v);
   uint32_t b = ts_mapset_bloom32(h);
   uint32_t slot = 0;
@@ -13762,16 +13770,17 @@ tsv ts_set_add_str(tsv sv, tsv v){
   if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
   s->elems[idx] = v; s->hashes[idx] = h;
   s->bloom |= b;
-  if (s->index) s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
-  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  if (s->index){
+    s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+    if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
+      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
+    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  }
   if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
   return sv;
 }
-tsv ts_set_add_ref(tsv sv, tsv v){
-  if (TS_RT_UNLIKELY(!ts_is_set(sv) || !(ts_is_obj(v) || ts_is_func(v)) ||
-                     (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(v)))) return ts_set_add(sv, v);
-  TS_PUBLISHED_CHECK(sv, "Set");
-  ts_set_t* s = ts_obj_ptr(sv);
+static inline tsv set_add_ref_body(ts_set_t* s, tsv sv, tsv v){
   uint32_t h = ts_ref_hash(v);
   uint32_t b = ts_mapset_bloom32(h);
   uint32_t slot = 0;
@@ -13785,10 +13794,68 @@ tsv ts_set_add_ref(tsv sv, tsv v){
   if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
   s->elems[idx] = v; s->hashes[idx] = h;
   s->bloom |= b;
-  if (s->index) s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
-  mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  if (s->index){
+    s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+    if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
+      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
+    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  }
   if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
   return sv;
+}
+static tsv set_add_unchecked(tsv sv, tsv v){
+  ts_set_t* s = ts_obj_ptr(sv);
+  if (TS_RT_LIKELY(ts_is_str(v))) return set_add_str_body(s, sv, v);
+  if (ts_is_obj(v) || ts_is_func(v)){
+    if (TS_RT_LIKELY(!(TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(v))))
+      return set_add_ref_body(s, sv, v);
+  } else if (ts_is_num(v)){
+    return set_add_num_body(s, sv, ts_to_num(v));
+  }
+  uint32_t slot = 0;
+  uint32_t h = sv0_hash(v);
+  uint32_t b = ts_mapset_bloom32(h);
+  long i;
+  if (s->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot); }
+  else if (!s->len || (s->bloom & b) != b){ i = -1; }
+  else { RT_STAT_INC(map_find_calls); i = mapset_scan(s->elems, s->hashes, s->len, v, h); }
+  if (i >= 0) return sv;                   /* dedup */
+  if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
+  uint32_t idx = s->len++;
+  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
+  s->elems[idx]=v; s->hashes[idx]=h;
+  s->bloom |= b;
+  if (s->index){
+    s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
+    if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
+      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
+    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+  }
+  if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
+  return sv;
+}
+tsv ts_set_add(tsv sv, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv))) return ts_collection_method_dynamic(sv, "add", &v, 1);
+  TS_PUBLISHED_CHECK(sv, "Set");
+  return set_add_unchecked(sv, v);
+}
+tsv ts_set_add_num(tsv sv, double d){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv))){ tsv v = ts_num(d); return ts_collection_method_dynamic(sv, "add", &v, 1); }
+  TS_PUBLISHED_CHECK(sv, "Set");
+  return set_add_num_body((ts_set_t*)ts_obj_ptr(sv), sv, d);
+}
+tsv ts_set_add_str(tsv sv, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv) || !ts_is_str(v))) return ts_set_add(sv, v);
+  TS_PUBLISHED_CHECK(sv, "Set");
+  return set_add_str_body((ts_set_t*)ts_obj_ptr(sv), sv, v);
+}
+tsv ts_set_add_ref(tsv sv, tsv v){
+  if (TS_RT_UNLIKELY(!ts_is_set(sv) || !(ts_is_obj(v) || ts_is_func(v)) ||
+                     (TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(v)))) return ts_set_add(sv, v);
+  TS_PUBLISHED_CHECK(sv, "Set");
+  return set_add_ref_body((ts_set_t*)ts_obj_ptr(sv), sv, v);
 }
 int ts_set_has(tsv sv, tsv v){
   if (TS_RT_UNLIKELY(!ts_is_set(sv))) return ts_truthy(ts_collection_method_dynamic(sv, "has", &v, 1));

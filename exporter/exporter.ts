@@ -1867,6 +1867,18 @@ class Exporter {
     return false;
   }
 
+  /** True for `string`, string literals, template literals, or branded strings
+   *  (`string & { readonly __brand: ... }`). */
+  private isStringLikeType(t: ts.Type): boolean {
+    const F = ts.TypeFlags;
+    if ((t.flags & F.StringLike) !== 0) return true;
+    if (t.isIntersection()) {
+      return t.types.some((c) => (c.flags & F.StringLike) !== 0) &&
+             !t.types.some((c) => (c.flags & (F.NumberLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike | F.Any | F.Unknown)) !== 0);
+    }
+    return false;
+  }
+
   typeSpecForType(t: ts.Type, depth = 0): TypeSpec | undefined {
     if (depth > 6) return undefined;
     const F = ts.TypeFlags;
@@ -1877,7 +1889,7 @@ class Exporter {
       return undefined;
     }
     if (t.flags & F.NumberLike) return { kind: "number", key: "number", refKind: "primitive" };
-    if (t.flags & F.StringLike) return { kind: "string", key: "string", refKind: "reference" };
+    if (this.isStringLikeType(t)) return { kind: "string", key: "string", refKind: "reference" };
     if (t.flags & F.Undefined) return { kind: "undefined", key: "undefined", refKind: "primitive" };
     if (t.flags & F.Null) return { kind: "null", key: "null", refKind: "primitive" };
     if (t.flags & F.Union) {
@@ -1928,7 +1940,7 @@ class Exporter {
     const F = ts.TypeFlags;
     const live = (t.isUnion() ? t.types : [t]).filter(m => !(m.flags & (F.Undefined | F.Null | F.Void)));
     if (live.length === 0) return undefined;
-    if (live.every(m => m.flags & F.StringLike)) return "string";
+    if (live.every(m => this.isStringLikeType(m))) return "string";
     if (live.every(m => m.flags & F.BooleanLike)) return "boolean";
     if (live.every(m => m.flags & F.Object)) {
       // Structural types such as {} and {length: number} can admit primitives.
@@ -1955,13 +1967,31 @@ class Exporter {
     let t: ts.Type;
     try { t = this.checker.getTypeAtLocation(expr); } catch { return undefined; }
     const F = ts.TypeFlags;
-    if (this.typeHasAnyOrUnknown(t)) return undefined;
-    const members = (t.flags & F.Union) ? (t as ts.UnionType).types : [t];
-    const live = members.filter((m) => !(m.flags & (F.Undefined | F.Null | F.Void)));
-    if (live.length === 0) return undefined;
-    if (live.every((m) => (m.flags & F.StringLike) !== 0)) return "string";
-    if (live.every((m) => (m.flags & F.Object) !== 0)) return "reference";
-    return undefined;
+    const classify = (ty: ts.Type, depth: number): "string" | "reference" | undefined => {
+      if (depth > 4 || this.typeHasAnyOrUnknown(ty)) return undefined;
+      const members = (ty.flags & F.Union) ? (ty as ts.UnionType).types : [ty];
+      const live = members.filter((m) => !(m.flags & (F.Undefined | F.Null | F.Void)));
+      if (live.length === 0) return undefined;
+      let kind: "string" | "reference" | undefined;
+      for (const m of live) {
+        let mk: "string" | "reference" | undefined;
+        if (this.isStringLikeType(m)) {
+          mk = "string";
+        } else if ((m.flags & F.Object) !== 0) {
+          mk = "reference";
+        } else if (m.isIntersection()) {
+          if (m.types.every((c) => (c.flags & F.Object) !== 0)) mk = "reference";
+        } else if ((m.flags & F.TypeParameter) !== 0) {
+          const bc = this.checker.getBaseConstraintOfType(m);
+          if (bc && bc !== m) mk = classify(bc, depth + 1);
+        }
+        if (mk === undefined) return undefined;
+        if (kind === undefined) kind = mk;
+        else if (kind !== mk) return undefined;
+      }
+      return kind;
+    };
+    return classify(t, 0);
   }
 
   typeSpecOfExpr(expr: ts.Expression): TypeSpec | undefined {
@@ -2560,7 +2590,7 @@ class Exporter {
     if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return true;
     try {
       const t = this.checker.getTypeAtLocation(e);
-      return (t.flags & ts.TypeFlags.StringLike) !== 0;
+      return t.isUnion() ? t.types.every((m) => this.isStringLikeType(m)) : this.isStringLikeType(t);
     } catch {
       return false;
     }
@@ -2589,7 +2619,7 @@ class Exporter {
     if (!this.isStringLikeExpr(parts[0]) && !this.isStringLikeExpr(parts[1])) return undefined;
     try {
       const t = this.checker.getTypeAtLocation(node);
-      if ((t.flags & ts.TypeFlags.StringLike) === 0) return undefined;
+      if (!this.isStringLikeType(t)) return undefined;
     } catch {
       return undefined;
     }
@@ -8511,9 +8541,9 @@ class Exporter {
               }
               const recvL = this.lowerExpr(ctx, fn.expression);
               const argLs = this.lowerSequenced(ctx, node.arguments);
-              // a collection lookup's key: the checker's kind of the key goes on
-              // the key local as a hint for the emitter's inline probe
-              if ((bname === "map.get" || bname === "map.has" || bname === "set.has") && argLs.length >= 1) {
+              // a collection lookup or write key: the checker's kind of the key goes on
+              // the key local as a hint for the emitter's inline probe / specialized helper
+              if ((bname === "map.get" || bname === "map.has" || bname === "map.set" || bname === "set.has" || bname === "set.add") && argLs.length >= 1) {
                 const kk = this.keyKindOfExpr(node.arguments[0]);
                 const kl = ctx.locals[argLs[0]];
                 if (kk !== undefined && kl && kl.keyKind === undefined) kl.keyKind = kk;
@@ -13471,7 +13501,7 @@ class Exporter {
         const members = (t as ts.UnionType).types.filter((m) => !(m.flags & (F.Undefined | F.Null | F.Void)));
         if (members.length === 1) t = members[0];
       }
-      if (t.flags & (F.String | F.StringLiteral)) return "string";
+      if (this.isStringLikeType(t)) return "string";
       const sym = t.getSymbol();
       // A user class shadowing a builtin name (`class Map {}`) is NOT a builtin
       // receiver — its methods are user methods, dispatched normally. Only the genuine

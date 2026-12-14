@@ -147,8 +147,10 @@ while IFS= read -r name; do
     ts_map_has_ref | \
     ts_set_probe_str | \
     ts_set_probe_ref | \
+    ts_set_probe_num | \
     ts_set_has_str | \
     ts_set_has_ref | \
+    ts_set_has_num | \
     ts_eq_num | \
     ts_new_sized_site_in | \
     ts_new_compact_site_in | \
@@ -176,6 +178,7 @@ while IFS= read -r name; do
     ts_map_has_num_pure_try | \
     ts_set_has_str_pure_try | \
     ts_set_has_ref_pure_try | \
+    ts_set_has_num_pure_try | \
     ts_map_size_pure_try | \
     ts_set_size_pure_try | \
     ts_map_has_num) ;;
