@@ -17646,14 +17646,64 @@ fn infer_program_param_facts(
         }
     }
     // A fact is an integer's: what a generic entry can hold an argument to (`ts_param_i64_fits`).
-    for facts in by_func.values_mut() {
-        for fact in facts.values_mut() {
+    // Drop caller facts that add no precision beyond a parameter's `TO_INT32_PARAMS` truncation:
+    // `merge_to_int32_facts` already supplies `[-2^31, 2^31-1]` inside the body, and `ParamKind::I32`
+    // coerces arbitrary generic-entry arguments via `ts_to_int32` without emitting a duplicate `__wide` clone.
+    for (&func_id, facts) in &mut by_func {
+        for (&param_id, fact) in facts.iter_mut() {
             if !fact.i64_safe {
+                *fact = NumFact::unknown();
+            } else if is_to_int32_param(func_id, param_id) && fact_subsumed_by_to_int32(fact) {
                 *fact = NumFact::unknown();
             }
         }
     }
     by_func
+}
+
+/// True when `fact` carries no range/sign/const information strictly tighter than a
+/// `ToInt32` truncation (`[-2^31, 2^31-1]`, signed, may be zero).
+fn fact_subsumed_by_to_int32(fact: &NumFact) -> bool {
+    fact.const_i64.is_none()
+        && !fact.nonneg
+        && fact.maybe_zero
+        && fact.min_i64.is_none_or(|lo| lo <= i32::MIN as i64)
+        && fact.max_i64.is_none_or(|hi| hi >= i32::MAX as i64)
+}
+
+#[cfg(test)]
+mod to_int32_fact_tests {
+    use super::{fact_subsumed_by_to_int32, NumFact};
+
+    #[test]
+    fn drops_redundant_to_int32_facts_and_keeps_tighter_ones() {
+        let wide_i32 = NumFact {
+            i64_safe: true,
+            nonneg: false,
+            maybe_zero: true,
+            const_i64: None,
+            min_i64: Some(i32::MIN as i64),
+            max_i64: Some(i32::MAX as i64),
+        };
+        assert!(fact_subsumed_by_to_int32(&wide_i32));
+
+        let unbounded_i64 = NumFact {
+            i64_safe: true,
+            nonneg: false,
+            maybe_zero: true,
+            const_i64: None,
+            min_i64: None,
+            max_i64: None,
+        };
+        assert!(fact_subsumed_by_to_int32(&unbounded_i64));
+
+        // Tighter facts (nonneg, nonzero, const, narrower min/max) must be preserved.
+        assert!(!fact_subsumed_by_to_int32(&NumFact { nonneg: true, ..wide_i32.clone() }));
+        assert!(!fact_subsumed_by_to_int32(&NumFact { maybe_zero: false, ..wide_i32.clone() }));
+        assert!(!fact_subsumed_by_to_int32(&NumFact { const_i64: Some(42), ..wide_i32.clone() }));
+        assert!(!fact_subsumed_by_to_int32(&NumFact { min_i64: Some(-10), ..wide_i32.clone() }));
+        assert!(!fact_subsumed_by_to_int32(&NumFact { max_i64: Some(100), ..wide_i32 }));
+    }
 }
 
 thread_local! {

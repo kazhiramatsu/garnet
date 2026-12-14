@@ -747,6 +747,13 @@ static int gc_payload_block_run(uint32_t bi, unsigned cls, char** ptr, char** en
   if (b->epoch != g_payload_epoch){ b->epoch = g_payload_epoch; b->cursor = 0; }
   uint32_t size = g_pclass_size[cls], lim = g_pclass_lim[cls];
   if (b->live + size > lim || b->cursor >= lim){ b->cursor = lim; return 0; }
+  if (b->live == 0){
+    char* base = gc_block_base(bi);
+    *ptr = base + b->cursor;
+    *end = base + lim;
+    b->cursor = lim;
+    return 1;
+  }
   const uint64_t* bm = gc_block_bitmap(bi);
   const uint64_t* starts = g_pclass_starts[cls];
   uint32_t g = b->cursor >> 4, w = g >> 6;
@@ -969,13 +976,14 @@ static int g_alloc_every_slow = 0;
 static ts_gc_header** g_survivors = NULL;
 static size_t g_survivors_len = 0, g_survivors_cap = 0;
 #endif
+__attribute__((noinline)) static void gc_survivor_grow(void){
+  size_t next = g_survivors_cap ? g_survivors_cap * 2 : 4096;
+  ts_gc_header** grown = (ts_gc_header**)realloc(g_survivors, sizeof(ts_gc_header*) * next);
+  if (!grown) ts_abort_msg("out of memory growing the survivor list");
+  g_survivors = grown; g_survivors_cap = next;
+}
 static inline void gc_survivor_push(ts_gc_header* h){
-  if (TS_RT_UNLIKELY(g_survivors_len == g_survivors_cap)){
-    size_t next = g_survivors_cap ? g_survivors_cap * 2 : 4096;
-    ts_gc_header** grown = (ts_gc_header**)realloc(g_survivors, sizeof(ts_gc_header*) * next);
-    if (!grown) ts_abort_msg("out of memory growing the survivor list");
-    g_survivors = grown; g_survivors_cap = next;
-  }
+  if (TS_RT_UNLIKELY(g_survivors_len == g_survivors_cap)) gc_survivor_grow();
   g_survivors[g_survivors_len++] = h;
 }
 static inline void gc_young_log_once(ts_gc_header* h){
@@ -2421,7 +2429,7 @@ ts_alloc_site g_alloc_sites[TS_ALLOC_SITE_MAX + 1u];   /* (ts_rt.h: the struct, 
 static uint16_t* g_site_touched = NULL;
 static uint32_t g_site_touched_len = 0, g_site_touched_cap = 0;
 #endif
-static void gc_site_touch(ts_alloc_site* s, uint16_t id){
+__attribute__((noinline)) static void gc_site_touch(ts_alloc_site* s, uint16_t id){
   s->touched = 1;
   if (TS_RT_UNLIKELY(g_site_touched_len == g_site_touched_cap)){
     uint32_t next = g_site_touched_cap ? g_site_touched_cap * 2u : 256u;
@@ -9352,13 +9360,31 @@ tsv ts_read_stdin(void){
 }
 
 /* ---------------- mark/sweep ---------------- */
+typedef struct {
+  uintptr_t cage_base;
+  uintptr_t cage_bytes;
+#if TS_ISO_MODE
+  const uint32_t* block_owner;
+  uint32_t iso_id;
+#endif
+} gc_mark_ctx;
+static inline gc_mark_ctx gc_mark_ctx_load(void){
+  gc_mark_ctx c;
+  c.cage_base = (uintptr_t)g_cage_base;
+  c.cage_bytes = g_cage_bytes;
+#if TS_ISO_MODE
+  c.block_owner = g_cage_block_owner;
+  c.iso_id = ISO()->iso_id;
+#endif
+  return c;
+}
 static inline void gc_scan_cell(ts_gc_header* h, gc_mark_mode mode, int depth);
 static void gc_scan_cell_young(ts_gc_header* h, int depth);
 static void gc_scan_cell_full(ts_gc_header* h, int depth);
 static void gc_scan_cell_generic(ts_gc_header* h, gc_mark_mode mode, int depth);
 static __attribute__((noinline)) void gc_scan_async_cell(ts_gc_header* h, gc_mark_mode mode, int depth);
 static void gc_mark_async_roots(gc_mark_mode mode);
-TS_RT_ALWAYS_INLINE void gc_mark_class_fields(ts_object* o, gc_mark_mode mode, int depth, int stable);
+TS_RT_ALWAYS_INLINE void gc_mark_class_fields_ctx(ts_object* o, gc_mark_ctx ctx, gc_mark_mode mode, int depth, int stable);
 static void gc_weak_fixpoint_and_prune(gc_mark_mode mode);
 static void gc_symbol_weak_prune(int young);
 
@@ -9392,13 +9418,14 @@ static void gc_weak_enqueue(ts_gc_header* h){
   }
   g_weak_work[g_weak_work_len++] = h;
 }
-static void gc_markstack_push(ts_gc_header* h){
-  if (g_markstack_len == g_markstack_cap){
-    size_t next = g_markstack_cap ? g_markstack_cap * 2 : 8192;
-    ts_gc_header** grown = (ts_gc_header**)realloc(g_markstack, sizeof(ts_gc_header*) * next);
-    if (!grown) ts_abort_msg("out of memory growing GC mark stack");
-    g_markstack = grown; g_markstack_cap = next;
-  }
+__attribute__((noinline)) static void gc_markstack_grow(void){
+  size_t next = g_markstack_cap ? g_markstack_cap * 2 : 8192;
+  ts_gc_header** grown = (ts_gc_header**)realloc(g_markstack, sizeof(ts_gc_header*) * next);
+  if (!grown) ts_abort_msg("out of memory growing GC mark stack");
+  g_markstack = grown; g_markstack_cap = next;
+}
+static inline void gc_markstack_push(ts_gc_header* h){
+  if (TS_RT_UNLIKELY(g_markstack_len == g_markstack_cap)) gc_markstack_grow();
   g_markstack[g_markstack_len++] = h;
 #ifdef TSAOT_RT_STATS
   if (g_markstack_len > g_rt_stats.mark_stack_peak) g_rt_stats.mark_stack_peak = g_markstack_len;
@@ -9447,6 +9474,21 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_slow_impl(ts_gc_header* h, gc_mark_mode m
   else if (mode == GC_MARK_FULL) gc_scan_cell_full(h, depth + 1);
   else gc_scan_cell_generic(h, mode, depth + 1);
 }
+__attribute__((noinline, cold)) static void gc_mark_check_freed_cold(ts_gc_header* h, uint32_t hw){
+  if (((hw >> 16) & 0xFFu) == GC_GEN_FREED) gc_freed_reached(h);
+}
+__attribute__((noinline)) static void gc_mark_visit_slow_young_cell(ts_gc_header* h, int depth){
+  uint8_t kind = h->kind;
+  if (TS_RT_UNLIKELY(!gc_kind_valid(kind))) return;
+#if !TS_ISO_MODE
+  if (TS_RT_UNLIKELY(g_shared_regions_exist) && gc_cell_block(h)->state == GC_BLK_REGION) return;
+#endif
+  h->mark = 1;
+  gc_survivor_push(h);
+  if (kind == TS_KIND_STRING ? !(((const ts_string*)h)->flags & TS_STR_FLAG_VIEW) : kind == TS_KIND_BIGINT) return;
+  if (depth >= TS_GC_MARK_DEPTH_MAX) gc_markstack_push(h);
+  else gc_scan_cell_young(h, depth + 1);
+}
 __attribute__((noinline)) static void gc_mark_visit_slow_young(ts_gc_header* h, int depth){
   gc_mark_visit_slow_impl(h, GC_MARK_YOUNG, depth);
 }
@@ -9461,80 +9503,95 @@ static inline void gc_mark_visit_slow(ts_gc_header* h, gc_mark_mode mode, int de
   else if (mode == GC_MARK_FULL) gc_mark_visit_slow_full(h, depth);
   else gc_mark_visit_slow_generic(h, mode, depth);
 }
-/* Per-edge fast filter stays inline (tag test + header loads); the mark+scan
-   goes through the outlined slow path so the scan loops stay compact. A
-   reference outside the cage (NULL among them) is not a heap cell, and one
-   inside is marked only when its header reads as a live cell (a valid kind,
-   YOUNG or OLD): references are made by boxing a cell's first byte, and a
-   cell block keeps its size class, so only a bug could name anything else
-   (a freed cell in protect mode is reported as the dangling reference). */
-TS_RT_ALWAYS_INLINE void gc_mark_visit_impl(tsv v, gc_mark_mode mode, int depth){
-  RT_STAT_INC(mark_edges);
-  if (!ts_heap_ref(v)) return;
-  uint64_t payload = ts_payload(v);
-  ts_gc_header* h;
-  /* A reference outside the cage is validated (a stack or SROA cell is marked and scanned; null, the zero
-     word of memory never written, and a static literal are not followed). */
-  if (TS_RT_UNLIKELY((uintptr_t)payload - (uintptr_t)g_cage_base >= g_cage_bytes)){
-    if (!payload) return;
-    h = ts_heap_ptr(v);
-    if (!h) return;
+__attribute__((noinline)) static void gc_mark_visit_noncage(tsv v, gc_mark_mode mode, int depth){
+  if (!ts_payload(v)) return;
+  ts_gc_header* h = ts_heap_ptr(v);
+  if (!h) return;
 #if TS_ISO_MODE
-    /* Process-shared static/canonical flat strings (TS_GEN_NONHEAP) are immutable
-       leaves; never write h->mark on them from concurrent GC threads. */
-    if (h->kind == TS_KIND_STRING && !(((const ts_string*)h)->flags & TS_STR_FLAG_VIEW)) return;
+  /* Process-shared static/canonical flat strings (TS_GEN_NONHEAP) are immutable
+     leaves; never write h->mark on them from concurrent GC threads. */
+  if (h->kind == TS_KIND_STRING && !(((const ts_string*)h)->flags & TS_STR_FLAG_VIEW)) return;
 #endif
-  } else {
-    h = (ts_gc_header*)(uintptr_t)payload;
-#if TS_ISO_MODE
-    {
-      uint32_t bi = (uint32_t)(((uintptr_t)h - (uintptr_t)g_cage_base) >> GC_BLOCK_SHIFT);
-      if (TS_RT_UNLIKELY(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED) != ISO()->iso_id)) return;
-    }
-#endif
-    if (mode == GC_MARK_YOUNG && TS_RT_LIKELY(h->gen == TS_GEN_OLD)){
-      RT_STAT_INC(mark_old_edges);
-      return;
-    }
-    if (TS_RT_UNLIKELY(h->gen > TS_GEN_OLD || !gc_kind_valid(h->kind))){
-      if (h->gen == GC_GEN_FREED) gc_freed_reached(h);
-      return;
-    }
-#if TS_ISO_MODE
-    if (TS_RT_UNLIKELY(h->flags & TS_HDR_PUBLISHED)) return;
-#else
-    /* a shared worker's region (the parent, a checker forked from it): read
-       in place, never marked or scanned here. Its cells reach only region
-       cells and the pre-fork cells the frame rooted
-       (docs/published_graphs_design.md); a mark written here would reach
-       every process mapping the region. (Stack cells above are never in a region.) */
-    if (TS_RT_UNLIKELY(g_shared_regions_exist) && gc_cell_block(h)->state == GC_BLK_REGION) return;
-#endif
-  }
   if (h->mark) return;
-  /* The fast minor filter already rejected old cage cells. Valid roots
-     outside the cage have generation NONHEAP. */
   if (mode == GC_MARK_GENERIC_YOUNG && h->gen == TS_GEN_OLD){
     RT_STAT_INC(mark_old_edges);
     return;
   }
   gc_mark_visit_slow(h, mode, depth);
 }
-static void gc_mark_visit_young(tsv v, int depth){ gc_mark_visit_impl(v, GC_MARK_YOUNG, depth); }
-static void gc_mark_visit_full(tsv v, int depth){ gc_mark_visit_impl(v, GC_MARK_FULL, depth); }
+/* Per-edge fast filter stays inline (tag test + hoisted cage/isolate check + single 32-bit
+   header load); non-cage pointers and mark+scan go through outlined slow paths so scan loops
+   stay compact and never spill or call out of line for non-heap / old / marked / published edges. */
+TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode mode, int depth){
+  RT_STAT_INC(mark_edges);
+  if (!ts_heap_ref(v)) return;
+  uintptr_t payload = (uintptr_t)ts_payload(v);
+  uintptr_t off = payload - ctx.cage_base;
+  if (TS_RT_UNLIKELY(off >= ctx.cage_bytes)){
+    gc_mark_visit_noncage(v, mode, depth);
+    return;
+  }
+  ts_gc_header* h = (ts_gc_header*)payload;
+#if TS_ISO_MODE
+  uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
+  if (TS_RT_UNLIKELY(__atomic_load_n(&ctx.block_owner[bi], __ATOMIC_RELAXED) != ctx.iso_id)) return;
+#endif
+  if (mode == GC_MARK_YOUNG){
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* Pack bytes [kind, mark, gen, flags] into one 32-bit load: reject mark!=0, gen!=YOUNG (0),
+       and TS_HDR_PUBLISHED in a single test without cold-outlining the live young branch. */
+    uint32_t hw;
+    memcpy(&hw, h, 4);
+    if (TS_RT_LIKELY((hw & (0x00FFFF00u | ((uint32_t)TS_HDR_PUBLISHED << 24))) != 0u)){
+      /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have bit 17 clear; only NONHEAP(2)/FREED(3) set it. */
+      if (TS_RT_UNLIKELY(hw & (2u << 16))) gc_mark_check_freed_cold(h, hw);
+#ifdef TSAOT_RT_STATS
+      if (((hw >> 16) & 0xFFu) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
+#endif
+      return;
+    }
+#else
+    if (TS_RT_LIKELY(h->mark || h->gen != TS_GEN_YOUNG || (h->flags & TS_HDR_PUBLISHED))){
+      if (TS_RT_UNLIKELY(h->gen == GC_GEN_FREED)) gc_freed_reached(h);
+#ifdef TSAOT_RT_STATS
+      if (h->gen == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
+#endif
+      return;
+    }
+#endif
+    gc_mark_visit_slow_young_cell(h, depth);
+    return;
+  }
+  if (TS_RT_UNLIKELY(h->gen > TS_GEN_OLD || !gc_kind_valid(h->kind))){
+    if (h->gen == GC_GEN_FREED) gc_freed_reached(h);
+    return;
+  }
+#if TS_ISO_MODE
+  if (TS_RT_UNLIKELY(h->flags & TS_HDR_PUBLISHED)) return;
+#else
+  if (TS_RT_UNLIKELY(g_shared_regions_exist) && gc_cell_block(h)->state == GC_BLK_REGION) return;
+#endif
+  if (h->mark) return;
+  if (mode == GC_MARK_GENERIC_YOUNG && h->gen == TS_GEN_OLD){
+    RT_STAT_INC(mark_old_edges);
+    return;
+  }
+  gc_mark_visit_slow(h, mode, depth);
+}
+static void gc_mark_visit_young(tsv v, int depth){ gc_mark_visit_ctx(v, gc_mark_ctx_load(), GC_MARK_YOUNG, depth); }
+static void gc_mark_visit_full(tsv v, int depth){ gc_mark_visit_ctx(v, gc_mark_ctx_load(), GC_MARK_FULL, depth); }
 static void gc_mark_visit_generic(tsv v, gc_mark_mode mode, int depth){
-  gc_mark_visit_impl(v, gc_marking_young(mode) ? GC_MARK_GENERIC_YOUNG : GC_MARK_GENERIC_FULL, depth);
+  gc_mark_visit_ctx(v, gc_mark_ctx_load(), gc_marking_young(mode) ? GC_MARK_GENERIC_YOUNG : GC_MARK_GENERIC_FULL, depth);
 }
 TS_RT_ALWAYS_INLINE void gc_mark_visit(tsv v, gc_mark_mode mode, int depth){
   if (mode == GC_MARK_YOUNG) gc_mark_visit_young(v, depth);
   else if (mode == GC_MARK_FULL) gc_mark_visit_full(v, depth);
   else gc_mark_visit_generic(v, mode, depth);
 }
-/* Always inlined: the scan of cells is the collector's hot loop, and clang's
-   own choice flips with unrelated edits (adding the cold root sites of
-   docs/gc_v2_design.md §6.5 step 1b made it call this out of line from
-   gc_scan_cell: +1.1% instructions on the compiler). Cells never move, so
-   a slot is only read (`stable` no longer matters). */
+TS_RT_ALWAYS_INLINE void gc_visit_slot_ctx(tsv* slot, gc_mark_ctx ctx, gc_mark_mode mode, int depth, int stable){
+  (void)stable;
+  gc_mark_visit_ctx(*slot, ctx, mode, depth);
+}
 TS_RT_ALWAYS_INLINE void gc_visit_slot(tsv* slot, gc_mark_mode mode, int depth, int stable){
   (void)stable;
   gc_mark_visit(*slot, mode, depth);
@@ -9678,6 +9735,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_common_props_impl(ts_object* o, gc_mark_mode mo
       RT_STAT_INC(remset_full_scans); RT_STAT_ADD(remset_full_slots, m->len);
     }
   }
+  const gc_mark_ctx ctx = gc_mark_ctx_load();
   if (obj_shaped(o)){
     if (!m->len) return;
     const ts_key* ks = g_ts_shape_keys[ts_obj_shape_id(o)];
@@ -9692,13 +9750,14 @@ TS_RT_ALWAYS_INLINE void gc_mark_common_props_impl(ts_object* o, gc_mark_mode mo
         if ((fl[i] & TS_PROP_INT32) ? TS_TOP16(w) != TS_SEL_INT32 : TS_TOP16(w) == TS_SEL_INT32)
           ts_value_check_failed((fl[i] & TS_PROP_INT32) ? "an integer slot whose word is no small integer" : "a small integer in a slot that is no integer slot", w); }
 #endif
-      gc_visit_slot(ts_obj_slot_ptr(o, i), mode, depth, stable);
+      gc_visit_slot_ctx(ts_obj_slot_ptr(o, i), ctx, mode, depth, stable);
     }
     return;
   }
+  ts_prop* props = m->props;
   for (uint32_t i=first;i<end;i++){
-    gc_mark_property_key(m->props[i].key, mode, depth);
-    gc_visit_slot(&m->props[i].val, mode, depth, stable);
+    gc_mark_property_key(props[i].key, mode, depth);
+    gc_visit_slot_ctx(&props[i].val, ctx, mode, depth, stable);
   }
 }
 static void gc_mark_common_props_young(ts_object* o, int depth, int stable){
@@ -9728,16 +9787,16 @@ static void gc_mark_drain(gc_mark_mode mode){
   else if (mode == GC_MARK_FULL) gc_mark_drain_full();
   else gc_mark_drain_impl(gc_marking_young(mode) ? GC_MARK_GENERIC_YOUNG : GC_MARK_GENERIC_FULL);
 }
-TS_RT_ALWAYS_INLINE void gc_mark_compact_ext(ts_object* o, gc_mark_mode mode, int depth, int stable){
+TS_RT_ALWAYS_INLINE void gc_mark_compact_ext_ctx(ts_object* o, gc_mark_ctx ctx, gc_mark_mode mode, int depth, int stable){
   if (TS_RT_UNLIKELY(o->shape & TS_SHAPE_HAS_EXT_BIT)){
 #if TS_ISO_MODE
     tsv cp = TS_UNDEFINED;
-    if (compact_ext_get_proto(o, &cp)) gc_mark_visit(cp, mode, depth);
+    if (compact_ext_get_proto(o, &cp)) gc_mark_visit_ctx(cp, ctx, mode, depth);
     if (compact_ext_get_dyn(o)) gc_mark_common_props(o, mode, depth, stable);
 #else
     ts_compact_ext* ce = compact_ext_find(o);
     if (ce){
-      if (ce->has_proto) gc_visit_slot(&ce->proto, mode, depth, stable);
+      if (ce->has_proto) gc_visit_slot_ctx(&ce->proto, ctx, mode, depth, stable);
       if (ce->dyn) gc_mark_common_props(o, mode, depth, stable);
     }
 #endif
@@ -9746,37 +9805,41 @@ TS_RT_ALWAYS_INLINE void gc_mark_compact_ext(ts_object* o, gc_mark_mode mode, in
 TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, int depth){
   if (!h) return;
   RT_STAT_INC(kind_scan[h->kind]);
+  const gc_mark_ctx ctx = gc_mark_ctx_load();
   /* slots of a cell that cannot move during this collection may be rewritten */
   int stable = h->gen != TS_GEN_YOUNG;
   if (h->kind==TS_KIND_OBJECT){ ts_object* o=(ts_object*)h;
-    gc_mark_class_fields(o, mode, depth, stable);
+    gc_mark_class_fields_ctx(o, ctx, mode, depth, stable);
     if (TS_RT_LIKELY(o->shape & TS_SHAPE_COMPACT_BIT)){
-      gc_mark_compact_ext(o, mode, depth, stable);
+      gc_mark_compact_ext_ctx(o, ctx, mode, depth, stable);
     } else {
       gc_mark_common_props(o, mode, depth, stable);
-      gc_visit_slot(&o->proto, mode, depth, stable);
+      gc_visit_slot_ctx(&o->proto, ctx, mode, depth, stable);
     }
   } else if (h->kind==TS_KIND_ACCESSOR){ ts_accessor* ac=(ts_accessor*)h;
-    gc_visit_slot(&ac->getter, mode, depth, stable);
-    gc_visit_slot(&ac->setter, mode, depth, stable);
+    gc_visit_slot_ctx(&ac->getter, ctx, mode, depth, stable);
+    gc_visit_slot_ctx(&ac->setter, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_SYMBOL){ ts_symbol* sy=(ts_symbol*)h;
-    gc_visit_slot(&sy->description, mode, depth, stable);
+    gc_visit_slot_ctx(&sy->description, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_STRING){ ts_string* s=(ts_string*)h;
-    if (s->flags & TS_STR_FLAG_VIEW) gc_visit_slot(&s->parent, mode, depth, stable);
+    if (s->flags & TS_STR_FLAG_VIEW) gc_visit_slot_ctx(&s->parent, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_FUNC){ ts_func* f=(ts_func*)h;
-    if (gc_marking_young(mode)) RT_STAT_ADD(kind_minor_elements[h->kind], f->envlen);
-    gc_scan_payload(f->env);
-    for (uint32_t i=0;i<f->envlen;i++) gc_visit_slot(&f->env[i], mode, depth, stable);
+    uint32_t elen = f->envlen;
+    tsv* env = f->env;
+    if (gc_marking_young(mode)) RT_STAT_ADD(kind_minor_elements[h->kind], elen);
+    gc_scan_payload(env);
+    for (uint32_t i=0;i<elen;i++) gc_visit_slot_ctx(&env[i], ctx, mode, depth, stable);
     gc_mark_common_props((ts_object*)f, mode, depth, stable);
-    gc_visit_slot(&f->prototype_prop, mode, depth, stable);
-    gc_visit_slot(&f->o.proto, mode, depth, stable);
+    gc_visit_slot_ctx(&f->prototype_prop, ctx, mode, depth, stable);
+    gc_visit_slot_ctx(&f->o.proto, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_ARRAY){ ts_array* a=(ts_array*)h;
     if (ts_array_sparse(a)) gc_scan_payload(array_sparse_table(a));
     else if (a->data && !array_uses_inline(a)) gc_scan_payload(array_base(a));
     if (ts_array_sparse(a)){
       /* side table (far stores): every entry; a sparse store dirties the whole cell */
       ts_sparse_elems* s = array_sparse_table(a); tsv* vals = sparse_vals(s);
-      for (uint32_t i=0;i<=s->mask;i++) if (s->keys[i] != ARRAY_SPARSE_EMPTY) gc_visit_slot(&vals[i], mode, depth, stable);
+      uint32_t smask = s->mask; uint32_t* skeys = s->keys;
+      for (uint32_t i=0;i<=smask;i++) if (skeys[i] != ARRAY_SPARSE_EMPTY) gc_visit_slot_ctx(&vals[i], ctx, mode, depth, stable);
       if (gc_marking_young(mode)) RT_STAT_ADD(kind_minor_elements[h->kind], s->count);
     } else {
       uint32_t first = 0, end = a->len;
@@ -9787,10 +9850,11 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
         if (end > a->len) end = a->len;
       }
       if (gc_marking_young(mode) && end > first) RT_STAT_ADD(kind_minor_elements[h->kind], end - first);
-      for (uint32_t i=first;i<end;i++) gc_visit_slot(&a->data[i], mode, depth, stable);
+      tsv* data = a->data;
+      for (uint32_t i=first;i<end;i++) gc_visit_slot_ctx(&data[i], ctx, mode, depth, stable);
     }
     /* compact header: rare custom prototype and named-property map live in compact_ext. */
-    gc_mark_compact_ext((ts_object*)a, mode, depth, stable);
+    gc_mark_compact_ext_ctx((ts_object*)a, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_MAP){ ts_map* m=(ts_map*)h;
     gc_scan_payload(m->keys);
     gc_scan_payload(m->index); gc_scan_payload(m->iteration_order);
@@ -9806,34 +9870,40 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
         if (end > m->len) end = m->len;
       }
       if (gc_marking_young(mode) && end > first) RT_STAT_ADD(kind_minor_elements[h->kind], 2ull * (end - first));
+      tsv* keys = m->keys;
+      tsv* vals = m->vals;
       for (uint32_t i=first;i<end;i++){
-        gc_visit_slot(&m->keys[i], mode, depth, stable);
-        gc_visit_slot(&m->vals[i], mode, depth, stable);
+        gc_visit_slot_ctx(&keys[i], ctx, mode, depth, stable);
+        gc_visit_slot_ctx(&vals[i], ctx, mode, depth, stable);
       }
     }
-    gc_mark_compact_ext((ts_object*)m, mode, depth, stable);
+    gc_mark_compact_ext_ctx((ts_object*)m, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_SET){ ts_set_t* st=(ts_set_t*)h;
     gc_scan_payload(st->elems);
     gc_scan_payload(st->index); gc_scan_payload(st->iteration_order);
     if (gc_marking_young(mode) && !st->weak) RT_STAT_ADD(kind_minor_elements[h->kind], st->len);
     if (st->weak){ gc_weak_enqueue(h); }
-    else for (uint32_t i=0;i<st->len;i++) gc_visit_slot(&st->elems[i], mode, depth, stable);
-    gc_mark_compact_ext((ts_object*)st, mode, depth, stable);
+    else {
+      tsv* elems = st->elems;
+      uint32_t slen = st->len;
+      for (uint32_t i=0;i<slen;i++) gc_visit_slot_ctx(&elems[i], ctx, mode, depth, stable);
+    }
+    gc_mark_compact_ext_ctx((ts_object*)st, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_REGEXP){ ts_regexp* r=(ts_regexp*)h;
-    gc_visit_slot(&r->source, mode, depth, stable);
+    gc_visit_slot_ctx(&r->source, ctx, mode, depth, stable);
     gc_mark_common_props(&r->o, mode, depth, stable);
-    gc_visit_slot(&r->o.proto, mode, depth, stable);
+    gc_visit_slot_ctx(&r->o.proto, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_PROXY){ ts_proxy* px=(ts_proxy*)h;
-    gc_visit_slot(&px->target, mode, depth, stable); gc_visit_slot(&px->handler, mode, depth, stable);
-    gc_visit_slot(&px->priv, mode, depth, stable);
+    gc_visit_slot_ctx(&px->target, ctx, mode, depth, stable); gc_visit_slot_ctx(&px->handler, ctx, mode, depth, stable);
+    gc_visit_slot_ctx(&px->priv, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_TYPEDARRAY){ ts_typedarray* ta=(ts_typedarray*)h;
     /* the view's data points into its buffer's bytes, which never move */
-    gc_visit_slot(&ta->buffer, mode, depth, stable);
+    gc_visit_slot_ctx(&ta->buffer, ctx, mode, depth, stable);
     gc_mark_common_props((ts_object*)ta, mode, depth, stable);
-    gc_visit_slot(&ta->o.proto, mode, depth, stable);
+    gc_visit_slot_ctx(&ta->o.proto, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_ARRAYBUFFER){ ts_arraybuffer* ab=(ts_arraybuffer*)h;
     gc_mark_common_props((ts_object*)ab, mode, depth, stable);
-    gc_visit_slot(&ab->o.proto, mode, depth, stable);
+    gc_visit_slot_ctx(&ab->o.proto, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_PROMISE || h->kind==TS_KIND_CORO){
     gc_scan_async_cell(h, mode, depth);
   }
@@ -9965,13 +10035,24 @@ TS_RT_ALWAYS_INLINE size_t gc_cell_promote(ts_gc_header* h){
 /* After marking (both collections): the young cells the marker reached are
    promoted in place (coroutine frames re-enroll in the remembered set). */
 static void gc_promote_survivors(void){
-  for (size_t i = 0; i < g_survivors_len; i++){
-    ts_gc_header* h = g_survivors[i];
+  ts_gc_header** surv = g_survivors;
+  size_t n = g_survivors_len;
+  ts_alloc_site* as = g_alloc_sites;
+  size_t added = 0;
+  for (size_t i = 0; i < n; i++){
+    if (i + 4 < n) __builtin_prefetch(surv[i + 4], 1, 0);
+    ts_gc_header* h = surv[i];
     G0_FATE(h, G0_PROMOTED);
-    if (h->spare) gc_site_count(h->spare);
-    g_old_bytes += gc_cell_heap_bytes(h, gc_cell_promote(h));
-    if (h->kind == TS_KIND_CORO) ts_gc_remember(h);
+    uint16_t site = h->spare;
+    if (site && as){
+      ts_alloc_site* s = &as[site];
+      s->counted++;
+      if (TS_RT_UNLIKELY(!s->touched)) gc_site_touch(s, site);
+    }
+    added += gc_cell_heap_bytes(h, gc_cell_promote(h));
+    if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
   }
+  g_old_bytes += added;
   g_survivors_len = 0;
 }
 /* Then the logged young cells still young die: the finalizable kinds and
@@ -10200,29 +10281,60 @@ void ts_gc_collect_young(void){
   gc_mark_async_roots(mode);
   /* Only the Symbol.for registry is strong. Ordinary entries in g_sym_value
      are weak and are reached through real roots/property-key edges instead. */
-  for (uint32_t i=0;i<g_symreg_len;i++){
-    gc_visit_slot(&g_symreg[i].key, mode, 0, 1);
-    gc_visit_slot(&g_symreg[i].sym, mode, 0, 1);
-  }
-  for (int i=0;i<g_static_root_len;i++) gc_visit_slot(g_static_roots[i], mode, 0, 1);
-  RT_STAT_ADD(minor_root_slots, g_static_root_len + g_root_len);
-  for (int i=0;i<g_root_len;i++){
+  if (TS_RT_LIKELY(mode == GC_MARK_YOUNG)){
+    const gc_mark_ctx ctx = gc_mark_ctx_load();
+    for (uint32_t i=0;i<g_symreg_len;i++){
+      gc_visit_slot_ctx(&g_symreg[i].key, ctx, GC_MARK_YOUNG, 0, 1);
+      gc_visit_slot_ctx(&g_symreg[i].sym, ctx, GC_MARK_YOUNG, 0, 1);
+    }
+    for (int i=0;i<g_static_root_len;i++) gc_visit_slot_ctx(g_static_roots[i], ctx, GC_MARK_YOUNG, 0, 1);
+    RT_STAT_ADD(minor_root_slots, g_static_root_len + g_root_len);
+    for (int i=0;i<g_root_len;i++){
 #if defined(TS_ASAN_ENABLED)
-    __asan_unpoison_memory_region(g_roots[i], sizeof(*g_roots[i]));
+      __asan_unpoison_memory_region(g_roots[i], sizeof(*g_roots[i]));
 #endif
-    gc_visit_slot(g_roots[i], mode, 0, 1);
-  }
-  for (ts_frame_hdr* frame = g_ts_frame_top; frame; frame = frame->prev){
-    tsv* slots = ts_frame_slots(frame);
-    RT_STAT_ADD(minor_root_slots, frame->count);
-    for (uint32_t i = 0; i < frame->count; i++) gc_visit_slot(&slots[i], mode, 0, 1);
+      gc_visit_slot_ctx(g_roots[i], ctx, GC_MARK_YOUNG, 0, 1);
+    }
+    for (ts_frame_hdr* frame = g_ts_frame_top; frame; frame = frame->prev){
+      tsv* slots = ts_frame_slots(frame);
+      uint32_t cnt = frame->count;
+      RT_STAT_ADD(minor_root_slots, cnt);
+      for (uint32_t i = 0; i < cnt; i++) gc_visit_slot_ctx(&slots[i], ctx, GC_MARK_YOUNG, 0, 1);
+    }
+  } else {
+    for (uint32_t i=0;i<g_symreg_len;i++){
+      gc_visit_slot(&g_symreg[i].key, mode, 0, 1);
+      gc_visit_slot(&g_symreg[i].sym, mode, 0, 1);
+    }
+    for (int i=0;i<g_static_root_len;i++) gc_visit_slot(g_static_roots[i], mode, 0, 1);
+    RT_STAT_ADD(minor_root_slots, g_static_root_len + g_root_len);
+    for (int i=0;i<g_root_len;i++){
+#if defined(TS_ASAN_ENABLED)
+      __asan_unpoison_memory_region(g_roots[i], sizeof(*g_roots[i]));
+#endif
+      gc_visit_slot(g_roots[i], mode, 0, 1);
+    }
+    for (ts_frame_hdr* frame = g_ts_frame_top; frame; frame = frame->prev){
+      tsv* slots = ts_frame_slots(frame);
+      RT_STAT_ADD(minor_root_slots, frame->count);
+      for (uint32_t i = 0; i < frame->count; i++) gc_visit_slot(&slots[i], mode, 0, 1);
+    }
   }
   gc_scan_stack_roots(mode);
   size_t old_rem_len = g_rem_len;
+  ts_gc_header** rem = g_remset;
   RT_STAT_ADD(minor_remembered_cells, old_rem_len);
-  for (size_t i=0;i<old_rem_len;i++){
-    ts_gc_header* h = g_remset[i];
-    if (h && h->gen == TS_GEN_OLD) gc_scan_cell(h, mode, 0);
+  if (TS_RT_LIKELY(mode == GC_MARK_YOUNG)){
+    for (size_t i=0;i<old_rem_len;i++){
+      if (i + 4u < old_rem_len && rem[i + 4u]) __builtin_prefetch(rem[i + 4u], 0, 0);
+      ts_gc_header* h = rem[i];
+      if (h && h->gen == TS_GEN_OLD) gc_scan_cell_young(h, 0);
+    }
+  } else {
+    for (size_t i=0;i<old_rem_len;i++){
+      ts_gc_header* h = rem[i];
+      if (h && h->gen == TS_GEN_OLD) gc_scan_cell(h, mode, 0);
+    }
   }
   gc_mark_drain(mode);
   G0_PHASE(g0_minor_ns, 0);
@@ -10237,11 +10349,12 @@ void ts_gc_collect_young(void){
      they may point young across collections). */
   g_rem_len = 0;
   for (size_t i=0;i<old_rem_len;i++){
-    ts_gc_header* h = g_remset[i];
+    if (i + 4u < old_rem_len && rem[i + 4u]) __builtin_prefetch(rem[i + 4u], 1, 0);
+    ts_gc_header* h = rem[i];
     if (!h) continue;
     h->flags &= (uint8_t)~TS_HDR_REMEMBERED;
     if (h->gen != TS_GEN_OLD) continue;
-    if (h->kind == TS_KIND_CORO){ ts_gc_remember(h); continue; }
+    if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)){ ts_gc_remember(h); rem = g_remset; continue; }
     if (h->kind == TS_KIND_ARRAY){
       ts_array_dirty_clear((ts_array*)h);
     } else if (h->kind == TS_KIND_MAP){
@@ -13360,8 +13473,10 @@ double ts_map_cursor_next(tsv coll, double last, double prev){
           low = (uint32_t)offset + 1u;
         }
       }
-      const tsv* keys = m->keys;
-      while (low < len && keys[low] == TS_MAPSET_HOLE) low++;
+      if (TS_RT_UNLIKELY(m->tombs)){
+        const tsv* keys = m->keys;
+        while (low < len && keys[low] == TS_MAPSET_HOLE) low++;
+      }
       return low < len ? (double)low : -1.0;
     }
   }
@@ -13405,7 +13520,8 @@ tsv ts_map_cursor_val(tsv coll, double idx){
     ts_map* m = (ts_map*)ts_obj_ptr(coll);
     if (TS_RT_LIKELY(idx >= 0 && idx < (double)m->len)){
       uint32_t i = (uint32_t)idx;
-      return m->keys[i] != TS_MAPSET_HOLE ? m->vals[i] : TS_UNDEFINED;
+      if (TS_RT_UNLIKELY(m->tombs && m->keys[i] == TS_MAPSET_HOLE)) return TS_UNDEFINED;
+      return m->vals[i];
     }
     return TS_UNDEFINED;
   }
@@ -18896,7 +19012,7 @@ TS_RT_ALWAYS_INLINE ts_class_reg* class_reg_for_sized_in(ts_object* o){
   }
   return class_reg_for_sized(o);
 }
-TS_RT_ALWAYS_INLINE void gc_mark_class_fields(ts_object* o, gc_mark_mode mode, int depth, int stable){
+TS_RT_ALWAYS_INLINE void gc_mark_class_fields_ctx(ts_object* o, gc_mark_ctx ctx, gc_mark_mode mode, int depth, int stable){
   /* Struct fields exist only in sized instances (a registered layout after
      the header); a plain object, even one whose prototype has a registered
      layout, has none. Skipping the registry probe for the unsized majority
@@ -18906,7 +19022,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_class_fields(ts_object* o, gc_mark_mode mode, i
   if (!reg) return;
   char* base = (char*)o;
   const uint32_t* offs = reg->ref_offs;
-  for (int i = 0, n = reg->nrefs; i < n; i++) gc_visit_slot((tsv*)(base + offs[i]), mode, depth, stable);
+  for (int i = 0, n = reg->nrefs; i < n; i++) gc_visit_slot_ctx((tsv*)(base + offs[i]), ctx, mode, depth, stable);
 }
 
 /* ---- canonical own-enumeration (property_model_redesign §3.2, A-2b-2) ----

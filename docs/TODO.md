@@ -16107,3 +16107,29 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
     (1) Pre-check critical path (`parse` + `bind` + `config read` + `ST merge` + 9-worker `FileLoader` cache duplication on `zod`/`hono`),
     (2) Shrink top checker classes (`InstantiatedSymbol` 96B->80B, `Signature` lazy parameters instantiation, `k2` `ts_array` 144MB & `ArrayTypeMapper`/`SimpleTypeMapper` 32MB on `zod MT`),
     (3) Avoid redundant `__wide` clones in `emit_c.rs` for `TO_INT32_PARAMS` parameters.
+
+### Session 373 (Checkpoint 10: Wave 18 — Drop redundant `TO_INT32_PARAMS` `__wide` clones, inline young-GC mark filter with hoisted `gc_mark_ctx` & `gc_payload_block_run` empty-block O(1) fast path) — DONE
+- **Garnet Compiler (`analyzer/src/emit_c.rs`)**:
+  - Dropped caller `NumFact` entries on `TO_INT32_PARAMS` parameters at the end of `infer_param_facts` when `fact_subsumed_by_to_int32` holds (no tighter sign/nonzero/const/range precision beyond `[-2^31, 2^31-1]`, with unit test `to_int32_fact_tests::drops_redundant_to_int32_facts_and_keeps_tighter_ones`). `merge_to_int32_facts` still supplies `[-2^31, 2^31-1]` in the body and `ParamKind::I32` coerces arbitrary generic-entry arguments via `ts_to_int32`, eliminating redundant `__wide` clones and shrinking `tsc-ts` `__TEXT` by `-114.7 KB` (`24,936,448 -> 24,821,760` bytes).
+- **Garnet Runtime (`runtime/ts_rt.c`)**:
+  - Inlined `gc_mark_visit_ctx` into `gc_scan_cell_impl`, `gc_mark_common_props_impl`, and `ts_gc_collect_young` with a hoisted `gc_mark_ctx` (`cage_base`, `cage_bytes`, `block_owner`, `iso_id`), eliminating per-slot `_gc_mark_visit_young` call/frame overhead and per-edge `TPIDRRO_EL0` TLS reads.
+  - Replaced the 3-byte young-header check (which clang cold-outlined into `.cold.1` -> `_OUTLINED_FUNCTION_8`) with a single little-endian 32-bit packed header load testing `(hw & (0x00FFFF00u | (TS_HDR_PUBLISHED << 24))) != 0u`, a 1-instruction `tbnz` (`hw & (2u << 16)`) branching to cold `gc_mark_check_freed_cold`, `uint32_t` block-owner indexing (`ldr w9, [x22, w9, uxtw #2]`), and outlined `gc_mark_visit_noncage` + `gc_mark_visit_slow_young_cell` (carrying `gc_kind_valid` and tail-calling `gc_scan_cell_young`).
+  - Cached container pointers across scan loops (`data`, `keys`, `vals`, `elems`, `env`), hoisted `g_survivors`/`g_alloc_sites`/`g_remset` with software prefetches in `gc_promote_survivors` and `ts_gc_collect_young`, added an O(1) `b->live == 0` fast path in `gc_payload_block_run` (skipping 64-word bitmap scans on empty recycled blocks), and guarded hole scans in `ts_map_cursor_next`/`ts_map_cursor_val` on `m->tombs != 0`.
+  - Measured and reverted: `node_host.c` auto-readdir on `stat` miss (O(N) macOS case-insensitive scans + 9-worker `opendir` races), `tsc-ts` lazy `Signature.parameters` instantiation (broke `Symbols:` exactness for only 0.2% symbols), `sat_lim` 87.5%->75% (+11–15MB RSS -> MT `vm_fault` contention), and `ts_map_cursor_*_in` header inlining (`+131KB` `__TEXT` I-cache regression on MT `hono`/`vue`).
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s43/tsc-ts`: **25/25 0-diff** (including all 5 `counts`).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s43/tsc-ts`: **30/30 0-diff**.
+  - `--fast` parity vs `up-af` def: **5/5 SAME**; `1T zod --fast --singleThreaded` vs `up-s27`: **72/72 lines byte-for-byte identical**; `TSAOT_ARENA_CHECK=1` (`hono`, `vue`, `zod`): **0 errors**.
+  - `cargo test` (23/23), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check + all 4 runtime policy gates), `scripts/run_bundler_tests.sh` (66/66), `cell_header_gate` (10/10), `array_fields_gate`, `proof_check_gate`, `packed_field_store_gate`, `literal_projection_gate`, `mimalloc_static_link_gate`, `worker_start_gate` (fork + `TSAOT_THREADS=1`, 12/12 each), and real TSan (`-fsanitize=thread -DTS_ISO_MODE=1` on `worker_arena.ts`, `TSAOT_GC_YOUNG_THRESHOLD=1000`, 0 warnings in modified paths): ALL PASS.
+- **Benchmarks (`up-s39` -> `up-s43` vs `tsrs-7.1.0-beta.tsrs3-nopgo`, plain-vs-plain, `TSC_TS_CACHE=0`, aligned lib dir)**:
+  - **1T Instructions & RSS (15/15 improved, 0 regressions, ~0 MB RSS delta)**:
+    - `1T def`: `compiler` -2.86% (cyc -3.6%), `vue` -2.30%, `hono` -4.06% (cyc -7.1%), `zod` -3.49% (cyc -2.9%), `playwright` -3.39% (-3MB RSS).
+    - `1T --fast`: `compiler` -1.59%, `vue` -1.49%, `hono` -2.72%, `zod` -1.91%, `playwright` -1.67%.
+    - `1T --noCheck`: `compiler` -3.02%, `vue` -2.67%, `hono` -3.71%, `zod` -2.33%, `playwright` -2.30%.
+  - **7-trial MT Wall Median (`up-s39` -> `up-s43` vs `tsrs`)**:
+    - Default (**4/5 WIN, `vue` within +0.9ms, new record 0.948x geomean vs `tsrs` def**): `compiler` 123.6ms (-3.7ms, **0.857x WIN**), `vue` 189.6ms (-1.4ms, 1.005x; 190.0ms vs 192.4ms = **0.987x WIN** in `up-s41` vs `up-s43` 7-trial run), `hono` 57.9ms (**0.979x WIN**), `zod` 289.0ms (-6.5ms, **0.931x WIN**), `playwright` 195.1ms (**0.973x WIN**); geomean **0.994x vs `up-s39`**, **0.948x vs `tsrs` def**.
+    - `--fast` vs `tsrs --fast`: `compiler` 127.1ms (1.051x), `vue` 167.4ms (1.392x), `hono` 57.7ms (1.372x), `zod` 283.0ms (1.493x), `playwright` 190.3ms (1.331x); geomean **1.319x vs `tsrs --fast`**.
+- **Next (Wave 19 — Closing the `--fast` gap & sealing 5/5 Default sweep)**:
+  - Investigate `tsrs --fast` architectural advantages and port cleanly to `tsc-ts` / Garnet runtime:
+    (1) Pre-check & parse/module-resolution gap (`zod` Parse 53ms vs 34ms, `playwright` 38ms vs 25ms, `vue` 23ms vs 15ms),
+    (2) Check-phase execution & memory gap (`zod` Check 190ms vs 126ms, `playwright` 131ms vs 91ms, `vue` 118ms vs 90ms, `hono` 35ms vs 21ms — inspect `tsrs`'s `--fast` behavior in detail!).
