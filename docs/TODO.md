@@ -16048,3 +16048,33 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
     (1) Slash pre-check (~50% of `--fast` gap: `config read` 14ms on `zod`/`playwright`, `zod` ST merge + `publish_children` + `toFileNameLowerCase`, `compiler` `checker.ts` parse+bind -> beat `tsrs --fast` on `compiler` and `vue` Default for 5/5 Default sweep),
     (2) Lazy `Signature.parameters` instantiation (`instantiation.ts:1387`, ~35MB 1T / ~100MB MT on `zod`),
     (3) Shrink top checker classes (`InstantiatedSymbol` 96B->80B, `ObjectType`/`TypeReference` 112B->96B) and eliminate remaining top `__full` functions (`isTypeRelatedTo`, `isSimpleTypeRelatedTo`, `getPropertyOfTypeExSlow`, `isMatchingReference`, `isCheckedWithoutContextualType`).
+
+### Session 373 (Checkpoint 8: Wave 16B — Boolean/void frameless tail calls, `node_host` ASCII readdir & main-thread prefetch participation, frameless `relations`/`pendingMembers`/`vfs-match` fast paths) — DONE
+- **Garnet Compiler (`analyzer/src/emit_c.rs`)**:
+  - Extended frameless-entry sibling tail-call detection (`plain_ret`) to accept `return;` (`void`) and `return (<ident> != 0);` (`boolean`) in addition to `return <ident>;`. Unlocks `+85` new frameless `TS_AOT_NOINLINE_CALL` tail-call sites across `tsc-ts` (including `isTypeRelatedTo`, `isSimpleTypeRelatedTo`, `Relation.getFrom`, `getPropertyOfPendingInstantiatedMembers`, `getPropertyOfPropertyMembers`) while shrinking `__TEXT` by `-32KB` (`24,870,912 -> 24,838,144` bytes).
+- **Garnet Runtime (`runtime/node_host.c`)**:
+  - Added `nh_packed_str_array` in `nh_readdir_entries`: fast ASCII path (`ts_new_string` when all bytes `< 0x80`, falling back to `ts_decode_utf8_bytes`) and direct `arr->data[i]` + `ts_array_remember_inline` writes into `ts_new_array_compact(count)`.
+  - Updated `nh_prefetch_dirs` so the calling thread participates in `nh_pfb_worker` alongside `1..7` helper threads (preserving up to 8 concurrent I/O workers while avoiding 1 redundant `pthread_create` and main-thread idle wait).
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0031-wave-16b-relations-frameless-pending-members-and-vfs-fastpaths.patch`)**:
+  - `relations.ts`: split collision loops out of `Relation.get`/`set` (`getFrom`/`setCollision`), moved `source === target` ahead of `isFreshLiteralType` in `isTypeRelatedTo`, added a frameless `Object vs Object` direct slot-0 `relation.slots` probe with zero-frame boolean tail calls on collision/miss/general exits, and passed `nextSlot` directly into `Relater.recursiveTypeRelatedToProbe` -> `relation.getFrom`.
+  - `checker-members.ts`: split `getPropertyOfPendingMembers` into `getPropertyOfPendingInstantiatedMembers`, `getPropertyOfPropertyMembers`, and `getPropertyOfPendingMembersSlow` dispatched directly from `getPropertyOfTypeEx`.
+  - `vfs-match.ts` & `file-loader.ts`: added `GlobPattern.matchSuffix` to bypass `PathReader.read` on single directory entry names, inlined `PathReader.found` field stores, and converted `addIncludeReason` from recursion to an iterative loop.
+  - Verified full replay of `0001`–`0031` onto upstream `8c3ea91` yields 0-byte diff vs `build/up-s36/source/src`.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s36/tsc-ts`: **25/25 0-diff** (including all 5 `counts`).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s36/tsc-ts`: **30/30 0-diff**.
+  - `1T zod --fast` vs `up-s27`: **72/72 lines byte-for-byte identical**; `compiler`/`vue`/`hono`/`playwright` `--fast` vs `up-af` def: **4/4 SAME** (`zod` MT `--fast` matches 1T `up-af` ground truth under work stealing); `TSAOT_ARENA_CHECK=1` (`hono`, `vue`, `zod`): **0 errors**.
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check + inline/header/propmap/value-rep gates), `scripts/run_bundler_tests.sh` (66/66), `cell_header_gate` (10/10), `array_fields_gate`, `proof_check_gate`, `packed_field_store_gate`, `literal_projection_gate`, `mimalloc_static_link_gate`, `worker_start_gate` (fork + `TSAOT_THREADS=1`, 12/12 each), and real TSan (`libclang_rt.tsan_osx_dynamic.dylib`) on `node_host.c` `prefetchDirs`/`readdirEntries` + 4 OS-thread workers (0 warnings): ALL PASS.
+- **Benchmarks (`up-s32` -> `up-s36` vs `tsrs-7.1.0-beta.tsrs3-nopgo`, plain-vs-plain, `TSC_TS_CACHE=0`, aligned lib dir)**:
+  - **1T Instructions & Cycles (15/15 improved, 0 regressions)**:
+    - `1T def`: `compiler` -0.36%, `vue` -1.24% (-6MB RSS), `hono` -1.60% (-8.5% cycles), `zod` -1.44%, `playwright` -1.70% (-3.2% cycles).
+    - `1T --fast`: `compiler` -0.32%, `vue` -0.76%, `hono` -0.25%, `zod` -0.03%, `playwright` -0.42% (-4MB RSS).
+    - `1T --noCheck`: `compiler` -0.12%, `vue` -0.27% (-3MB), `hono` -0.58%, `zod` -0.26% (-3.8% cycles), `playwright` -0.36%.
+  - **1T Wall Median (6/6 improved)**: `compiler def` 431.3->427.1ms (-0.97%), `compiler --fast` 431.2->429.3ms (-0.44%), `vue def` 663.6->661.9ms (-0.26%), `vue --fast` 630.8->629.7ms (-0.18%), `playwright def` 700.2->693.1ms (-1.02%), `playwright --fast` 693.7->692.9ms (-0.12%).
+  - **7-trial MT Wall Median**: `zod def` 297.4->288.9ms (-8.5ms, **0.971x WIN**), `zod --fast` 278.4->276.5ms (-1.9ms); Default vs `tsrs`: **0.963x–0.975x** geomean (`compiler` 0.894–0.900x, `zod` 0.969–0.971x, `playwright` 0.939–0.962x, `hono` 0.993–1.024x, `vue` 1.022–1.024x).
+- **Root-Cause Findings for Wave 17 (`--fast` gap vs `tsrs --fast`)**:
+  - `extendedDiagnostics` comparison (`up-s36 --fast` vs `tsrs --fast`) shows `tsc-ts` already beats `tsrs` on `compiler --fast` check time (**87ms vs 93ms**) and creates *fewer* types on `vue`/`zod`/`playwright` (`370k vs 381k`, `1.28M vs 1.34M`, `583k vs 670k`), yet uses **3.0x–4.3x more RSS** (`compiler` 638MB vs 149MB, `vue` 868MB vs 266MB, `hono` 360MB vs 116MB, `zod` 1648MB vs 516MB, `playwright` 1071MB vs 358MB) and **1.24x–1.68x instructions**.
+  - **Next (Wave 17)**:
+    (1) Cap `--fast` checker count using `tsrs`'s rule (`min(ncpu, max(4, floor(checkedFiles / 32)))`) -> immediately eliminates 10-checker over-duplication on `compiler` (`638MB -> ~300MB`, flips `compiler --fast` to WIN!),
+    (2) Slash `tsc-ts` checker/AST cell footprint & GC overhead (shrink top classes `InstantiatedSymbol`, `ObjectType`, `TypeReference`, `Symbol`, `AST Node`; reduce minor/major GC work and XNU `_exit()` teardown; investigate `tsrs`'s `free_leaf_files` / `splitcheck` / `lazyMembers` parity),
+    (3) Cut pre-check (`zod` 68ms vs `tsrs` 49ms, `playwright` 47ms vs 36ms, `compiler` 33ms vs 23ms, `vue` 29ms vs 21ms).

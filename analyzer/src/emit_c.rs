@@ -9534,10 +9534,19 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     let mut ret_t = String::new();
                     emit_inst_at(&mut ret_t, ret_inst, ctx, edge, ret_idx, false);
                     let ret_trim = ret_t.trim();
-                    let plain_ret = ret_trim.strip_prefix("return ")
-                        .and_then(|r| r.strip_suffix(';'))
-                        .map(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                        .unwrap_or(false);
+                    let plain_ret = ret_trim == "return;"
+                        || ret_trim
+                            .strip_prefix("return ")
+                            .and_then(|r| r.strip_suffix(';'))
+                            .map(|r| {
+                                let inner = r
+                                    .strip_prefix('(')
+                                    .and_then(|x| x.strip_suffix(" != 0)"))
+                                    .unwrap_or(r);
+                                !inner.is_empty()
+                                    && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            })
+                            .unwrap_or(false);
                     if plain_ret
                         && entry_tail_call_pure(&call_t, full)
                         && (copy_t.is_empty() || entry_text_pure(&copy_t, full))

@@ -961,6 +961,28 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   *out_owned = owned;
   return 1;
 }
+/* Populate a dense packed string array from a g_vfs readdir buffer with an ASCII fast path
+   and direct element writes (avoiding ts_decode_utf8_bytes + ts_array_set bounds/sparse checks
+   on every directory entry). */
+static tsv nh_packed_str_array(const uint8_t** pp, uint32_t count){
+  tsv arr_v = ts_new_array_compact(count);
+  if (count == 0u) return arr_v;
+  ts_gc_root(&arr_v);
+  const uint8_t* p = *pp;
+  for (uint32_t i = 0; i < count; i++){
+    uint16_t l; memcpy(&l, p, 2); p += 2;
+    uint8_t hi = 0;
+    for (uint32_t k = 0; k < l; k++) hi |= p[k];
+    tsv s = !(hi & 0x80u) ? ts_new_string((const char*)p, l) : ts_decode_utf8_bytes(p, l, 0);
+    ts_array* arr = (ts_array*)ts_ptr(arr_v);
+    arr->data[i] = s;
+    ts_array_remember_inline(arr, i, s);
+    p += l;
+  }
+  *pp = p;
+  ts_gc_unroot(1);
+  return arr_v;
+}
 /* readdirEntries(path) -> [files, dirs, symlinks | undefined] (sorted by their UTF-8 bytes, a link among
    what it leads to, kept in g_vfs); undefined where the directory cannot be read, null where it is
    left to node:fs (nh_readdir_fetch_packed). */
@@ -978,27 +1000,9 @@ static tsv nh_readdir_entries(tsv* a, int n){
   uint32_t hdr[3]; memcpy(hdr, buf, 12);
   uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & ~NH_VFS_HAS_OTHER;
   const uint8_t* p = buf + 12;
-  tsv files = ts_new_array_compact(nf); ts_gc_root(&files);
-  tsv dirs = ts_new_array_compact(nd);  ts_gc_root(&dirs);
-  tsv syms = ns ? ts_new_array_compact(ns) : TS_UNDEFINED; ts_gc_root(&syms);
-  for (uint32_t i = 0; i < nf; i++){
-    uint16_t l; memcpy(&l, p, 2); p += 2;
-    tsv s = ts_decode_utf8_bytes(p, l, 0);
-    ts_array_set(files, (double)i, s);
-    p += l;
-  }
-  for (uint32_t i = 0; i < nd; i++){
-    uint16_t l; memcpy(&l, p, 2); p += 2;
-    tsv s = ts_decode_utf8_bytes(p, l, 0);
-    ts_array_set(dirs, (double)i, s);
-    p += l;
-  }
-  for (uint32_t i = 0; i < ns; i++){
-    uint16_t l; memcpy(&l, p, 2); p += 2;
-    tsv s = ts_decode_utf8_bytes(p, l, 0);
-    ts_array_set(syms, (double)i, s);
-    p += l;
-  }
+  tsv files = nh_packed_str_array(&p, nf); ts_gc_root(&files);
+  tsv dirs = nh_packed_str_array(&p, nd);  ts_gc_root(&dirs);
+  tsv syms = ns ? nh_packed_str_array(&p, ns) : TS_UNDEFINED; ts_gc_root(&syms);
   if (buf_owned) free((void*)buf);
   tsv out = ts_new_array_lit4(3, files, dirs, syms, TS_ARRAY_HOLE);
   ts_gc_unroot(3);
@@ -1238,18 +1242,19 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
   }
   uint32_t rem = batch->count - batch->cursor;
   if (rem >= 4u){
-    int nthreads = rem < 8u ? (int)rem : 8;
-    pthread_t th[8]; int started[8] = {0};
+    /* Keep up to 8 concurrent workers (1..7 helpers + calling thread) so I/O-bound readdir/stat
+       still scales across cores while avoiding an idle calling thread waiting on pthread_join. */
+    int nhelpers = (rem < 8u ? (int)rem : 8) - 1;
+    pthread_t th[7]; int started[7] = {0};
     pthread_attr_t attr; pthread_attr_init(&attr);
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    for (int i = 0; i < nthreads; i++)
+    for (int i = 0; i < nhelpers; i++)
       started[i] = (pthread_create(&th[i], &attr, nh_pfb_worker, batch) == 0);
     pthread_attr_destroy(&attr);
-    int any = 0;
-    for (int i = 0; i < nthreads; i++) if (started[i]){ any = 1; pthread_join(th[i], NULL); }
-    if (!any) nh_pfb_worker(batch);
+    nh_pfb_worker(batch);
+    for (int i = 0; i < nhelpers; i++) if (started[i]) pthread_join(th[i], NULL);
   } else if (rem > 0u){
     nh_pfb_worker(batch);
   }
