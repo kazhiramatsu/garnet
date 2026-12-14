@@ -1,0 +1,1079 @@
+Add --fast mode scheduling, shared statements, and mapped-signature fast path
+
+diff --git a/packages/tsc-ts/src/compiler/checker-classes.ts b/packages/tsc-ts/src/compiler/checker-classes.ts
+index e97178a..5e4920e 100644
+--- a/packages/tsc-ts/src/compiler/checker-classes.ts
++++ b/packages/tsc-ts/src/compiler/checker-classes.ts
+@@ -1,4 +1,5 @@
+ // Classes and interfaces.
++import { checkOwnClassMembers } from './shared-statements.js';
+ import { checkCollisionsForDeclarationName, markPrivateIdentifierScope } from './checker-generated-code.js';
+ import { isNamedEvaluationSource } from './transformers/named-evaluation.js';
+ import { classOrConstructorParameterIsDecorated } from './transformers/decorator-utilities.js';
+@@ -156,14 +157,16 @@ export function checkClassLikeDeferred(c: Checker, node: Node): void {
+ }
+ 
+ function checkClassMembers(c: Checker, node: Node): void {
+-  for (
+-    let childIndex = 0, childList = getMembers(node)!, childEnd = childList.length | 0;
+-    childIndex < childEnd;
+-    childIndex++
+-  ) {
+-    const member = childList.slots[childList.start + childIndex]!;
+-    checkClassMember(c, member);
+-  }
++  const shared = c.sharedStatements;
++  if (shared === undefined || !checkOwnClassMembers(c, shared, node, getMembers(node)!))
++    for (
++      let childIndex = 0, childList = getMembers(node)!, childEnd = childList.length | 0;
++      childIndex < childEnd;
++      childIndex++
++    ) {
++      const member = childList.slots[childList.start + childIndex]!;
++      checkClassMember(c, member);
++    }
+   checkConstructorDeclaredProperties(c, node);
+ }
+ 
+@@ -258,7 +261,7 @@ function checkHeritageClauses(c: Checker, clauses: NodeList, isClass: boolean):
+   }
+ }
+ 
+-function checkClassMember(c: Checker, member: Node): void {
++export function checkClassMember(c: Checker, member: Node): void {
+   checkJSDocLinksOfNode(c, member);
+   if (
+     member.kind === SyntaxKind.PropertyDeclaration ||
+diff --git a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+index 04ca9d7..f81880d 100644
+--- a/packages/tsc-ts/src/compiler/checker-members.ts
++++ b/packages/tsc-ts/src/compiler/checker-members.ts
+@@ -3,6 +3,7 @@
+ import type { Node } from './ast.js';
+ import { getCombinedModifierFlags, getDeclarationOfKind } from './binder-utilities.js';
+ import { Diagnostics } from './diagnostics.js';
++import { isFastMode } from './fast-mode.js';
+ import { ModifierFlags, getSymbol, MappedTypeNode, getName } from './ast.js';
+ import { SyntaxKind } from './syntax-kind.js';
+ import type { Checker } from './checker.js';
+@@ -2197,6 +2198,9 @@ export function getSignaturesOfType(c: Checker, t: Type, kind: SignatureKind): S
+ 
+ export function getSignaturesOfStructuredType(c: Checker, t: Type, kind: SignatureKind): Signature[] {
+   if ((t.flags & TypeFlags.StructuredType) === 0) return emptySignatures;
++  // Mapped types never have call or construct signatures; in `--fast` mode avoid resolving their
++  // members solely to answer a signature query.
++  if (isFastMode() && (t.objectFlags & ObjectFlags.Mapped) !== 0) return emptySignatures;
+   const resolved = resolveStructuredTypeMembers(c, t);
+   return kind === SignatureKind.Call ? resolved.callSignatures : resolved.constructSignatures;
+ }
+diff --git a/packages/tsc-ts/src/compiler/checker-source-file.ts b/packages/tsc-ts/src/compiler/checker-source-file.ts
+index 902e1cd..deb5d85 100644
+--- a/packages/tsc-ts/src/compiler/checker-source-file.ts
++++ b/packages/tsc-ts/src/compiler/checker-source-file.ts
+@@ -140,11 +140,21 @@ export function checkSourceFile(c: Checker, file: SourceFile, checkUnused = fals
+   c.flowAnalysisDisabled = false;
+   c.flowAnalysisDisabledBody = undefined;
+   const links = c.nodeLinks(file);
++  const shared = c.sharedStatements;
++  const deferUnused =
++    checkUnused && shared !== undefined && shared.refKinds !== undefined && shared.hasFileNode(file);
+   if ((links.flags & NodeCheckFlags.TypeChecked) === 0) {
+     links.flags |= NodeCheckFlags.TypeChecked;
+-    checkSourceFileWorker(c, file);
++    if (deferUnused) {
++      const prevRef = c.sharedRefKinds;
++      c.sharedRefKinds = shared!.refKinds;
++      checkSourceFileWorker(c, file);
++      c.sharedRefKinds = prevRef;
++    } else {
++      checkSourceFileWorker(c, file);
++    }
+   }
+-  if (checkUnused && (links.flags & NodeCheckFlags.UnusedChecked) === 0) {
++  if (checkUnused && !deferUnused && (links.flags & NodeCheckFlags.UnusedChecked) === 0) {
+     links.flags |= NodeCheckFlags.UnusedChecked;
+     checkUnusedIdentifiers(c, file);
+   }
+diff --git a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+index d69c115..8d5e0d7 100644
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -138,7 +138,24 @@ export class CheckerNameResolver extends NameResolver {
+   symbolReferenced(symbol: Symbol, meaning: SymbolFlags): void {
+     const kinds = this.checker.symbolReferenceKinds;
+     const id = getSymbolId(symbol);
+-    kinds.set(id, kinds.get(id) | meaning);
++    const prev = kinds.get(id);
++    if ((prev & meaning) !== meaning) {
++      kinds.set(id, prev | meaning);
++      const sharedRef = this.checker.sharedRefKinds;
++      if (sharedRef !== undefined) {
++        if (id < sharedRef.length) {
++          Atomics.or(sharedRef, id, meaning);
++        } else {
++          for (const d of getDeclarations(symbol)) {
++            const s = getSymbol(d);
++            if (s !== undefined) {
++              const sid = getSymbolId(s);
++              if (sid < sharedRef.length) Atomics.or(sharedRef, sid, meaning);
++            }
++          }
++        }
++      }
++    }
+   }
+ 
+   getRequiresScopeChangeCache(node: Node): Tristate {
+diff --git a/packages/tsc-ts/src/compiler/checker-unused.ts b/packages/tsc-ts/src/compiler/checker-unused.ts
+index 4ce71c4..62ddd2f 100644
+--- a/packages/tsc-ts/src/compiler/checker-unused.ts
++++ b/packages/tsc-ts/src/compiler/checker-unused.ts
+@@ -187,7 +187,12 @@ export function markPropertyAsReferenced(
+   }
+   const target = (prop.checkFlags & CheckFlags.Instantiated) !== 0 ? c.symbolTargets.get(getSymbolId(prop))! : prop;
+   const id = getSymbolId(target);
+-  c.symbolReferenceKinds.set(id, c.symbolReferenceKinds.get(id) | SymbolFlags.All);
++  const prev = c.symbolReferenceKinds.get(id);
++  if (prev !== SymbolFlags.All) {
++    c.symbolReferenceKinds.set(id, prev | SymbolFlags.All);
++    const sharedRef = c.sharedRefKinds;
++    if (sharedRef !== undefined && id < sharedRef.length) Atomics.or(sharedRef, id, SymbolFlags.All);
++  }
+ }
+ 
+ /** Marks the property a destructuring name selects from `objectType` as referenced. */
+@@ -342,13 +347,19 @@ const enum UnusedKind {
+   Parameter,
+ }
+ 
++function symbolRefKinds(c: Checker, id: number): number {
++  const sharedRef = c.sharedRefKinds;
++  if (sharedRef !== undefined) return id < sharedRef.length ? sharedRef[id]! : 0;
++  return c.symbolReferenceKinds.get(id);
++}
++
+ function isReferenced(c: Checker, symbol: Symbol): boolean {
+-  return c.symbolReferenceKinds.get(getSymbolId(symbol)) !== 0;
++  return symbolRefKinds(c, getSymbolId(symbol)) !== 0;
+ }
+ 
+ function referenceKindsOfDeclaration(c: Checker, node: Node): SymbolFlags {
+   const symbol = getSymbolOfDeclaration(c, node);
+-  return symbol === undefined ? SymbolFlags.None : c.symbolReferenceKinds.get(getSymbolId(symbol));
++  return symbol === undefined ? SymbolFlags.None : symbolRefKinds(c, getSymbolId(symbol));
+ }
+ 
+ function reportUnused(c: Checker, location: Node, kind: UnusedKind, diagnostic: Diagnostic): void {
+@@ -438,7 +449,7 @@ function checkUnusedLocalsAndParameters(c: Checker, node: Node): void {
+   let variableParents: Set<Node> | undefined;
+   let importClauses: Map<Node, Node[]> | undefined;
+   for (const local of locals.values()) {
+-    const referenceKinds = c.symbolReferenceKinds.get(getSymbolId(local));
++    const referenceKinds = symbolRefKinds(c, getSymbolId(local));
+     if ((local.flags & SymbolFlags.TypeParameter) !== 0) {
+       if ((local.flags & SymbolFlags.Variable) === 0 || (referenceKinds & SymbolFlags.Variable) !== 0) continue;
+     } else if (
+@@ -645,7 +656,11 @@ function checkUnusedTypeParameters(c: Checker, node: Node): void {
+ 
+ function isUnreferencedTypeParameter(c: Checker, typeParameter: Node): boolean {
+   const symbol = getSymbol(typeParameter);
+-  const referenceKinds = symbol === undefined ? 0 : c.symbolReferenceKinds.get(getSymbolId(getMergedSymbol(c, symbol)));
++  let referenceKinds = 0;
++  if (symbol !== undefined) {
++    referenceKinds = symbolRefKinds(c, getSymbolId(getMergedSymbol(c, symbol)));
++    if (referenceKinds === 0 && c.sharedRefKinds !== undefined) referenceKinds = symbolRefKinds(c, getSymbolId(symbol));
++  }
+   return (
+     (referenceKinds & SymbolFlags.TypeParameter) === 0 && !isIdentifierThatStartsWithUnderscore(getName(typeParameter))
+   );
+diff --git a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+index e97f8a7..37138bd 100644
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -702,6 +702,8 @@ export class Checker implements TypeChecking {
+    * (shared-statements.ts); undefined for a checker that checks every container whole.
+    */
+   sharedStatements: SharedStatements | undefined = undefined;
++  /** Shared symbol-reference-kind bitmask used with `sharedStatements` in `--fast` mode when unused checks are enabled. */
++  sharedRefKinds: Int32Array | undefined = undefined;
+   /** Instantiations over the checker's lifetime (statistics). */
+   totalInstantiations = 0;
+   /** Ids of the mappers of the instantiations in progress: the first `activeMapperDepth` entries are live. */
+diff --git a/packages/tsc-ts/src/compiler/fast-mode.ts b/packages/tsc-ts/src/compiler/fast-mode.ts
+new file mode 100644
+index 0000000..1771936
+--- /dev/null
++++ b/packages/tsc-ts/src/compiler/fast-mode.ts
+@@ -0,0 +1,41 @@
++// Opt-in `--fast` mode (`--fast` CLI flag or `TSC_TS_FAST=1`).
++// Default mode (`isFastMode() === false`) preserves 100% exact upstream/tsgo behavior and diagnostics.
++// Fast mode prioritizes wall-clock speed via dynamic scheduling (no TS5115 recheck/freeze),
++// lower shared-statement/class-member thresholds with merged helper diagnostics, small-project
++// checker caps, lazy `.d.ts` member parsing, and fast checker caches.
++
++let fastMode = process.env.TSC_TS_FAST === '1';
++
++export function isFastMode(): boolean {
++  return fastMode;
++}
++
++export function setFastMode(value: boolean): void {
++  fastMode = value;
++}
++
++/**
++ * Checks whether CLI `args` explicitly enable or disable `--fast` (`true` / `false`),
++ * or `undefined` when `--fast` is not passed on the command line.
++ */
++export function parseFastArg(args: readonly string[]): boolean | undefined {
++  let result: boolean | undefined = undefined;
++  for (let i = 0; i < args.length; i++) {
++    const arg = args[i]!;
++    if (arg === '--') break;
++    const lower = arg.toLowerCase();
++    if (lower === '--fast' || lower === '-fast') {
++      const next = i + 1 < args.length ? args[i + 1]!.toLowerCase() : undefined;
++      if (next === 'false') {
++        result = false;
++        i++;
++      } else if (next === 'true') {
++        result = true;
++        i++;
++      } else {
++        result = true;
++      }
++    }
++  }
++  return result;
++}
+diff --git a/packages/tsc-ts/src/compiler/option-declarations.ts b/packages/tsc-ts/src/compiler/option-declarations.ts
+index 32ac11e..a43eb0a 100644
+--- a/packages/tsc-ts/src/compiler/option-declarations.ts
++++ b/packages/tsc-ts/src/compiler/option-declarations.ts
+@@ -499,6 +499,13 @@ export const commonOptionsWithBuild: readonly OptionDeclaration[] = [
+     description: Diagnostics.Allow_loading_external_content_mapper_plugins_that_execute_code_during_compilation,
+     defaultValueDescription: false,
+   },
++  {
++    // Opt-in fast checking mode (`fast-mode.ts`); omitted from `--help` (no `category`).
++    name: 'fast',
++    kind: 'boolean',
++    isCommandLineOnly: true,
++    defaultValueDescription: false,
++  },
+ ];
+ 
+ /** Options of `tsc` that `tsc --build` rejects. */
+diff --git a/packages/tsc-ts/src/compiler/options.ts b/packages/tsc-ts/src/compiler/options.ts
+index a15a28e..53e0da8 100644
+--- a/packages/tsc-ts/src/compiler/options.ts
++++ b/packages/tsc-ts/src/compiler/options.ts
+@@ -228,6 +228,7 @@ export interface CompilerOptions {
+   singleThreaded?: boolean;
+   quiet?: boolean;
+   checkers?: number;
++  fast?: boolean;
+ }
+ 
+ export interface BuildOptions {
+@@ -400,6 +401,7 @@ export const compilerOptionNames: readonly string[] = [
+   'singleThreaded',
+   'quiet',
+   'checkers',
++  'fast',
+ ];
+ 
+ function stringValue(value: OptionValue): string | undefined {
+@@ -808,6 +810,9 @@ export function setCompilerOption(options: CompilerOptions, name: string, value:
+     case 'checkers':
+       options.checkers = numberValue(value);
+       break;
++    case 'fast':
++      options.fast = value === true;
++      break;
+   }
+ }
+ 
+@@ -1137,6 +1142,7 @@ export function mergeCompilerOptions(
+   target.singleThreaded = merged(source.singleThreaded, target.singleThreaded, nulls, 'singleThreaded');
+   target.quiet = merged(source.quiet, target.quiet, nulls, 'quiet');
+   target.checkers = merged(source.checkers, target.checkers, nulls, 'checkers');
++  target.fast = merged(source.fast, target.fast, nulls, 'fast');
+   return target;
+ }
+ 
+@@ -1414,6 +1420,8 @@ export function getCompilerOption(options: CompilerOptions, name: string): Compi
+       return options.quiet;
+     case 'checkers':
+       return options.checkers;
++    case 'fast':
++      return options.fast;
+   }
+   return undefined;
+ }
+diff --git a/packages/tsc-ts/src/compiler/parallel-check.ts b/packages/tsc-ts/src/compiler/parallel-check.ts
+index a80fea9..b7eb2f0 100644
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts
+@@ -38,6 +38,7 @@
+  * thread revives the diagnostics it receives against its own files.
+  */
+ import { lazyLibrariesAllowed } from './lazy-libraries.js';
++import { isFastMode } from './fast-mode.js';
+ import {
+   boardWords,
+   helpWithStatements,
+@@ -71,10 +72,11 @@ import { getEmitDeclarations, isIncremental } from './options.js';
+ import { DeclarationSignatureWriter } from './incremental.js';
+ import { useLazyJSDocTable } from './parser.js';
+ import type { CheckedProgram } from './program-checker.js';
+-import type { Program } from './program.js';
++import { type Program, sortAndDeduplicateDiagnostics } from './program.js';
+ import type { SourceFile } from './ast.js';
+ import { lastSymbolIdValue } from './symbol.js';
+ import { shareMergedGlobals } from './checker-symbols.js';
++import { checkUnusedIdentifiers } from './checker-unused.js';
+ import { availableCpus, cgroupMemoryLimit } from './cgroup.js';
+ import { readFileSync } from 'node:fs';
+ import { totalmem } from 'node:os';
+@@ -271,6 +273,9 @@ export class CheckerResult {
+      */
+     readonly helped: number[] = [],
+     readonly helpedReporting: number[] = [],
++    /** In `--fast` mode: file indices this helper found diagnostics in, and those raw diagnostics. */
++    readonly helpedDiagFiles: number[] = [],
++    readonly helpedDiagnostics: Diagnostic[][] = [],
+   ) {}
+ }
+ 
+@@ -319,6 +324,7 @@ export type PackedResult = {
+   readonly limitHits: number;
+   readonly helped: number[];
+   readonly helpedReporting: number[];
++  readonly helpedDiagFiles: Int32Array;
+ };
+ 
+ class ResultPacker {
+@@ -411,6 +417,8 @@ export function packResult(result: CheckerResult, program: Program): PackedResul
+   packer.reported(result.globals);
+   packer.nums.push(result.emits.length);
+   for (const emit of result.emits) packer.emit(emit);
++  packer.nums.push(result.helpedDiagnostics.length);
++  for (const list of result.helpedDiagnostics) packer.reported(list);
+   return {
+     index: result.index,
+     files: Int32Array.from(result.files),
+@@ -426,6 +434,7 @@ export function packResult(result: CheckerResult, program: Program): PackedResul
+     limitHits: result.limitHits,
+     helped: result.helped,
+     helpedReporting: result.helpedReporting,
++    helpedDiagFiles: Int32Array.from(result.helpedDiagFiles),
+   };
+ }
+ 
+@@ -542,6 +551,9 @@ export function unpackResult(
+   const emits: EmitResult[] = [];
+   const ne = unpacker.count();
+   for (let k = 0; k < ne; k++) emits.push(unpacker.emit());
++  const helpedDiagnostics: Diagnostic[][] = [];
++  const nh = unpacker.count();
++  for (let k = 0; k < nh; k++) helpedDiagnostics.push(unpacker.reported());
+   return new CheckerResult(
+     packed.index,
+     Array.from(packed.files),
+@@ -559,6 +571,8 @@ export function unpackResult(
+     packed.limitHits,
+     packed.helped,
+     packed.helpedReporting,
++    Array.from(packed.helpedDiagFiles),
++    helpedDiagnostics,
+   );
+ }
+ 
+@@ -1914,6 +1928,7 @@ export function planStaticSchedule(
+   checkedOrder: readonly number[] = checkedFiles(checked),
+   costs?: CheckCosts,
+   closureBudget = maxLibraryClosureEntries,
++  costFirst = false,
+ ): CheckPlan {
+   const ranges: number[] = [];
+   if (count <= 1 || checkedOrder.length === 0) {
+@@ -2078,9 +2093,11 @@ export function planStaticSchedule(
+   }
+ 
+   const order: number[] = [];
++  const cost = costs.cost;
+   for (const checker of checkers) {
+     const start = order.length;
+-    checker.files.sort((a, b) => a - b);
++    if (costFirst) checker.files.sort((a, b) => cost[b]! - cost[a]! || a - b);
++    else checker.files.sort((a, b) => a - b);
+     for (const i of checker.files) order.push(i);
+     ranges.push(start, order.length);
+   }
+@@ -2390,11 +2407,13 @@ export function checkFromQueue(
+   // resolved a type before it reached the file is part of the file's diagnostics.
+   const staticOrder = Atomics.load(counter, 2) === staticSchedule;
+   const helped = Atomics.load(counter, 2) === helpedSchedule;
++  const fast = isFastMode();
+   const retirement = staticOrder ? 0 : retirementMemory(index);
+   // A round of the shared queue is checked again on the fixed ranges once a checker made an
+   // instantiation-limit hit (`startParallelCheck`): the main thread hears of the first hit when it is made,
+   // not with this thread's result. Not where this thread writes files: the main thread lets such a round end.
+-  if (endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
++  // In `--fast` mode, instantiation limits never freeze stealing or trigger a fixed-range recheck.
++  if (!fast && endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
+     const post = parallelCheck.limitHit;
+     if (post !== undefined) {
+       const checker = checked.checker;
+@@ -2409,16 +2428,18 @@ export function checkFromQueue(
+     }
+   }
+   // The statements of the program's huge containers are shared between the checkers of the fixed ranges with
+-  // help (shared-statements.ts), where this thread only checks: every statement's side effects are not then
+-  // in one checker, which emit, declaration diagnostics and a checker continued at its file limit need.
++  // help (shared-statements.ts), or dynamic queue in `--fast` mode, where this thread only checks: every
++  // statement's side effects are not then in one checker, which emit, declaration diagnostics and a checker
++  // continued at its file limit need.
++  const allowSharedStatements = helped || (fast && !staticOrder);
+   const sharedStatements =
+     statements !== undefined &&
+-    helped &&
++    allowSharedStatements &&
+     !onMainThread &&
+     checking &&
+     limit === 0 &&
+     writer === undefined &&
+-    emitter === undefined
++    (fast || emitter === undefined)
+       ? new SharedStatements(statements, files)
+       : undefined;
+   if (sharedStatements !== undefined) checked.checker.sharedStatements = sharedStatements;
+@@ -2503,7 +2524,13 @@ export function checkFromQueue(
+     done.push(i);
+     const fileStart = verbose || timeline ? performance.now() : 0;
+     // Without `checking` the file is only emitted: declaration emit checks what it needs.
+-    const fileDiagnostics = checking ? checked.unfilteredDiagnosticsOfFile(files[i]!) : [];
++    // In `--fast` mode, board files return raw checker diagnostics so `joinSharedStatements` can merge
++    // helper diagnostics before applying `// @ts-expect-error` / `// @ts-ignore` directives.
++    const fileDiagnostics = checking
++      ? fast && sharedStatements !== undefined && sharedStatements.hasFile(i)
++        ? checked.checker.getDiagnostics(files[i]!)
++        : checked.unfilteredDiagnosticsOfFile(files[i]!)
++      : [];
+     diagnostics.push(fileDiagnostics);
+     if (blocksOnErrors && fileDiagnostics.length > 0) blockEmit(counter);
+     if (timeline)
+@@ -2558,13 +2585,25 @@ export function checkFromQueue(
+     let taking = false;
+     while (statementsLeft(sharedStatements)) {
+       if (!taking) {
+-        if (!takesOthersFiles(counter)) break;
++        if (helped && !takesOthersFiles(counter)) break;
+         taking = true;
+         mark('helping with statements');
+       }
+       if (!helpWithStatements(checked.checker, sharedStatements, Atomics.load(counter, 3))) break;
+     }
+   }
++  const helpedDiagFiles: number[] = [];
++  const helpedDiagnostics: Diagnostic[][] = [];
++  if (fast && sharedStatements !== undefined && sharedStatements.helpedFiles.length > 0) {
++    for (const fileIdx of sharedStatements.helpedFiles) {
++      if (done.indexOf(fileIdx) >= 0) continue;
++      const hd = checked.checker.diagnostics.forFile(files[fileIdx]!.fileName);
++      if (hd.length > 0) {
++        helpedDiagFiles.push(fileIdx);
++        helpedDiagnostics.push(hd);
++      }
++    }
++  }
+   mark(`checked ${done.length} files, ${unitsDone.length} ranges`);
+   // On the main thread, those from before checking are the program's own (`ownGlobalDiagnostics`), and
+   // CheckedProgram.getGlobalDiagnostics deduplicates them with these.
+@@ -2611,6 +2650,8 @@ export function checkFromQueue(
+     checked.checker.instantiationLimitHits,
+     sharedStatements === undefined ? [] : sharedStatements.helped,
+     sharedStatements === undefined ? [] : sharedStatements.reporting,
++    helpedDiagFiles,
++    helpedDiagnostics,
+   );
+ }
+ 
+@@ -2959,11 +3000,40 @@ export function startParallelCheck(
+   // except the ones an instantiation limit reports, which depend on what the checker resolved before (`finish`
+   // checks the program again on the fixed ranges when one is reported), and the declarations checkers share are
+   // resolved before checking starts. `TSC_TS_CHECK_DYNAMIC=0` keeps each checker's fixed range instead.
++  const fast = isFastMode();
+   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
+   // Such a check starts on the fixed ranges, with help (`helpedSchedule`), unless the queue is asked for.
++  // In `--fast` mode, keep `helpedSchedule` (preserving `planStaticSchedule`'s library/directory affinity
++  // which cuts total CPU by ~20-30% vs `planSchedule`), but sort each checker's range costliest-first
++  // and never freeze stealing or recheck on instantiation limits.
+   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
++  // In `--fast` mode, cap checkers for small projects (~24 checked files per checker, at least 4) unless
++  // `--checkers` was pinned or a huge file (>= 200 KB) benefits from full-core statement sharing.
++  if (fast && !fixedRanges && !(config?.checkersPinned) && program.options.checkers === undefined && count > tsgoCheckers) {
++    let maxCheckedChars = 0;
++    const lens = textLengths(program);
++    for (const i of checkedOrder) if (lens[i]! > maxCheckedChars) maxCheckedChars = lens[i]!;
++    if (maxCheckedChars < 200_000) {
++      const smallCap = Math.max(tsgoCheckers, Math.ceil(checkedOrder.length / 24));
++      if (smallCap < count) {
++        count = smallCap;
++        if (config !== undefined) {
++          config.checkers = count;
++          config.checkersSource = Source.Static;
++          config.checkersReasons.push(`fast small-project cap: ${checkedOrder.length} files -> ${count}`);
++        }
++      }
++    }
++  }
+   const planFixed = (checkers: number): CheckPlan =>
+-    planStaticSchedule(checked, checkers, checkedOrder, checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined);
++    planStaticSchedule(
++      checked,
++      checkers,
++      checkedOrder,
++      checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
++      maxLibraryClosureEntries,
++      fast && !fixedRanges,
++    );
+   // The plan upstream checks by, which is also what the number of checkers is decided from (`checkSignals`
+   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
+   const planFor = (checkers: number): CheckPlan =>
+@@ -3042,10 +3112,12 @@ export function startParallelCheck(
+   }
+   mark(`planned ${order.length} files, ${plan.heavy} heavy`);
+   const perFile: (Diagnostic[] | undefined)[] = [];
++  const perFileHelped: (Diagnostic[] | undefined)[] = [];
+   const perFileDeclarations: (Diagnostic[] | undefined)[] = [];
+   const perFileEmits: (EmitResult | undefined)[] = [];
+   for (let i = 0; i < files.length; i++) {
+     perFile.push(undefined);
++    perFileHelped.push(undefined);
+     perFileDeclarations.push(undefined);
+     perFileEmits.push(undefined);
+   }
+@@ -3083,7 +3155,15 @@ export function startParallelCheck(
+       joinRanges(checked, units, perUnit, perFile);
+       if (statementBoards !== undefined) {
+         const hitsBefore = checked.limitHitsOnNewCheckers;
+-        joinSharedStatements(checked, statementBoards, boardHelped, boardReporting, perFile, threadFailed);
++        joinSharedStatements(
++          checked,
++          statementBoards,
++          boardHelped,
++          boardReporting,
++          perFile,
++          perFileHelped,
++          threadFailed,
++        );
+         // A file checked again whole had a checker of its own, whose hits are the round's as any checker's.
+         if (checked.limitHitsOnNewCheckers > hitsBefore) limitHit = true;
+       }
+@@ -3109,7 +3189,7 @@ export function startParallelCheck(
+         process.stderr.write(
+           `checkers: fixed ranges with help: ${['no checker took another\'s files', 'checkers took others\' files', 'kept fixed at an instantiation limit'][Atomics.load(scheduleWords, 0)]}\n`,
+         );
+-      if (dynamicCheck && !fixedSoFar && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
++      if (!fast && dynamicCheck && !fixedSoFar && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
+         checked.threadTypeCount = typesAtStart;
+         checked.threadInstantiations = instantiationsAtStart;
+         checked.threadSymbolCount = symbolsAtStart;
+@@ -3182,6 +3262,13 @@ export function startParallelCheck(
+     for (const d of result.globals) checked.parallelGlobalDiagnostics.push(d);
+     for (const b of result.helped) boardHelped[b] = 1;
+     for (const b of result.helpedReporting) boardReporting[b] = 1;
++    for (let k = 0; k < result.helpedDiagFiles.length; k++) {
++      const fileIdx = result.helpedDiagFiles[k]!;
++      const diags = result.helpedDiagnostics[k]!;
++      let list = perFileHelped[fileIdx];
++      if (list === undefined) perFileHelped[fileIdx] = list = [];
++      for (const d of diags) list.push(d);
++    }
+     if (trace) {
+       const st = result.stats;
+       const rel = (t: number | undefined): string => (t === undefined ? '?' : String(t - epoch));
+@@ -3312,8 +3399,9 @@ export function startParallelCheck(
+   // incremental program): a helper's is not the file's checker's. And not where the checkers share
+   // results or resolve the library roots first: a checker that took another's results for a file's
+   // declarations does not check that file (`forbidden`), which taking its statements would get around.
++  const checksUnused = program.options.noUnusedLocals === true || program.options.noUnusedParameters === true;
+   const statementBoards =
+-    helpedRound &&
++    (helpedRound || (fast && dynamicCheck && checking && count > 1)) &&
+     shared &&
+     !mainChecks &&
+     sharing === undefined &&
+@@ -3322,11 +3410,10 @@ export function startParallelCheck(
+     emitsTo === undefined &&
+     declarationsTo === undefined &&
+     !checkersEmit(checked, emits) &&
+-    !checkersReportDeclarations(checked) &&
+-    program.options.noUnusedLocals !== true &&
+-    program.options.noUnusedParameters !== true &&
++    (fast || !checkersReportDeclarations(checked)) &&
++    (fast || !checksUnused) &&
+     program.options.importHelpers !== true
+-      ? sharedStatementBoards(files, order, program.options)
++      ? sharedStatementBoards(files, order, program.options, fast && checksUnused ? lastSymbolIdValue() + 1 : 0)
+       : undefined;
+   if (statementBoards !== undefined && shared) publish(statementBoards.keys);
+   if (trace && statementBoards !== undefined)
+@@ -3457,12 +3544,15 @@ function joinSharedStatements(
+   helped: readonly number[],
+   reporting: readonly number[],
+   perFile: (Diagnostic[] | undefined)[],
++  perFileHelped: readonly (Diagnostic[] | undefined)[],
+   threadFailed: boolean,
+ ): void {
+   const files = checked.program.getSourceFiles();
+   const words = new Int32Array(boards.words);
+   const keys = boards.keys;
+   const trace = process.env.TSC_TS_CHECKERS_TRACE !== undefined;
++  const fast = isFastMode();
++  const refKinds = fast && boards.refKinds !== undefined ? new Int32Array(boards.refKinds) : undefined;
+   // A file's boards are consecutive.
+   for (let b = 0; b < keys.length / 3;) {
+     const i = keys[3 * b]!;
+@@ -3473,8 +3563,39 @@ function joinSharedStatements(
+       // The board's own word too: a checker sets it when it finds a diagnostic in the file.
+       if (reporting[b] === 1 || Atomics.load(words, boardWords * b + 2) !== 0) clean = false;
+     }
+-    if (!taken) continue;
+     const own = perFile[i];
++    if (fast) {
++      if (own === undefined) continue;
++      if (threadFailed && taken) {
++        perFile[i] = checked.unfilteredDiagnosticsOfFileOnNewChecker(files[i]!);
++        continue;
++      }
++      const extra = perFileHelped[i];
++      let unusedDiags: Diagnostic[] | undefined = undefined;
++      if (refKinds !== undefined) {
++        const mainChecker = checked.checker;
++        const prevRef = mainChecker.sharedRefKinds;
++        mainChecker.sharedRefKinds = refKinds;
++        checkUnusedIdentifiers(mainChecker, files[i]!);
++        mainChecker.sharedRefKinds = prevRef;
++        const found = mainChecker.diagnostics.forFile(files[i]!.fileName);
++        if (found.length > 0) unusedDiags = found;
++      }
++      let combined = own;
++      if (extra !== undefined || unusedDiags !== undefined) {
++        const merged = own.slice();
++        if (extra !== undefined) for (const d of extra) merged.push(d);
++        if (unusedDiags !== undefined) for (const d of unusedDiags) merged.push(d);
++        combined = sortAndDeduplicateDiagnostics(merged);
++      }
++      perFile[i] = checked.unfilteredDiagnosticsFromChecks(files[i]!, combined);
++      if (trace && taken)
++        process.stderr.write(
++          `checkers: ${files[i]!.fileName}: statements shared (fast merged, ${combined.length} raw diags)\n`,
++        );
++      continue;
++    }
++    if (!taken) continue;
+     if (own === undefined) continue;
+     if (clean && own.length === checked.unfilteredDiagnosticsOfCleanRanges(files[i]!).length) {
+       if (trace) process.stderr.write(`checkers: ${files[i]!.fileName}: statements shared, no diagnostics\n`);
+@@ -3574,6 +3695,8 @@ class Revival {
+       copy.limitHits,
+       copy.helped,
+       copy.helpedReporting,
++      copy.helpedDiagFiles,
++      copy.helpedDiagnostics.map((diagnostics) => diagnostics.map((d) => this.diagnostic(d))),
+     );
+   }
+ 
+diff --git a/packages/tsc-ts/src/compiler/program-checker.ts b/packages/tsc-ts/src/compiler/program-checker.ts
+index a7a62a9..de816f9 100644
+--- a/packages/tsc-ts/src/compiler/program-checker.ts
++++ b/packages/tsc-ts/src/compiler/program-checker.ts
+@@ -391,6 +391,17 @@ export class CheckedProgram {
+     return result;
+   }
+ 
++  /**
++   * The diagnostics of `file`, as `unfilteredDiagnosticsOfFile` gives them, from pre-computed raw
++   * checker diagnostics `checks` (used by `--fast` shared-statements merging so comment directives
++   * apply over the union of owner and helper diagnostics).
++   */
++  unfilteredDiagnosticsFromChecks(file: SourceFile, checks: readonly Diagnostic[]): Diagnostic[] {
++    const result = this.getBindAndCheckDiagnostics(file, checks);
++    for (const d of this.getIncludeProcessorDiagnostics(file)) result.push(d);
++    return result;
++  }
++
+   /**
+    * The diagnostics of `file`, as `unfilteredDiagnosticsOfFile` gives them, from a new checker that checks it
+    * whole: for a file checked in ranges that found diagnostics in it (parallel-check.ts), part of which this
+diff --git a/packages/tsc-ts/src/compiler/shared-statements.ts b/packages/tsc-ts/src/compiler/shared-statements.ts
+index 1c7db71..4e89c02 100644
+--- a/packages/tsc-ts/src/compiler/shared-statements.ts
++++ b/packages/tsc-ts/src/compiler/shared-statements.ts
+@@ -27,10 +27,12 @@
+ // What needs the side effects of every statement in one checker keeps a container whole
+ // (`sharedStatementBoards`, and the round's conditions in parallel-check.ts): unused identifiers, emit and
+ // declaration diagnostics, imported helpers, and the names the emit of private identifiers reserves.
+-import { type Node, type NodeList, type SourceFile, getBody, getLocals, getStatements } from './ast.js';
++import { type Node, type NodeList, ScriptKind, type SourceFile, getBody, getLocals, getMembers, getStatements } from './ast.js';
+ import type { Checker } from './checker.js';
++import { checkClassMember } from './checker-classes.js';
+ import { checkUnusedRenamedBindingElements } from './checker-declarations.js';
+ import { checkDeferredNodes, checkSourceElement, produceDeferredDiagnostics } from './checker-source-file.js';
++import { isFastMode } from './fast-mode.js';
+ import { type CompilerOptions, getEmitScriptTarget, ScriptTarget } from './options.js';
+ import { SyntaxKind } from './syntax-kind.js';
+ import { mark, timeline } from './timeline.js';
+@@ -38,13 +40,16 @@ import { mark, timeline } from './timeline.js';
+ /**
+  * The least text, in characters, of a container whose statements are shared (TSC_TS_SHARE_STATEMENTS;
+  * 0 for none; 1, for tests, shares every file's and every top-level function's).
++ * In `--fast` mode the default drops from 200_000 to 20_000 so mid-size tail files are also shared.
+  */
+-export const sharedContainerText: number = (() => {
++export function sharedContainerThreshold(): number {
+   const raw = process.env.TSC_TS_SHARE_STATEMENTS;
+-  if (raw === undefined) return 200_000;
+-  const n = Number(raw);
+-  return n >= 0 ? n : 200_000;
+-})();
++  if (raw !== undefined) {
++    const n = Number(raw);
++    if (n >= 0) return n;
++  }
++  return isFastMode() ? 40_000 : 200_000;
++}
+ 
+ /** The words of a board: [0] the cursor, [1] the runs helpers took, [2] 1 once a checker found a diagnostic in the file. */
+ export const boardWords = 4;
+@@ -53,15 +58,21 @@ const mostAtOnce = 64;
+ 
+ /** What the checker threads of a round are given: the boards' containers and their memory. */
+ export interface SharedStatementsData {
+-  /** For each board: the file's index, the top-level statement whose body is the container (-1: the file), the statements. */
++  /**
++   * For each board: the file's index, the container selector (`-1`: the file, `s >= 0`: top-level
++   * function `s`'s body, `-(s + 2) <= -2`: top-level class `s`'s members in `--fast` mode), and
++   * the element count.
++   */
+   readonly keys: number[];
+   readonly words: SharedArrayBuffer;
++  /** Shared `symbolReferenceKinds` bitmask for `--fast` mode when `noUnusedLocals` / `noUnusedParameters` is on. */
++  readonly refKinds: SharedArrayBuffer | undefined;
+ }
+ 
+ /**
+  * The boards of the program's huge containers, or undefined when it has none: the files of `order` of
+- * at least `sharedContainerText` characters, and in them the functions declared at the top of at least
+- * as many. A module only: the declarations at the top of a script are globals. Not a container whose
++ * at least `sharedContainerThreshold()` characters, and in them the functions declared at the top of at least
++ * as many (plus large top-level classes in `--fast` mode). A module only: the declarations at the top of a script are globals. Not a container whose
+  * scope declares a name the emit of private identifiers reserves below ES2022: such a declaration is
+  * checked against what every statement of its scope found.
+  */
+@@ -69,31 +80,45 @@ export function sharedStatementBoards(
+   files: readonly SourceFile[],
+   order: readonly number[],
+   options: CompilerOptions,
++  refKindCount = 0,
+ ): SharedStatementsData | undefined {
+-  if (sharedContainerText === 0) return undefined;
++  const threshold = sharedContainerThreshold();
++  if (threshold === 0) return undefined;
++  const fast = isFastMode();
++  const minClassChars = fast ? Math.min(threshold, 12_000) : threshold;
+   const reserves = getEmitScriptTarget(options) <= ScriptTarget.ES2021;
+   const keys: number[] = [];
+   for (const i of order) {
+     if (i < 0) continue;
+     const file = files[i]!;
+-    if (file.isDeclarationFile || file.text.length < sharedContainerText || file.externalModuleIndicator === undefined)
++    if (file.isDeclarationFile || file.text.length < minClassChars || file.externalModuleIndicator === undefined)
+       continue;
+     const statements = getStatements(file)!;
+     if (reserves && declaresReservedName(file)) continue;
+-    if (statements.length >= 2) keys.push(i, -1, statements.length);
++    if (file.text.length >= threshold && statements.length >= 2) keys.push(i, -1, statements.length);
++    const isJs = file.scriptKind === ScriptKind.JS || file.scriptKind === ScriptKind.JSX;
+     for (let s = 0; s < statements.length; s++) {
+       const statement = statements.slots[statements.start + s]!;
+-      if (statement.kind !== SyntaxKind.FunctionDeclaration || statement.end - statement.pos < sharedContainerText)
+-        continue;
+-      const body = getBody(statement);
+-      if (body === undefined || body.kind !== SyntaxKind.Block) continue;
+-      const inner = getStatements(body)!;
+-      if (inner.length < 2 || (reserves && declaresReservedName(statement))) continue;
+-      keys.push(i, s, inner.length);
++      const len = statement.end - statement.pos;
++      if (statement.kind === SyntaxKind.FunctionDeclaration && len >= threshold) {
++        const body = getBody(statement);
++        if (body === undefined || body.kind !== SyntaxKind.Block) continue;
++        const inner = getStatements(body)!;
++        if (inner.length < 2 || (reserves && declaresReservedName(statement))) continue;
++        keys.push(i, s, inner.length);
++      } else if (fast && !isJs && statement.kind === SyntaxKind.ClassDeclaration && len >= minClassChars) {
++        const members = getMembers(statement);
++        if (members === undefined || members.length < 2) continue;
++        keys.push(i, -(s + 2), members.length);
++      }
+     }
+   }
+   if (keys.length === 0) return undefined;
+-  return { keys, words: new SharedArrayBuffer(4 * boardWords * (keys.length / 3)) };
++  return {
++    keys,
++    words: new SharedArrayBuffer(4 * boardWords * (keys.length / 3)),
++    refKinds: refKindCount > 0 ? new SharedArrayBuffer(4 * refKindCount) : undefined,
++  };
+ }
+ 
+ function declaresReservedName(scope: Node): boolean {
+@@ -106,33 +131,56 @@ function declaresReservedName(scope: Node): boolean {
+ export class SharedStatements {
+   readonly keys: readonly number[];
+   readonly words: Int32Array;
++  readonly refKinds: Int32Array | undefined;
+   private readonly files: readonly SourceFile[];
+   /** The board of each container, by node. */
+   private readonly boards = new Map<Node, number>();
++  /** File indices and SourceFile nodes that have at least one board. */
++  private readonly fileSet = new Set<number>();
++  private readonly fileNodes = new Set<SourceFile>();
+   /** The boards this checker took statements of as a helper, and those in whose file it then had diagnostics. */
+   readonly helped: number[] = [];
+   readonly reporting: number[] = [];
++  /** Unique file indices this checker took statements/members of as a helper. */
++  readonly helpedFiles: number[] = [];
+ 
+   constructor(data: SharedStatementsData, files: readonly SourceFile[]) {
+     this.keys = data.keys;
+     this.words = new Int32Array(data.words);
++    this.refKinds = data.refKinds === undefined ? undefined : new Int32Array(data.refKinds);
+     this.files = files;
+     for (let b = 0; b < this.keys.length / 3; b++) {
++      const fileIdx = this.keys[3 * b]!;
++      this.fileSet.add(fileIdx);
++      this.fileNodes.add(files[fileIdx]!);
+       const container = this.container(b);
+       if (container !== undefined) this.boards.set(container, b);
+     }
+   }
+ 
++  hasFile(fileIndex: number): boolean {
++    return this.fileSet.has(fileIndex);
++  }
++
++  hasFileNode(file: SourceFile): boolean {
++    return this.fileNodes.has(file);
++  }
++
++  isClassBoard(b: number): boolean {
++    return this.keys[3 * b + 1]! <= -2;
++  }
++
+   file(b: number): SourceFile {
+     return this.files[this.keys[3 * b]!]!;
+   }
+ 
+-  /** The container of board `b`: its file, or the body of the function at the top of it. */
++  /** The container of board `b`: its file, the body of a top-level function, or a top-level class. */
+   container(b: number): Node | undefined {
+     const file = this.file(b);
+     const s = this.keys[3 * b + 1]!;
+-    if (s < 0) return file;
++    if (s === -1) return file;
+     const statements = getStatements(file)!;
++    if (s <= -2) return statements.slots[statements.start + (-s - 2)]!;
+     return getBody(statements.slots[statements.start + s]!);
+   }
+ 
+@@ -154,13 +202,14 @@ export function checkOwnStatements(c: Checker, shared: SharedStatements, contain
+   const at = boardWords * b;
+   const count = statements.length;
+   const file = shared.file(b);
++  const stopOnDiag = !isFastMode();
+   for (;;) {
+     const k = Atomics.add(words, at, 1);
+     if (k >= count) break;
+     checkSourceElement(c, statements.slots[statements.start + k]!);
+     // A helper leaves the container to this checker once it has a diagnostic in the file: the file is
+     // then checked again whole, and what a helper checks of it is checked for nothing.
+-    if (Atomics.load(words, at + 2) === 0 && c.diagnostics.forFile(file.fileName).length > 0)
++    if (stopOnDiag && Atomics.load(words, at + 2) === 0 && c.diagnostics.forFile(file.fileName).length > 0)
+       Atomics.store(words, at + 2, 1);
+   }
+   if (timeline && Atomics.load(words, at + 1) > 0)
+@@ -168,13 +217,43 @@ export function checkOwnStatements(c: Checker, shared: SharedStatements, contain
+   return true;
+ }
+ 
++/**
++ * Checks the members of class `container` that no other checker has taken, in `--fast` mode,
++ * and returns true; false when the class has no board.
++ */
++export function checkOwnClassMembers(c: Checker, shared: SharedStatements, container: Node, members: NodeList): boolean {
++  const b = shared.boardOf(container);
++  if (b < 0) return false;
++  const words = shared.words;
++  const at = boardWords * b;
++  const count = members.length;
++  const file = shared.file(b);
++  const stopOnDiag = !isFastMode();
++  for (;;) {
++    const k = Atomics.add(words, at, 1);
++    if (k >= count) break;
++    checkClassMember(c, members.slots[members.start + k]!);
++    if (stopOnDiag && Atomics.load(words, at + 2) === 0 && c.diagnostics.forFile(file.fileName).length > 0)
++      Atomics.store(words, at + 2, 1);
++  }
++  if (timeline && Atomics.load(words, at + 1) > 0)
++    mark(`members of ${file.fileName} shared: ${Atomics.load(words, at + 1)} runs taken by others`);
++  return true;
++}
++
+ /** Whether a container has statements left that a helper may take (`helpWithStatements`). */
+ export function statementsLeft(shared: SharedStatements): boolean {
+   const words = shared.words;
+   const keys = shared.keys;
++  const fast = isFastMode();
+   for (let b = 0; b < keys.length / 3; b++) {
+     const at = boardWords * b;
+-    if (Atomics.load(words, at + 2) === 0 && keys[3 * b + 2]! - Atomics.load(words, at) > 1) return true;
++    const cur = Atomics.load(words, at);
++    if (fast) {
++      if (cur > 0 && keys[3 * b + 2]! - cur > 1) return true;
++    } else if (Atomics.load(words, at + 2) === 0 && keys[3 * b + 2]! - cur > 1) {
++      return true;
++    }
+   }
+   return false;
+ }
+@@ -187,12 +266,18 @@ export function statementsLeft(shared: SharedStatements): boolean {
+ export function helpWithStatements(c: Checker, shared: SharedStatements, checkers: number): boolean {
+   const words = shared.words;
+   const keys = shared.keys;
++  const fast = isFastMode();
+   let best = -1;
+   let most = 1;
+   for (let b = 0; b < keys.length / 3; b++) {
+     const at = boardWords * b;
+-    if (Atomics.load(words, at + 2) !== 0) continue;
+-    const left = keys[3 * b + 2]! - Atomics.load(words, at);
++    const cur = Atomics.load(words, at);
++    if (fast) {
++      if (cur <= 0) continue;
++    } else if (Atomics.load(words, at + 2) !== 0) {
++      continue;
++    }
++    const left = keys[3 * b + 2]! - cur;
+     if (left > most) {
+       most = left;
+       best = b;
+@@ -208,26 +293,36 @@ export function helpWithStatements(c: Checker, shared: SharedStatements, checker
+   const end = Math.min(count, start + run);
+   Atomics.add(words, at + 1, 1);
+   if (shared.helped.indexOf(best) < 0) shared.helped.push(best);
++  const fileIndex = keys[3 * best]!;
++  if (shared.helpedFiles.indexOf(fileIndex) < 0) shared.helpedFiles.push(fileIndex);
+   const file = shared.file(best);
+-  const statements = getStatements(shared.container(best)!)!;
++  const isClass = shared.isClassBoard(best);
++  const items = isClass ? getMembers(shared.container(best)!)! : getStatements(shared.container(best)!)!;
+   // As a range of a file's statements is checked (`checkSourceFileRange`): the statements, then what they
+   // deferred; the checks that end the container and the file are its checker's.
+   c.flowAnalysisDisabled = false;
+   c.flowAnalysisDisabledBody = undefined;
+   c.fileBeingChecked = file;
+-  for (let k = start; k < end; k++) checkSourceElement(c, statements.slots[statements.start + k]!);
++  const prevRef = c.sharedRefKinds;
++  if (shared.refKinds !== undefined) c.sharedRefKinds = shared.refKinds;
++  if (isClass) {
++    for (let k = start; k < end; k++) checkClassMember(c, items.slots[items.start + k]!);
++  } else {
++    for (let k = start; k < end; k++) checkSourceElement(c, items.slots[items.start + k]!);
++  }
+   checkDeferredNodes(c, file);
+   checkUnusedRenamedBindingElements(c);
+   c.fileBeingChecked = undefined;
+   produceDeferredDiagnostics(c);
++  c.sharedRefKinds = prevRef;
+   // Deferred nodes of a later run are queued again (checkNodeDeferred).
+   c.nodeLinks(file).deferredNodes = undefined;
+   c.flowAnalysisDisabled = false;
+   c.flowAnalysisDisabledBody = undefined;
+   if (c.diagnostics.forFile(file.fileName).length > 0) {
+-    Atomics.store(words, at + 2, 1);
++    if (!fast) Atomics.store(words, at + 2, 1);
+     if (shared.reporting.indexOf(best) < 0) shared.reporting.push(best);
+   }
+-  if (timeline) mark(`helped ${file.fileName} statements ${start}-${end}`);
++  if (timeline) mark(`helped ${file.fileName} ${isClass ? 'members' : 'statements'} ${start}-${end}`);
+   return true;
+ }
+diff --git a/packages/tsc-ts/src/compiler/thread-entry.ts b/packages/tsc-ts/src/compiler/thread-entry.ts
+index f61fb5c..e455bc2 100644
+--- a/packages/tsc-ts/src/compiler/thread-entry.ts
++++ b/packages/tsc-ts/src/compiler/thread-entry.ts
+@@ -27,6 +27,7 @@ import type { Program } from './program.js';
+ import { assignSymbolIdsAtCreation, reserveSymbolIds, shareSymbolIds } from './symbol.js';
+ import { mark, setTimelineThread } from './timeline.js';
+ import { setThreadSharingData, type ThreadSharingData } from './shared-results.js';
++import { parseFastArg, setFastMode } from './fast-mode.js';
+ 
+ /** What threads need from the command line that starts them. */
+ export interface ThreadDrivers {
+@@ -235,6 +236,8 @@ function runCheckerThread(job: CheckerThreadData, drivers: ThreadDrivers): void
+ 
+   const startedAt = Date.now();
+   setTimelineThread('c' + String(job.index));
++  const fastArg = parseFastArg(job.args);
++  if (fastArg !== undefined) setFastMode(fastArg);
+   mark('thread start');
+   parallelCheck.writer = drivers.outputWriter();
+   formattedReports.format = job.reportFormat;
+@@ -290,6 +293,8 @@ function runCheckerThread(job: CheckerThreadData, drivers: ThreadDrivers): void
+ function runParseThread(job: ParseThreadData, drivers: ThreadDrivers): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+ 
+   setTimelineThread('p' + String(job.index));
++  const fastArg = parseFastArg(job.args);
++  if (fastArg !== undefined) setFastMode(fastArg);
+   mark('thread start');
+   // Ids, also of the nodes of the config, come in chunks from the counter shared with the other threads.
+   shareNodeIds(new Int32Array(job.counter, 0, 1));
+diff --git a/packages/tsc-ts/src/entry.ts b/packages/tsc-ts/src/entry.ts
+index 578494c..ae9ef3a 100644
+--- a/packages/tsc-ts/src/entry.ts
++++ b/packages/tsc-ts/src/entry.ts
+@@ -7,6 +7,7 @@ import { exitWithDoctorReport } from './compiler/doctor-report.js';
+ import { runThread, startThreads, type ThreadData, type ThreadDrivers } from './compiler/thread-entry.js';
+ import { runDoctor } from './drivers/doctor.js';
+ import { setLazyLibrariesAllowed } from './compiler/lazy-libraries.js';
++import { isFastMode, parseFastArg, setFastMode } from './compiler/fast-mode.js';
+ import { mark, markMemory, timeline } from './compiler/timeline.js';
+ import {
+   outputWriterOfThread,
+@@ -61,8 +62,19 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
+   }
+   const doctor = args[0] === 'doctor';
+   const serves = apiServer !== undefined && args[0] === '--api';
+-  // The API serves each file's tree and symbols: it parses every library.
+-  if (serves) setLazyLibrariesAllowed(false);
++  // The API serves each file's tree and symbols: it parses every library and disables `--fast`.
++  if (serves) {
++    setLazyLibrariesAllowed(false);
++    setFastMode(false);
++  } else {
++    const fastArg = parseFastArg(args);
++    if (fastArg !== undefined) {
++      setFastMode(fastArg);
++      process.env.TSC_TS_FAST = fastArg ? '1' : '0';
++    } else if (isFastMode()) {
++      process.env.TSC_TS_FAST = '1';
++    }
++  }
+   if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope);
+   const status = doctor
+     ? runDoctor(args.slice(1))

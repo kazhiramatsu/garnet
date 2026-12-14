@@ -1,0 +1,50 @@
+Construct singleton mappers directly
+
+Three calls to newTypeMapper create two singleton arrays only to read them
+in the first branch of the callee. Build that branch's SimpleTypeMapper
+with the same two values in order. Retain the array path for every variable
+arity, including empty argument lists. This removes six literal sites.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-type-operators.ts b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+index d9ea18a..6a0a69a 100644
+--- a/packages/tsc-ts/src/compiler/checker-type-operators.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+@@ -254,7 +254,7 @@ export function isGenericMappedType(c: Checker, t: Type): boolean {
+     nameType !== undefined &&
+     isGenericIndexType(
+       c,
+-      instantiateType(c, nameType, newTypeMapper([getTypeParameterFromMappedType(c, mapped)], [constraint])),
++      instantiateType(c, nameType, new SimpleTypeMapper(getTypeParameterFromMappedType(c, mapped), constraint)),
+     )
+   );
+ }
+@@ -1144,7 +1144,7 @@ export function isMappedTypeGenericIndexedAccess(c: Checker, t: Type): boolean {
+ 
+ /** For `{ [P in K]: E }[X]`, E with P replaced by X. */
+ export function substituteIndexedMappedType(c: Checker, objectType: MappedType, index: Type): Type {
+-  const mapper = newTypeMapper([getTypeParameterFromMappedType(c, objectType)], [index]);
++  const mapper = new SimpleTypeMapper(getTypeParameterFromMappedType(c, objectType), index);
+   const templateMapper = combineTypeMappers(c, objectType.mapper, mapper);
+   const instantiatedTemplateType = instantiateType(
+     c,
+diff --git a/packages/tsc-ts/src/compiler/shared-results.ts b/packages/tsc-ts/src/compiler/shared-results.ts
+index 0e56771..bd1ba70 100644
+--- a/packages/tsc-ts/src/compiler/shared-results.ts
++++ b/packages/tsc-ts/src/compiler/shared-results.ts
+@@ -34,6 +34,7 @@ import {
+   getMappedType,
+   IndexInfo,
+   newTypeMapper,
++  SimpleTypeMapper,
+   Signature,
+   SignatureFlags,
+   StructuredType,
+@@ -1457,7 +1458,7 @@ function outerTypeParametersOf(c: Checker, declaration: Node, target: Type): Typ
+   if (known !== undefined) return known;
+   // The first instantiation records them; an identity instantiation computes them without creating a type.
+   const probe = c.nodeLinks(declaration);
+-  instantiateTypeWithAlias(c, target, newTypeMapper([c.anyType], [c.anyType]), undefined);
++  instantiateTypeWithAlias(c, target, new SimpleTypeMapper(c.anyType, c.anyType), undefined);
+   return probe.outerTypeParameters ?? [];
+ }
+ 

@@ -1,0 +1,99 @@
+Reduce temporary lists in member lookup and instantiation
+
+Most member lookups append no index type at all. A conditional lookup borrows
+the checker's empty scratch list and gives it back only on a hit. On a miss
+the mapper and cache keep it. Unchanged type lists still retain their identity.
+Short lists can be created with their final length and elements in place.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+--- a/packages/tsc-ts/src/compiler/checker-members.ts
++++ b/packages/tsc-ts/src/compiler/checker-members.ts
+@@ -1991,7 +1991,7 @@
+   let propFlags = SymbolFlags.None;
+   let singleProp: Symbol | undefined;
+   let propSet: Symbol[] | undefined;
+-  const indexTypes: Type[] = [];
++  let indexTypes: Type[] | undefined;
+   const isUnion = (containingType.flags & TypeFlags.Union) !== 0;
+   // Flags propagated when present in every constituent.
+   let checkFlags = isUnion ? CheckFlags.None : CheckFlags.Readonly;
+@@ -2049,9 +2049,11 @@
+       if (indexInfo !== undefined) {
+         propFlags = (propFlags & ~SymbolFlags.Accessor) | SymbolFlags.Property;
+         checkFlags |= CheckFlags.WritePartial | (indexInfo.isReadonly ? CheckFlags.Readonly : 0);
++        if (indexTypes === undefined) indexTypes = [];
+         indexTypes.push(isTupleType(t) ? (getRestTypeOfTupleType(c, t) ?? c.undefinedType) : indexInfo.valueType);
+       } else if (isObjectLiteralType(t) && (t.objectFlags & ObjectFlags.ContainsSpread) === 0) {
+         checkFlags |= CheckFlags.WritePartial;
++        if (indexTypes === undefined) indexTypes = [];
+         indexTypes.push(c.undefinedType);
+       } else checkFlags |= CheckFlags.ReadPartial;
+     }
+@@ -2076,7 +2078,7 @@
+       checkFlags &= ~(CheckFlags.ContainsWritePublic | CheckFlags.ContainsWriteProtected);
+     else if ((checkFlags & CheckFlags.ContainsWriteProtected) !== 0) checkFlags &= ~CheckFlags.ContainsWritePublic;
+   }
+-  if (propSet === undefined && (checkFlags & CheckFlags.ReadPartial) === 0 && indexTypes.length === 0) {
++  if (propSet === undefined && (checkFlags & CheckFlags.ReadPartial) === 0 && indexTypes === undefined) {
+     if (!mergedInstantiations) return singleProp;
+     // Merged instantiations get a clone without a union parent, so `Array<T>.length` prints as such.
+     let singlePropType: Type | undefined;
+@@ -2122,7 +2124,7 @@
+     if ((t.flags & TypeFlags.Never) !== 0 && t !== c.uniqueLiteralType) checkFlags |= CheckFlags.HasNeverType;
+     propTypes.push(t);
+   }
+-  for (const t of indexTypes) propTypes.push(t);
++  if (indexTypes !== undefined) for (const t of indexTypes) propTypes.push(t);
+   const result = c.newSymbolWithCheckFlags(propFlags | optionalFlag, name, checkFlags | syntheticFlag);
+   setDeclarations(result, declarations);
+   if (!hasNonUniformValueDeclaration && firstValueDeclaration !== undefined) {
+@@ -2399,9 +2401,12 @@
+     const typeArguments = getTypeArguments(c, t);
+     const count = typeArguments.length;
+     if (target.typeParameterCount() !== count) return t;
+-    const withThis: Type[] = [];
+-    for (let i = 0; i < count; i++) withThis.push(typeArguments[i]!);
+-    withThis.push(thisArgument ?? target.thisType!);
++    const receiver = thisArgument ?? target.thisType!;
++    if (count === 0) return createTypeReference(c, target, [receiver]);
++    if (count === 1) return createTypeReference(c, target, [typeArguments[0]!, receiver]);
++    const withThis = new Array<Type>(count + 1);
++    for (let i = 0; i < count; i++) withThis[i] = typeArguments[i]!;
++    withThis[count] = receiver;
+     return createTypeReference(c, target, withThis);
+   }
+   if ((t.flags & TypeFlags.Intersection) !== 0) {
+diff --git a/packages/tsc-ts/src/compiler/checker-type-operators.ts b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-operators.ts
++++ b/packages/tsc-ts/src/compiler/checker-type-operators.ts
+@@ -2036,12 +2036,16 @@
+ ): Type {
+   const root = t.root;
+   if (root.outerTypeParameters.length === 0) return t;
+-  const typeArguments: Type[] = [];
++  const typeArguments = c.freeTypeLists.pop() ?? [];
+   for (const tp of root.outerTypeParameters) typeArguments.push(mapper.map(tp));
+   const tag = forConstraint ? 1 : 0;
+   const hash = typeListHash(typeArguments, alias, tag);
+   let result = root.instantiations.get(hash, typeArguments, alias, tag);
+-  if (result === undefined) {
++  if (result !== undefined) {
++    typeArguments.length = 0;
++    c.freeTypeLists.push(typeArguments);
++  } else {
++    // The mapper and the cache now own this list.
+     const newMapper = newTypeMapper(root.outerTypeParameters, typeArguments);
+     const checkType = root.checkType;
+     const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
+diff --git a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts
++++ b/packages/tsc-ts/src/compiler/instantiation.ts
+@@ -782,6 +782,8 @@
+   for (let i = 0; i < types.length; i++) {
+     const mapped = instantiateType(c, types[i]!, mapper);
+     if (mapped !== types[i]!) {
++      if (types.length === 1) return [mapped];
++      if (types.length === 2) return i === 0 ? [mapped, instantiateType(c, types[1]!, mapper)] : [types[0]!, mapped];
+       const result: Type[] = [];
+       for (let j = 0; j < i; j++) result.push(types[j]!);
+       result.push(mapped);

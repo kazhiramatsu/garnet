@@ -1,0 +1,278 @@
+Avoid short-lived arrays and maps while instantiating members and joining flows
+
+Compute all member decisions in order. Keep the previous immutable words until
+the first difference. The initial lookup can use the returned symbol's immutable
+name as its key. Release that reference when the table materializes. In a list
+instantiation the source and the ordered members are the same array, so keep
+one field. The properties in a known order have a known final length. At a
+flow join the first branch can already supply the result.
+
+Three alternating runs, one thread, cumulative with 0010 against 0009, before
+removing the duplicate source field: compiler -0.58%, vue -0.59%, hono -0.60%,
+zod -1.38%, playwright -0.67% instructions (median).
+
+diff --git a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+index d7a7489..0af8180 100644
+--- a/packages/tsc-ts/src/compiler/checker-members.ts
++++ b/packages/tsc-ts/src/compiler/checker-members.ts
+@@ -347,9 +347,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   readonly c: Checker;
+   /** References: the declared members of the class or interface, by name. */
+   readonly sourceTable: SymbolTable | undefined;
+-  /** Anonymous type instantiations: the properties of the target, in order. */
+-  readonly sourceList: Symbol[] | undefined;
+-  /** The source's members at their positions: `sourceList`, or the declared members in table order. */
++  /** Anonymous properties in their original list, or the declared members in table order. */
+   readonly sourceMembers: Symbol[];
+   readonly mapper: TypeMapper;
+   /** MemberState of each member of the source, in order, 16 to a word. */
+@@ -371,7 +369,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   hasBases: boolean;
+   /** While the base types are resolved: `properties` holds the own members only, as in tsgo. */
+   resolving: boolean;
+-  /** Members instantiated by name lookups so far. */
++  /** A lookup of just one member need not create a table. Symbol names are immutable. */
++  private firstInstantiated: Symbol | undefined = undefined;
+   instantiated: Map<string, Symbol> | undefined;
+   /** References: the holder of the declared members of the class or interface. */
+   owner: InterfaceType | undefined;
+@@ -382,7 +381,6 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   constructor(
+     c: Checker,
+     sourceTable: SymbolTable | undefined,
+-    sourceList: Symbol[] | undefined,
+     sourceMembers: Symbol[],
+     mapper: TypeMapper,
+     states: number[],
+@@ -396,7 +394,6 @@ export class PendingInstantiatedMembers extends PendingMembers {
+     this.hasRequiredOwnMembers = hasRequiredOwnMembers;
+     this.c = c;
+     this.sourceTable = sourceTable;
+-    this.sourceList = sourceList;
+     this.mapper = mapper;
+     this.states = states;
+     this.positions = positions;
+@@ -447,6 +444,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   /** The member symbol at `position` of the source, instantiated as tsgo would have. */
+   memberAt(position: number, source: Symbol): Symbol {
+     const name = source.name;
++    const first = this.firstInstantiated;
++    if (first !== undefined && first.name === name) return first;
+     const instantiated = this.instantiated;
+     if (instantiated !== undefined) {
+       const known = instantiated.get(name);
+@@ -459,14 +458,20 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   ownMember(name: string): Symbol | undefined {
+     const position = this.positions.get(name);
+     if (position === undefined || this.state(position) === MemberState.Skipped) return undefined;
++    const first = this.firstInstantiated;
++    if (first !== undefined && first.name === name) return first;
+     let instantiated = this.instantiated;
+     if (instantiated !== undefined) {
+       const known = instantiated.get(name);
+       if (known !== undefined) return known;
+     }
+-    const source = this.sourceTable !== undefined ? this.sourceTable.get(name)! : this.sourceList![position]!;
++    const source = this.sourceTable !== undefined ? this.sourceTable.get(name)! : this.sourceMembers[position]!;
+     const symbol =
+       this.state(position) === MemberState.Kept ? source : newInstantiatedSymbol(this.c, source, this.mapper);
++    if (first === undefined && symbol.name === name) {
++      this.firstInstantiated = symbol;
++      return symbol;
++    }
+     if (instantiated === undefined) this.instantiated = instantiated = new Map<string, Symbol>();
+     instantiated.set(name, symbol);
+     return symbol;
+@@ -493,8 +498,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   /** The table of own members, as instantiateSymbolTable or createInstantiatedSymbolTable builds it. */
+   ownTable(): SymbolTable {
+     const table = new Map<string, Symbol>();
+-    const list = this.sourceList;
+-    if (list !== undefined) {
++    if (this.sourceTable === undefined) {
++      const list = this.sourceMembers;
+       for (let i = 0; i < list.length; i++) {
+         const source = list[i]!;
+         // Of two properties with one name, the table keeps the last (and the lookups use it).
+@@ -510,7 +515,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
+       return table;
+     }
+     let i = 0;
+-    for (const [id, source] of this.sourceTable!) {
++    for (const [id, source] of this.sourceTable) {
+       if (this.state(i) !== MemberState.Skipped) table.set(id, this.memberAt(i, source));
+       i++;
+     }
+@@ -526,8 +531,13 @@ export class PendingInstantiatedMembers extends PendingMembers {
+       const order = this.namedMemberOrder(t.symbol);
+       if (order !== undefined) {
+         const sourceMembers = this.sourceMembers;
+-        const properties: Symbol[] = [];
+-        for (const position of order.positions) properties.push(this.memberAt(position, sourceMembers[position]!));
++        const positions = order.positions;
++        const properties = new Array<Symbol>(positions.length);
++        for (let i = 0; i < positions.length; i++) {
++          const position = positions[i]!;
++          properties[i] = this.memberAt(position, sourceMembers[position]!);
++        }
++        this.firstInstantiated = undefined;
+         this.instantiated = undefined;
+         t.membersValue = undefined;
+         t.propertiesValue = properties;
+@@ -536,6 +546,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
+       }
+     }
+     const members = this.ownTable();
++    this.firstInstantiated = undefined;
+     this.instantiated = undefined;
+     if (!this.hasBases) {
+       t.membersValue = members;
+@@ -564,12 +575,12 @@ export class PendingInstantiatedMembers extends PendingMembers {
+     const properties = t.propertiesValue;
+     if (properties.length !== members.size) return;
+     const owner = this.owner;
+-    const last = owner !== undefined ? owner.lastMemberNames : this.c.memberNamesOfLists.get(this.sourceList!);
++    const last = owner !== undefined ? owner.lastMemberNames : this.c.memberNamesOfLists.get(this.sourceMembers);
+     let names = last !== undefined && hasMemberNames(last, properties, members) ? last : undefined;
+     if (names === undefined) {
+       names = memberNamesOf(properties, members);
+       if (owner !== undefined) owner.lastMemberNames = names;
+-      else this.c.memberNamesOfLists.set(this.sourceList!, names);
++      else this.c.memberNamesOfLists.set(this.sourceMembers, names);
+     }
+     t.membersValue = undefined;
+     t.pendingMembers = new PropertyMembers(properties, names);
+@@ -588,11 +599,11 @@ export class PendingInstantiatedMembers extends PendingMembers {
+   private namedMemberOrder(container: Symbol | undefined): NamedMemberOrder | undefined {
+     const c = this.c;
+     const owner = this.owner;
+-    let order = owner !== undefined ? owner.namedMemberOrder : c.namedMemberOrdersOfLists.get(this.sourceList!);
++    let order = owner !== undefined ? owner.namedMemberOrder : c.namedMemberOrdersOfLists.get(this.sourceMembers);
+     if (order === undefined) {
+       order = namedMemberOrderOf(c, this.sourceMembers, container, owner !== undefined);
+       if (owner !== undefined) owner.namedMemberOrder = order;
+-      else c.namedMemberOrdersOfLists.set(this.sourceList!, order);
++      else c.namedMemberOrdersOfLists.set(this.sourceMembers, order);
+     }
+     return order !== null && order.container === container ? order : undefined;
+   }
+@@ -732,9 +743,12 @@ function pendingInstantiatedTable(
+   const members = plan.members;
+   const named = plan.named;
+   const keptByType = plan.keptByType;
+-  const states: number[] = [];
+-  let word = 0;
++  // Compare the packed decisions as we make them. Never change a previous instantiation's
++  // words. A nested instantiation can replace lastMemberStates while we are here.
+   const count = members.length;
++  const last = declared.lastMemberStates;
++  let states: number[] | undefined = last !== undefined && last.length === Math.ceil(count / 16) ? undefined : [];
++  let word = 0;
+   for (let i = 0; i < count; i++) {
+     let state = MemberState.Skipped;
+     if (named[i] !== 0) {
+@@ -749,19 +763,21 @@ function pendingInstantiatedTable(
+       } else state = MemberState.Instantiated;
+     }
+     word |= state << ((i & 15) * 2);
+-    if ((i & 15) === 15) {
+-      states.push(word);
++    if ((i & 15) === 15 || i + 1 === count) {
++      const index = i >> 4;
++      if (states === undefined && last![index] !== word) states = last!.slice(0, index);
++      if (states !== undefined) states.push(word);
+       word = 0;
+     }
+   }
+-  if ((count & 15) !== 0) states.push(word);
++  if (states === undefined) states = last!;
++  else declared.lastMemberStates = states;
+   const pending = new PendingInstantiatedMembers(
+     c,
+     table,
+-    undefined,
+     members,
+     mapper,
+-    sharedStates(declared, states),
++    states,
+     declaredMemberPositions(declared, table),
+     plan.hasOwnMembers,
+     plan.hasRequiredOwnMembers,
+@@ -805,21 +821,6 @@ function declaredMemberPlan(c: Checker, declared: InterfaceType, table: SymbolTa
+   return plan;
+ }
+ 
+-/**
+- * `states`, or the equal list the last instantiation of `source` used: most instantiations of a
+- * source keep and instantiate the same members, and the lists are never changed.
+- */
+-function sharedStates(source: InterfaceType, states: number[]): number[] {
+-  const last = source.lastMemberStates;
+-  if (last !== undefined && last.length === states.length) {
+-    let i = 0;
+-    while (i < states.length && last[i] === states[i]) i++;
+-    if (i === states.length) return last;
+-  }
+-  source.lastMemberStates = states;
+-  return states;
+-}
+-
+ /** The pending table of the properties `list` instantiated with `mapper` (createInstantiatedSymbolTable). */
+ function pendingInstantiatedList(c: Checker, list: Symbol[], mapper: TypeMapper): PendingInstantiatedMembers {
+   const states: number[] = [];
+@@ -839,7 +840,6 @@ function pendingInstantiatedList(c: Checker, list: Symbol[], mapper: TypeMapper)
+     c,
+     undefined,
+     list,
+-    list,
+     mapper,
+     states,
+     listPositions(c, list),
+diff --git a/packages/tsc-ts/src/compiler/checker-narrowing.ts b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+index e73fe49..46b7bef 100644
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+@@ -1039,7 +1039,8 @@ function getTypeAtFlowCondition(c: Checker, f: FlowState, flow: FlowNode): Type
+ }
+ 
+ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNode[]): Type {
+-  const types: Type[] = [];
++  // A branch often returns its declared type before accumulating any alternatives.
++  let types: Type[] | undefined;
+   let subtypeReduction = false;
+   let seenIncomplete = false;
+   let bypassFlow: FlowSwitchClause | undefined = undefined;
+@@ -1056,7 +1057,8 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
+     const flowType = getTypeAtFlowNode(c, f, antecedent);
+     const incomplete = f.incomplete;
+     if (flowType === f.declaredType && f.declaredType === f.initialType) return complete(f, flowType);
+-    if (!types.includes(flowType)) types.push(flowType);
++    if (types === undefined) types = [flowType];
++    else if (!types.includes(flowType)) types.push(flowType);
+     if (!isTypeSubsetOf(c, flowType, f.initialType)) subtypeReduction = true;
+     if (incomplete) seenIncomplete = true;
+   }
+@@ -1065,11 +1067,12 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
+     const incomplete = f.incomplete;
+     if (
+       (flowType.flags & TypeFlags.Never) === 0 &&
+-      !types.includes(flowType) &&
++      (types === undefined || !types.includes(flowType)) &&
+       !isExhaustiveSwitchStatement(c, bypassFlow.switchStatement)
+     ) {
+       if (flowType === f.declaredType && f.declaredType === f.initialType) return complete(f, flowType);
+-      types.push(flowType);
++      if (types === undefined) types = [flowType];
++      else types.push(flowType);
+       if (!isTypeSubsetOf(c, flowType, f.initialType)) subtypeReduction = true;
+       if (incomplete) seenIncomplete = true;
+     }
+@@ -1077,7 +1080,7 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
+   return newFlowType(
+     c,
+     f,
+-    getUnionOfFlowTypes(c, f, types, subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
++    getUnionOfFlowTypes(c, f, types ?? [], subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
+     seenIncomplete,
+   );
+ }

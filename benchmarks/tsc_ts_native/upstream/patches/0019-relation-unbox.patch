@@ -1,0 +1,29 @@
+Unbox Relation.get and CompactIntLinkTable.get return values with `| 0`
+
+Both methods always return integer relation/link flags, but `| 0` lets Garnet
+emit an unboxed integer return (`long long`) instead of boxing `tsv` on every hit.
+
+diff --git a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+--- a/packages/tsc-ts/src/compiler/relations.ts
++++ b/packages/tsc-ts/src/compiler/relations.ts
+@@ -262,7 +262,7 @@
+     const mask = keys.length - 1;
+     for (let i = relationSlot(key) & mask; ; i = (i + 1) & mask) {
+       const k = keys[i]!;
+-      if (k === key) return this.results[i]!;
++      if (k === key) return this.results[i]! | 0;
+       if (k === 0) return RelationComparisonResult.None;
+     }
+   }
+diff --git a/packages/tsc-ts/src/compiler/link-tables.ts b/packages/tsc-ts/src/compiler/link-tables.ts
+--- a/packages/tsc-ts/src/compiler/link-tables.ts
++++ b/packages/tsc-ts/src/compiler/link-tables.ts
+@@ -273,7 +273,7 @@
+   private readonly table = new CompactLinkTable<number>();
+ 
+   get(id: number): number {
+-    return this.table.get(id) ?? 0;
++    return (this.table.get(id) ?? 0) | 0;
+   }
+ 
+   set(id: number, value: number): void {

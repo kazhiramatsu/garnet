@@ -1,0 +1,248 @@
+Share type arguments before copying and reuse mapper maps by depth
+
+TypeListTable holds the first list at its hash directly. Extra lists at the same
+hash still compare all type identities, in order. Only a new entry must keep a
+copy of borrowed scratch space. Compute a separate hash for aliases and tags.
+A ReferenceCache starts with its own reference and promotes on the second add.
+A popped mapper leaves a cleared map at its depth. Both maps are invalidated
+by inference, including maps of enclosing mappers. A nested write still updates
+the same key as a later write by its caller.
+
+Against 0009, three alternating runs, one thread, instructions (median):
+compiler -0.04%, vue -0.53%, hono -0.47%, zod -1.25%, playwright -0.66%.
+The alternative with two entries in the frame cost hono 1.27%.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-inference.ts b/packages/tsc-ts/src/compiler/checker-inference.ts
+index 24eeae7..4e3916b 100644
+--- a/packages/tsc-ts/src/compiler/checker-inference.ts
++++ b/packages/tsc-ts/src/compiler/checker-inference.ts
+@@ -2650,8 +2650,11 @@ export function getInferredType(c: Checker, context: InferenceContext, index: nu
+ }
+ 
+ function clearActiveMapperCaches(c: Checker): void {
+-  for (const cache of c.activeMapperCaches) if (cache !== undefined) cache.clear();
+-  for (const cache of c.activeMapperAliasCaches) if (cache !== undefined) cache.clear();
++  for (let i = 0; i < c.activeMapperDepth; i++) {
++    c.activeMapperCaches[i]!.clear();
++    const aliases = c.activeMapperAliasCaches[i];
++    if (aliases !== undefined) aliases.clear();
++  }
+ }
+ 
+ function setNumberEntry(stack: number[], depth: number, value: number): void {
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+index 05e74ae..e814ebe 100644
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -520,41 +520,32 @@ export class TypeListCache<V> {
+  * and share one list for them. A list must not change once it is in the table.
+  */
+ export class TypeListTable {
+-  private readonly heads = new Map<number, number>();
+-  private readonly lists: Type[][] = [];
+-  /** The next list with the same hash, or -1, once two lists share one. */
+-  private nexts: number[] | undefined = undefined;
+-
+-  /**
+-   * The list in the table with the types of `types`, in order, or `types` itself, which joins the
+-   * table. `hash` is `typeListHash(types, undefined, 0)`.
+-   */
+-  intern(hash: number, types: Type[]): Type[] {
+-    if (types.length === 0) return types;
+-    const head = this.heads.get(hash);
+-    const nexts = this.nexts;
+-    if (head !== undefined)
+-      for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1) {
+-        const list = this.lists[entry]!;
+-        if (sameTypeListParts(list, types)) return list;
++  // Most hashes have exactly one list. Only collisions need a second lookup.
++  private readonly lists = new Map<number, Type[]>();
++  private collisions: Map<number, Type[][]> | undefined = undefined;
++
++  /** A borrowed list is scratch space the caller will clear, even when it is empty. */
++  intern(hash: number, types: Type[], borrowed = false): Type[] {
++    if (types.length === 0) return borrowed ? [] : types;
++    const first = this.lists.get(hash);
++    if (first !== undefined) {
++      if (sameTypeListParts(first, types)) return first;
++      let collisions = this.collisions;
++      if (collisions === undefined) this.collisions = collisions = new Map<number, Type[][]>();
++      let others = collisions.get(hash);
++      if (others === undefined) {
++        others = [];
++        collisions.set(hash, others);
++      } else {
++        for (const list of others) if (sameTypeListParts(list, types)) return list;
+       }
+-    const entry = this.lists.length;
+-    this.lists.push(types);
+-    if (nexts !== undefined) nexts.push(-1);
+-    if (head === undefined) {
+-      this.heads.set(hash, entry);
+-      return types;
+-    }
+-    // A second list with this hash: chain it after the first.
+-    let chain = nexts;
+-    if (chain === undefined) {
+-      chain = [];
+-      for (let i = 0; i <= entry; i++) chain.push(-1);
+-      this.nexts = chain;
++      const owned = borrowed ? types.slice() : types;
++      others.push(owned);
++      return owned;
+     }
+-    chain[entry] = chain[head]!;
+-    chain[head] = entry;
+-    return types;
++    const owned = borrowed ? types.slice() : types;
++    this.lists.set(hash, owned);
++    return owned;
+   }
+ }
+ 
+@@ -564,11 +555,16 @@ export class TypeListTable {
+  * reference whose hash another reference has is kept in `collisions`.
+  */
+ export class ReferenceCache {
+-  private readonly references = new Map<number, TypeReference>();
++  // A newly declared generic starts with a reference to itself. Delay the Map until a
++  // second reference is added, including when its hash collides with the first.
++  private firstHash = 0;
++  private first: TypeReference | undefined = undefined;
++  private references: Map<number, TypeReference> | undefined = undefined;
+   private collisions: TypeListCache<TypeReference> | undefined = undefined;
+ 
+   get(hash: number, typeArguments: readonly Type[]): TypeReference | undefined {
+-    const reference = this.references.get(hash);
++    const references = this.references;
++    const reference = references === undefined ? (hash === this.firstHash ? this.first : undefined) : references.get(hash);
+     if (reference === undefined) return undefined;
+     if (sameTypeListParts(reference.resolvedTypeArguments!, typeArguments)) return reference;
+     const collisions = this.collisions;
+@@ -577,8 +573,20 @@ export class ReferenceCache {
+ 
+   /** Adds `reference`, whose type arguments `get` did not find. */
+   add(hash: number, reference: TypeReference): void {
+-    if (this.references.get(hash) === undefined) {
+-      this.references.set(hash, reference);
++    let references = this.references;
++    if (references === undefined) {
++      const first = this.first;
++      if (first === undefined) {
++        this.firstHash = hash;
++        this.first = reference;
++        return;
++      }
++      this.references = references = new Map<number, TypeReference>();
++      references.set(this.firstHash, first);
++      this.first = undefined;
++    }
++    if (references.get(hash) === undefined) {
++      references.set(hash, reference);
+       return;
+     }
+     let collisions = this.collisions;
+diff --git a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+index fe1d931..4e2c0ad 100644
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -703,16 +703,9 @@ export class Checker implements TypeChecking {
+   /** Ids of the mappers of the instantiations in progress: the first `activeMapperDepth` entries are live. */
+   activeMapperIds = new Int32Array(16);
+   activeMapperDepth = 0;
+-  /** Per active mapper: its instantiations by type id, created on the first nested write. */
+-  readonly activeMapperCaches: (Map<number, Type> | undefined)[] = [];
+-  /** Per active mapper: its instantiations with an alias, by type id and alias key. */
++  // Each stack slot keeps its two maps. Pop and inference both invalidate the live entries.
++  readonly activeMapperCaches: Map<number, Type>[] = [];
+   readonly activeMapperAliasCaches: (Map<string, Type> | undefined)[] = [];
+-  /**
+-   * Cleared caches of popped mappers, reused as tsgo's pushActiveMapper reuses the maps
+-   * popActiveMapper clears: the first `freeMapperCacheCount` are free.
+-   */
+-  readonly freeMapperCaches: Map<number, Type>[] = [];
+-  freeMapperCacheCount = 0;
+   /** Empty lists for type arguments that are compared with cached instantiations before any is kept. */
+   readonly freeTypeLists: Type[][] = [];
+   /**
+diff --git a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+index dc2edc7..9f6fb77 100644
+--- a/packages/tsc-ts/src/compiler/instantiation.ts
++++ b/packages/tsc-ts/src/compiler/instantiation.ts
+@@ -231,27 +231,22 @@ export function instantiateTypeWithAlias(
+   let index = (depth - 1) | 0;
+   while (index >= 0 && c.activeMapperIds[index]! !== mapperId) index = (index - 1) | 0;
+   if (index === -1) {
+-    // A newly active mapper has no cached instantiations; its cache is created when a nested
+-    // instantiation with the same mapper stores one.
++    // The previous mapper at this depth cleared its slot on pop.
+     if (depth === c.activeMapperIds.length) {
+       const grown = new Int32Array(depth * 2);
+       grown.set(c.activeMapperIds);
+       c.activeMapperIds = grown;
+     }
+     c.activeMapperIds[depth] = mapperId;
+-    if (depth < c.activeMapperCaches.length) {
+-      c.activeMapperCaches[depth] = undefined;
+-      c.activeMapperAliasCaches[depth] = undefined;
+-    } else {
+-      c.activeMapperCaches.push(undefined);
++    if (depth === c.activeMapperCaches.length) {
++      c.activeMapperCaches.push(new Map<number, Type>());
+       c.activeMapperAliasCaches.push(undefined);
+     }
+     c.activeMapperDepth = depth + 1;
+   } else {
+     let cached: Type | undefined = undefined;
+     if (alias === undefined) {
+-      const cache = c.activeMapperCaches[index];
+-      if (cache !== undefined) cached = cache.get(type.id);
++      cached = c.activeMapperCaches[index]!.get(type.id);
+     } else {
+       // The alias cache is keyed by the type and the alias; the key is built once, here, for the
+       // lookup and the store below, since it is a string allocation on the hottest checker path.
+@@ -270,29 +265,13 @@ export function instantiateTypeWithAlias(
+   c.instantiationDepth = instantiationDepth + 1;
+   const result = instantiateTypeWorker(c, type, mapper, alias);
+   if (index === -1) {
+-    // The mapper's slot stays until it is reused; its caches are released now.
+     c.activeMapperDepth = depth;
+-    const cache = c.activeMapperCaches[depth];
+-    if (cache !== undefined) {
+-      cache.clear();
+-      const free = c.freeMapperCacheCount;
+-      if (free < c.freeMapperCaches.length) c.freeMapperCaches[free] = cache;
+-      else c.freeMapperCaches.push(cache);
+-      c.freeMapperCacheCount = free + 1;
+-      c.activeMapperCaches[depth] = undefined;
+-    }
+-    c.activeMapperAliasCaches[depth] = undefined;
++    const cache = c.activeMapperCaches[depth]!;
++    if (cache.size !== 0) cache.clear();
++    const aliases = c.activeMapperAliasCaches[depth];
++    if (aliases !== undefined && aliases.size !== 0) aliases.clear();
+   } else if (alias === undefined) {
+-    let cache = c.activeMapperCaches[index];
+-    if (cache === undefined) {
+-      const free = c.freeMapperCacheCount;
+-      if (free !== 0) {
+-        cache = c.freeMapperCaches[free - 1]!;
+-        c.freeMapperCacheCount = free - 1;
+-      } else cache = new Map<number, Type>();
+-      c.activeMapperCaches[index] = cache;
+-    }
+-    cache.set(type.id, result);
++    c.activeMapperCaches[index]!.set(type.id, result);
+   } else {
+     let cache = c.activeMapperAliasCaches[index];
+     if (cache === undefined) {
+@@ -589,7 +568,8 @@ function getObjectTypeInstantiation(
+     return cached;
+   }
+   // The cache and the instantiation's mapper keep the type arguments.
+-  const typeArguments = c.typeLists.intern(typeListHash(mapped, undefined, 0), mapped.slice());
++  const listHash = newAlias === undefined && tag === 0 ? hash : typeListHash(mapped, undefined, 0);
++  const typeArguments = c.typeLists.intern(listHash, mapped, true);
+   mapped.length = 0;
+   c.freeTypeLists.push(mapped);
+   let result: Type;

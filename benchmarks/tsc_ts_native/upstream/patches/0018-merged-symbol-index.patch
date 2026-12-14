@@ -1,0 +1,122 @@
+Share the merged symbol lookup across checkers
+
+Use ordinary pages of symbols for direct lookup. A worker starts with
+the program's completed index, including missing pages. The first local
+merge detaches the index, even on the checker that published it. Keep
+the ordered map for snapshots, library borrowing and undo.
+
+With fixed file assignments, ten checkers made 82,760 fewer cursor
+steps on Zod. Compared with the same runtime through 0017, the geometric
+mean of checker instruction counts fell 0.20% over five projects.
+
+diff --git a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -499,11 +499,9 @@
+   readonly resolvedSignatures = new CompactLinkTable<Signature>();
+   /** Merged symbols, indexed by the id of the symbol merged into them. */
+   mergedSymbols: Map<number, Symbol>;
+-  /**
+-   * The ids that `mergedSymbols` has, or had: most symbols are merged into none, and `getMergedSymbol`
+-   * finds that here without probing the map.
+-   */
+-  readonly mergedSymbolIds = new PagedIdSet();
++  /** Direct lookups share the program's pages until the first local merge. */
++  mergedSymbolIndex: LinkTable<Symbol>;
++  maxMergedSymbolId = 0;
+   /** Globals merged from the default libraries, shared with other checkers. */
+   libGlobals: LibGlobals | undefined;
+   /** The program's globals and module augmentations as another checker merged them, shared with it. */
+@@ -909,8 +907,16 @@
+       for (let i = 0; i < this.files.length; i++) index.set(this.files[i]!, i);
+       this.fileIndex = index;
+     }
+-    // PagedIdSet uses typed arrays, which stay local to a checker.
+-    for (const id of this.mergedSymbols.keys()) this.mergedSymbolIds.add(id);
++    if (merged !== undefined) {
++      this.mergedSymbolIndex = merged.symbolIndex;
++      this.maxMergedSymbolId = merged.maxMergedSymbolId;
++    } else {
++      this.mergedSymbolIndex = new LinkTable<Symbol>();
++      for (const [id, target] of this.mergedSymbols) {
++        this.mergedSymbolIndex.set(id, target);
++        if (id > this.maxMergedSymbolId) this.maxMergedSymbolId = id;
++      }
++    }
+     this.globalThisSymbol = this.newSymbol(SymbolFlags.Module, 'globalThis');
+     this.globalThisSymbol.checkFlags = CheckFlags.Readonly;
+     this.globalThisSymbol.exports = this.globals;
+@@ -1278,7 +1284,7 @@
+     if (c.mergedGlobals === undefined || c.mergedSymbols !== c.mergedGlobals.mergedSymbols) c.mergedSymbols.clear();
+     c.globals.clear();
+   }
+-  c.mergedSymbolIds.clear();
++  if (c.mergedGlobals === undefined || c.mergedSymbolIndex !== c.mergedGlobals.symbolIndex) c.mergedSymbolIndex.clear();
+   c.sharedSymbolCopies.clear();
+   c.memberPositionsInLists.clear();
+   c.memberNamesOfLists.clear();
+diff --git a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -48,6 +48,7 @@
+   isStatic,
+ } from './binder-utilities.js';
+ import { type Diagnostic, type DiagnosticMessage, Diagnostics, compareDiagnostics } from './diagnostics.js';
++import { LinkTable } from './link-tables.js';
+ import { NameResolver } from './name-resolver.js';
+ import { SyntaxKind } from './syntax-kind.js';
+ import { type Checker, createDiagnosticForNode } from './checker.js';
+@@ -889,6 +890,8 @@
+ export class MergedGlobals {
+   /** Stable for this program, including the exact order of its libraries. */
+   readonly fileIndex: ReadonlyMap<SourceFile, number>;
++  readonly symbolIndex: LinkTable<Symbol>;
++  readonly maxMergedSymbolId: number;
+   readonly globals: SymbolTable;
+   readonly mergedSymbols: Map<number, Symbol>;
+   readonly ambientModuleSymbols: Symbol[];
+@@ -904,6 +907,8 @@
+ 
+   constructor(c: Checker) {
+     this.fileIndex = c.fileIndex;
++    this.symbolIndex = c.mergedSymbolIndex;
++    this.maxMergedSymbolId = c.maxMergedSymbolId;
+     this.globals = new Map(c.globals);
+     // Each checker sets its own `globalThis` and `undefined`, in the same places in the table.
+     this.globals.set(c.globalThisSymbol.name, new Symbol(SymbolFlags.None, 'globalThis'));
+@@ -1019,13 +1024,20 @@
+   if (c.mergedSymbolChanges !== undefined) c.mergedSymbolChanges.set(c.mergedSymbols, id, target);
+   else {
+     // Copy only on the first write by a worker. The main checker's map is
+-    // separate from the published one. Each checker has its own id bitmap.
++    // separate from the published one.
+     if (c.mergedGlobals !== undefined && c.mergedSymbols === c.mergedGlobals.mergedSymbols) {
+       c.mergedSymbols = new Map(c.mergedSymbols);
+     }
+     c.mergedSymbols.set(id, target);
+   }
+-  c.mergedSymbolIds.add(id);
++  if (id > c.maxMergedSymbolId) c.maxMergedSymbolId = id;
++  // The publishing checker shares the index too, even when it borrowed
++  // the map from the default libraries. Its changes still go in the log.
++  if (c.mergedGlobals !== undefined && c.mergedSymbolIndex === c.mergedGlobals.symbolIndex) {
++    const local = new LinkTable<Symbol>();
++    for (const [key, value] of c.mergedSymbols) local.set(key, value);
++    c.mergedSymbolIndex = local;
++  } else c.mergedSymbolIndex.set(id, target);
+ }
+ 
+ /** Merges script locals into globals; ambient modules and augmentations wait for global types. */
+@@ -1415,11 +1427,7 @@
+ 
+ export function getMergedSymbol(c: Checker, symbol: Symbol): Symbol {
+   const id = symbol.id;
+-  if (id !== 0 && c.mergedSymbolIds.has(id)) {
+-    const merged = c.mergedSymbols.get(id);
+-    if (merged !== undefined) return merged;
+-  }
+-  return symbol;
++  return id === 0 || id > c.maxMergedSymbolId ? symbol : c.mergedSymbolIndex.get(id) ?? symbol;
+ }
+ 
+ export function getParentOfSymbol(c: Checker, symbol: Symbol): Symbol | undefined {

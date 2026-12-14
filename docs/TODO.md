@@ -15704,3 +15704,49 @@ under the new rule: nothing but `gate.sh local`, the fixtures of each change and
 fix ran on the development machine. Not merged: `review/tsrs-perf-fixes` (Codex's working tree of codex/tsrs-perf
 with the review's two fixes, green on the hosted run): it lands by its author. Another agent's uncommitted work
 (Gemini: parameter object facts) is in the checkout and in none of these commits.
+
+### Session 373 (22): OS-thread workers, Garnet codegen/runtime wins, and tsc-ts Waves 7A–7H-5E checkpoint
+
+- **OS-thread concurrency (`TSAOT_THREADS=1`, library-only via `node:worker_threads` / `garnet:shared`)**:
+  Per-isolate state (`runtime/ts_iso_state.h`, `runtime/ts_rt.c`, `runtime/node_host.c`, `lib/garnet/shared.ts`),
+  shared read-only published graphs across OS threads (`sharesPostMessage`), zero `tsc-ts`-specific C hooks.
+  Initial full-GC threshold raised (`32 -> 128 MiB`) to eliminate late pre-exit full GCs on short/medium runs.
+- **Garnet compiler & exporter (`analyzer/`, `exporter/`)**:
+  - Upgraded `non_nullish_narrowing_for` in `analyzer/src/emit_c.rs`: non-parameter boxed locals start `mu`,
+    greatest-fixed-point `mu` preservation across `Inst::Loop` with condition narrowing into loop bodies, and
+    one-sided `pending_obj` propagation for empty-else `Inst::If` (`&&` chains), shrinking `tsc-ts` binary
+    `36.5 -> 35.0 MB`.
+  - Expanded frameless entry splitting (`entry_split_max` `50 -> 135`, excluding `Inst::Const` / `Inst::Copy`
+    from budget) and improved `c_units.rs` cross-unit/same-unit inline heuristics (`inline_body_lines` excluding
+    only emitter prologue zero-init declarations; wide fallbacks isolated into `zwide_*.c`).
+  - Added inline-list SROA (`analyzer/src/sroa/inline_lists.rs`), literal projection / immediate-iteration fusion
+    (`tests/literal_projection_gate.sh`), and tighter Map/Set/TypedArray fast paths.
+- **`tsc-ts` patches (`benchmarks/tsc_ts_native/upstream/patches/0010`–`0024`)**:
+  - 100%-exact default optimizations: compact `Relation` / `TypeListCache` / `TypeReferenceCache` /
+    `ActiveMapperCache` / `PendingInstantiatedMembers` / `CompactLinkTable`, frameless probe-0 fast paths in
+    `Relater.recursiveTypeRelatedTo`, `getPropertyOfTypeEx`, `instantiateTypeWithAlias`, `TypeListCache.get`, and
+    `TypeReferenceCache.get`, `NameResolver` miss fast path preserving `SuggestionNameResolver` overrides, and
+    OS-thread checker/parse scheduling.
+  - `--fast` mode (`0022` + `0024`): gated behind `--fast` / `TSC_TS_FAST=1`, maintaining 5/5 diagnostic parity
+    against baseline `up-af` default.
+  - Verified full replay of `0001`–`0024` onto upstream `8c3ea91` yields 0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s6/tsc-ts`: 25/25 0-diff (including counts).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s6/tsc-ts`: 30/30 0-diff.
+  - `--fast` diagnostic parity vs `up-af` default: 5/5 SAME (`compiler`, `vue`, `hono`, `zod`, `playwright`).
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8 including `c_units_tests`), `scripts/run_runtime_tests.sh`
+    (+ stack check), `scripts/gate.sh bundler` (66/66), `tests/value_rep_gate.sh`, `tests/header_bytes_gate.sh`,
+    `tests/runtime_inline_policy_gate.sh`, `tests/cell_header_gate.sh`, `tests/array_fields_gate.sh`,
+    `tests/literal_projection_gate.sh`, `TSAOT_THREADS=1 tests/worker_start_gate.sh` (12/12),
+    `TSAOT_ARENA_CHECK=1` (`compiler`/`vue`/`zod`), and 8-thread TSan stress test (`arena_check=0` & `1`): ALL PASS.
+- **Interleaved plain-vs-plain benchmark (`TSAOT_PGO=off`, `TSC_TS_CACHE=0`, aligned lib dir, 5 trials median, load ~3.1)**:
+  - Default (`up-af` -> `up-s6` vs `tsrs-7.1.0-beta.tsrs3-nopgo` def):
+    `compiler` 185.3 -> 144.5ms (1.28x, `0.883x` vs tsrs 163.6ms),
+    `vue` 270.1 -> 225.3ms (1.20x, `1.130x` vs tsrs 199.4ms),
+    `hono` 88.5 -> 67.4ms (1.31x, `1.038x` vs tsrs 64.9ms),
+    `zod` 466.8 -> 354.1ms (1.32x, `0.996x` vs tsrs 355.4ms),
+    `playwright` 306.7 -> 235.2ms (1.30x, `0.998x` vs tsrs 235.7ms);
+    geomean **1.28x** speedup over `up-af`, **1.006x** vs `tsrs` default (3/5 wins).
+  - `--fast` (`up-s6 --fast` vs `tsrs --fast`):
+    `compiler` 146.0 vs 135.1ms (`1.081x`), `vue` 185.1 vs 127.5ms (`1.451x`), `hono` 71.5 vs 47.6ms (`1.503x`),
+    `zod` 331.9 vs 216.0ms (`1.537x`), `playwright` 245.8 vs 156.6ms (`1.570x`); geomean `1.416x`.

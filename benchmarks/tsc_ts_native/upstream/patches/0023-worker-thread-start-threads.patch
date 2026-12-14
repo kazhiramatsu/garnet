@@ -1,0 +1,10 @@
+--- a/packages/tsc-ts/src/entry.ts
++++ b/packages/tsc-ts/src/entry.ts
+@@ -48,6 +48,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
+   };
+ 
+   if (!isMainThread) {
++    startThreads(spawnThread, drivers, args, together, scope);
+     runThread(workerData as ThreadData, drivers);
+     return;
+   }

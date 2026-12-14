@@ -1,0 +1,570 @@
+Compact two-word Int32Array Relation table and unboxed TypeListCache fast paths
+
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+index e814ebe..d1f7e80 100644
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -397,13 +397,18 @@ export class TypeAlias {
+ }
+ 
+ function sameTypeListParts(a: readonly Type[], b: readonly Type[]): boolean {
+-  if (a.length !== b.length) return false;
+-  for (let i = 0; i < a.length; i++) if (a[i]! !== b[i]!) return false;
++  if (a === b) return true;
++  const len = a.length;
++  if (len !== b.length) return false;
++  if (len === 1) return a[0]! === b[0]!;
++  if (len === 2) return a[0]! === b[0]! && a[1]! === b[1]!;
++  for (let i = 0; i < len; i++) if (a[i]! !== b[i]!) return false;
+   return true;
+ }
+ 
+ function sameAliasParts(a: TypeAlias | undefined, b: TypeAlias | undefined): boolean {
+-  if (a === undefined || b === undefined) return a === b;
++  if (a === b) return true;
++  if (a === undefined || b === undefined) return false;
+   return a.symbol === b.symbol && sameTypeListParts(a.typeArguments, b.typeArguments);
+ }
+ 
+@@ -436,14 +441,29 @@ export class TypeListCache<V> {
+   }
+ 
+   get(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): V | undefined {
+-    const entry = this.find(hash, types, alias, tag);
+-    return entry >= 0 ? this.values[entry] : undefined;
++    const head = this.heads.get(hash);
++    if (head === undefined) return undefined;
++    const entry = head | 0;
++    const wantTag = tag | 0;
++    const tags = this.tags;
++    const aliases = this.aliases;
++    if (
++      (tags === undefined ? wantTag === 0 : (tags[entry]! | 0) === wantTag) &&
++      sameTypeListParts(this.lists[entry]!, types) &&
++      (aliases === undefined ? alias === undefined : sameAliasParts(aliases[entry], alias))
++    )
++      return this.values[entry];
++    const nexts = this.nexts;
++    if (nexts === undefined) return undefined;
++    const found = this.findFrom(nexts[entry]! | 0, types, alias, wantTag);
++    return found >= 0 ? this.values[found] : undefined;
+   }
+ 
+   set(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number, value: V): void {
+     const head = this.heads.get(hash);
++    const wantTag = tag | 0;
+     if (head !== undefined) {
+-      const entry = this.findFrom(head, types, alias, tag);
++      const entry = this.findFrom(head | 0, types, alias, wantTag);
+       if (entry >= 0) {
+         this.values[entry] = value;
+         return;
+@@ -461,11 +481,11 @@ export class TypeListCache<V> {
+       this.aliases = created;
+     }
+     const tags = this.tags;
+-    if (tags !== undefined) tags.push(tag);
+-    else if (tag !== 0) {
++    if (tags !== undefined) tags.push(wantTag);
++    else if (wantTag !== 0) {
+       const created: number[] = [];
+       for (let i = 0; i < entry; i++) created.push(0);
+-      created.push(tag);
++      created.push(wantTag);
+       this.tags = created;
+     }
+     let nexts = this.nexts;
+@@ -480,8 +500,9 @@ export class TypeListCache<V> {
+       for (let i = 0; i <= entry; i++) nexts.push(-1);
+       this.nexts = nexts;
+     }
+-    nexts[entry] = nexts[head]!;
+-    nexts[head] = entry;
++    const h = head | 0;
++    nexts[entry] = nexts[h]! | 0;
++    nexts[h] = entry;
+   }
+ 
+   clear(): void {
+@@ -493,23 +514,22 @@ export class TypeListCache<V> {
+     this.nexts = undefined;
+   }
+ 
+-  /** The number of the entry with these parts, or -1. */
+-  private find(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
+-    const head = this.heads.get(hash);
+-    return head !== undefined ? this.findFrom(head, types, alias, tag) : -1;
+-  }
+-
+   private findFrom(head: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
+     const tags = this.tags;
+     const aliases = this.aliases;
+     const nexts = this.nexts;
+-    for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1)
++    const lists = this.lists;
++    const wantTag = tag | 0;
++    let entry = head | 0;
++    while (entry >= 0) {
+       if (
+-        (tags !== undefined ? tags[entry]! : 0) === tag &&
+-        sameTypeListParts(this.lists[entry]!, types) &&
+-        sameAliasParts(aliases !== undefined ? aliases[entry] : undefined, alias)
++        (tags === undefined ? wantTag === 0 : (tags[entry]! | 0) === wantTag) &&
++        sameTypeListParts(lists[entry]!, types) &&
++        (aliases === undefined ? alias === undefined : sameAliasParts(aliases[entry], alias))
+       )
+         return entry;
++      entry = nexts !== undefined ? nexts[entry]! | 0 : -1;
++    }
+     return -1;
+   }
+ }
+@@ -526,7 +546,8 @@ export class TypeListTable {
+ 
+   /** A borrowed list is scratch space the caller will clear, even when it is empty. */
+   intern(hash: number, types: Type[], borrowed = false): Type[] {
+-    if (types.length === 0) return borrowed ? [] : types;
++    const len = types.length;
++    if (len === 0) return borrowed ? [] : types;
+     const first = this.lists.get(hash);
+     if (first !== undefined) {
+       if (sameTypeListParts(first, types)) return first;
+@@ -539,11 +560,23 @@ export class TypeListTable {
+       } else {
+         for (const list of others) if (sameTypeListParts(list, types)) return list;
+       }
+-      const owned = borrowed ? types.slice() : types;
++      const owned = !borrowed
++        ? types
++        : len === 1
++          ? [types[0]!]
++          : len === 2
++            ? [types[0]!, types[1]!]
++            : types.slice();
+       others.push(owned);
+       return owned;
+     }
+-    const owned = borrowed ? types.slice() : types;
++    const owned = !borrowed
++      ? types
++      : len === 1
++        ? [types[0]!]
++        : len === 2
++          ? [types[0]!, types[1]!]
++          : types.slice();
+     this.lists.set(hash, owned);
+     return owned;
+   }
+diff --git a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+index 1247581..b91ec8c 100644
+--- a/packages/tsc-ts/src/compiler/relations.ts
++++ b/packages/tsc-ts/src/compiler/relations.ts
+@@ -246,65 +246,101 @@ export const enum RelationComparisonResult {
+ }
+ 
+ /**
+- * Cached results of one relation by numeric relation key (see getRelationKey): an open-addressing
+- * table of keys and one-byte results. Keys are never 0 (packed keys are positive, interned ones
+- * negative), so 0 marks a free slot. At 3/8 to 3/4 full it takes about 16 bytes per result, where a
+- * Map takes about 40 (a 24-byte entry, its share of the bucket table and of the spare capacity);
+- * relations are most of a checker's tables on programs with many structural comparisons.
++ * Cached results of one relation by two-word relation key (see getRelationKey): an open-addressing
++ * table packing `(hi, lo | result)` into adjacent 32-bit words of a single `Int32Array` (8 bytes
++ * per slot, one cache line per hit). `hi` is never 0 (positive type id for packed keys, negative
++ * interned id otherwise), so `hi === 0` marks a free slot. `lo` holds the remaining 26 key bits
++ * shifted left by 6, leaving the low 6 bits for `RelationComparisonResult`.
+  */
+ export class Relation {
+-  private keys = new Float64Array(64);
+-  private results = new Uint8Array(64);
++  private slots = new Int32Array(128);
++  private mask = 63;
+   private count = 0;
+-
+-  get(key: number): number {
+-    const keys = this.keys;
+-    const mask = keys.length - 1;
+-    for (let i = relationSlot(key) & mask; ; i = (i + 1) & mask) {
+-      const k = keys[i]!;
+-      if (k === key) return this.results[i]! | 0;
+-      if (k === 0) return RelationComparisonResult.None;
++  private growAt = 48;
++
++  get(hi: number, lo: number): number {
++    const kHi = hi | 0;
++    const kLo = lo | 0;
++    const slots = this.slots;
++    const mask = this.mask;
++    const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
++    let i = (h ^ (h >>> 15)) & mask;
++    for (;;) {
++      const p = i << 1;
++      const sHi = slots[p]! | 0;
++      if (sHi === kHi) {
++        const w = slots[p + 1]! | 0;
++        if ((w & -64) === kLo) return w & 63;
++      } else if (sHi === 0) {
++        return RelationComparisonResult.None;
++      }
++      i = (i + 1) & mask;
+     }
+   }
+ 
+-  /** Sets the result of `key`, and returns whether the key is new. */
+-  set(key: number, result: number): boolean {
+-    const keys = this.keys;
+-    const mask = keys.length - 1;
+-    for (let i = relationSlot(key) & mask; ; i = (i + 1) & mask) {
+-      const k = keys[i]!;
+-      if (k === key) {
+-        this.results[i] = result;
+-        return false;
+-      }
+-      if (k === 0) {
+-        keys[i] = key;
+-        this.results[i] = result;
+-        this.count++;
+-        if (this.count * 4 > keys.length * 3) this.grow();
++  /** Sets the result of `(hi, lo)`, and returns whether the key is new. */
++  set(hi: number, lo: number, result: number): boolean {
++    const kHi = hi | 0;
++    const kLo = lo | 0;
++    const r = result & 63;
++    const slots = this.slots;
++    const mask = this.mask;
++    const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
++    let i = (h ^ (h >>> 15)) & mask;
++    for (;;) {
++      const p = i << 1;
++      const sHi = slots[p]! | 0;
++      if (sHi === kHi) {
++        if (((slots[p + 1]! | 0) & -64) === kLo) {
++          slots[p + 1] = kLo | r;
++          return false;
++        }
++      } else if (sHi === 0) {
++        slots[p] = kHi;
++        slots[p + 1] = kLo | r;
++        const count = (this.count + 1) | 0;
++        this.count = count;
++        if (count > this.growAt) this.grow();
+         return true;
+       }
++      i = (i + 1) & mask;
+     }
+   }
+ 
+-  /** Removes `key`, moving later entries of its probe run back so lookups still find them. */
+-  delete(key: number): void {
+-    const keys = this.keys;
+-    const results = this.results;
+-    const mask = keys.length - 1;
+-    let i = relationSlot(key) & mask;
+-    for (; keys[i] !== key; i = (i + 1) & mask) if (keys[i] === 0) return;
+-    for (let j = (i + 1) & mask; keys[j] !== 0; j = (j + 1) & mask) {
++  /** Removes `(hi, lo)`, moving later entries of its probe run back so lookups still find them. */
++  delete(hi: number, lo: number): void {
++    const kHi = hi | 0;
++    const kLo = lo | 0;
++    const slots = this.slots;
++    const mask = this.mask;
++    let i = relationSlot(kHi, kLo) & mask;
++    for (;;) {
++      const p = i << 1;
++      const sHi = slots[p]! | 0;
++      if (sHi === 0) return;
++      if (sHi === kHi && ((slots[p + 1]! | 0) & -64) === kLo) break;
++      i = (i + 1) & mask;
++    }
++    let j = (i + 1) & mask;
++    for (;;) {
++      const jp = j << 1;
++      const jHi = slots[jp]! | 0;
++      if (jHi === 0) break;
++      const jW = slots[jp + 1]! | 0;
+       // An entry stays where it is when its home slot is cyclically after the freed slot and at or before it.
+-      const home = relationSlot(keys[j]!) & mask;
+-      if (i <= j ? i < home && home <= j : i < home || home <= j) continue;
+-      keys[i] = keys[j]!;
+-      results[i] = results[j]!;
+-      i = j;
++      const home = relationSlot(jHi, jW & -64) & mask;
++      if (!(i <= j ? i < home && home <= j : i < home || home <= j)) {
++        const ip = i << 1;
++        slots[ip] = jHi;
++        slots[ip + 1] = jW;
++        i = j;
++      }
++      j = (j + 1) & mask;
+     }
+-    keys[i] = 0;
+-    results[i] = 0;
+-    this.count--;
++    const ip = i << 1;
++    slots[ip] = 0;
++    slots[ip + 1] = 0;
++    this.count = (this.count - 1) | 0;
+   }
+ 
+   size(): number {
+@@ -312,35 +348,39 @@ export class Relation {
+   }
+ 
+   private grow(): void {
+-    const oldKeys = this.keys;
+-    const oldResults = this.results;
+-    const keys = new Float64Array(oldKeys.length * 2);
+-    const results = new Uint8Array(oldKeys.length * 2);
+-    const mask = keys.length - 1;
+-    for (let j = 0; j < oldKeys.length; j++) {
+-      const key = oldKeys[j]!;
+-      if (key === 0) continue;
+-      let i = relationSlot(key) & mask;
+-      while (keys[i] !== 0) i = (i + 1) & mask;
+-      keys[i] = key;
+-      results[i] = oldResults[j]!;
++    const oldSlots = this.slots;
++    const oldLen = oldSlots.length;
++    const newCap = oldLen;
++    const slots = new Int32Array(newCap << 1);
++    const mask = (newCap - 1) | 0;
++    for (let j = 0; j < oldLen; j = (j + 2) | 0) {
++      const sHi = oldSlots[j]! | 0;
++      if (sHi === 0) continue;
++      const sW = oldSlots[j + 1]! | 0;
++      const h = Math.imul(sHi ^ Math.imul((sW & -64) >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
++      let i = (h ^ (h >>> 15)) & mask;
++      while (slots[i << 1] !== 0) i = (i + 1) & mask;
++      const p = i << 1;
++      slots[p] = sHi;
++      slots[p + 1] = sW;
+     }
+-    this.keys = keys;
+-    this.results = results;
++    this.slots = slots;
++    this.mask = mask;
++    this.growAt = (newCap * 3) >> 2;
+   }
+ }
+ 
+-/**
+- * The hash of a relation key, an integer of at most 53 bits: its low 24 bits (a type id in packed
+- * keys) mixed with the rest, both small enough for int32 arithmetic.
+- */
+-function relationSlot(key: number): number {
+-  const high = Math.floor(key / 16777216);
+-  const low = key - high * 16777216;
+-  const h = Math.imul((high | 0) ^ Math.imul(low | 0, 0x9e3779b1 | 0), 0x85ebca6b | 0);
++/** Mixes a two-word relation key `(kHi, kLo)` into a 32-bit probe hash. */
++function relationSlot(kHi: number, kLo: number): number {
++  const h = Math.imul((kHi | 0) ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+   return h ^ (h >>> 15);
+ }
+ 
++/** Lossless 50-bit numeric key for `maybeKeysSet` fallback when a relation stack is deep. */
++function maybePairKey(hi: number, lo: number): number {
++  return hi > 0 ? hi * 67108864 + (lo >>> 6) : hi;
++}
++
+ const enum RecursionFlags {
+   None = 0,
+   Source = 1 << 0,
+@@ -576,9 +616,8 @@ export function isTypeRelatedTo(c: Checker, source: Type, target: Type, relation
+     if (s.flags !== t.flags) return false;
+   }
+   if ((source.flags & TypeFlags.Object) !== 0 && (target.flags & TypeFlags.Object) !== 0) {
+-    const related = relation.get(
+-      getRelationKey(c, source, target, IntersectionState.None, relation === c.identityRelation, false).key,
+-    );
++    const keyInfo = getRelationKey(c, source, target, IntersectionState.None, relation === c.identityRelation, false);
++    const related = relation.get(keyInfo.hi, keyInfo.lo);
+     if (related !== RelationComparisonResult.None) {
+       // Keep the reliability flags recorded with the cached result: a variance probe answered from
+       // the cache must not lose Unmeasurable/Unreliable.
+@@ -870,7 +909,8 @@ function enumValueText(kind: number, n: number, s: string): string {
+ // ---- Keys
+ 
+ export class RelationKey {
+-  key = 0;
++  hi = 0;
++  lo = 0;
+   constrained = false;
+ }
+ 
+@@ -971,16 +1011,20 @@ export function getRelationKey(
+     tokens.push(RelationKeyToken.Separator);
+     writeTypeReference(c, target, 0, typeParameters, tokens, ignoreConstraints, result);
+     tokens.push(RelationKeyToken.End + 4 * intersectionState);
+-    result.key = internRelationKeyTokens(c, tokens);
++    result.hi = internRelationKeyTokens(c, tokens) | 0;
++    result.lo = 0;
+   } else {
+-    // The common case packs both ids and the intersection state (two bits) into one exact number,
+-    // so the relation caches need no key strings.
+-    const s = source.id;
+-    const t = target.id;
+-    result.key =
+-      s < RelationKeyIdLimit && t < RelationKeyIdLimit
+-        ? (s * RelationKeyIdLimit + t) * 4 + intersectionState
+-        : internRelationKey(c, 's' + s + ',' + t + ':' + intersectionState);
++    // The common case packs both ids and the intersection state (two bits) into two int32 words,
++    // so the relation caches need no key strings or double packing.
++    const s = source.id | 0;
++    const t = target.id | 0;
++    if (s > 0 && s < RelationKeyIdLimit && t >= 0 && t < RelationKeyIdLimit) {
++      result.hi = s;
++      result.lo = (((t << 2) | intersectionState) << 6) | 0;
++    } else {
++      result.hi = internRelationKey(c, 's' + s + ',' + t + ':' + intersectionState) | 0;
++      result.lo = 0;
++    }
+   }
+   return result;
+ }
+@@ -1082,7 +1126,7 @@ export function checkTypeRelatedTo(
+       c.spareRelater = r;
+       return true;
+     }
+-    for (const key of addedKeys) relation.delete(key);
++    for (let i = 0; i < addedKeys.length; i += 2) relation.delete(addedKeys[i]!, addedKeys[i + 1]!);
+   }
+   r.reset(relation, errorNode);
+   r.relationCount = relationCount;
+@@ -1096,8 +1140,8 @@ export function checkTypeRelatedTo(
+   );
+   if (r.overflow) {
+     // Remember the overflow so it isn't attempted again.
+-    const key = getRelationKey(c, source, target, IntersectionState.None, relation === c.identityRelation, false).key;
+-    relation.set(key, RelationComparisonResult.Failed | RelationComparisonResult.ComplexityOverflow);
++    const keyInfo = getRelationKey(c, source, target, IntersectionState.None, relation === c.identityRelation, false);
++    relation.set(keyInfo.hi, keyInfo.lo, RelationComparisonResult.Failed | RelationComparisonResult.ComplexityOverflow);
+     reportDiagnostic(
+       c,
+       createDiagnosticForNode(errorNode ?? c.currentNode, Diagnostics.Excessive_complexity_comparing_types_0_and_1, [
+@@ -1209,6 +1253,7 @@ export class Relater extends TypeComparer {
+   relatedInfo: Diagnostic[] = [];
+   readonly maybeKeys: number[] = [];
+   readonly maybeKeysSet = new Set<number>();
++  maybeKeysSetActive = false;
+   /** Recursion stacks: the first `sourceDepth` and `targetDepth` entries are live. */
+   readonly sourceStack: Type[] = [];
+   readonly targetStack: Type[] = [];
+@@ -1241,7 +1286,10 @@ export class Relater extends TypeComparer {
+     this.errorChain = undefined;
+     if (this.relatedInfo.length !== 0) this.relatedInfo = [];
+     this.maybeKeys.length = 0;
+-    this.maybeKeysSet.clear();
++    if (this.maybeKeysSetActive) {
++      this.maybeKeysSet.clear();
++      this.maybeKeysSetActive = false;
++    }
+     this.sourceDepth = 0;
+     this.targetDepth = 0;
+     this.expandingFlags = ExpandingFlags.None;
+@@ -1737,9 +1785,10 @@ export class Relater extends TypeComparer {
+     const c = this.c;
+     if (this.overflow) return Ternary.False;
+     const keyInfo = getRelationKey(c, source, target, intersectionState, this.relation === c.identityRelation, false);
+-    const id = keyInfo.key;
++    const idHi = keyInfo.hi;
++    const idLo = keyInfo.lo;
+     const constrained = keyInfo.constrained;
+-    const entry = this.relation.get(id);
++    const entry = this.relation.get(idHi, idLo);
+     if (entry !== RelationComparisonResult.None) {
+       if (
+         reportErrors &&
+@@ -1762,7 +1811,7 @@ export class Relater extends TypeComparer {
+       this.overflow = true;
+       return Ternary.False;
+     }
+-    if (this.maybeKeysSet.has(id)) return Ternary.Maybe;
++    if (this.hasMaybeKey(idHi, idLo)) return Ternary.Maybe;
+     // Constrained keys also check the key with all type parameters unconstrained.
+     if (constrained) {
+       const broadest = getRelationKey(
+@@ -1772,8 +1821,8 @@ export class Relater extends TypeComparer {
+         intersectionState,
+         this.relation === c.identityRelation,
+         true,
+-      ).key;
+-      if (this.maybeKeysSet.has(broadest)) return Ternary.Maybe;
++      );
++      if (this.hasMaybeKey(broadest.hi, broadest.lo)) return Ternary.Maybe;
+     }
+     const sourceDepth = this.sourceDepth;
+     const targetDepth = this.targetDepth;
+@@ -1781,8 +1830,7 @@ export class Relater extends TypeComparer {
+     // rare types that are truly more than 100 levels deep.
+     if (sourceDepth === 100 || targetDepth === 100) return Ternary.Maybe;
+     const maybeStart = this.maybeKeys.length;
+-    this.maybeKeys.push(id);
+-    this.maybeKeysSet.add(id);
++    this.pushMaybeKey(idHi, idLo);
+     const saveExpandingFlags = this.expandingFlags;
+     if ((recursionFlags & RecursionFlags.Source) !== 0) {
+       setStackEntry(this.sourceStack, sourceDepth, source);
+@@ -1820,26 +1868,56 @@ export class Relater extends TypeComparer {
+       }
+     } else {
+       // False under assumptions is false without them.
+-      this.record(id, RelationComparisonResult.Failed | propagatingVarianceFlags);
++      this.record(idHi, idLo, RelationComparisonResult.Failed | propagatingVarianceFlags);
+       this.relationCount--;
+       this.resetMaybeStack(maybeStart, propagatingVarianceFlags, false);
+     }
+     return result;
+   }
+ 
+-  record(key: number, result: number): void {
+-    if (this.relation.set(key, result) && this.addedKeys !== undefined) this.addedKeys.push(key);
++  hasMaybeKey(hi: number, lo: number): boolean {
++    if (this.maybeKeysSetActive) return this.maybeKeysSet.has(maybePairKey(hi, lo));
++    const keys = this.maybeKeys;
++    const len = keys.length;
++    for (let i = 0; i < len; i += 2) {
++      if ((keys[i]! | 0) === hi && (keys[i + 1]! | 0) === lo) return true;
++    }
++    return false;
++  }
++
++  pushMaybeKey(hi: number, lo: number): void {
++    const keys = this.maybeKeys;
++    keys.push(hi, lo);
++    if (this.maybeKeysSetActive) {
++      this.maybeKeysSet.add(maybePairKey(hi, lo));
++    } else if (keys.length >= 16) {
++      const set = this.maybeKeysSet;
++      for (let i = 0; i < keys.length; i += 2) set.add(maybePairKey(keys[i]! | 0, keys[i + 1]! | 0));
++      this.maybeKeysSetActive = true;
++    }
++  }
++
++  record(hi: number, lo: number, result: number): void {
++    if (this.relation.set(hi, lo, result) && this.addedKeys !== undefined) this.addedKeys.push(hi, lo);
+   }
+ 
+   resetMaybeStack(maybeStart: number, propagatingVarianceFlags: number, markAllAsSucceeded: boolean): void {
+-    for (let i = maybeStart; i < this.maybeKeys.length; i++) {
+-      this.maybeKeysSet.delete(this.maybeKeys[i]!);
++    const keys = this.maybeKeys;
++    const active = this.maybeKeysSetActive;
++    for (let i = maybeStart; i < keys.length; i += 2) {
++      const kHi = keys[i]! | 0;
++      const kLo = keys[i + 1]! | 0;
++      if (active) this.maybeKeysSet.delete(maybePairKey(kHi, kLo));
+       if (markAllAsSucceeded) {
+-        this.record(this.maybeKeys[i]!, RelationComparisonResult.Succeeded | propagatingVarianceFlags);
++        this.record(kHi, kLo, RelationComparisonResult.Succeeded | propagatingVarianceFlags);
+         this.relationCount--;
+       }
+     }
+-    this.maybeKeys.length = maybeStart;
++    keys.length = maybeStart;
++    if (maybeStart === 0 && active) {
++      this.maybeKeysSet.clear();
++      this.maybeKeysSetActive = false;
++    }
+   }
+ 
+   structuredTypeRelatedTo(

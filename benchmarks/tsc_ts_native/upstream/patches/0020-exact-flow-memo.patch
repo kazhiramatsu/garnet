@@ -1,0 +1,949 @@
+Exact O(1) zero-copy per-checker flow memo
+
+Caches pure identifier flow frames in a 1024-entry per-checker table while
+reproducing all observable walk side effects exactly: `sharedFlow*` via O(1)
+in-place slab slices (generation-versioned, zero copy on store, zero replay at
+depth 1, strict non-overlap at depth > 1), `flowTypeCache` writes via slab
+replay, `instantiationCount = 0` resets via flag replay, one-shot flow caches
+separated into `flowOneShotWrites` (rejecting keep without blocking walk),
+`NoInfer` unwrapped for `positional`, `activeInferenceCount === 0`, and
+`FlowState.anchorSteps` exact step-16 tracking. Passes all 8
+attic/flow-memo-cases/, all 6 audit reproducers, and tsc_ts_up_same.sh 25/25.
+
+diff --git a/packages/tsc-ts/src/compiler/checker-calls.ts b/packages/tsc-ts/src/compiler/checker-calls.ts
+--- a/packages/tsc-ts/src/compiler/checker-calls.ts
++++ b/packages/tsc-ts/src/compiler/checker-calls.ts
+@@ -323,6 +323,7 @@
+ export function getResolvedSignature(c: Checker, node: Node, checkMode: CheckMode): Signature {
+   const cached = c.resolvedSignatures.get(node.id);
+   if (cached !== undefined && cached !== c.resolvingSignature) return cached;
++  if (cached !== undefined) c.flowTransients++;
+   const saveResolutionStart = c.resolutionStart;
+   // Reset the resolution stack so inverted requests retry with the resolving marker in place.
+   if (cached === undefined) c.resolutionStart = c.resolutionDepth;
+@@ -335,15 +336,18 @@
+     if (c.resolvedSignatures.get(node.id) !== c.resolvingSignature) result = c.resolvedSignatures.get(node.id)!;
+     // Results computed during loop analysis may rest on transient flow types.
+     c.resolvedSignatures.set(node.id, c.flowLoopStack.length === 0 ? result : cached);
+-  }
++    if (cached === undefined) c.flowOneShotWrites++;
++  } else c.flowTransients++;
+   return result;
+ }
+ 
+ /** The signature argument contextual types come from while `call` is checked. */
+ export function resolveCallSignatureForContext(c: Checker, call: Node): Signature {
+-  return c.resolvedSignatures.get(call.id) === c.resolvingSignature
+-    ? c.resolvingSignature
+-    : getResolvedSignature(c, call, CheckMode.Normal);
++  if (c.resolvedSignatures.get(call.id) === c.resolvingSignature) {
++    c.flowTransients++;
++    return c.resolvingSignature;
++  }
++  return getResolvedSignature(c, call, CheckMode.Normal);
+ }
+ 
+ function resolveSignature(c: Checker, node: Node, checkMode: CheckMode): Signature {
+diff --git a/packages/tsc-ts/src/compiler/checker-contextual.ts b/packages/tsc-ts/src/compiler/checker-contextual.ts
+--- a/packages/tsc-ts/src/compiler/checker-contextual.ts
++++ b/packages/tsc-ts/src/compiler/checker-contextual.ts
+@@ -347,11 +347,13 @@
+     caches.inferenceContexts.push(context);
+   }
+   caches.inferenceDepth = depth + 1;
++  if (context !== undefined) caches.activeInferenceCount++;
+ }
+ 
+ export function popInferenceContext(c: Checker): void {
+   const caches = c.inferenceCaches;
+   const depth = caches.inferenceDepth - 1;
++  if (caches.inferenceContexts[depth] !== undefined) caches.activeInferenceCount--;
+   // The context is released when popped; the node slot stays until it is reused.
+   caches.inferenceContexts[depth] = undefined;
+   caches.inferenceDepth = depth;
+diff --git a/packages/tsc-ts/src/compiler/checker-expressions.ts b/packages/tsc-ts/src/compiler/checker-expressions.ts
+--- a/packages/tsc-ts/src/compiler/checker-expressions.ts
++++ b/packages/tsc-ts/src/compiler/checker-expressions.ts
+@@ -281,6 +281,7 @@
+   const saveCurrentNode = c.currentNode;
+   c.currentNode = node;
+   c.instantiationCount = 0;
++  c.flowInstResets++;
+   const t = instantiateTypeWithSingleGenericCallSignature(
+     c,
+     node,
+@@ -289,7 +290,10 @@
+   );
+   if (isConstEnumObjectTypeLocal(t)) checkConstEnumAccess(c, node, t);
+   c.currentNode = saveCurrentNode;
+-  if (recordable) c.exprCheckRecord.set(node.id, checkMode, t);
++  if (recordable) {
++    c.exprCheckRecord.set(node.id, checkMode, t);
++    c.flowOneShotWrites++;
++  }
+   return t;
+ }
+ 
+@@ -344,11 +348,14 @@
+     // have transient types: loops being analyzed start over.
+     const saveFlowLoopStack = c.flowLoopStack;
+     const saveFlowTypeCache = c.flowTypeCache;
++    const saveFlowCacheCount = c.flowCacheCount;
+     if (saveFlowLoopStack.length !== 0) c.flowLoopStack = [];
+     c.flowTypeCache = undefined;
+     type = checkExpression(c, node);
+     c.resolvedTypes.set(node.id, type);
++    c.flowOneShotWrites++;
+     c.flowTypeCache = saveFlowTypeCache;
++    c.flowCacheCount = saveFlowCacheCount;
+     c.flowLoopStack = saveFlowLoopStack;
+   }
+   return type;
+@@ -359,12 +366,24 @@
+   const quickType = getQuickTypeOfExpression(c, node);
+   if (quickType !== undefined) return quickType;
+   const cachedType = c.flowTypeCache?.get(node);
+-  if (cachedType !== undefined) return cachedType;
++  if (cachedType !== undefined) {
++    c.flowTransients++;
++    return cachedType;
++  }
+   const startInvocationCount = c.flowInvocationCount;
+   const t = checkExpressionEx(c, node, CheckMode.TypeOnly);
+   if (c.flowInvocationCount !== startInvocationCount) {
+     if (c.flowTypeCache === undefined) c.flowTypeCache = new Map<Node, Type>();
+     c.flowTypeCache.set(node, t);
++    const idx = c.flowCacheCount;
++    if (idx < c.flowCacheNodes.length) {
++      c.flowCacheNodes[idx] = node;
++      c.flowCacheTypes[idx] = t;
++    } else {
++      c.flowCacheNodes.push(node);
++      c.flowCacheTypes.push(t);
++    }
++    c.flowCacheCount = idx + 1;
+   }
+   return t;
+ }
+diff --git a/packages/tsc-ts/src/compiler/checker-inference.ts b/packages/tsc-ts/src/compiler/checker-inference.ts
+--- a/packages/tsc-ts/src/compiler/checker-inference.ts
++++ b/packages/tsc-ts/src/compiler/checker-inference.ts
+@@ -2888,6 +2888,8 @@
+   readonly inferenceNodes: Node[] = [];
+   readonly inferenceContexts: (InferenceContext | undefined)[] = [];
+   inferenceDepth = 0;
++  /** Number of non-undefined inference contexts currently in `inferenceContexts[0..inferenceDepth-1]`. */
++  activeInferenceCount = 0;
+   readonly optionalCallSignatures = new Map<Signature, Map<string, Signature>>();
+   readonly discriminatedContextualTypes = new Map<string, Type>();
+   /** `discriminatedContextualTypes` by node and type id packed into one number, when they fit. */
+diff --git a/packages/tsc-ts/src/compiler/checker-jsx.ts b/packages/tsc-ts/src/compiler/checker-jsx.ts
+--- a/packages/tsc-ts/src/compiler/checker-jsx.ts
++++ b/packages/tsc-ts/src/compiler/checker-jsx.ts
+@@ -1685,10 +1685,9 @@
+     const index = findContextualNode(c, node.parent!, contextFlags === ContextFlags.None);
+     if (index >= 0) return c.inferenceCaches.contextualTypes[index];
+   }
+-  const signature =
+-    c.resolvedSignatures.get(node.id) === c.resolvingSignature
+-      ? c.resolvingSignature
+-      : getResolvedJsxSignature(c, node);
++  const resolving = c.resolvedSignatures.get(node.id) === c.resolvingSignature;
++  if (resolving) c.flowTransients++;
++  const signature = resolving ? c.resolvingSignature : getResolvedJsxSignature(c, node);
+   return getEffectiveFirstArgumentForJsxSignature(c, signature, node);
+ }
+ 
+diff --git a/packages/tsc-ts/src/compiler/checker-narrowing.ts b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+@@ -51,6 +51,7 @@
+   ObjectFlags,
+   Signature,
+   SignatureKind,
++  type SubstitutionType,
+   TypePredicate,
+   TypePredicateKind,
+ } from './checker-types.js';
+@@ -124,7 +125,7 @@
+ import { IterationUse, checkIteratedTypeOrElementType } from './checker-iteration.js';
+ import { checkSuperExpression } from './checker-super.js';
+ import { getSymbolNameForPrivateIdentifier } from './binder.js';
+-import { isTypeAssignableToKindEx } from './checker-type-operators.js';
++import { isNoInferType, isTypeAssignableToKindEx } from './checker-type-operators.js';
+ import { getRegularTypeOfObjectLiteral } from './checker-literals.js';
+ import { checkRightHandSideOfForOf } from './checker-statements.js';
+ import {
+@@ -237,6 +238,20 @@
+   anchor: FlowNode | undefined = undefined;
+   /** Whether the result depends on where the reference is, not only on its key. */
+   positional = false;
++  /** The symbol of an identifier whose frames the exact flow memo keeps (`FlowMemoEntry`), and its hash mix. */
++  memoSymbol: Symbol | undefined = undefined;
++  memoHash = 0;
++  /** Lowest shared-flow cache index hit during the current frame (0x7fffffff if none). */
++  minSharedHit = 0x7fffffff;
++  /**
++   * Whether a frame of this walk cached a shared flow node with a walk-specific result (computed under a
++   * loop/reduce label, incomplete, transient, or positional): later frames of this walk may read it.
++   */
++  memoBlocked = false;
++  /** Number of frames in this walk that reached `flowWalkAnchorSteps`, even after `lookedUp` became true. */
++  anchorSteps = 0;
++  /** Whether a memo entry stored during this top-level walk references its slice of `c.sharedFlowNodes`. */
++  memoPinnedShared = false;
+ 
+   constructor(reference: Node, declaredType: Type, initialType: Type, flowContainer: Node | undefined) {
+     this.reference = reference;
+@@ -262,10 +277,291 @@
+     this.walk = undefined;
+     this.anchor = undefined;
+     this.positional = false;
++    this.memoSymbol = undefined;
++    this.memoHash = 0;
++    this.minSharedHit = 0x7fffffff;
++    this.memoBlocked = false;
++    this.anchorSteps = 0;
++    this.memoPinnedShared = false;
+   }
+ }
++
++/** `TSC_TS_FLOW_MEMO=0` disables the exact flow memo; `=stats` prints hit counts on exit. */
++const flowMemoMode = process.env['TSC_TS_FLOW_MEMO'];
++const flowMemoOn = flowMemoMode !== '0';
++const flowMemoStats = flowMemoMode === 'stats';
++const fmStats = flowMemoStats ? new Int32Array(8) : undefined;
++const flowMemoSize = 1024;
++const flowMemoShift = 22;
++const flowMemoSharedSlabLimit = 65536;
++const flowMemoCacheSlabLimit = 32768;
+ 
+ /**
++ * Exact per-checker flow memo entry: caches the result of a pure flow frame together with its step
++ * counts, nesting height, flags (`1` = resets `instantiationCount`, `2` = clears `sharedFlow`), and
++ * O(1) slices into the checker's in-place `sharedFlow*` and `memoCache*` slabs (`gen` matches
++ * `c.flowMemoGen`) so a hit reproduces the walk's observable state exactly with zero copy on store.
++ */
++export class FlowMemoEntry {
++  flow: FlowNode | undefined = undefined;
++  symbol: Symbol | undefined = undefined;
++  declaredType: Type | undefined = undefined;
++  initialType: Type | undefined = undefined;
++  flowContainer: Node | undefined = undefined;
++  type: Type | undefined = undefined;
++  gen = 0;
++  height = 0;
++  steps = 0;
++  frameSteps = 0;
++  /** Slice in `c.sharedFlow*`; `sharedCount === -1` means usable at depth 1 only. */
++  sharedStart = 0;
++  sharedCount = 0;
++  /** Slice in `c.memoCache*`. */
++  cacheStart = 0;
++  cacheCount = 0;
++  flags = 0;
++}
++
++if (flowMemoStats)
++  process.on('exit', () => {
++    const s = fmStats!;
++    process.stderr.write(
++      `flow memo: ${s[0]} kept (${s[1]} d1-only), ${s[2]} answered (${s[3]} steps, d1=${s[4]} d>1=${s[5]}), miss(gen=${s[6]} shConf=${s[7]})\n`,
++    );
++  });
++
++function checkMemoCache(c: Checker, e: FlowMemoEntry): number {
++  const ftc = c.flowTypeCache;
++  if (ftc === undefined) return 1;
++  const start = e.cacheStart;
++  const count = e.cacheCount;
++  const nodes = c.memoCacheNodes;
++  const first = ftc.get(nodes[start]!);
++  if (first === undefined) {
++    for (let i = 1; i < count; i++) if (ftc.has(nodes[start + i]!)) return 0;
++    return 1;
++  }
++  const types = c.memoCacheTypes;
++  if (first !== types[start]!) return 0;
++  if ((e.flags & 1) !== 0 && c.instantiationCount !== 0) return 0;
++  for (let i = 1; i < count; i++) if (ftc.get(nodes[start + i]!) !== types[start + i]!) return 0;
++  return 2;
++}
++
++function replayMemoCache(c: Checker, e: FlowMemoEntry): void {
++  let ftc = c.flowTypeCache;
++  if (ftc === undefined) c.flowTypeCache = ftc = new Map<Node, Type>();
++  const start = e.cacheStart;
++  const end = start + e.cacheCount;
++  const mNodes = c.memoCacheNodes;
++  const mTypes = c.memoCacheTypes;
++  const fNodes = c.flowCacheNodes;
++  const fTypes = c.flowCacheTypes;
++  let dst = c.flowCacheCount;
++  for (let i = start; i < end; i++) {
++    const n = mNodes[i]!;
++    const ty = mTypes[i]!;
++    ftc.set(n, ty);
++    if (dst < fNodes.length) {
++      fNodes[dst] = n;
++      fTypes[dst] = ty;
++    } else {
++      fNodes.push(n);
++      fTypes.push(ty);
++    }
++    dst++;
++  }
++  c.flowCacheCount = dst;
++}
++
++function findSharedFlowInWalk(c: Checker, f: FlowState, node: FlowNode): number {
++  const count = c.sharedFlowCount;
++  const start = f.sharedFlowStart;
++  if (count === start) return -1;
++  if (count - start >= sharedFlowIndexThreshold) {
++    const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(node);
++    return i === undefined ? -1 : i;
++  }
++  for (let i = start; i < count; i++) {
++    if (c.sharedFlowNodes[i]! === node) return i;
++  }
++  return -1;
++}
++
++function pushSharedFlow(c: Checker, f: FlowState, node: FlowNode, type: Type, incomplete: boolean, pure: boolean): void {
++  if (incomplete || !pure) c.sharedFlowDirtyCount++;
++  const count = c.sharedFlowCount;
++  if (count < c.sharedFlowNodes.length) {
++    c.sharedFlowNodes[count] = node;
++    c.sharedFlowTypes[count] = type;
++    c.sharedFlowIncomplete[count] = incomplete;
++    c.sharedFlowPure[count] = pure;
++  } else {
++    c.sharedFlowNodes.push(node);
++    c.sharedFlowTypes.push(type);
++    c.sharedFlowIncomplete.push(incomplete);
++    c.sharedFlowPure.push(pure);
++  }
++  c.sharedFlowCount = count + 1;
++  const own = count + 1 - f.sharedFlowStart;
++  if (own > sharedFlowIndexThreshold) {
++    const index = c.sharedFlowIndexes[c.flowStateDepth - 1]!;
++    if (!index.has(node)) index.set(node, count);
++  } else if (own === sharedFlowIndexThreshold) indexSharedFlows(c, f, c.flowStateDepth - 1);
++}
++
++/** Validates and replays a matching `FlowMemoEntry`; returns 0 on miss, 1 on depth-1 hit, 2 on depth>1 hit. */
++function tryApplyFlowMemoHit(c: Checker, f: FlowState, e: FlowMemoEntry, frameSteps: number): number {
++  const sc = e.sharedCount;
++  const cc = e.cacheCount;
++  const depth = f.depth;
++  if (e.gen !== c.flowMemoGen && ((depth > 1 && sc > 0) || cc > 0)) {
++    if (flowMemoStats) fmStats![6]++;
++    return 0;
++  }
++  if (depth + e.height - 1 > 2000) return 0;
++  if (f.keepsWalk && !f.lookedUp && frameSteps + e.frameSteps - 1 >= flowWalkAnchorSteps) return 0;
++  const cm = cc === 0 ? 1 : checkMemoCache(c, e);
++  if (cm === 0) return 0;
++  if (depth > 1) {
++    if (sc < 0) return 0;
++    if (sc > 0) {
++      const sStart = e.sharedStart;
++      const sEnd = sStart + sc;
++      const sNodes = c.sharedFlowNodes;
++      const sTypes = c.sharedFlowTypes;
++      const sIncomp = c.sharedFlowIncomplete;
++      const sPure = c.sharedFlowPure;
++      if (c.sharedFlowCount !== f.sharedFlowStart) {
++        for (let i = sStart; i < sEnd; i++) {
++          if (findSharedFlowInWalk(c, f, sNodes[i]!) >= 0) {
++            if (flowMemoStats) fmStats![7]++;
++            return 0;
++          }
++        }
++      }
++      let dst = c.sharedFlowCount;
++      const cap = sNodes.length;
++      const prevOwn = dst - f.sharedFlowStart;
++      const indexed = prevOwn >= sharedFlowIndexThreshold;
++      const index = indexed ? c.sharedFlowIndexes[c.flowStateDepth - 1]! : undefined;
++      for (let i = sStart; i < sEnd; i++) {
++        const n = sNodes[i]!;
++        const ty = sTypes[i]!;
++        if (dst < cap) {
++          sNodes[dst] = n;
++          sTypes[dst] = ty;
++          sIncomp[dst] = false;
++          sPure[dst] = true;
++        } else {
++          sNodes.push(n);
++          sTypes.push(ty);
++          sIncomp.push(false);
++          sPure.push(true);
++        }
++        if (indexed && !index!.has(n)) index!.set(n, dst);
++        dst++;
++      }
++      c.sharedFlowCount = dst;
++      if (!indexed && dst - f.sharedFlowStart >= sharedFlowIndexThreshold) indexSharedFlows(c, f, c.flowStateDepth - 1);
++    }
++  }
++  if (cm === 1) {
++    if (cc !== 0) replayMemoCache(c, e);
++    if ((e.flags & 1) !== 0) {
++      c.instantiationCount = 0;
++      c.flowInstResets++;
++    }
++  } else {
++    c.flowTransients++;
++  }
++  if (depth + e.height - 1 > f.maxDepth) f.maxDepth = depth + e.height - 1;
++  f.steps += e.steps - 1;
++  if (flowMemoStats) {
++    const s = fmStats!;
++    s[2]++;
++    s[3] += e.steps;
++    if (depth === 1) s[4]++;
++    else s[5]++;
++  }
++  return depth === 1 ? 1 : 2;
++}
++
++/** Records a pure flow frame into the checker's flow memo in O(1) without copying `sharedFlow*`. */
++function storeFlowMemoEntry(
++  c: Checker,
++  f: FlowState,
++  start: FlowNode,
++  t: Type,
++  height: number,
++  steps: number,
++  frameSteps: number,
++  flags: number,
++  sharedBefore: number,
++  cacheBefore: number,
++  hitSkippedShared: boolean,
++): void {
++  const e = c.flowMemo[(Math.imul(start.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
++  e.flow = start;
++  e.symbol = f.memoSymbol;
++  e.declaredType = f.declaredType;
++  e.initialType = f.initialType;
++  e.flowContainer = f.flowContainer;
++  e.type = t;
++  e.gen = c.flowMemoGen;
++  e.height = height;
++  e.steps = steps;
++  e.frameSteps = frameSteps;
++  e.flags = flags;
++  const sharedAdded = c.sharedFlowCount - sharedBefore;
++  if (hitSkippedShared || (sharedAdded > 0 && c.flowStateDepth !== 1)) {
++    e.sharedStart = 0;
++    e.sharedCount = -1;
++    if (flowMemoStats) fmStats![1]++;
++  } else if (sharedAdded > 0) {
++    e.sharedStart = sharedBefore;
++    e.sharedCount = sharedAdded;
++    f.memoPinnedShared = true;
++  } else {
++    e.sharedStart = 0;
++    e.sharedCount = 0;
++  }
++  const cacheAdded = c.flowCacheCount - cacheBefore;
++  if (cacheAdded > 0) {
++    const mNodes = c.memoCacheNodes;
++    const mTypes = c.memoCacheTypes;
++    const fNodes = c.flowCacheNodes;
++    const fTypes = c.flowCacheTypes;
++    const dstStart = c.memoCacheCount;
++    let dst = dstStart;
++    for (let i = 0; i < cacheAdded; i++) {
++      const n = fNodes[cacheBefore + i]!;
++      const ty = fTypes[cacheBefore + i]!;
++      if (dst < mNodes.length) {
++        mNodes[dst] = n;
++        mTypes[dst] = ty;
++      } else {
++        mNodes.push(n);
++        mTypes.push(ty);
++      }
++      dst++;
++    }
++    c.memoCacheCount = dst;
++    e.cacheStart = dstStart;
++    e.cacheCount = cacheAdded;
++  } else {
++    e.cacheStart = 0;
++    e.cacheCount = 0;
++  }
++  if (flowMemoStats) fmStats![0]++;
++}
++
++function takeSharedFlowHit(c: Checker, f: FlowState, index: number): void {
++  if (index < f.minSharedHit) f.minSharedHit = index;
++  if (!c.sharedFlowPure[index]! && f.memoSymbol !== undefined) c.flowTransients++;
++}
++
++/**
+  * A node of a reference's last long walk, and the walk's result. Without loops or reduce labels in
+  * effect, the type of a reference at a flow node doesn't change, so a later walk that reaches `start`
+  * ends there. In a long list of top-level declarations, each reference otherwise walks back over
+@@ -381,6 +677,14 @@
+     c.flowStates.push(f);
+   }
+   c.flowStateDepth = stateDepth + 1;
++  if (
++    stateDepth === 0 &&
++    (c.sharedFlowCount >= flowMemoSharedSlabLimit || c.memoCacheCount >= flowMemoCacheSlabLimit)
++  ) {
++    c.sharedFlowCount = 0;
++    c.memoCacheCount = 0;
++    c.flowMemoGen++;
++  }
+   f.sharedFlowStart = c.sharedFlowCount;
+   c.flowInvocationCount++;
+   f.keepsWalk =
+@@ -388,6 +692,15 @@
+     c.flowReduceLabels.length === 0 &&
+     c.inlineLevel === 0 &&
+     isDottedReference(reference);
++  if (flowMemoOn && reference.kind === SyntaxKind.Identifier) {
++    const symbol = c.resolvedSymbols.get(reference.id);
++    if (symbol !== undefined && symbol !== c.unknownSymbol && !isThisInTypeQuery(reference)) {
++      const memo = c.flowMemo;
++      if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
++      f.memoSymbol = symbol;
++      f.memoHash = (Math.imul(symbol.id, 0x85ebca6b) + declaredType.id) | 0;
++    }
++  }
+   const cycles = c.resolutionCycleCount;
+   const evolvedType = getTypeAtFlowNode(c, f, flowNode);
+   const anchor = f.anchor;
+@@ -406,8 +719,9 @@
+       walk.depth = f.maxDepth;
+     } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth));
+   }
+-  c.sharedFlowCount = f.sharedFlowStart;
++  if (stateDepth !== 0 || !f.memoPinnedShared) c.sharedFlowCount = f.sharedFlowStart;
+   c.flowStateDepth = stateDepth;
++  if (stateDepth === 0) c.flowCacheCount = 0;
+   // `x` in `x.length`, `x.push(v)`, `x.unshift(v)` or `x[n] = v` stays `any[]` so empty arrays may be
+   // operated on and new element types inferred without implicit any or mismatch errors.
+   const resultType =
+@@ -442,20 +756,68 @@
+     reportFlowControlError(c, f.reference);
+     return complete(f, c.errorType);
+   }
++  const memo =
++    f.memoSymbol !== undefined &&
++    c.flowLoopStack.length === 0 &&
++    c.flowReduceLabels.length === 0 &&
++    c.inlineLevel === 0 &&
++    c.instantiationDepth === 0 &&
++    c.inferenceCaches.activeInferenceCount === 0 &&
++    c.varianceStack.length === 0 &&
++    !c.flowAnalysisDisabled;
++  let pureStamp = 0;
++  let transientStamp = 0;
++  let instCount = 0;
++  let instResets = 0;
++  let positional = false;
++  let maxDepth = 0;
++  let stepsBefore = 0;
++  let sharedBefore = 0;
++  let cacheBefore = 0;
++  let prevMinSharedHit = 0x7fffffff;
++  let anchorStepsBefore = 0;
++  if (memo) {
++    pureStamp =
++      (c.typeCount +
++        c.signatureCount +
++        c.symbolCount +
++        c.totalInstantiations +
++        c.reports +
++        c.sharedFlowDirtyCount +
++        c.flowOneShotWrites) |
++      0;
++    transientStamp = (c.resolutionCycleCount + c.flowTransients) | 0;
++    instCount = c.instantiationCount;
++    instResets = c.flowInstResets;
++    positional = f.positional;
++    f.positional = false;
++    maxDepth = f.maxDepth;
++    f.maxDepth = f.depth;
++    stepsBefore = f.steps;
++    sharedBefore = c.sharedFlowCount;
++    cacheBefore = c.flowCacheCount;
++    prevMinSharedHit = f.minSharedHit;
++    f.minSharedHit = 0x7fffffff;
++    anchorStepsBefore = f.anchorSteps;
++  }
+   f.depth++;
+   if (f.depth > f.maxDepth) f.maxDepth = f.depth;
+   let flow = start;
+   let sharedFlow: FlowNode | undefined = undefined;
++  let frameClearedShared = false;
+   let frameSteps = 0;
+   for (;;) {
+     f.steps++;
+-    if (++frameSteps === flowWalkAnchorSteps && f.keepsWalk && !f.lookedUp) {
+-      f.lookedUp = true;
+-      if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
+-      if (f.refKey !== '' && !hasKeyCharacterInName(c, f.reference)) {
+-        f.walk = c.flowWalks.get(f.refKey);
+-        // Only the first frame's nodes have the walk's result as their type.
+-        if (f.depth === 1) f.anchor = flow;
++    if (++frameSteps === flowWalkAnchorSteps) {
++      f.anchorSteps++;
++      if (f.keepsWalk && !f.lookedUp) {
++        f.lookedUp = true;
++        if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
++        if (f.refKey !== '' && !hasKeyCharacterInName(c, f.reference)) {
++          f.walk = c.flowWalks.get(f.refKey);
++          // Only the first frame's nodes have the walk's result as their type.
++          if (f.depth === 1) f.anchor = flow;
++        }
+       }
+     }
+     const walk = f.walk;
+@@ -465,6 +827,12 @@
+       if (c.sharedFlowCount - f.sharedFlowStart >= sharedFlowIndexThreshold) {
+         const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
+         if (i !== undefined) {
++          takeSharedFlowHit(c, f, i);
++          if (memo) {
++            if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
++            if (positional) f.positional = true;
++            if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
++          }
+           f.depth--;
+           f.incomplete = c.sharedFlowIncomplete[i]!;
+           return c.sharedFlowTypes[i]!;
+@@ -472,15 +840,51 @@
+       } else
+         for (let i = f.sharedFlowStart; i < c.sharedFlowCount; i++) {
+           if (c.sharedFlowNodes[i]! === flow) {
++            takeSharedFlowHit(c, f, i);
++            if (memo) {
++              if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
++              if (positional) f.positional = true;
++              if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
++            }
+             f.depth--;
+             f.incomplete = c.sharedFlowIncomplete[i]!;
+             return c.sharedFlowTypes[i]!;
+           }
+         }
+       sharedFlow = flow;
++      frameClearedShared = true;
+     }
+     let t: Type;
+-    if (
++    let hit = 0;
++    let hitType: Type | undefined = undefined;
++    let hitSkippedShared = false;
++    if (memo && !f.memoBlocked && walk === undefined) {
++      const e = c.flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
++      if (
++        e.flow === flow &&
++        e.symbol === f.memoSymbol &&
++        e.declaredType === f.declaredType &&
++        e.initialType === f.initialType &&
++        e.flowContainer === f.flowContainer
++      ) {
++        hit = tryApplyFlowMemoHit(c, f, e, frameSteps);
++        if (hit !== 0) {
++          if ((e.flags & 2) !== 0) frameClearedShared = true;
++          if (hit === 1) {
++            if (e.sharedCount !== 0 || sharedFlow !== undefined) hitSkippedShared = true;
++            sharedFlow = undefined;
++          } else if ((e.flags & 2) !== 0) {
++            sharedFlow = undefined;
++          }
++          if (frameSteps < flowWalkAnchorSteps && frameSteps + e.frameSteps - 1 >= flowWalkAnchorSteps) f.anchorSteps++;
++          frameSteps += e.frameSteps - 1;
++          hitType = complete(f, e.type!);
++        }
++      }
++    }
++    if (hitType !== undefined) {
++      t = hitType;
++    } else if (
+       walk !== undefined &&
+       flow === walk.start &&
+       c.flowLoopStack.length === 0 &&
+@@ -552,25 +956,62 @@
+       // Unreachable code; errors are reported by the binder.
+       t = complete(f, convertAutoToAny(c, f.declaredType));
+     }
++    const height = f.maxDepth - f.depth + 1;
++    let keep = false;
++    let pure = false;
++    let lasting = false;
++    let didResetInst = false;
++    if (memo) {
++      if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
++      const framePositional = f.positional;
++      if (positional) f.positional = true;
++      const frameMinSharedHit = f.minSharedHit;
++      if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
++      lasting =
++        !framePositional &&
++        !f.incomplete &&
++        ((c.resolutionCycleCount + c.flowTransients) | 0) === transientStamp &&
++        !c.flowAnalysisDisabled;
++      didResetInst = c.flowInstResets !== instResets;
++      pure =
++        lasting &&
++        ((c.typeCount +
++          c.signatureCount +
++          c.symbolCount +
++          c.totalInstantiations +
++          c.reports +
++          c.sharedFlowDirtyCount +
++          c.flowOneShotWrites) |
++          0) === pureStamp &&
++        (didResetInst ? c.instantiationCount === 0 : c.instantiationCount === instCount);
++      keep =
++        pure &&
++        frameMinSharedHit >= sharedBefore &&
++        f.anchorSteps === anchorStepsBefore;
++    }
+     if (sharedFlow !== undefined) {
+-      const count = c.sharedFlowCount;
+-      if (count < c.sharedFlowNodes.length) {
+-        c.sharedFlowNodes[count] = sharedFlow;
+-        c.sharedFlowTypes[count] = t;
+-        c.sharedFlowIncomplete[count] = f.incomplete;
+-      } else {
+-        c.sharedFlowNodes.push(sharedFlow);
+-        c.sharedFlowTypes.push(t);
+-        c.sharedFlowIncomplete.push(f.incomplete);
+-      }
+-      c.sharedFlowCount = count + 1;
+-      const own = count + 1 - f.sharedFlowStart;
+-      if (own > sharedFlowIndexThreshold) {
+-        const index = c.sharedFlowIndexes[c.flowStateDepth - 1]!;
+-        if (!index.has(sharedFlow)) index.set(sharedFlow, count);
+-      } else if (own === sharedFlowIndexThreshold) indexSharedFlows(c, f, c.flowStateDepth - 1);
++      if (!lasting) f.memoBlocked = true;
++      pushSharedFlow(c, f, sharedFlow, t, f.incomplete, pure);
+     }
+     f.depth--;
++    if (keep && (hit === 0 || start !== flow)) {
++      const frameTotalSteps = f.steps - stepsBefore;
++      if (frameTotalSteps > 1 || (flags & (FlowFlags.Start | FlowFlags.Unreachable)) === 0) {
++        storeFlowMemoEntry(
++          c,
++          f,
++          start,
++          t,
++          height,
++          frameTotalSteps,
++          frameSteps,
++          (didResetInst ? 1 : 0) | (frameClearedShared ? 2 : 0),
++          sharedBefore,
++          cacheBefore,
++          hitSkippedShared,
++        );
++      }
++    }
+     return t;
+   }
+ }
+@@ -671,8 +1112,9 @@
+     node.kind === SyntaxKind.VariableDeclaration || node.kind === SyntaxKind.BindingElement
+       ? getInitialType(c, node)
+       : getAssignedType(c, node);
+-  // getNarrowableTypeForReference looks at the reference's position for these.
+-  if (someTypeIsGenericWithUnionConstraint(c, t)) f.positional = true;
++  // getNarrowableTypeForReference unwraps NoInfer and looks at the reference's position for these.
++  const unwrapped = isNoInferType(c, t) ? (t as SubstitutionType).baseType : t;
++  if (someTypeIsGenericWithUnionConstraint(c, unwrapped)) f.positional = true;
+   return getNarrowableTypeForReference(c, t, f.reference);
+ }
+ 
+@@ -901,6 +1343,7 @@
+     signature =
+       candidate !== undefined && hasTypePredicateOrNeverReturnType(c, candidate) ? candidate : c.unknownSignature;
+     links.effectsSignature = signature;
++    c.flowOneShotWrites++;
+   }
+   return signature === c.unknownSignature ? undefined : signature;
+ }
+@@ -1156,9 +1599,11 @@
+     } else {
+       c.flowLoopStack.push(new FlowLoopInfo(flow, key, antecedentTypes));
+       const saveFlowTypeCache = c.flowTypeCache;
++      const saveFlowCacheCount = c.flowCacheCount;
+       c.flowTypeCache = undefined;
+       flowType = getTypeAtFlowNode(c, f, antecedent);
+       c.flowTypeCache = saveFlowTypeCache;
++      c.flowCacheCount = saveFlowCacheCount;
+       c.flowLoopStack.pop();
+       const restarted = cache.get(key);
+       if (restarted !== undefined) return complete(f, restarted);
+@@ -1175,6 +1620,7 @@
+   );
+   if (firstIncomplete) return newFlowType(c, f, result, true);
+   cache.set(key, result);
++  c.flowOneShotWrites++;
+   return complete(f, result);
+ }
+ 
+@@ -2205,6 +2651,7 @@
+       types.push(expr !== undefined ? getRegularTypeOfLiteralType(c, getTypeOfExpression(c, expr)) : c.neverType);
+     }
+     links.switchTypes = types;
++    c.flowOneShotWrites++;
+   }
+   return links.switchTypes;
+ }
+@@ -2346,9 +2793,13 @@
+   const links = c.nodeLinks(statement);
+   if (links.exhaustiveState === 0) {
+     links.exhaustiveState = 1;
++    c.flowOneShotWrites++;
+     const exhaustive = computeExhaustiveSwitchStatement(c, statement);
+     if (links.exhaustiveState === 1) links.exhaustiveState = exhaustive ? 3 : 2;
+-  } else if (links.exhaustiveState === 1) links.exhaustiveState = 2;
++  } else if (links.exhaustiveState === 1) {
++    links.exhaustiveState = 2;
++    c.flowTransients++;
++  }
+   return links.exhaustiveState === 3;
+ }
+ 
+@@ -2734,8 +3185,11 @@
+       if (!noCacheCheck && c.flowReduceLabels.length === 0) {
+         const cached = c.flowNodeReachable.get(flow);
+         if (cached !== undefined) return cached;
++        const fc = c.flowCacheCount;
++        const fi = c.flowInstResets;
+         const reachable = isReachableFlowNodeWorker(c, flow, true);
+         c.flowNodeReachable.set(flow, reachable);
++        if (c.flowCacheCount !== fc || c.flowInstResets !== fi) c.flowOneShotWrites++;
+         return reachable;
+       }
+       noCacheCheck = false;
+@@ -3156,6 +3610,7 @@
+   if (links.contextFreeType !== undefined) return links.contextFreeType;
+   const t = checkExpressionEx(c, node, CheckMode.SkipContextSensitive);
+   links.contextFreeType = t;
++  c.flowOneShotWrites++;
+   return t;
+ }
+ 
+diff --git a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -2245,7 +2245,10 @@
+ ): number {
+   for (let i = c.resolutionDepth - 1; i >= c.resolutionStart; i--) {
+     if (resolutionHasProperty(c, c.resolutionTargets[i]!, c.resolutionPropertyNames[i]!)) return -1;
+-    if (c.resolutionTargets[i]! === target && c.resolutionPropertyNames[i]! === propertyName) return i;
++    if (c.resolutionTargets[i]! === target && c.resolutionPropertyNames[i]! === propertyName) {
++      c.flowTransients++;
++      return i;
++    }
+   }
+   return -1;
+ }
+diff --git a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -130,7 +130,13 @@
+ import { TypeNodeVisitor, checkSourceFile, produceDeferredDiagnostics } from './checker-source-file.js';
+ import { checkObjectLiteralDeprecations } from './checker-deprecation.js';
+ import { InferenceCaches } from './checker-inference.js';
+-import { AssignmentMarker, type FlowLoopInfo, type FlowState, type FlowWalk } from './checker-narrowing.js';
++import {
++  AssignmentMarker,
++  type FlowLoopInfo,
++  type FlowMemoEntry,
++  type FlowState,
++  type FlowWalk,
++} from './checker-narrowing.js';
+ import type { FlowNode, FlowReduceLabel } from './flow.js';
+ import { JsxState } from './checker-jsx.js';
+ import type { IterationTypes } from './checker-iteration.js';
+@@ -770,8 +776,32 @@
+   readonly sharedFlowNodes: FlowNode[] = [];
+   readonly sharedFlowTypes: Type[] = [];
+   readonly sharedFlowIncomplete: boolean[] = [];
++  /** Whether the frame that cached each shared flow node was pure (safe for enclosing flow-memo frames). */
++  readonly sharedFlowPure: boolean[] = [];
+   sharedFlowCount = 0;
++  /** Counts incomplete or negative-height `sharedFlow` pushes, for O(1) purity checks. */
++  sharedFlowDirtyCount = 0;
++  /** Exact per-checker flow memo (`FlowMemoEntry`, checker-narrowing.ts): empty until first use. */
++  readonly flowMemo: FlowMemoEntry[] = [];
++  /** Generation of the in-place `sharedFlow*` and `memoCache*` slabs referenced by `flowMemo`. */
++  flowMemoGen = 1;
+   /**
++   * Counts transient state reads during flow analysis: resolving/deferred signatures,
++   * resolution cycles, `flowTypeCache` reads, and non-kept shared flow hits.
++   */
++  flowTransients = 0;
++  /** Counts one-shot cache writes during flow analysis (rejects keeping the frame without blocking the walk). */
++  flowOneShotWrites = 0;
++  /** Counts `checkExpressionEx` resets of `instantiationCount = 0`, replayed on flow-memo hits. */
++  flowInstResets = 0;
++  /** Writes to `flowTypeCache` during the current flow walk, and the slab kept for flow-memo hits. */
++  readonly flowCacheNodes: Node[] = [];
++  readonly flowCacheTypes: Type[] = [];
++  flowCacheCount = 0;
++  readonly memoCacheNodes: Node[] = [];
++  readonly memoCacheTypes: Type[] = [];
++  memoCacheCount = 0;
++  /**
+    * For each walk in progress, by its depth (`flowStateDepth`), once it has cached
+    * `sharedFlowIndexThreshold` shared nodes: the index of each node's first entry in the cache above.
+    */
+@@ -1330,6 +1360,17 @@
+   c.patternAmbientModuleAugmentationTargets.clear();
+   c.moduleImportAttributesTypes.clear();
+   c.sharedFlowTypes.length = 0;
++  c.sharedFlowNodes.length = 0;
++  c.sharedFlowIncomplete.length = 0;
++  c.sharedFlowPure.length = 0;
++  c.sharedFlowCount = 0;
++  c.flowMemo.length = 0;
++  c.flowCacheNodes.length = 0;
++  c.flowCacheTypes.length = 0;
++  c.flowCacheCount = 0;
++  c.memoCacheNodes.length = 0;
++  c.memoCacheTypes.length = 0;
++  c.memoCacheCount = 0;
+   c.relationComparers = [];
+   c.inferenceCaches.unstartedInferences.clear();
+ }
+diff --git a/packages/tsc-ts/src/compiler/flow.ts b/packages/tsc-ts/src/compiler/flow.ts
+--- a/packages/tsc-ts/src/compiler/flow.ts
++++ b/packages/tsc-ts/src/compiler/flow.ts
+@@ -36,8 +36,16 @@
+   Condition = TrueCondition | FalseCondition,
+ }
+ 
++/**
++ * Per-process monotonic hash number for flow nodes, used to index a checker's exact flow memo
++ * (`FlowMemoEntry`). Stored in its own int32 field, which fits in the existing 4-byte tail padding
++ * of a compact FlowNode cell without changing `flags`.
++ */
++let lastFlowNodeNumber = 0;
++
+ export class FlowNode implements ProgramLifetime {
+   flags: FlowFlags;
++  readonly memoHash: number;
+   /** The assignment, condition, call or function this node is about. */
+   node: Node | undefined;
+   /** What runs before this node, for all but labels. */
+@@ -46,7 +54,9 @@
+   antecedents: FlowNode[] | undefined;
+ 
+   constructor(flags: FlowFlags, node: Node | undefined, antecedent: FlowNode | undefined) {
++    lastFlowNodeNumber = (lastFlowNodeNumber + 1) | 0;
+     this.flags = flags;
++    this.memoHash = lastFlowNodeNumber;
+     this.node = node;
+     this.antecedent = antecedent;
+     this.antecedents = undefined;
