@@ -31,10 +31,10 @@ static uint32_t g_global_free_blocks = 0u;
 static uint32_t g_global_fresh_blocks = 0u;
 static uint32_t* g_cage_block_owner = NULL; /* 0=free, 0xFFFFFFFFu=published-immortal, else iso_id */
 static uint8_t* g_cage_block_pub = NULL;    /* 1 once any cell/payload in this block is published */
-static size_t g_dflt_young_threshold = 65536u;
-static size_t g_dflt_young_cap_bytes = (size_t)4u * 1024u * 1024u;
+static size_t g_dflt_young_threshold = 262144u;
+static size_t g_dflt_young_cap_bytes = (size_t)16u * 1024u * 1024u;
 static size_t g_dflt_payload_budget_bytes = (size_t)64u * 1024u * 1024u;
-static size_t g_dflt_full_threshold_bytes = (size_t)128u * 1024u * 1024u;
+static size_t g_dflt_full_threshold_bytes = (size_t)512u * 1024u * 1024u;
 static int g_dflt_full_threshold_forced = 0;
 static int g_dflt_pretenure_ctors = 1;
 
@@ -83,7 +83,7 @@ static inline int gc_marking_young(gc_mark_mode mode){
 static int g_gc_mark_fast = 1;
 static int g_arena_word_mark = 1;
 #if !TS_ISO_MODE
-static size_t g_young_threshold=65536;
+static size_t g_young_threshold=262144;
 /* Full-GC trigger is LIVE CELL BYTES (gc_moving_plan B-3), not cell count: a
    count misjudges pressure for variable-sized cells (one 500MB inline string
    is 1 count). g_old_bytes counts the old cells' bodies (and ArrayBuffer
@@ -93,7 +93,7 @@ static size_t g_young_threshold=65536;
    payload arrays (props/env/data) are not counted. */
 static size_t g_heap_bytes = 0;
 static size_t g_old_bytes = 0;
-static size_t g_full_threshold_bytes = (size_t)128u * 1024u * 1024u;
+static size_t g_full_threshold_bytes = (size_t)512u * 1024u * 1024u;
 #endif
 static size_t g_full_factor_max = 16u;     /* TSAOT_GC_FULL_FACTOR_MAX: the pacing's largest growth factor */
 static size_t g_ram_bytes = 0;             /* physical memory, for the pacing's cap */
@@ -102,8 +102,8 @@ static int g_full_threshold_forced = 0; /* env override pins the trigger (stress
 #endif
 static int g_site_pretenure = 1;           /* TSAOT_GC_SITE_PRETENURE=0: every allocation site stays young (docs/site_pretenuring_design.md) */
 static uint32_t g_site_tenure_pct = 80u;   /* TSAOT_GC_SITE_TENURE_PCT: the survival a site needs to allocate old
-                                              (90 before docs/gc_v3_plan.md G1: 80 over windows of 32 measured
-                                              -0.8% instructions and -1.3% cycles on tsc-ts, +0.4% peak memory) */
+                                              (80 over windows of 32 keeps transient AST/checker objects young
+                                              while pretenuring genuinely long-lived sites) */
 static uint32_t g_site_min_allocs = 32u;   /* TSAOT_GC_SITE_MIN_ALLOCS: the allocations a decision window needs */
 static int g_site_log = 0;                 /* TSAOT_GC_SITE_LOG=1: each site decision on stderr */
 #if !TS_ISO_MODE
@@ -135,7 +135,7 @@ static void gc_freed_reached(ts_gc_header* h){
    copying nursery's knob, keeps its name). */
 #if !TS_ISO_MODE
 static size_t g_young_fresh_bytes = 0;
-static size_t g_young_cap_bytes = (size_t)4u * 1024u * 1024u;
+static size_t g_young_cap_bytes = (size_t)16u * 1024u * 1024u;
 #endif
 /* Whether the environment chose the young budget (the cell count or the bytes) or the payload
    budget: a shared worker then keeps it, instead of its own larger one (ts_worker_fork_ex). */
@@ -1833,7 +1833,7 @@ static void ts_mem_stats_init(void){
 static void gc_config_init_once(void){
   prof_pc_init();
   ts_mem_stats_init();
-  size_t yt = 65536u, yc = (size_t)4u * 1024u * 1024u, pb = 0, ft = (size_t)128u * 1024u * 1024u;
+  size_t yt = 262144u, yc = (size_t)16u * 1024u * 1024u, pb = 0, ft = (size_t)512u * 1024u * 1024u;
   int ftf = 0, pc = 1;
   const char* young = getenv("TSAOT_GC_YOUNG_THRESHOLD");
   if (young && young[0]){
@@ -31444,7 +31444,7 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
         iso->full_threshold_bytes = SIZE_MAX;
         iso->full_threshold_forced = 1;
       } else {
-        iso->full_threshold_bytes = (size_t)256u << 20;
+        iso->full_threshold_bytes = (size_t)512u << 20;
       }
     }
   }

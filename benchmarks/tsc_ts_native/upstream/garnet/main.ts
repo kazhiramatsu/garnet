@@ -9,7 +9,7 @@ import { runServer } from '../src/api/server.js';
 import { runEntry } from '../src/entry.js';
 import type { ThreadData } from '../src/compiler/thread-entry.js';
 
-const checkerYoungMb = 128;
+const checkerYoungMb = 256;
 let checkerBudgetMb = checkerYoungMb;
 let budgetProgram: unknown = undefined;
 

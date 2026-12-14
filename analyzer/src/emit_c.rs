@@ -497,7 +497,7 @@ fn emit_program_with_string_plans(
     }
     if direct_entry_enabled() && entry_split_enabled() {
         // the function in full behind an entry without a frame: never inlined back into the entry
-        s.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define TS_AOT_REST __attribute__((noinline))\n#else\n#define TS_AOT_REST\n#endif\n");
+        s.push_str("#if defined(__GNUC__) || defined(__clang__)\n#define TS_AOT_REST __attribute__((noinline))\n#else\n#define TS_AOT_REST\n#endif\n#if defined(__clang__) && defined(__has_c_attribute)\n#if __has_c_attribute(clang::noinline)\n#define TS_AOT_NOINLINE_CALL [[clang::noinline]]\n#endif\n#endif\n#ifndef TS_AOT_NOINLINE_CALL\n#define TS_AOT_NOINLINE_CALL\n#endif\n");
     }
     s.push_str("\n");
 
@@ -2517,6 +2517,9 @@ impl<'a> Ctx<'a> {
             format!("ts_json_dom_number(j{})", id)
         } else if self.unboxed.contains(&id) {
             format!("d{}", id)
+        } else if let Some(leave) = self.entry_leave.as_deref() {
+            let v = self.vname(id);
+            format!("(TS_RT_LIKELY(ts_is_num({v})) ? ts_to_num({v}) : ({{ {leave} 0.0; }}))")
         } else {
             format!("ts_number_coerce({})", self.vname(id))
         }
@@ -2526,6 +2529,9 @@ impl<'a> Ctx<'a> {
             format!("ts_json_dom_number(j{})", id)
         } else if self.unboxed.contains(&id) {
             format!("((double)d{})", id)
+        } else if let Some(leave) = self.entry_leave.as_deref() {
+            let v = self.vname(id);
+            format!("(TS_RT_LIKELY(ts_is_num({v})) ? ts_to_num({v}) : ({{ {leave} 0.0; }}))")
         } else {
             format!("ts_number_coerce({})", self.vname(id))
         }
@@ -8940,10 +8946,11 @@ const ENTRY_PURE_CALLS: &[&str] = &[
     "ts_obj_ptr", "ts_is_obj", "ts_is_num", "ts_is_undef", "ts_is_null", "ts_is_nullish_fast",
     "ts_is_str", "ts_is_bool", "ts_is_func", "ts_is_undefined_fast",
     "ts_is_indexed_array_fast", "ts_array_len_known", "ts_str_len_fast",
-    "ts_eq_str", "ts_eq_strlit", "ts_array_get_pure_try", "ts_ta_try_load_i",
-    "ts_map_get_str", "ts_map_get_num", "ts_map_get_ref", "ts_map_get",
-    "ts_map_has_str", "ts_map_has_num", "ts_map_has_ref", "ts_map_has", "ts_map_size",
-    "ts_set_has_str", "ts_set_has_ref", "ts_set_has", "ts_set_size",
+    "ts_eq_str_pure_try", "ts_eq_strlit_pure_try", "ts_array_get_pure_try", "ts_ta_try_load_i", "ts_ta_try_load_i32",
+    "ts_str_charcodeat_pure_try", "ts_str_charcodeat_i64_pure_try", "ts_str_startswith_i64_pure_try",
+    "ts_map_get_str_pure_try", "ts_map_get_num_pure_try", "ts_map_get_ref_pure_try",
+    "ts_map_has_str_pure_try", "ts_map_has_num_pure_try", "ts_map_has_ref_pure_try", "ts_map_size_pure_try",
+    "ts_set_has_str_pure_try", "ts_set_has_ref_pure_try", "ts_set_size_pure_try",
     "ts_typeof_is_number", "ts_typeof_is_string", "ts_typeof_is_boolean", "ts_typeof_is_undefined",
     "ts_bool", "ts_num", "ts_num_nonnan", "ts_to_num", "ts_to_int32", "ts_to_uint32",
     "ts_truthy_fast", "ts_truthy_ref", "ts_truthy_str", "ts_truthy_bool", "ts_eq_num",
@@ -9000,11 +9007,116 @@ fn entry_text_stores(t: &str) -> bool {
     }
     false
 }
-/// What the entry emission counted: the instructions it holds, its returns, its leaves.
+/// Emit `call_t` (a single pure direct call statement `lhs = fn_...(args...);`) with
+/// `TS_AOT_NOINLINE_CALL`, hoisting any argument containing a nested helper call (such as
+/// `ts_truthy_bool(v)`) into a `__typeof__` temp outside the attribute so `[[clang::noinline]]`
+/// never inhibits inlining of tiny inline conversion helpers.
+fn emit_entry_noinline_tail_call(s: &mut String, call_t: &str) {
+    let trimmed = call_t.trim();
+    if let Some(fn_pos) = trimmed.find("fn_") {
+        if let Some(rel_open) = trimmed[fn_pos..].find('(') {
+            let open = fn_pos + rel_open;
+            let mut depth = 0i32;
+            let mut close_opt = None;
+            let mut arg_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut seg_start = open + 1;
+            for (rel_i, ch) in trimmed[open..].char_indices() {
+                let idx = open + rel_i;
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if seg_start < idx {
+                                arg_ranges.push((seg_start, idx));
+                            }
+                            close_opt = Some(idx);
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => {
+                        arg_ranges.push((seg_start, idx));
+                        seg_start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close_opt {
+                let mut hoisted = String::new();
+                let mut new_args: Vec<String> = Vec::with_capacity(arg_ranges.len());
+                let mut tmp_idx = 0u32;
+                for (a_lo, a_hi) in arg_ranges {
+                    let a = trimmed[a_lo..a_hi].trim();
+                    if a.contains('(') {
+                        let name = format!("_ta{}", tmp_idx);
+                        tmp_idx += 1;
+                        let _ = write!(hoisted, "__typeof__({}) {} = {}; ", a, name, a);
+                        new_args.push(name);
+                    } else {
+                        new_args.push(a.to_string());
+                    }
+                }
+                if tmp_idx == 0 {
+                    s.push_str("  TS_AOT_NOINLINE_CALL ");
+                    s.push_str(trimmed);
+                    s.push('\n');
+                } else {
+                    let prefix = &trimmed[..open + 1];
+                    let suffix = &trimmed[close..];
+                    let _ = writeln!(s, "  {{ {}TS_AOT_NOINLINE_CALL {}{}{}}}", hoisted, prefix, new_args.join(", "), suffix);
+                }
+                return;
+            }
+        }
+    }
+    s.push_str("  ");
+    s.push_str(trimmed);
+    s.push('\n');
+}
+
+/// Like `entry_text_pure`, but permits a single direct non-inlined `fn_*` call (no `_a[`
+/// argument array, no `__i` inlined helper, no self-call) for a sibling tail call in entry mode.
+fn entry_tail_call_pure(t: &str, full: &str) -> bool {
+    if t.contains("static ") || t.contains("F.") || t.contains("goto ") || t.contains("_a[") || entry_text_stores(t) {
+        return false;
+    }
+    let self_name = full.strip_suffix("__full").unwrap_or("");
+    let b = t.as_bytes();
+    let mut i = 0;
+    let mut direct_calls = 0u32;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let mut j = i;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            let id = &t[start..i];
+            if j < b.len() && b[j] == b'(' && id != full && !ENTRY_PURE_CALLS.contains(&id) {
+                if id.starts_with("fn_") && !id.ends_with("__i") && id != self_name && direct_calls == 0 {
+                    direct_calls += 1;
+                } else {
+                    return false;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    direct_calls == 1
+}
+
+/// What the entry emission counted: the instructions it holds, its pure returns, its direct tail
+/// calls, and its leaves to `__full`.
 #[derive(Default)]
 struct EntryCount {
     insts: u32,
     returns: u32,
+    tail_calls: u32,
     leaves: u32,
 }
 /// The entry's part of `body`: its instructions as the emitter writes them while they change
@@ -9025,8 +9137,18 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
         n.leaves += 1;
     };
     let max_insts = entry_split_max();
+    // Everything emitted in entry mode is pure (no side effects). Track the position after the
+    // most recent statement that reached at least one return or direct tail call in this sequence:
+    // if the remainder terminates solely by leaving to `__full`, truncate back to `last_ret_*`
+    // and emit a single `leave`, avoiding dead guards before `__full` re-runs from the top.
+    let mut last_ret_s = s.len();
+    let mut last_ret_insts = n.insts;
+    let mut last_ret_leaves = n.leaves;
     for (index, inst) in body.iter().enumerate() {
         if n.insts >= max_insts {
+            s.truncate(last_ret_s);
+            n.insts = last_ret_insts;
+            n.leaves = last_ret_leaves;
             leave(s, n, inst, "(budget)");
             return true;
         }
@@ -9039,9 +9161,13 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 // emitter's, the instructions are all there)
                 let c = ctx.truthy(cond.0);
                 if !entry_text_pure(&c, full) {
+                    s.truncate(last_ret_s);
+                    n.insts = last_ret_insts;
+                    n.leaves = last_ret_leaves;
                     leave(s, n, inst, "(text)");
                     return true;
                 }
+                let exits_before = n.returns + n.tail_calls;
                 ctx.emit_path.borrow_mut().push(PathSegment { edge, index });
                 let _ = writeln!(s, "  if ({}) {{", c);
                 let t = emit_entry_seq(s, then_body, ctx, PathEdge::IfThen, full, n);
@@ -9055,7 +9181,19 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     e
                 };
                 ctx.emit_path.borrow_mut().pop();
+                let exits_after = n.returns + n.tail_calls;
+                if exits_after > exits_before {
+                    last_ret_s = s.len();
+                    last_ret_insts = n.insts;
+                    last_ret_leaves = n.leaves;
+                }
                 if t && e {
+                    if exits_after == exits_before {
+                        s.truncate(last_ret_s);
+                        n.insts = last_ret_insts;
+                        n.leaves = last_ret_leaves;
+                        leave(s, n, inst, "(dead-if)");
+                    }
                     return true;
                 }
             }
@@ -9073,6 +9211,9 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 let mut t = String::new();
                 emit_inst_at(&mut t, inst, ctx, edge, index, false);
                 if !entry_text_pure(&t, full) {
+                    s.truncate(last_ret_s);
+                    n.insts = last_ret_insts;
+                    n.leaves = last_ret_leaves;
                     leave(s, n, inst, "(text)");
                     return true;
                 }
@@ -9083,17 +9224,80 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 }
             }
             Inst::CallBuiltin { builtin, .. }
-                if matches!(builtin.as_str(), "map.get" | "map.has" | "map.size" | "set.has" | "set.size") =>
+                if matches!(builtin.as_str(), "map.get" | "map.has" | "map.size" | "set.has" | "set.size" | "string.charCodeAt" | "string.startsWith") =>
             {
                 let mut t = String::new();
                 emit_inst_at(&mut t, inst, ctx, edge, index, false);
                 if !entry_text_pure(&t, full) {
+                    s.truncate(last_ret_s);
+                    n.insts = last_ret_insts;
+                    n.leaves = last_ret_leaves;
                     leave(s, n, inst, "(text)");
                     return true;
                 }
                 s.push_str(&t);
             }
+            Inst::Call {
+                dst,
+                callee: CalleeRef::Direct { .. } | CalleeRef::Method { recv_stable: true, .. },
+                recv,
+                args,
+                ..
+            } => {
+                // Direct sibling tail call (`v = fn_slow(...); return v;`): only when all C args
+                // fit in ABI argument registers (<= 8 on arm64, <= 6 on x86_64) so sibling tail
+                // call fires with zero stack frame; `TS_AOT_NOINLINE_CALL` stops clang from
+                // inlining a small static helper back into the frameless entry.
+                let max_tail_args: usize = if cfg!(target_arch = "aarch64") { 8 } else { 6 };
+                let total_args = usize::from(recv.is_some()) + args.len();
+                let tail_ret = if total_args <= max_tail_args {
+                    match (dst, body.get(index + 1), body.get(index + 2)) {
+                        (d, Some(ret @ Inst::Return { src }), _) if *src == *d => Some((None, index + 1, ret)),
+                        (Some(d), Some(copy @ Inst::Copy { dst: cd, src: cs }), Some(ret @ Inst::Return { src }))
+                            if cs == d && *src == Some(*cd) =>
+                        {
+                            Some((Some((index + 1, copy)), index + 2, ret))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((mid_copy, ret_idx, ret_inst)) = tail_ret {
+                    let mut call_t = String::new();
+                    emit_inst_at(&mut call_t, inst, ctx, edge, index, false);
+                    let mut copy_t = String::new();
+                    if let Some((ci, cinst)) = mid_copy {
+                        emit_inst_at(&mut copy_t, cinst, ctx, edge, ci, false);
+                    }
+                    let mut ret_t = String::new();
+                    emit_inst_at(&mut ret_t, ret_inst, ctx, edge, ret_idx, false);
+                    let ret_trim = ret_t.trim();
+                    let plain_ret = ret_trim.strip_prefix("return ")
+                        .and_then(|r| r.strip_suffix(';'))
+                        .map(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .unwrap_or(false);
+                    if plain_ret
+                        && entry_tail_call_pure(&call_t, full)
+                        && (copy_t.is_empty() || entry_text_pure(&copy_t, full))
+                    {
+                        emit_entry_noinline_tail_call(s, &call_t);
+                        s.push_str(&copy_t);
+                        s.push_str(&ret_t);
+                        n.tail_calls += 1;
+                        return true;
+                    }
+                }
+                s.truncate(last_ret_s);
+                n.insts = last_ret_insts;
+                n.leaves = last_ret_leaves;
+                leave(s, n, inst, "");
+                return true;
+            }
             _ => {
+                s.truncate(last_ret_s);
+                n.insts = last_ret_insts;
+                n.leaves = last_ret_leaves;
                 leave(s, n, inst, "");
                 return true;
             }
@@ -10597,12 +10801,28 @@ fn body_has_calls(body: &[Inst]) -> bool {
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(body, &mut flat);
     flat.iter().any(|i| {
-        matches!(
-            i,
-            Inst::Call { .. } | Inst::CallSpread { .. } | Inst::CallBuiltin { .. } | Inst::CallBuiltinStatic { .. }
-                | Inst::AllocObject { .. } | Inst::AllocArray { .. } | Inst::AllocClosure { .. } | Inst::AllocClassValue { .. }
-                | Inst::NewDynamic { .. } | Inst::NewMap { .. } | Inst::NewSet { .. }
-        )
+        match i {
+            Inst::CallBuiltin { builtin, .. } if builtin == "string.charCodeAt" => false,
+            Inst::CallBuiltinStatic { builtin, .. }
+                if (builtin == "math.imul" && imul_inline_enabled())
+                    || builtin == "math.fround"
+                    || builtin == "boolean.coerce" =>
+            {
+                false
+            }
+            Inst::Call { .. }
+            | Inst::CallSpread { .. }
+            | Inst::CallBuiltin { .. }
+            | Inst::CallBuiltinStatic { .. }
+            | Inst::AllocObject { .. }
+            | Inst::AllocArray { .. }
+            | Inst::AllocClosure { .. }
+            | Inst::AllocClassValue { .. }
+            | Inst::NewDynamic { .. }
+            | Inst::NewMap { .. }
+            | Inst::NewSet { .. } => true,
+            _ => false,
+        }
     })
 }
 /// The entry of a function, the body of a C function: the source comment, the locals it names,
@@ -10615,10 +10835,10 @@ fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str
     let mut n = EntryCount::default();
     let mut prefix = String::new();
     emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, full, &mut n);
-    if n.returns == 0 || n.leaves == 0 || n.insts > entry_split_max() {
+    if n.returns == 0 || (n.leaves == 0 && !prefix.contains(full)) || n.insts > entry_split_max() {
         if entry_log() {
-            let why = if n.returns == 0 { "no return before a call or a store" } else if n.leaves == 0 { "nothing leaves" } else { "too long" };
-            eprintln!("[entry] fn {}: none ({}; {} instructions, {} returns, {} leaves)", cname(f), why, n.insts, n.returns, n.leaves);
+            let why = if n.returns == 0 { "no return before a call or a store" } else if n.leaves == 0 && !prefix.contains(full) { "nothing leaves" } else { "too long" };
+            eprintln!("[entry] fn {}: none ({}; {} instructions, {} returns, {} tail_calls, {} leaves)", cname(f), why, n.insts, n.returns, n.tail_calls, n.leaves);
         }
         return None;
     }
@@ -34420,22 +34640,75 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 if raw_bool { (raw, true) } else { (format!("ts_bool({})", raw), false) }
             };
             if let Some(leave) = &ctx.entry_leave {
-                match builtin.as_str() {
-                    "map.get" | "map.has" | "map.size" => {
-                        let _ = writeln!(
-                            s,
-                            "  if (TS_RT_UNLIKELY(!ts_is_obj({r}) || ((ts_gc_header*)ts_obj_ptr({r}))->kind != TS_KIND_MAP || ((ts_map*)ts_obj_ptr({r}))->weak)) {{ {leave} }}",
-                            r = r,
-                            leave = leave
-                        );
+                let emit_bool = |s: &mut String, cond: &str| {
+                    if let Some(d) = dst {
+                        if raw_bool {
+                            s.push_str(&ctx.set_num(d.0, cond));
+                        } else {
+                            s.push_str(&ctx.set_val(d.0, &format!("ts_bool({})", cond)));
+                        }
                     }
-                    "set.has" | "set.size" => {
-                        let _ = writeln!(
-                            s,
-                            "  if (TS_RT_UNLIKELY(!ts_is_obj({r}) || ((ts_gc_header*)ts_obj_ptr({r}))->kind != TS_KIND_SET || ((ts_set_t*)ts_obj_ptr({r}))->weak)) {{ {leave} }}",
-                            r = r,
-                            leave = leave
-                        );
+                };
+                match builtin.as_str() {
+                    "map.get" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ tsv _mv; if (TS_RT_UNLIKELY(!ts_map_get_num_pure_try({}, {}, &_mv))) {{ {} }}", r, ctx.numc_double(args[0].0), leave);
+                        if let Some(d) = dst { s.push_str(&ctx.set_val(d.0, "_mv")); }
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "map.get" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ tsv _mv; if (TS_RT_UNLIKELY(!ts_map_get_str_pure_try({}, {}, &_mv))) {{ {} }}", r, v(0), leave);
+                        if let Some(d) = dst { s.push_str(&ctx.set_val(d.0, "_mv")); }
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "map.get" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ tsv _mv; if (TS_RT_UNLIKELY(!ts_map_get_ref_pure_try({}, {}, &_mv))) {{ {} }}", r, v(0), leave);
+                        if let Some(d) = dst { s.push_str(&ctx.set_val(d.0, "_mv")); }
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "map.has" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ int _mb; if (TS_RT_UNLIKELY(!ts_map_has_num_pure_try({}, {}, &_mb))) {{ {} }}", r, ctx.numc_double(args[0].0), leave);
+                        emit_bool(s, "_mb");
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ int _mb; if (TS_RT_UNLIKELY(!ts_map_has_str_pure_try({}, {}, &_mb))) {{ {} }}", r, v(0), leave);
+                        emit_bool(s, "_mb");
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ int _mb; if (TS_RT_UNLIKELY(!ts_map_has_ref_pure_try({}, {}, &_mb))) {{ {} }}", r, v(0), leave);
+                        emit_bool(s, "_mb");
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "map.size" => {
+                        let _ = writeln!(s, "  {{ double _ms; if (TS_RT_UNLIKELY(!ts_map_size_pure_try({}, &_ms))) {{ {} }}", r, leave);
+                        if let Some(d) = dst { s.push_str(&ctx.set_num(d.0, "_ms")); }
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ int _sb; if (TS_RT_UNLIKELY(!ts_set_has_str_pure_try({}, {}, &_sb))) {{ {} }}", r, v(0), leave);
+                        emit_bool(s, "_sb");
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => {
+                        let _ = writeln!(s, "  {{ int _sb; if (TS_RT_UNLIKELY(!ts_set_has_ref_pure_try({}, {}, &_sb))) {{ {} }}", r, v(0), leave);
+                        emit_bool(s, "_sb");
+                        let _ = writeln!(s, "  }}");
+                        return;
+                    }
+                    "set.size" => {
+                        let _ = writeln!(s, "  {{ double _ss; if (TS_RT_UNLIKELY(!ts_set_size_pure_try({}, &_ss))) {{ {} }}", r, leave);
+                        if let Some(d) = dst { s.push_str(&ctx.set_num(d.0, "_ss")); }
+                        let _ = writeln!(s, "  }}");
+                        return;
                     }
                     _ => {}
                 }
@@ -34477,7 +34750,42 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "string.charAt" => (format!("ts_str_charat({}, {})", r, n(0)), false),
                 "string.charCodeAt" => {
                     let index = args.first().map(|a| ctx.numc(a.0)).unwrap_or_else(|| "0".into());
+                    let int_arg = if args.is_empty() {
+                        Some("0LL".to_string())
+                    } else if ctx.int_local.contains(&args[0].0) || ctx.int32_use.contains(&args[0].0) {
+                        Some(format!("(long long)d{}", args[0].0))
+                    } else {
+                        None
+                    };
+                    let want_i64 = dst.is_some_and(|d| ctx.int32_use.contains(&d.0) && int32_codegen_enabled());
+                    if let Some(leave) = ctx.entry_leave.as_deref() {
+                        if let Some(d) = dst {
+                            if want_i64 {
+                                if let Some(ia) = int_arg {
+                                    let _ = writeln!(
+                                        s,
+                                        "  {{ long long _cu; if (TS_RT_UNLIKELY(!ts_str_charcodeat_i64_pure_try({}, {}, &_cu))) {{ {} }} d{} = _cu; }}",
+                                        r, ia, leave, d.0
+                                    );
+                                    return;
+                                }
+                            }
+                            let assign = ctx.set_num(d.0, "_cu");
+                            let _ = writeln!(
+                                s,
+                                "  {{ double _cu; if (TS_RT_UNLIKELY(!ts_str_charcodeat_pure_try({}, {}, &_cu))) {{ {} }} {} }}",
+                                r, index, leave, assign.trim()
+                            );
+                            return;
+                        }
+                    }
                     let hoisted = ctx.sv_hoisted.borrow().get(&recv.0).copied();
+                    if hoisted.is_none() && want_i64 {
+                        if let (Some(d), Some(ia)) = (dst, int_arg) {
+                            let _ = writeln!(s, "  d{} = ts_str_charcodeat_i64_typed({}, {});", d.0, r, ia);
+                            return;
+                        }
+                    }
                     let expr = if let Some(top) = hoisted {
                         // the scalars read before the loop: a bounds test and a unit
                         // load (an immediate has no data and takes the general path,
@@ -34701,10 +35009,30 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     false,
                 ),
                 "string.startsWith" => {
-                    let raw = if args.len() < 2 {
-                        format!("ts_str_startswith_i64({}, {}, 0LL)", r, v(0))
-                    } else if ctx.int_local.contains(&args[1].0) {
-                        format!("ts_str_startswith_i64({}, {}, (long long)d{})", r, v(0), args[1].0)
+                    let int_pos = if args.len() < 2 {
+                        Some("0LL".to_string())
+                    } else if ctx.int_local.contains(&args[1].0) || ctx.int32_use.contains(&args[1].0) {
+                        Some(format!("(long long)d{}", args[1].0))
+                    } else {
+                        None
+                    };
+                    if let Some(leave) = ctx.entry_leave.as_deref() {
+                        if let (Some(d), Some(ip)) = (dst, int_pos.as_deref()) {
+                            let assign = if raw_bool {
+                                ctx.set_num(d.0, "_sw").trim().to_string()
+                            } else {
+                                ctx.set_val(d.0, "ts_bool(_sw)").trim().to_string()
+                            };
+                            let _ = writeln!(
+                                s,
+                                "  {{ int _sw; if (TS_RT_UNLIKELY(!ts_str_startswith_i64_pure_try({}, {}, {}, &_sw))) {{ {} }} {} }}",
+                                r, v(0), ip, leave, assign
+                            );
+                            return;
+                        }
+                    }
+                    let raw = if let Some(ip) = int_pos {
+                        format!("ts_str_startswith_i64({}, {}, {})", r, v(0), ip)
                     } else {
                         format!("ts_str_startswith({}, {}, {}, {})", r, v(0), n(1), has(1))
                     };
@@ -35546,20 +35874,33 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     let a = ctx.val(arr.0);
                     let i = format!("d{}", index.0);
                     if *elem != 0 {
-                        let _ = writeln!(
-                            s,
-                            "  {{ double _tv; if (TS_RT_UNLIKELY(!ts_ta_try_load_i({a}, {i}, {e}, &_tv))) {{ {leave} }} {set} }}",
-                            a = a,
-                            i = i,
-                            e = *elem - 1,
-                            leave = leave,
-                            set = if ctx.unboxed.contains(&dst.0) {
-                                ctx.set_num(dst.0, "_tv").trim().to_string()
-                            } else {
-                                let boxer = if *elem - 1 <= 6 { nonnan_boxer() } else { "ts_num" };
-                                ctx.set_val(dst.0, &format!("{}(_tv)", boxer)).trim().to_string()
-                            }
-                        );
+                        let e = *elem - 1;
+                        if e <= 5 && (ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0)) {
+                            let _ = writeln!(
+                                s,
+                                "  {{ int32_t _tv; if (TS_RT_UNLIKELY(!ts_ta_try_load_i32({a}, {i}, {e}, &_tv))) {{ {leave} }} d{dst} = _tv; }}",
+                                a = a,
+                                i = i,
+                                e = e,
+                                leave = leave,
+                                dst = dst.0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                s,
+                                "  {{ double _tv; if (TS_RT_UNLIKELY(!ts_ta_try_load_i({a}, {i}, {e}, &_tv))) {{ {leave} }} {set} }}",
+                                a = a,
+                                i = i,
+                                e = e,
+                                leave = leave,
+                                set = if ctx.unboxed.contains(&dst.0) {
+                                    ctx.set_num(dst.0, "_tv").trim().to_string()
+                                } else {
+                                    let boxer = if e <= 6 { nonnan_boxer() } else { "ts_num" };
+                                    ctx.set_val(dst.0, &format!("{}(_tv)", boxer)).trim().to_string()
+                                }
+                            );
+                        }
                         return;
                     } else if index_keys_enabled() {
                         let _ = writeln!(
@@ -37016,6 +37357,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         // number never carries one (ts_num canonicalizes NaN)
                         format!("({} == {})", ctx.val(x), t)
                     } else if let Some((x, lit, len)) = ctx.str_eq_operands(lhs.0, rhs.0) {
+                        if let Some(leave) = &ctx.entry_leave {
+                            let _ = writeln!(s, "  {{ int _se; if (TS_RT_UNLIKELY(!ts_eq_strlit_pure_try({}, {}, {}u, &_se))) {{ {} }}", ctx.val(x), lit, len, leave);
+                            if !ctx.unboxed.contains(&dst.0) { s.push_str(&ctx.set_val(dst.0, "ts_bool(_se)")); }
+                            else { s.push_str(&ctx.set_num(dst.0, "_se")); }
+                            let _ = writeln!(s, "  }}");
+                            return;
+                        }
                         format!("ts_eq_strlit({}, {}, {}u)", ctx.val(x), lit, len)
                     } else if let Some((x, n)) = ctx.num_eq_operands(lhs.0, rhs.0) {
                         format!("ts_eq_num({}, {})", ctx.val(x), n)
@@ -37023,6 +37371,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         // two references (or null/undefined): one encoding each
                         format!("({} == {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else if typed_truthy_enabled() && ctx.boxed_pair_in(lhs.0, rhs.0, &ctx.typed_locals.decl_str) {
+                        if let Some(leave) = &ctx.entry_leave {
+                            let _ = writeln!(s, "  {{ int _se; if (TS_RT_UNLIKELY(!ts_eq_str_pure_try({}, {}, &_se))) {{ {} }}", ctx.val(lhs.0), ctx.val(rhs.0), leave);
+                            if !ctx.unboxed.contains(&dst.0) { s.push_str(&ctx.set_val(dst.0, "ts_bool(_se)")); }
+                            else { s.push_str(&ctx.set_num(dst.0, "_se")); }
+                            let _ = writeln!(s, "  }}");
+                            return;
+                        }
                         format!("ts_eq_str({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else {
                         format!("ts_strict_eq({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
@@ -37049,12 +37404,26 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     } else if let Some((x, t)) = ctx.tag_eq_operands(lhs.0, rhs.0) {
                         format!("({} != {})", ctx.val(x), t)
                     } else if let Some((x, lit, len)) = ctx.str_eq_operands(lhs.0, rhs.0) {
+                        if let Some(leave) = &ctx.entry_leave {
+                            let _ = writeln!(s, "  {{ int _se; if (TS_RT_UNLIKELY(!ts_eq_strlit_pure_try({}, {}, {}u, &_se))) {{ {} }}", ctx.val(x), lit, len, leave);
+                            if !ctx.unboxed.contains(&dst.0) { s.push_str(&ctx.set_val(dst.0, "ts_bool(!_se)")); }
+                            else { s.push_str(&ctx.set_num(dst.0, "(!_se)")); }
+                            let _ = writeln!(s, "  }}");
+                            return;
+                        }
                         format!("(!ts_eq_strlit({}, {}, {}u))", ctx.val(x), lit, len)
                     } else if let Some((x, n)) = ctx.num_eq_operands(lhs.0, rhs.0) {
                         format!("(!ts_eq_num({}, {}))", ctx.val(x), n)
                     } else if ctx.ref_eq_operands(lhs.0, rhs.0) {
                         format!("({} != {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else if typed_truthy_enabled() && ctx.boxed_pair_in(lhs.0, rhs.0, &ctx.typed_locals.decl_str) {
+                        if let Some(leave) = &ctx.entry_leave {
+                            let _ = writeln!(s, "  {{ int _se; if (TS_RT_UNLIKELY(!ts_eq_str_pure_try({}, {}, &_se))) {{ {} }}", ctx.val(lhs.0), ctx.val(rhs.0), leave);
+                            if !ctx.unboxed.contains(&dst.0) { s.push_str(&ctx.set_val(dst.0, "ts_bool(!_se)")); }
+                            else { s.push_str(&ctx.set_num(dst.0, "(!_se)")); }
+                            let _ = writeln!(s, "  }}");
+                            return;
+                        }
                         format!("(!ts_eq_str({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else {
                         format!("(!ts_strict_eq({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))

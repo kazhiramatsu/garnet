@@ -15750,3 +15750,58 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
   - `--fast` (`up-s6 --fast` vs `tsrs --fast`):
     `compiler` 146.0 vs 135.1ms (`1.081x`), `vue` 185.1 vs 127.5ms (`1.451x`), `hono` 71.5 vs 47.6ms (`1.503x`),
     `zod` 331.9 vs 216.0ms (`1.537x`), `playwright` 245.8 vs 156.6ms (`1.570x`); geomean `1.416x`.
+
+### Session 373 (23): Frameless entry tail calls, pure-try Map/Set/string helpers, const enum erasure, GC tuning, and tsc-ts Waves 7H-6A–6H
+
+- **Garnet compiler & exporter (`analyzer/src/emit_c.rs`, `exporter/exporter.ts`)**:
+  - `isErasedConstEnum` in `exporter/exporter.ts` erases `const enum` runtime objects (unless `preserveConstEnums`
+    / `TSAOT_PRESERVE_CONST_ENUMS=1`), eliminating 5,153 `__module_init__` `ts_set` calls (`8.2 -> 6.8ms` startup).
+  - Dead-suffix / dead-if pruning and direct register-only sibling tail calls (`<= 8` C args on arm64, `<= 6` on
+    x86_64) inside `emit_entry_seq`, guarded by `TS_AOT_NOINLINE_CALL` (`[[clang::noinline]]`) with `__typeof__`
+    argument hoisting so helper args like `ts_truthy_bool` remain inlined.
+  - Replaced leaky `ts_map_*`/`ts_set_*`/`ts_eq_str*` entry calls with truly call-free `*_pure_try` lowering in
+    `emit_entry_seq`, flipping 94 previously-framed entry-split functions to 0-register frameless (`612` frameless,
+    down from `123` to `29` framed), including `getPropertyOfTypeEx_d`, `getPropertyOfPendingMembers_d`,
+    `PendingInstantiatedMembers_get_d`, `getNamedMembers_d`, `Binder_declareSymbolEx_d`, `isSimpleTypeRelatedTo_d`,
+    `getUnionOrIntersectionProperty_d`, `instantiateTypeWithAlias_d`, `Relater_recursiveTypeRelatedTo_d`, and
+    `getNormalizedType_d`.
+- **Garnet runtime & entry (`runtime/ts_rt.h`, `runtime/ts_rt.c`, `benchmarks/tsc_ts_native/upstream/garnet/main.ts`, `tests/runtime_inline_policy_gate.sh`)**:
+  - Added bounded `TS_RT_ALWAYS_INLINE` call-free `*_pure_try` helpers (`ts_str_hash_short_inline`,
+    `ts_str_hash_pure_try`, `ts_map_{get,has}_{str,ref,num}_pure_try`, `ts_set_has_{str,ref}_pure_try`,
+    `ts_{map,set}_size_pure_try`, `ts_eq_str{,lit}_pure_try`, `ts_str_{charcodeat,startswith}*_pure_try`) and slimmed
+    `ts_array_get_pure_try` (zero outlined sites).
+  - Raised default full-GC threshold (`128/256 -> 512 MiB`, eliminating pre-check full GCs on `zod`/`vue`/`playwright`),
+    default young nursery (`4 -> 16 MiB`, `65536 -> 262144` cells), and `checkerYoungMb` (`128 -> 256 MiB`).
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0025-waves-7h6-frameless-and-scanner-fastpaths.patch`)**:
+  - `Scanner.scanAsciiIdentifier` outlined from `Scanner.scan` with `asciiIdentPart` + L1 `keywordLens`/`keywordUnits`
+    tables and BCE-clean loop (`-1.8%..-4.2%` 1T `--noCheck` instructions across all 5 projects).
+  - Exact `isMatchingReference` Identifier fast path via `resolvedSymbols`, auto-inlined `getText` fast path,
+    `getTypeAtFlowNode` `FlowFlags.Start` wrapper, `isRelatedToExNormalizedNoErr` 5-arg fast path, `ObjectFlags.WithoutOuterTypeParameters`,
+    `StopFlags` bitflags in `NameResolver.resolve`, `TypeListCache.get` & `IdentifierTable.intern` probe-0 unrolling,
+    `missingUnionProperty` negative cache, and `tsconfig.ts` `!hasExtension` early parse start.
+  - Verified full replay of `0001`–`0025` via `patch -p3` onto upstream `8c3ea91` yields 0-byte diff.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s14/tsc-ts`: 25/25 0-diff (including counts).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s14/tsc-ts`: 30/30 0-diff.
+  - `--fast` diagnostic parity vs `up-af` default: 5/5 SAME.
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check),
+    `scripts/gate.sh bundler` (66/66), `tests/value_rep_gate.sh`, `tests/header_bytes_gate.sh`,
+    `tests/runtime_inline_policy_gate.sh`, `tests/cell_header_gate.sh` (10/10 matrix), `tests/array_fields_gate.sh`,
+    `tests/literal_projection_gate.sh`, `TSAOT_THREADS=1 tests/worker_start_gate.sh` (12/12),
+    `TSAOT_ARENA_CHECK=1` (`compiler`/`vue`/`zod` def & `--fast`), and 8-thread TSan stress test
+    (`arena_check=0` & `1`): ALL PASS.
+- **Interleaved plain-vs-plain benchmark (`TSAOT_PGO=off`, `TSC_TS_CACHE=0`, aligned lib dir, 7 trials median, load ~4.2–5.3)**:
+  - Default (`up-s6` -> `up-s14` vs `tsrs-7.1.0-beta.tsrs3-nopgo` def):
+    `compiler` 154.7 -> 144.3ms (`-10.5ms`, `0.845x` vs tsrs 170.8ms),
+    `vue` 269.6 -> 247.3ms (`-22.3ms`, `1.043x` vs tsrs 237.0ms; 5-trial `up-s13` `0.991x`),
+    `hono` 84.6 -> 76.0ms (`-8.6ms`, `1.057x` vs tsrs 71.9ms; 5-trial `up-s13` `0.981x`),
+    `zod` 368.4 -> 362.8ms (`-5.6ms`, `0.934x` vs tsrs 388.4ms),
+    `playwright` 244.9 -> 237.7ms (`-7.2ms`, `0.955x` vs tsrs 248.8ms);
+    geomean **0.940x (`-6.0%`)** over `up-s6`, **0.964x** vs `tsrs` default.
+  - `--fast` (`up-s6 --fast` -> `up-s14 --fast` vs `tsrs --fast`):
+    `compiler` 156.8 -> 150.5ms (`-6.3ms`, **`0.947x` WIN** vs tsrs 158.9ms),
+    `vue` 222.4 -> 200.8ms (`-21.6ms`, `1.381x` vs tsrs 145.4ms),
+    `hono` 77.7 -> 75.4ms (`-2.3ms`, `1.433x` vs tsrs 52.6ms),
+    `zod` 363.8 -> 342.4ms (`-21.4ms`, `1.534x` vs tsrs 223.2ms),
+    `playwright` 264.6 -> 240.8ms (`-23.8ms`, `1.518x` vs tsrs 158.7ms);
+    geomean **0.937x (`-6.3%`)** over `up-s6 --fast`, **1.343x** vs `tsrs --fast`.

@@ -159,6 +159,25 @@ while IFS= read -r name; do
     ts_weakmap_probe_ref | \
     ts_weakmap_get_ref | \
     ts_weakmap_has_ref | \
+    ts_str_charcodeat_pure_try | \
+    ts_str_charcodeat_i64_pure_try | \
+    ts_str_startswith_i64_pure_try | \
+    ts_eq_str_pure_try | \
+    ts_eq_strlit_pure_try | \
+    ts_str_hash_short_inline | \
+    ts_str_hash_pure_try | \
+    ts_map_probe_str_pure_try | \
+    ts_set_probe_str_pure_try | \
+    ts_map_get_str_pure_try | \
+    ts_map_has_str_pure_try | \
+    ts_map_get_ref_pure_try | \
+    ts_map_has_ref_pure_try | \
+    ts_map_get_num_pure_try | \
+    ts_map_has_num_pure_try | \
+    ts_set_has_str_pure_try | \
+    ts_set_has_ref_pure_try | \
+    ts_map_size_pure_try | \
+    ts_set_size_pure_try | \
     ts_map_has_num) ;;
     *)
       echo "[runtime-inline] FAIL: unexpected always-inline runtime helper $name"

@@ -3513,7 +3513,7 @@ class Exporter {
         const s = this.symbolOf(n.name);
         if (s) decl.add(s);
       }
-      if (ts.isEnumDeclaration(n)) {
+      if (ts.isEnumDeclaration(n) && !this.isErasedConstEnum(n)) {
         const s = this.symbolOf(n.name);
         if (s) decl.add(s);
       }
@@ -3540,8 +3540,10 @@ class Exporter {
         }
         if (ts.isEnumDeclaration(c)) {
           // An enum binds its name in F's scope; its body is a separate scope.
-          const s = this.symbolOf(c.name);
-          if (s) decl.add(s);
+          if (!this.isErasedConstEnum(c)) {
+            const s = this.symbolOf(c.name);
+            if (s) decl.add(s);
+          }
           return;
         }
         if (ts.isModuleDeclaration(c) && ts.isIdentifier(c.name)) {
@@ -5277,6 +5279,15 @@ class Exporter {
     return { sym: msym, fnId: fid };
   }
 
+  /** True if `stmt` is a `const enum` that TypeScript erases at compile time (all member
+   *  reads fold via `constEnumMemberValue`; no runtime enum object is emitted unless
+   *  `preserveConstEnums` or `TSAOT_PRESERVE_CONST_ENUMS=1` is set). */
+  private isErasedConstEnum(stmt: ts.EnumDeclaration): boolean {
+    if (process.env.TSAOT_PRESERVE_CONST_ENUMS === "1") return false;
+    if (this.program.getCompilerOptions().preserveConstEnums) return false;
+    return (ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Const) !== 0;
+  }
+
   private isValueNamespace(stmt: ts.ModuleDeclaration): boolean {
     if (!ts.isIdentifier(stmt.name)) return false;
     // `declare global` / `declare namespace`: the environment provides the
@@ -5287,7 +5298,7 @@ class Exporter {
       (ts.isFunctionDeclaration(s) && !!s.body) ||
       ts.isVariableStatement(s) ||
       ts.isClassDeclaration(s) ||
-      ts.isEnumDeclaration(s) ||
+      (ts.isEnumDeclaration(s) && !this.isErasedConstEnum(s)) ||
       (ts.isModuleDeclaration(s) && this.isValueNamespace(s)));
   }
 
@@ -5311,7 +5322,7 @@ class Exporter {
         for (const d of s.declarationList.declarations) bind(d.name);
       }
       else if (ts.isClassDeclaration(s) && s.name) add(s.name);
-      else if (ts.isEnumDeclaration(s)) add(s.name);
+      else if (ts.isEnumDeclaration(s)) { if (!this.isErasedConstEnum(s)) add(s.name); }
       else if (ts.isModuleDeclaration(s) && ts.isIdentifier(s.name) && this.isValueNamespace(s)) { add(s.name); this.registerNamespaceMemberSyms(s); }
     }
   }
@@ -5409,6 +5420,7 @@ class Exporter {
       const decl = (canonical.valueDeclaration ?? canonical.declarations?.[0]) as ts.Node | undefined;
       if (!decl) continue; // type-only export (interface/type alias) — erased
       if (ts.isInterfaceDeclaration(decl) || ts.isTypeAliasDeclaration(decl)) continue;
+      if (ts.isEnumDeclaration(decl) && this.isErasedConstEnum(decl)) continue;
       if (this.cellBindings.has(canonical) && this.moduleScopeSyms.has(canonical)) {
         this.defineModuleExportGetter(ctx, obj, name, canonical, stmt);
         continue;
@@ -5551,9 +5563,11 @@ class Exporter {
         const msym = this.symbolOf(s.name);
         if (exported && msym && ctx.localOfSymbol.has(msym)) put(s.name.text, ctx.localOfSymbol.get(msym)!);
       } else if (ts.isEnumDeclaration(s)) {
-        this.lowerEnumDeclaration(ctx, s);
-        const esym = this.symbolOf(s.name);
-        if (exported && esym && ctx.localOfSymbol.has(esym)) put(s.name.text, ctx.localOfSymbol.get(esym)!);
+        if (!this.isErasedConstEnum(s)) {
+          this.lowerEnumDeclaration(ctx, s);
+          const esym = this.symbolOf(s.name);
+          if (exported && esym && ctx.localOfSymbol.has(esym)) put(s.name.text, ctx.localOfSymbol.get(esym)!);
+        }
       }
       // interface / type alias / `export type` -> erased (type-only)
     }
@@ -17676,7 +17690,7 @@ class Exporter {
         this.linkClassValueStaticContainer(ctx, classValue.local, cid);
       }
     } else if (ts.isEnumDeclaration(stmt)) {
-      this.lowerEnumDeclaration(ctx, stmt);
+      if (!this.isErasedConstEnum(stmt)) this.lowerEnumDeclaration(ctx, stmt);
     } else if (ts.isModuleDeclaration(stmt)) {
       // Value namespace -> runtime object (standalone) or static-container members
       // (merged with a same-named class). lowerModuleDeclaration handles both by
@@ -19828,9 +19842,11 @@ class Exporter {
         const s = this.symbolOf(stmt.name);
         if (s) { this.moduleScopeSyms.add(s); this.moduleTopBindingByName.set(stmt.name.text, s); }
       } else if (ts.isEnumDeclaration(stmt)) {
-        // An enum binds a runtime object at module scope, captured like a class.
-        const s = this.symbolOf(stmt.name);
-        if (s) { this.moduleScopeSyms.add(s); this.moduleTopBindingByName.set(stmt.name.text, s); }
+        // An enum binds a runtime object at module scope, captured like a class (unless erased const enum).
+        if (!this.isErasedConstEnum(stmt)) {
+          const s = this.symbolOf(stmt.name);
+          if (s) { this.moduleScopeSyms.add(s); this.moduleTopBindingByName.set(stmt.name.text, s); }
+        }
       } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name) && this.isValueNamespace(stmt)) {
         // A value namespace binds a runtime object at module scope (like an enum),
         // UNLESS it merges with a same-named class (then the class binding holds it
@@ -19882,7 +19898,7 @@ class Exporter {
       if (ts.isClassDeclaration(stmt)) return true;
       if (ts.isInterfaceDeclaration(stmt)) return false;
       if (ts.isTypeAliasDeclaration(stmt)) return false;
-      if (ts.isEnumDeclaration(stmt)) return true; // builds a runtime object binding
+      if (ts.isEnumDeclaration(stmt)) return !this.isErasedConstEnum(stmt); // builds a runtime object binding unless erased const enum
       if (ts.isModuleDeclaration(stmt)) return ts.isIdentifier(stmt.name) && this.isValueNamespace(stmt); // value namespace -> runtime object
       if (ts.isImportDeclaration(stmt)) return this.isNamespaceImportStmt(stmt); // import * as ns -> object
       if (ts.isExportDeclaration(stmt)) return this.namespaceBindingName(stmt) !== undefined; // export * as ns -> object
@@ -19908,6 +19924,7 @@ class Exporter {
       const lazy = lazyStmts.get(stmt.getSourceFile());
       if (lazy && !ts.isInterfaceDeclaration(stmt) && !ts.isTypeAliasDeclaration(stmt) && !ts.isImportDeclaration(stmt) &&
           !ts.isExportDeclaration(stmt) && !ts.isImportEqualsDeclaration(stmt) && stmt.kind !== ts.SyntaxKind.EmptyStatement &&
+          !(ts.isEnumDeclaration(stmt) && this.isErasedConstEnum(stmt)) &&
           (!ts.isExportAssignment(stmt) || this.isValueDefaultExport(stmt)) &&
           (!ts.isModuleDeclaration(stmt) || (ts.isIdentifier(stmt.name) && this.isValueNamespace(stmt)))) { lazy.push(stmt); continue; }
       if (ts.isClassDeclaration(stmt)) {
@@ -19919,7 +19936,7 @@ class Exporter {
       }
       if (ts.isInterfaceDeclaration(stmt)) continue;
       if (ts.isTypeAliasDeclaration(stmt)) continue;
-      if (ts.isEnumDeclaration(stmt)) { moduleStmts.push(stmt); continue; }
+      if (ts.isEnumDeclaration(stmt)) { if (!this.isErasedConstEnum(stmt)) moduleStmts.push(stmt); continue; }
       if (ts.isModuleDeclaration(stmt)) { if (ts.isIdentifier(stmt.name) && this.isValueNamespace(stmt)) moduleStmts.push(stmt); continue; }
       if (ts.isImportDeclaration(stmt)) { if (this.isNamespaceImportStmt(stmt)) moduleStmts.push(stmt); continue; }
       if (ts.isExportDeclaration(stmt)) { if (this.namespaceBindingName(stmt) !== undefined) moduleStmts.push(stmt); continue; }
