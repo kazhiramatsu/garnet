@@ -2882,10 +2882,12 @@ fn int32_codegen_enabled() -> bool {
     })
 }
 /// A uint32 bit pattern `t` as the signed int32 it holds, widened to long
-/// long: the xor-subtract form folds to one sign-extending move.
+/// long: a direct two's-complement cast folds to `sxtw` (or disappears in
+/// 32-bit consumers), whereas `(t ^ 0x80000000u) - 0x80000000LL` breaks LLVM
+/// induction/range folding on `(x + 1) | 0` and `((ch | 32) - 97) >>> 0`.
 fn sext32_expr(t: &str) -> String {
     if int32_codegen_enabled() {
-        format!("((long long)({t} ^ 0x80000000u) - 0x80000000LL)")
+        format!("((long long)(int32_t)({t}))")
     } else {
         format!("({t} >= 0x80000000u) ? (long long){t} - 0x100000000LL : (long long){t}")
     }
@@ -9458,6 +9460,16 @@ struct EntryCount {
 }
 /// The entry's part of `body`: its instructions as the emitter writes them while they change
 /// nothing, then the leave. Answers whether every path through it has returned or left.
+fn entry_inst_counts_toward_budget(inst: &Inst, entry_epure_ret: bool) -> bool {
+    if matches!(inst, Inst::LoadGlobal { .. } | Inst::Const { .. } | Inst::Copy { .. }) {
+        return false;
+    }
+    if !entry_epure_ret && matches!(inst, Inst::UnOp { op, .. } if op == "!") {
+        return false;
+    }
+    true
+}
+
 fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full: &str, n: &mut EntryCount) -> bool {
     let leave = |s: &mut String, n: &mut EntryCount, inst: &Inst, why: &str| {
         if entry_log() {
@@ -9489,7 +9501,7 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
             leave(s, n, inst, "(budget)");
             return true;
         }
-        if !matches!(inst, Inst::LoadGlobal { .. } | Inst::Const { .. } | Inst::Copy { .. }) {
+        if entry_inst_counts_toward_budget(inst, ctx.entry_epure_ret) {
             n.insts += 1;
         }
         match inst {
@@ -15822,6 +15834,17 @@ mod entry_self_int32_tests {
             },
         ];
         assert!(collect_entry_self_int32_params(&bad, &cand).is_empty());
+    }
+
+    #[test]
+    fn sext32_uses_direct_cast_and_entry_budget_exempts_non_epure_not() {
+        assert_eq!(super::sext32_expr("_bw1"), "((long long)(int32_t)(_bw1))");
+        let not_inst = Inst::UnOp { dst: LocalId(2), op: "!".into(), operand: LocalId(1) };
+        let neg_inst = Inst::UnOp { dst: LocalId(2), op: "-".into(), operand: LocalId(1) };
+        assert!(!super::entry_inst_counts_toward_budget(&not_inst, false));
+        assert!(super::entry_inst_counts_toward_budget(&not_inst, true));
+        assert!(super::entry_inst_counts_toward_budget(&neg_inst, false));
+        assert!(!super::entry_inst_counts_toward_budget(&c0(3), true));
     }
 }
 
@@ -25894,7 +25917,7 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
                     }
                     return;
                 }
-                let inb = format!("((uint64_t)d{} < _tal{}_{})", index, arr, top);
+                let inb = format!("TS_RT_LIKELY((uint64_t)d{} < _tal{}_{})", index, arr, top);
                 if int32_codegen_enabled() && elem <= 6 && ctx.ta_int_cmp.contains(&dst) {
                     if known_ta {
                         let _ = writeln!(
@@ -37797,6 +37820,11 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             }
             if both_int && dst_int && matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>" | ">>>") {
                 let tmp = format!("_bw{}", dst.0);
+                let sx_dst = if ctx.narrow.contains(&dst.0) && int32_codegen_enabled() {
+                    format!("((int32_t)({tmp}))")
+                } else {
+                    sext32_expr(&tmp)
+                };
                 match op.as_str() {
                     "&" | "|" | "^" => {
                         let cop = op.as_str();
@@ -37804,7 +37832,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             s,
                             "  {{ uint32_t {t} = ((uint32_t)d{l} {op} (uint32_t)d{r}); d{d} = {sx}; }}",
                             t = tmp,
-                            sx = sext32_expr(&tmp),
+                            sx = sx_dst,
                             l = lhs.0,
                             op = cop,
                             r = rhs.0,
@@ -37816,7 +37844,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             s,
                             "  {{ uint32_t {t} = ((uint32_t)d{l}) << ((uint32_t)d{r} & 31u); d{d} = {sx}; }}",
                             t = tmp,
-                            sx = sext32_expr(&tmp),
+                            sx = sx_dst,
                             l = lhs.0,
                             r = rhs.0,
                             d = dst.0
@@ -37842,7 +37870,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             s,
                             "  {{ uint32_t {t}l = (uint32_t)d{l}; uint32_t {t}s = (uint32_t)d{r} & 31u; uint32_t {t} = ({t}l & 0x80000000u) ? ~(~{t}l >> {t}s) : ({t}l >> {t}s); d{d} = {sx}; }}",
                             t = tmp,
-                            sx = sext32_expr(&tmp),
+                            sx = sx_dst,
                             l = lhs.0,
                             r = rhs.0,
                             d = dst.0

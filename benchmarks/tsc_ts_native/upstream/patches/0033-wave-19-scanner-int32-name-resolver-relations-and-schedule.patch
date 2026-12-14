@@ -1,0 +1,947 @@
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+@@ -482,7 +482,8 @@
+   } else {
+     c.flowTransients++;
+   }
+-  if (depth + e.height - 1 > f.maxDepth) f.maxDepth = depth + e.height - 1;
++  const nextMax = (depth + e.height - 1) | 0;
++  if (nextMax > f.maxDepth) f.maxDepth = nextMax;
+   f.steps += e.steps - 1;
+   if (flowMemoStats) {
+     const s = fmStats!;
+@@ -516,7 +517,7 @@
+   e.flowContainer = f.flowContainer;
+   e.type = t;
+   e.gen = c.flowMemoGen;
+-  e.height = height;
++  e.height = height | 0;
+   e.steps = steps;
+   e.frameSteps = frameSteps;
+   e.flags = flags;
+@@ -564,6 +565,7 @@
+ }
+ 
+ function takeSharedFlowHit(c: Checker, f: FlowState, index: number): void {
++  index = index | 0;
+   if (index < f.minSharedHit) f.minSharedHit = index;
+   if (!c.sharedFlowPure[index]! && f.memoSymbol !== undefined) c.flowTransients++;
+ }
+@@ -583,7 +585,7 @@
+   constructor(start: FlowNode, type: Type, depth: number) {
+     this.start = start;
+     this.type = type;
+-    this.depth = depth;
++    this.depth = depth | 0;
+   }
+ }
+ 
+@@ -733,8 +735,8 @@
+     if (walk !== undefined) {
+       walk.start = anchor;
+       walk.type = evolvedType;
+-      walk.depth = f.maxDepth;
+-    } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth));
++      walk.depth = f.maxDepth | 0;
++    } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth | 0));
+   }
+   if (stateDepth !== 0 || !f.memoPinnedShared) c.sharedFlowCount = f.sharedFlowStart;
+   c.flowStateDepth = stateDepth;
+@@ -773,7 +775,7 @@
+     f.depth < 2000
+   ) {
+     f.steps++;
+-    const nextDepth = f.depth + 1;
++    const nextDepth = (f.depth + 1) | 0;
+     if (nextDepth > f.maxDepth) f.maxDepth = nextDepth;
+     f.incomplete = false;
+     return f.initialType;
+@@ -927,7 +929,8 @@
+         c.inlineLevel === 0 &&
+         f.depth + walk.depth - 1 <= 2000
+       ) {
+-        if (f.depth + walk.depth - 1 > f.maxDepth) f.maxDepth = f.depth + walk.depth - 1;
++        const nextMax = (f.depth + walk.depth - 1) | 0;
++        if (nextMax > f.maxDepth) f.maxDepth = nextMax;
+         t = complete(f, walk.type);
+       } else if ((flags & FlowFlags.Assignment) !== 0) {
+         const assigned = getTypeAtFlowAssignment(c, f, flow);
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -124,6 +124,9 @@
+     this.globals = checker.globals;
+     this.argumentsSymbol = checker.argumentsSymbol;
+     this.requireSymbol = checker.requireSymbol;
++    this.fastUnmergedLookup = true;
++    this.maxMergedSymbolId = checker.maxMergedSymbolId | 0;
++    this.deferResolvedHook = true;
+   }
+ 
+   lookup(symbols: SymbolTable, name: string, meaning: SymbolFlags): Symbol | undefined {
+@@ -148,25 +151,7 @@
+   }
+ 
+   symbolReferenced(symbol: Symbol, meaning: SymbolFlags): void {
+-    const kinds = this.checker.symbolReferenceKinds;
+-    const id = getSymbolId(symbol);
+-    const prev = kinds.get(id);
+-    if ((prev & meaning) !== meaning) kinds.set(id, prev | meaning);
+-    const sharedRef = this.checker.recordSharedRefKinds ?? this.checker.sharedRefKinds;
+-    if (sharedRef !== undefined) {
+-      if (id < sharedRef.length) {
+-        if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
+-      } else {
+-        for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+-          const s = getSymbol(declarationAt(symbol, i));
+-          if (s !== undefined) {
+-            const sid = getSymbolId(s);
+-            if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning)
+-              Atomics.or(sharedRef, sid, meaning);
+-          }
+-        }
+-      }
+-    }
++    checkerSymbolReferenced(this.checker, symbol, meaning);
+   }
+ 
+   getRequiresScopeChangeCache(node: Node): Tristate {
+@@ -221,116 +206,158 @@
+     associatedDeclarationForContainingInitializerOrBindingName: Node | undefined,
+     withinDeferredContext: boolean,
+   ): void {
+-    const c = this.checker;
+-    const isInExternalModule =
+-      lastLocation !== undefined &&
+-      lastLocation.kind === SyntaxKind.SourceFile &&
+-      isExternalOrCommonJSModule(lastLocation as SourceFile);
+-    // Only names in value positions check block-scoped declaration order: a symbol may be both a
+-    // block-scoped variable and a namespace, as in `const foo: foo.bar`.
+-    if (
+-      location !== undefined &&
+-      ((meaning & SymbolFlags.BlockScopedVariable) !== 0 ||
+-        ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
+-          (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
+-      ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
+-        (result.id !== 0 && result.id <= c.maxMergedSymbolId))
+-    )
+-      checkResolvedBlockScopedVariable(this.checker, result, location);
+-    // A module can't reference the value of a UMD global (`export as namespace`).
+-    if (
+-      isInExternalModule &&
+-      location !== undefined &&
+-      (meaning & SymbolFlags.Value) === SymbolFlags.Value &&
+-      (location.flags & NodeFlags.JSDoc) === 0
+-    ) {
+-      const merged = getMergedSymbol(c, result);
+-      const declCount = declarationCount(merged);
+-      if (declCount !== 0) {
+-        let allUmd = true;
+-        for (let i = 0; i < declCount; i++) {
+-          const d = declarationAt(merged, i);
+-          if (
+-            d.kind !== SyntaxKind.NamespaceExportDeclaration &&
+-            !(d.kind === SyntaxKind.SourceFile && (d as SourceFile).globalExports !== undefined)
+-          ) {
+-            allUmd = false;
+-            break;
+-          }
++    checkerOnSuccessfullyResolvedSymbol(
++      this.checker,
++      location,
++      result,
++      meaning,
++      lastLocation,
++      associatedDeclarationForContainingInitializerOrBindingName,
++      withinDeferredContext,
++    );
++  }
++}
++
++function checkerSymbolReferenced(c: Checker, symbol: Symbol, meaning: SymbolFlags): void {
++  meaning = meaning | 0;
++  const kinds = c.symbolReferenceKinds;
++  const id = getSymbolId(symbol);
++  const prev = kinds.get(id);
++  if ((prev & meaning) !== meaning) kinds.set(id, prev | meaning);
++  const sharedRef = c.recordSharedRefKinds ?? c.sharedRefKinds;
++  if (sharedRef !== undefined) {
++    if (id < sharedRef.length) {
++      if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
++    } else {
++      for (let i = 0, n = declarationCount(symbol); i < n; i++) {
++        const s = getSymbol(declarationAt(symbol, i));
++        if (s !== undefined) {
++          const sid = getSymbolId(s);
++          if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning) Atomics.or(sharedRef, sid, meaning);
+         }
+-        if (allUmd)
+-          c.addErrorOrSuggestion(
+-            c.compilerOptions.allowUmdGlobalAccess !== true,
+-            createDiagnosticForNode(
+-              location,
+-              Diagnostics.X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead,
+-              [result.name],
+-            ),
+-          );
+       }
+     }
+-    // A parameter initializer or binding name can't reference its own parameter or the ones after it.
+-    const associated = associatedDeclarationForContainingInitializerOrBindingName;
+-    if (
+-      location !== undefined &&
+-      associated !== undefined &&
+-      !withinDeferredContext &&
+-      (meaning & SymbolFlags.Value) === SymbolFlags.Value
+-    ) {
+-      const candidate = getMergedSymbol(c, getLateBoundSymbol(c, result));
+-      const root = getRootDeclaration(associated);
+-      const file = getSourceFileOfNode(associated);
+-      if (candidate === getSymbolOfDeclaration(c, associated))
+-        c.error(
+-          location,
+-          Diagnostics.Parameter_0_cannot_reference_itself,
+-          declarationNameToString(file, getName(associated)),
++  }
++}
++
++function checkerOnSuccessfullyResolvedSymbol(
++  c: Checker,
++  location: Node | undefined,
++  result: Symbol,
++  meaning: SymbolFlags,
++  lastLocation: Node | undefined,
++  associatedDeclarationForContainingInitializerOrBindingName: Node | undefined,
++  withinDeferredContext: boolean,
++): void {
++  meaning = meaning | 0;
++  const isInExternalModule =
++    lastLocation !== undefined &&
++    lastLocation.kind === SyntaxKind.SourceFile &&
++    isExternalOrCommonJSModule(lastLocation as SourceFile);
++  // Only names in value positions check block-scoped declaration order: a symbol may be both a
++  // block-scoped variable and a namespace, as in `const foo: foo.bar`.
++  if (
++    location !== undefined &&
++    ((meaning & SymbolFlags.BlockScopedVariable) !== 0 ||
++      ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
++        (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
++    ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
++      (result.id !== 0 && result.id <= c.maxMergedSymbolId))
++  )
++    checkResolvedBlockScopedVariable(c, result, location);
++  // A module can't reference the value of a UMD global (`export as namespace`).
++  if (
++    isInExternalModule &&
++    location !== undefined &&
++    (meaning & SymbolFlags.Value) === SymbolFlags.Value &&
++    (location.flags & NodeFlags.JSDoc) === 0
++  ) {
++    const merged = getMergedSymbol(c, result);
++    const declCount = declarationCount(merged);
++    if (declCount !== 0) {
++      let allUmd = true;
++      for (let i = 0; i < declCount; i++) {
++        const d = declarationAt(merged, i);
++        if (
++          d.kind !== SyntaxKind.NamespaceExportDeclaration &&
++          !(d.kind === SyntaxKind.SourceFile && (d as SourceFile).globalExports !== undefined)
++        ) {
++          allUmd = false;
++          break;
++        }
++      }
++      if (allUmd)
++        c.addErrorOrSuggestion(
++          c.compilerOptions.allowUmdGlobalAccess !== true,
++          createDiagnosticForNode(
++            location,
++            Diagnostics.X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead,
++            [result.name],
++          ),
+         );
+-      else if (
+-        candidate.valueDeclaration !== undefined &&
+-        candidate.valueDeclaration.pos > associated.pos &&
+-        getLocals(root.parent!) !== undefined &&
+-        getSymbolOfMeaning(c, getLocals(root.parent!)!, candidate.name, meaning) === candidate
+-      )
+-        c.error(
+-          location,
+-          Diagnostics.Parameter_0_cannot_reference_identifier_1_declared_after_it,
+-          declarationNameToString(file, getName(associated)),
+-          declarationNameToString(file, location),
+-        );
+     }
+-    if (
+-      location !== undefined &&
+-      (meaning & SymbolFlags.Value) !== 0 &&
+-      (result.flags & SymbolFlags.Alias) !== 0 &&
+-      (result.flags & SymbolFlags.Value) === 0
++  }
++  // A parameter initializer or binding name can't reference its own parameter or the ones after it.
++  const associated = associatedDeclarationForContainingInitializerOrBindingName;
++  if (
++    location !== undefined &&
++    associated !== undefined &&
++    !withinDeferredContext &&
++    (meaning & SymbolFlags.Value) === SymbolFlags.Value
++  ) {
++    const candidate = getMergedSymbol(c, getLateBoundSymbol(c, result));
++    const root = getRootDeclaration(associated);
++    const file = getSourceFileOfNode(associated);
++    if (candidate === getSymbolOfDeclaration(c, associated))
++      c.error(
++        location,
++        Diagnostics.Parameter_0_cannot_reference_itself,
++        declarationNameToString(file, getName(associated)),
++      );
++    else if (
++      candidate.valueDeclaration !== undefined &&
++      candidate.valueDeclaration.pos > associated.pos &&
++      getLocals(root.parent!) !== undefined &&
++      getSymbolOfMeaning(c, getLocals(root.parent!)!, candidate.name, meaning) === candidate
+     )
+-      checkTypeOnlyAliasUse(this.checker, location, result, result.name);
+-    // Under isolatedModules, a value import named like a global value that the file uses must be type-only.
+-    if (
+-      c.compilerOptions.isolatedModules === true &&
+-      isInExternalModule &&
+-      (meaning & SymbolFlags.Value) === SymbolFlags.Value
+-    ) {
+-      const name = result.name;
+-      const isGlobal = getSymbolOfMeaning(c, c.globals, name, meaning) === result;
+-      const locals = isGlobal ? getLocals(lastLocation!) : undefined;
+-      const nonValueSymbol = locals !== undefined ? getSymbolOfMeaning(c, locals, name, ~SymbolFlags.Value) : undefined;
+-      if (nonValueSymbol !== undefined) {
+-        const importDeclaration = getDeclarations(nonValueSymbol).find(
+-          (d) =>
+-            d.kind === SyntaxKind.ImportSpecifier ||
+-            d.kind === SyntaxKind.ImportClause ||
+-            d.kind === SyntaxKind.NamespaceImport ||
+-            d.kind === SyntaxKind.ImportEqualsDeclaration,
++      c.error(
++        location,
++        Diagnostics.Parameter_0_cannot_reference_identifier_1_declared_after_it,
++        declarationNameToString(file, getName(associated)),
++        declarationNameToString(file, location),
++      );
++  }
++  if (
++    location !== undefined &&
++    (meaning & SymbolFlags.Value) !== 0 &&
++    (result.flags & SymbolFlags.Alias) !== 0 &&
++    (result.flags & SymbolFlags.Value) === 0
++  )
++    checkTypeOnlyAliasUse(c, location, result, result.name);
++  // Under isolatedModules, a value import named like a global value that the file uses must be type-only.
++  if (
++    c.compilerOptions.isolatedModules === true &&
++    isInExternalModule &&
++    (meaning & SymbolFlags.Value) === SymbolFlags.Value
++  ) {
++    const name = result.name;
++    const isGlobal = getSymbolOfMeaning(c, c.globals, name, meaning) === result;
++    const locals = isGlobal ? getLocals(lastLocation!) : undefined;
++    const nonValueSymbol = locals !== undefined ? getSymbolOfMeaning(c, locals, name, ~SymbolFlags.Value) : undefined;
++    if (nonValueSymbol !== undefined) {
++      const importDeclaration = getDeclarations(nonValueSymbol).find(
++        (d) =>
++          d.kind === SyntaxKind.ImportSpecifier ||
++          d.kind === SyntaxKind.ImportClause ||
++          d.kind === SyntaxKind.NamespaceImport ||
++          d.kind === SyntaxKind.ImportEqualsDeclaration,
++      );
++      if (importDeclaration !== undefined && !isTypeOnlyImportOrExportDeclaration(importDeclaration))
++        c.error(
++          importDeclaration,
++          Diagnostics.Import_0_conflicts_with_global_value_used_in_this_file_so_must_be_declared_with_a_type_only_import_when_isolatedModules_is_enabled,
++          name,
+         );
+-        if (importDeclaration !== undefined && !isTypeOnlyImportOrExportDeclaration(importDeclaration))
+-          c.error(
+-            importDeclaration,
+-            Diagnostics.Import_0_conflicts_with_global_value_used_in_this_file_so_must_be_declared_with_a_type_only_import_when_isolatedModules_is_enabled,
+-            name,
+-          );
+-      }
+     }
+   }
+ }
+@@ -344,7 +371,19 @@
+   isUse: boolean,
+   excludeGlobals: boolean,
+ ): Symbol | undefined {
+-  return c.resolver.resolve(location, name, meaning, nameNotFoundMessage, isUse, excludeGlobals);
++  const r = c.resolver;
++  const result = r.resolve(location, name, meaning, nameNotFoundMessage, isUse, excludeGlobals);
++  const pending = r.resolvedPendingFlags | 0;
++  if (pending !== 0) {
++    r.resolvedPendingFlags = 0;
++    const lastLoc = r.resolvedLastLocation;
++    const assoc = r.resolvedAssociatedDecl;
++    const withinDef = r.resolvedWithinDeferred;
++    if ((pending & 1) !== 0) checkerSymbolReferenced(c, result!, meaning);
++    if ((pending & 2) !== 0)
++      checkerOnSuccessfullyResolvedSymbol(c, location, result!, meaning, lastLoc, assoc, withinDef);
++  }
++  return result;
+ }
+ 
+ /** `symbols[name]` (merged) if it has `meaning`, directly or through an alias. */
+@@ -528,6 +567,8 @@
+   constructor(checker: Checker) {
+     super(checker);
+     this.interceptsMisses = true;
++    this.fastUnmergedLookup = false;
++    this.deferResolvedHook = false;
+   }
+ 
+   lookup(symbols: SymbolTable, name: string, meaning: SymbolFlags): Symbol | undefined {
+@@ -1086,7 +1127,10 @@
+     }
+     c.mergedSymbols.set(id, target);
+   }
+-  if (id > c.maxMergedSymbolId) c.maxMergedSymbolId = id;
++  if (id > c.maxMergedSymbolId) {
++    c.maxMergedSymbolId = id;
++    if (c.resolver !== undefined) c.resolver.maxMergedSymbolId = id | 0;
++  }
+   // The publishing checker shares the index too, even when it borrowed
+   // the map from the default libraries. Its changes still go in the log.
+   if (c.mergedGlobals !== undefined && c.mergedSymbolIndex === c.mergedGlobals.symbolIndex) {
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts
+@@ -71,6 +71,17 @@
+   requireSymbol: Symbol | undefined;
+   /** True for subclasses whose `lookup` produces fallback results (e.g. spelling suggestions) on table misses. */
+   protected interceptsMisses: boolean;
++  /** True when unmerged symbols matching `meaning` can bypass virtual `lookupFound` (CheckerNameResolver). */
++  protected fastUnmergedLookup: boolean;
++  /** Upper bound of merged symbol ids; symbols with id === 0 or id > maxMergedSymbolId are unmerged. */
++  maxMergedSymbolId: number;
++  /** When true, `resolve` defers `symbolReferenced`/`onSuccessfullyResolvedSymbol` to direct calls in `resolveName`. */
++  protected deferResolvedHook: boolean;
++  /** Bit 0: `symbolReferenced` pending; Bit 1: `onSuccessfullyResolvedSymbol` pending. */
++  resolvedPendingFlags: number;
++  resolvedLastLocation: Node | undefined;
++  resolvedAssociatedDecl: Node | undefined;
++  resolvedWithinDeferred: boolean;
+ 
+   constructor(compilerOptions: CompilerOptions) {
+     this.compilerOptions = compilerOptions;
+@@ -78,6 +89,13 @@
+     this.argumentsSymbol = undefined;
+     this.requireSymbol = undefined;
+     this.interceptsMisses = false;
++    this.fastUnmergedLookup = false;
++    this.maxMergedSymbolId = 0x7fffffff | 0;
++    this.deferResolvedHook = false;
++    this.resolvedPendingFlags = 0 | 0;
++    this.resolvedLastLocation = undefined;
++    this.resolvedAssociatedDecl = undefined;
++    this.resolvedWithinDeferred = false;
+   }
+ 
+   // Hooks
+@@ -224,7 +242,21 @@
+             result = this.lookup(locals, name, meaning);
+           } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {
+             const raw = locals.get(name);
+-            result = raw !== undefined ? this.lookupFound(raw, meaning) : undefined;
++            if (raw === undefined) {
++              result = undefined;
++            } else if (this.fastUnmergedLookup && (raw.id === 0 || raw.id > this.maxMergedSymbolId)) {
++              if ((meaning & SymbolFlags.All) === 0) {
++                result = undefined;
++              } else if ((raw.flags & meaning) !== 0) {
++                result = raw;
++              } else if ((raw.flags & SymbolFlags.Alias) === 0) {
++                result = undefined;
++              } else {
++                result = this.lookupFound(raw, meaning);
++              }
++            } else {
++              result = this.lookupFound(raw, meaning);
++            }
+           }
+           if (result !== undefined) {
+             let useResult = true;
+@@ -437,19 +469,36 @@
+       current = current.parent;
+     }
+     // A use from inside the declaration it resolves to is a self-reference, not a use.
++    let pendingFlags = 0;
+     if (
+       isUse &&
+       result !== undefined &&
+       (lastSelfReferenceLocation === undefined || result !== symbolOfNode(lastSelfReferenceLocation))
+-    )
+-      this.symbolReferenced(result, meaning);
++    ) {
++      if (this.deferResolvedHook && propertyWithInvalidInitializer === undefined) pendingFlags = 1;
++      else this.symbolReferenced(result, meaning);
++    }
+     if (result === undefined && !excludeGlobals) {
+       const globalMeaning = meaning | SymbolFlags.GlobalLookup;
+       if (interceptsMisses) {
+         result = this.lookup(this.globals, name, globalMeaning);
+       } else if (this.globals.size !== 0) {
+         const rawGlobal = this.globals.get(name);
+-        result = rawGlobal !== undefined ? this.lookupFound(rawGlobal, globalMeaning) : undefined;
++        if (rawGlobal === undefined) {
++          result = undefined;
++        } else if (this.fastUnmergedLookup && (rawGlobal.id === 0 || rawGlobal.id > this.maxMergedSymbolId)) {
++          if ((globalMeaning & SymbolFlags.All) === 0) {
++            result = undefined;
++          } else if ((rawGlobal.flags & globalMeaning) !== 0) {
++            result = rawGlobal;
++          } else if ((rawGlobal.flags & SymbolFlags.Alias) === 0) {
++            result = undefined;
++          } else {
++            result = this.lookupFound(rawGlobal, globalMeaning);
++          }
++        } else {
++          result = this.lookupFound(rawGlobal, globalMeaning);
++        }
+       }
+     }
+     if (
+@@ -467,7 +516,13 @@
+       )
+         return undefined;
+       if (result === undefined) this.onFailedToResolveSymbol(originalLocation, name, meaning, nameNotFoundMessage);
+-      else
++      else if (this.deferResolvedHook) {
++        this.resolvedLastLocation = lastLocation;
++        this.resolvedAssociatedDecl = associatedDeclarationForContainingInitializerOrBindingName;
++        this.resolvedWithinDeferred = withinDeferredContext;
++        this.resolvedPendingFlags = (pendingFlags | 2) | 0;
++        return result;
++      } else
+         this.onSuccessfullyResolvedSymbol(
+           originalLocation,
+           result,
+@@ -477,6 +532,7 @@
+           withinDeferredContext,
+         );
+     }
++    if (pendingFlags !== 0) this.resolvedPendingFlags = pendingFlags | 0;
+     return result;
+   }
+ 
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts
+@@ -1990,9 +1990,11 @@
+   const weight: number[] = [];
+   for (let i = 0; i < len.length; i++) weight.push(0);
+   let totalW = 0;
++  let totalLen = 0;
+   for (let k = 0; k < checkedOrder.length; k++) {
+     const idx = checkedOrder[k]!;
+     let w = fileCost[idx]!;
++    const fl = len[idx]!;
+     if (smallProject && fileImp !== undefined) {
+       const imps = fileImp[idx];
+       if (imps !== undefined) {
+@@ -2001,10 +2003,12 @@
+     }
+     weight[idx] = w;
+     totalW += w;
++    totalLen += fl;
+   }
+-  // Move truly heavy and tail-risk files (>= 2.0x avg cost) ahead of program order within each warm
+-  // directory bucket without disturbing directory locality of normal files.
++  // Move truly heavy and tail-risk files (>= 2.0x avg cost or >= 2.0x avg own text length) ahead
++  // of program order within each warm directory bucket without disturbing directory locality of normal files.
+   const heavyThreshold = Math.max(totalW / (count * 200), (totalW * 2.0) / checkedOrder.length);
++  const heavyLenThreshold = (totalLen * 2.0) / checkedOrder.length;
+   // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
+   // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
+   if (smallProject) {
+@@ -2038,7 +2042,7 @@
+       const light: number[] = [];
+       for (let k = 0; k < list.length; k++) {
+         const idx = list[k]!;
+-        if (weight[idx]! > heavyThreshold) heavy.push(idx);
++        if (weight[idx]! > heavyThreshold || len[idx]! > heavyLenThreshold) heavy.push(idx);
+         else light.push(idx);
+       }
+       if (heavy.length > 1) heavy.sort((a, b) => weight[b]! - weight[a]! || a - b);
+--- a/packages/tsc-ts/src/compiler/parser.ts
++++ b/packages/tsc-ts/src/compiler/parser.ts
+@@ -3738,6 +3738,7 @@
+    * for an element name the current token tells a shorthand property from an assignment or a method.
+    */
+   newIdentifier(name: IdentifierName, use: IdentifierUse): Identifier {
++    use = use | 0;
+     this.identifierCount++;
+     if ((name.flags & 1) !== 0) this.statementHasAwaitIdentifier = true;
+     if (use === IdentifierUse.Name || (use === IdentifierUse.ElementName && this.isElementNameEnd()))
+@@ -3752,11 +3753,11 @@
+   }
+ 
+   createMissingIdentifier(use: IdentifierUse = IdentifierUse.Reference): Identifier {
+-    return this.createMissingIdentifierAt(this.nodePos(), use);
++    return this.createMissingIdentifierAt(this.nodePos(), use | 0);
+   }
+ 
+   createMissingIdentifierAt(pos: number, use: IdentifierUse = IdentifierUse.Reference): Identifier {
+-    const result = this.newIdentifier(new IdentifierName(''), use);
++    const result = this.newIdentifier(new IdentifierName(''), use | 0);
+     this.finishNodeWithEnd(result, pos, pos);
+     return result;
+   }
+--- a/packages/tsc-ts/src/compiler/relations.ts
++++ b/packages/tsc-ts/src/compiler/relations.ts
+@@ -321,40 +321,11 @@
+     const slots = this.slots;
+     const mask = this.mask;
+     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-    const i = (h ^ (h >>> 15)) & mask;
+-    const p0 = i << 1;
+-    const sHi0 = slots[p0]! | 0;
+-    if (sHi0 === 0) {
+-      slots[p0] = kHi;
+-      slots[p0 + 1] = kLo | r;
+-      const count = (this.count + 1) | 0;
+-      this.count = count;
+-      if (count > this.growAt) this.grow();
+-      return true;
+-    }
+-    if (sHi0 === kHi && ((slots[p0 + 1]! | 0) & ~63) === kLo) {
+-      slots[p0 + 1] = kLo | r;
+-      return false;
+-    }
+-    return this.setCollision(kHi, kLo, r, (i + 1) & mask);
+-  }
+-
+-  private setCollision(kHi: number, kLo: number, r: number, i: number): boolean {
+-    kHi = kHi | 0;
+-    kLo = kLo | 0;
+-    r = r | 0;
+-    i = i | 0;
+-    const slots = this.slots;
+-    const mask = this.mask;
++    let i = (h ^ (h >>> 15)) & mask;
+     for (;;) {
+       const p = i << 1;
+       const sHi = slots[p]! | 0;
+-      if (sHi === kHi) {
+-        if (((slots[p + 1]! | 0) & ~63) === kLo) {
+-          slots[p + 1] = kLo | r;
+-          return false;
+-        }
+-      } else if (sHi === 0) {
++      if (sHi === 0) {
+         slots[p] = kHi;
+         slots[p + 1] = kLo | r;
+         const count = (this.count + 1) | 0;
+@@ -362,6 +333,10 @@
+         if (count > this.growAt) this.grow();
+         return true;
+       }
++      if (sHi === kHi && ((slots[p + 1]! | 0) & ~63) === kLo) {
++        slots[p + 1] = kLo | r;
++        return false;
++      }
+       i = (i + 1) & mask;
+     }
+   }
+@@ -2203,7 +2178,31 @@
+       if (sHi0 === 0) {
+         return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
+       }
+-      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i0 + 1) & mask);
++      const i1 = (i0 + 1) & mask;
++      const p1 = i1 << 1;
++      const sHi1 = slots[p1]! | 0;
++      if (sHi1 === 0) {
++        return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
++      }
++      if (sHi1 === s) {
++        const w1 = slots[p1 + 1]! | 0;
++        if ((w1 & ~63) === idLo) {
++          const entry = w1 & 63;
++          if (
++            entry !== RelationComparisonResult.None &&
++            (entry &
++              (RelationComparisonResult.ReportsUnmeasurable |
++                RelationComparisonResult.ReportsUnreliable |
++                RelationComparisonResult.Overflow)) ===
++              0 &&
++            (!reportErrors || (entry & RelationComparisonResult.Failed) === 0)
++          ) {
++            return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
++          }
++          return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
++        }
++      }
++      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i1 + 1) & mask);
+     }
+     return this.recursiveTypeRelatedToSlowKey(source, target, reportErrors, intersectionState, recursionFlags);
+   }
+--- a/packages/tsc-ts/src/compiler/scanner.ts
++++ b/packages/tsc-ts/src/compiler/scanner.ts
+@@ -831,6 +831,10 @@
+   private carriageReturnAt: number;
+   private atSignFrom: number;
+   private atSignAt: number;
++  // Cached references to module-level keyword lookup tables so `scan()` avoids per-token TLS global loads.
++  private readonly kwSlots: Int32Array;
++  private readonly kwLens: Uint8Array;
++  private readonly kwUnits: Uint16Array;
+ 
+   /**
+    * With `unitsOnDemand`, the code units of the text are copied only for the ranges passed to
+@@ -903,6 +907,9 @@
+     this.carriageReturnAt = -1;
+     this.atSignFrom = -1;
+     this.atSignAt = -1;
++    this.kwSlots = keywordSlots;
++    this.kwLens = keywordLens;
++    this.kwUnits = keywordUnits;
+   }
+ 
+   /** Releases pooled scratch buffers back to the thread-local pool once scanning finishes. */
+@@ -957,8 +964,9 @@
+     this.token = SyntaxKind.Unknown;
+     this.tokenFlags = TokenFlags.None;
+     this.tokenValue = '';
+-    this.valueStart = -1;
+-    this.hashStart = -1;
++    this.valueStart = -1 | 0;
++    this.hashStart = -1 | 0;
++    this.hashEnd = -1 | 0;
+     this.commentDirectives = [];
+     this.skipJSDocLeadingAsterisks = 0;
+   }
+@@ -981,8 +989,9 @@
+     this.token = SyntaxKind.Unknown;
+     this.tokenFlags = TokenFlags.None;
+     this.tokenValue = '';
+-    this.valueStart = -1;
+-    this.hashStart = -1;
++    this.valueStart = -1 | 0;
++    this.hashStart = -1 | 0;
++    this.hashEnd = -1 | 0;
+     this.skipJSDocLeadingAsterisks = 0;
+   }
+ 
+@@ -1283,18 +1292,21 @@
+   }
+ 
+   scan(): SyntaxKind {
+-    // `chars` is zero-padded, so peeking a few units past the end is safe.
++    // `chars` is always zero-padded by 4 units past `this.end`, so `end <= chars.length - 4`
++    // and peeking up to 3 units past `curPos` is safe without re-checking `chars.length`.
+     const chars = this.chars;
+-    const rawEnd = this.end | 0;
+-    const charsLen = chars.length | 0;
+-    const end = rawEnd < charsLen ? rawEnd : charsLen;
++    const end = this.end | 0;
+     let curPos = this.pos | 0;
+     this.fullStartPos = curPos;
+     let flags = TokenFlags.None;
+     let ch = CharacterCodes.EOF;
+     if (this.skipTrivia) {
+       for (; curPos < end; curPos = (curPos + 1) | 0) {
+-        const c = chars[curPos] | 0;
++        const c = chars[curPos]! | 0;
++        if (c > CharacterCodes.space) {
++          ch = c;
++          break;
++        }
+         if (c === CharacterCodes.space || c === CharacterCodes.tab) {
+         } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
+           flags |= TokenFlags.PrecedingLineBreak;
+@@ -1305,13 +1317,120 @@
+       }
+       this.pos = curPos;
+     } else if (curPos < end) {
+-      ch = chars[curPos] | 0;
++      ch = chars[curPos]! | 0;
+     }
+     this.tokenFlags = flags;
+     this.tokenStart = curPos;
+-    if ((((ch | 32) - 97) >>> 0) < 26) {
+-      return this.scanAsciiIdentifier(ch, curPos, end);
++    // Leaf fast path: ASCII identifiers/keywords + top punctuation tokens cover ~92% of tokens
++    // without touching the 45-case `scanSlow` switch or spilling callee-saved registers.
++    if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
++      let p = (curPos + 1) | 0;
++      let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
++      let next = 0;
++      for (; p < end; p = (p + 1) | 0) {
++        const c = chars[p]! | 0;
++        if ((((c | 32) - 97) >>> 0) < 26) {
++          hash = Math.imul(hash ^ c, 0x01000193);
++          continue;
++        }
++        if (((c - 48) >>> 0) >= 10 && c !== CharacterCodes._ && c !== CharacterCodes.$) {
++          next = c;
++          break;
++        }
++        hash = Math.imul(hash ^ c, 0x01000193);
++      }
++      if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
++        this.pos = p;
++        this.valueStart = curPos;
++        this.valueEnd = p;
++        const finished = hash ^ (hash >>> 15);
++        this.valueHash = finished;
++        this.hashStart = curPos;
++        this.hashEnd = p;
++        const length = (p - curPos) | 0;
++        if (ch < 97 || ch > 122 || length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
++        const kind = this.kwSlots[Math.imul(finished, 1630) >>> 23]! | 0;
++        if (kind === 0) return (this.token = SyntaxKind.Identifier);
++        if (kind < 0) return this.scanKeywordCollision(curPos, p);
++        if ((this.kwLens[kind]! | 0) === length) {
++          const base = (kind * 12) | 0;
++          const kwUnits = this.kwUnits;
++          let k = 0;
++          for (; k < length; k = (k + 1) | 0) {
++            if ((chars[(curPos + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
++          }
++          if (k === length) return (this.token = kind);
++        }
++        return (this.token = SyntaxKind.Identifier);
++      }
++      return this.scanNonAsciiIdentifier();
+     }
++    switch (ch) {
++      case CharacterCodes.openParen:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.OpenParenToken);
++      case CharacterCodes.closeParen:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.CloseParenToken);
++      case CharacterCodes.comma:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.CommaToken);
++      case CharacterCodes.colon:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.ColonToken);
++      case CharacterCodes.semicolon:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.SemicolonToken);
++      case CharacterCodes.openBrace:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.OpenBraceToken);
++      case CharacterCodes.closeBrace:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.CloseBraceToken);
++      case CharacterCodes.openBracket:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.OpenBracketToken);
++      case CharacterCodes.closeBracket:
++        this.pos = (curPos + 1) | 0;
++        return (this.token = SyntaxKind.CloseBracketToken);
++      case CharacterCodes.dot: {
++        const next = chars[(curPos + 1) | 0]! | 0;
++        if (next !== CharacterCodes.dot && ((next - CharacterCodes._0) >>> 0) >= 10) {
++          this.pos = (curPos + 1) | 0;
++          return (this.token = SyntaxKind.DotToken);
++        }
++        break;
++      }
++      case CharacterCodes.equals: {
++        const next = chars[(curPos + 1) | 0]! | 0;
++        if (next !== CharacterCodes.equals && next !== CharacterCodes.greaterThan) {
++          this.pos = (curPos + 1) | 0;
++          return (this.token = SyntaxKind.EqualsToken);
++        }
++        break;
++      }
++      case CharacterCodes.EOF:
++        return (this.token = SyntaxKind.EndOfFile);
++    }
++    return this.scanSlow(ch, curPos, end);
++  }
++
++  private scanKeywordCollision(start: number, end: number): SyntaxKind {
++    start = start | 0;
++    end = end | 0;
++    return (this.token = getIdentifierToken(this.text.substring(start, end)));
++  }
++
++  private scanNonAsciiIdentifier(): SyntaxKind {
++    if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
++    return this.scanInvalidCharacter();
++  }
++
++  private scanSlow(ch: number, curPos: number, end: number): SyntaxKind {
++    ch = ch | 0;
++    curPos = curPos | 0;
++    end = end | 0;
++    const chars = this.chars;
+     for (;;) {
+       switch (ch) {
+         case CharacterCodes.tab:
+@@ -1684,41 +1803,39 @@
+     }
+   }
+ 
+-  /** Fast path for ASCII identifiers and keywords, outlined out of `scan` to avoid spilling in the 45-case switch. */
+-  private scanAsciiIdentifier(ch: number, start: number, _rawEnd: number): SyntaxKind {
++  /** Fast path for ASCII identifiers and keywords after skipped trivia inside `scanSlow`. */
++  private scanAsciiIdentifier(ch: number, start: number, end: number): SyntaxKind {
+     ch = ch | 0;
+     start = start | 0;
++    end = end | 0;
+     const chars = this.chars;
+     let p = (start + 1) | 0;
+     let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
+     let next = 0;
+-    const identPart = asciiIdentPart;
+-    // `chars` is zero-padded by 4 units at `this.end`, so `c === 0` terminates cleanly without `p < end`.
+-    for (;;) {
++    for (; p < end; p = (p + 1) | 0) {
+       const c = chars[p]! | 0;
+-      if (c >= 128 || identPart[c] === 0) {
++      if ((((c | 32) - 97) >>> 0) >= 26 && ((c - 48) >>> 0) >= 10 && c !== CharacterCodes._ && c !== CharacterCodes.$) {
+         next = c;
+         break;
+       }
+       hash = Math.imul(hash ^ c, 0x01000193);
+-      p = (p + 1) | 0;
+     }
+     if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
+-      this.pos = p | 0;
+-      this.valueStart = start | 0;
+-      this.valueEnd = p | 0;
+-      const finished = finishHash(hash);
++      this.pos = p;
++      this.valueStart = start;
++      this.valueEnd = p;
++      const finished = hash ^ (hash >>> 15);
+       this.valueHash = finished;
+-      this.hashStart = start | 0;
+-      this.hashEnd = p | 0;
++      this.hashStart = start;
++      this.hashEnd = p;
+       const length = (p - start) | 0;
+       if (ch < 97 || ch > 122 || length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
+-      const kind = keywordSlots[Math.imul(finished, 1630) >>> 23] | 0;
++      const kind = this.kwSlots[Math.imul(finished, 1630) >>> 23]! | 0;
+       if (kind === 0) return (this.token = SyntaxKind.Identifier);
+-      if (kind < 0) return (this.token = getIdentifierToken(this.text.substring(start, p)));
+-      if ((keywordLens[kind]! | 0) === length) {
++      if (kind < 0) return this.scanKeywordCollision(start, p);
++      if ((this.kwLens[kind]! | 0) === length) {
+         const base = (kind * 12) | 0;
+-        const kwUnits = keywordUnits;
++        const kwUnits = this.kwUnits;
+         let k = 0;
+         for (; k < length; k = (k + 1) | 0) {
+           if ((chars[(start + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
+@@ -1727,8 +1844,7 @@
+       }
+       return (this.token = SyntaxKind.Identifier);
+     }
+-    if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
+-    return this.scanInvalidCharacter();
++    return this.scanNonAsciiIdentifier();
+   }
+ 
+   /** The kind of the identifier just scanned by `scanIdentifier`. */

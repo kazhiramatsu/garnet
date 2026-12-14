@@ -16133,3 +16133,32 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
   - Investigate `tsrs --fast` architectural advantages and port cleanly to `tsc-ts` / Garnet runtime:
     (1) Pre-check & parse/module-resolution gap (`zod` Parse 53ms vs 34ms, `playwright` 38ms vs 25ms, `vue` 23ms vs 15ms),
     (2) Check-phase execution & memory gap (`zod` Check 190ms vs 126ms, `playwright` 131ms vs 91ms, `vue` 118ms vs 90ms, `hono` 35ms vs 21ms — inspect `tsrs`'s `--fast` behavior in detail!).
+
+### Session 373 (Checkpoint 11: Wave 19 — Direct `int32_t` sign-extension, zero-cost `!` frameless budget, `TS_RT_LIKELY` typed-array guard, `Scanner.scan` leaf split, `NameResolver`/`Relation`/`--fast` schedule wins) — DONE
+- **Garnet Compiler (`analyzer/src/emit_c.rs`)**:
+  - Replaced `((long long)(t ^ 0x80000000u) - 0x80000000LL)` in `sext32_expr` with `((long long)(int32_t)(t))` (and `((int32_t)(tmp))` for narrow `int32` destinations) across ~15.7k bitwise sites in `tsc-ts`, fixing ARM64 LLVM induction/range pessimization on `(p + 1) | 0` and `(((ch | 32) - 97) >>> 0) < 26` (9 -> 4 insns).
+  - Exempted zero-cost `Inst::UnOp { op: "!" }` (boolean `!!x` lowering) from the frameless entry instruction budget (`entry_inst_counts_toward_budget`) when `!ctx.entry_epure_ret` (leaving `EPURE_MAX_INSTS` untouched), keeping `instantiateTypeWithAlias` and `Relater.recursiveTypeRelatedTo` frameless through their hot cache-hit returns instead of bailing to `__full`. Added unit test `entry_self_int32_tests::sext32_uses_direct_cast_and_entry_budget_exempts_non_epure_not`.
+  - Wrapped hoisted typed-array bounds checks in `TS_RT_LIKELY((uint64_t)d{index} < _tal{arr}_{top})`, shrinking `tsc-ts` `__TEXT` by `-16.4 KB` (`24,821,760 -> 24,805,376` bytes).
+  - Measured and reverted marking `>= 140`-line unit-local `static` functions `TS_AOT_REST` (`noinline`) in `c_units.rs` (`+114 KB` `__TEXT`, MT regression across `compiler`/`vue`/`playwright` due to lost single-caller constant/alias propagation).
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0033-wave-19-scanner-int32-name-resolver-relations-and-schedule.patch`)**:
+  - `scanner.ts`: split `Scanner.scan()` into a minimal-spill front-end (4 saved regs vs 20, zero FP spills, cached `kwSlots`/`kwLens`/`kwUnits` fields avoiding per-token TLS loads, ASCII `a-zA-Z`-first identifier scan + inline top punctuation) plus `scanSlow()`, `scanKeywordCollision()`, and `scanNonAsciiIdentifier()`.
+  - `parser.ts` & `checker-narrowing.ts`: coerced `use | 0` in `newIdentifier`/`createMissingIdentifier`/`createMissingIdentifierAt` and int32 fields on `FlowState`/`FlowWalk`/`FlowMemoEntry` (removing 48 `double` locals from `m_checker_narrowing_0.c`).
+  - `name-resolver.ts` & `checker-symbols.ts`: added `fastUnmergedLookup` (bypassing virtual `lookupFound` for unmerged local/global symbols on hits and non-alias misses, synced with `maxMergedSymbolId`) and `deferResolvedHook` (dispatching `checkerSymbolReferenced` and `checkerOnSuccessfullyResolvedSymbol` via direct static calls in `resolveName`).
+  - `relations.ts`: inlined the linear probe loop into `Relation.set` (eliminating `setCollision`) and added an inline slot-1 (`(i0 + 1) & mask`) probe in `Relater.recursiveTypeRelatedTo` (stays 100% frameless).
+  - `parallel-check.ts`: promoted large-text files (`len[idx] > 2.0x avg`) alongside high-cost files in `planLocalityStaticSchedule` (`--fast` only), fixing `playwright --fast` `commands.ts` cold-steal tail (`166.3..173.3ms` across all 10 checkers).
+  - Verified full replay of `0001`–`0033` onto upstream `8c3ea91` yields 0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s48/tsc-ts`: **25/25 0-diff** (including all 5 `counts`).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s48/tsc-ts`: **30/30 0-diff**.
+  - `--fast` parity vs `up-af` def: **5/5 SAME**; `1T zod --fast --singleThreaded` vs `up-s43`: **byte-for-byte identical**; `TSAOT_ARENA_CHECK=1` (`hono`, `vue`, `zod`): **0 errors**.
+  - `cargo test` (24/24), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check + all 4 runtime policy gates), `scripts/run_bundler_tests.sh` (66/66), `cell_header_gate` (10/10), `array_fields_gate`, `proof_check_gate`, `packed_field_store_gate`, `literal_projection_gate`, `mimalloc_static_link_gate`, `worker_start_gate` (fork + `TSAOT_THREADS=1`, 12/12 each): ALL PASS.
+- **Benchmarks (`up-s43` -> `up-s48` vs `tsrs-7.1.0-beta.tsrs3-nopgo`, plain-vs-plain, `TSC_TS_CACHE=0`, aligned lib dir)**:
+  - **1T Instructions & RSS (15/15 improved, 0 regressions, `vue` RSS `-5..-7 MB`)**:
+    - `1T def`: `compiler` -1.12% (cyc 1.87->1.83G), `vue` -1.38% (cyc 2.90->2.86G, -5MB RSS), `hono` -1.95%, `zod` -1.55% (cyc 4.41->4.34G), `playwright` -1.47%.
+    - `1T --fast`: `compiler` -1.12%, `vue` -1.44% (-7MB RSS), `hono` -2.00%, `zod` -1.43% (cyc 4.14->4.09G), `playwright` -1.44% (-2MB RSS).
+    - `1T --noCheck`: `compiler` -3.01%, `vue` -3.08% (-3MB RSS), `hono` -3.20%, `zod` -3.24%, `playwright` -3.13%.
+  - **7-trial MT Wall Median (`up-s48` vs `tsrs`)**:
+    - Default (**new record 0.944x geomean vs `tsrs` def**, 4/5 WIN, `up-s46` 0.945x): `compiler` 123.0ms (**0.870x WIN**), `vue` 190.2ms (1.021x; `up-s46` 186.9ms vs 186.3ms), `hono` 57.1ms (**0.974x WIN**), `zod` 283.8ms (**0.929x WIN**), `playwright` 187.8ms (**0.936x WIN**).
+    - `--fast` (**new record < 1.30x geomean: 1.296x–1.298x**, `up-s46` **1.286x**): `compiler` 123.6ms (`1.032x`, `up-s46` `121.3ms = 1.013x`), `vue` 159.9ms (`1.354x`), `hono` 56.0–57.4ms (`1.330x`), `zod` 265.7–273.3ms (`1.412x` in `s43 vs s48`), `playwright` 186.2–187.1ms (`1.371–1.384x`).
+- **Next (Wave 20 — Pushing `--fast` toward `1.0x` and sealing 5/5 Default sweep)**:
+  - Investigate and cut remaining `--fast` gaps vs `tsrs`: (1) hot checker paths (`getTypeAtFlowNodeWorker` 5.0% compiler, `getPropertyOfTypeEx` 2.0% + `getUnionOrIntersectionProperty` 1.7% vue), (2) pre-check / config read (`9–11ms` on `zod`/`playwright`) and `zod` serial post-parse (`10ms`), (3) memory / `_exit()` teardown (`3–14ms`, `tsrs` leaf-AST freeing / object footprint reduction), and (4) `hono --fast` checker count (`6` vs `10` checkers).
