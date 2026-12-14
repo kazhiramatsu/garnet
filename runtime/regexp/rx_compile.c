@@ -638,11 +638,11 @@ const uint16_t* rx_group_name(const rx_program* p, uint32_t i, uint32_t* len){
 }
 int rx_has_named_groups(const rx_program* p){ return p->nnamed > 0; }
 int rx_anchored_at_start(const rx_program* p){ return p->anchored_start; }
-void rx_retain(rx_program* p){ p->refs++; }
+void rx_retain(rx_program* p){ __atomic_fetch_add(&p->refs, 1u, __ATOMIC_RELAXED); }
 void* rx_user(const rx_program* p){ return p->user; }
 void rx_set_user(rx_program* p, void* data, void (*free_fn)(void*)){ p->user = data; p->user_free = free_fn; }
 void rx_release(rx_program* p){
-  if (!p || --p->refs) return;
+  if (!p || __atomic_sub_fetch(&p->refs, 1u, __ATOMIC_ACQ_REL)) return;
   if (p->user && p->user_free) p->user_free(p->user);
   free(p->code);
   for (uint32_t i = 0; i < p->nsets; i++) free(p->sets[i].base);

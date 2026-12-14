@@ -495,21 +495,56 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
   };
   const texts = new Map<string, string>();
   const inGraph = new Set(program.getSourceFiles().map((f) => f.fileName));
-  for (const file of new Set([...edits.keys(), ...entries])) {
+  const rootFiles = new Set(rootNames.map((r) => path.resolve(r)));
+  const isWorkerExpr = "((globalThis as unknown as { __garnet?: { isWorker?: boolean } }).__garnet?.isWorker)";
+  const modifier = (n: ts.Node, kind: ts.SyntaxKind): boolean =>
+    ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === kind) ?? false);
+  for (const file of new Set([...edits.keys(), ...entries, ...rootFiles])) {
     const sf = program.getSourceFile(file) ?? ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
     const list = edits.get(file) ?? [];
     const head = [...(imports.get(file) ?? [])];
+    const textOf = (n: ts.Node): string => slice(sf.text, n.getStart(sf), n.end, list);
     if (!entries.includes(file)) {
-      texts.set(file, head.map((l) => l + "\n").join("") + slice(sf.text, 0, sf.text.length, list));
+      if (!rootFiles.has(file)) {
+        texts.set(file, head.map((l) => l + "\n").join("") + slice(sf.text, 0, sf.text.length, list));
+        continue;
+      }
+      // Root module spawning a separate worker module: under OS-thread workers each worker runs
+      // __module_init to initialize shared module bindings, so guard the root's top-level body
+      // from re-running on worker threads.
+      const keptRoot: string[] = head;
+      const bodyRoot: ts.Statement[] = [];
+      let hasValueExport = false;
+      for (const st of sf.statements) {
+        if (ts.isImportDeclaration(st) || ts.isImportEqualsDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) ||
+            modifier(st, ts.SyntaxKind.DeclareKeyword) || (ts.isEnumDeclaration(st) && modifier(st, ts.SyntaxKind.ConstKeyword)) ||
+            (ts.isExportDeclaration(st) && st.isTypeOnly)) { keptRoot.push(textOf(st)); continue; }
+        if (ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isNamespaceExportDeclaration(st) || modifier(st, ts.SyntaxKind.ExportKeyword)) {
+          hasValueExport = true;
+        }
+        bodyRoot.push(st);
+      }
+      if (bodyRoot.length === 0) {
+        texts.set(file, keptRoot.map((l) => l + "\n").join(""));
+      } else if (!hasValueExport) {
+        texts.set(file, keptRoot.map((l) => l + "\n").join("") +
+          `if (!${isWorkerExpr}) {\n` + bodyRoot.map((st) => textOf(st) + "\n").join("") + `}\n`);
+      } else {
+        const lines: string[] = [...keptRoot];
+        for (const st of bodyRoot) {
+          const isDecl = ts.isVariableStatement(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) ||
+            ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st) || ts.isExportDeclaration(st) ||
+            ts.isExportAssignment(st) || ts.isNamespaceExportDeclaration(st) || modifier(st, ts.SyntaxKind.ExportKeyword);
+          lines.push(isDecl ? textOf(st) : `if (!${isWorkerExpr}) { ${textOf(st)} }`);
+        }
+        texts.set(file, lines.map((l) => l + "\n").join(""));
+      }
       continue;
     }
     const name = nameOf(file);
     const reject = (n: ts.Node, what: string): never => {
       throw new Error(`UNSUPPORTED construct: ${file}:${sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1}: a module run as a worker ${what} (docs/node_compat_design.md)`);
     };
-    const modifier = (n: ts.Node, kind: ts.SyntaxKind): boolean =>
-      ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === kind) ?? false);
-    const textOf = (n: ts.Node): string => slice(sf.text, n.getStart(sf), n.end, list);
     const awaitsAtTop = (n: ts.Node): boolean => {
       let found = false;
       const v = (m: ts.Node): void => {
@@ -536,7 +571,7 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
       if (awaitsAtTop(st)) reject(st, "awaits at its top level");
       moved.push(textOf(st));
     }
-    const call = inGraph.has(file) ? `${name}();\n` : "";
+    const call = inGraph.has(file) ? `if (!${isWorkerExpr}) ${name}();\n` : "";
     texts.set(file, `// garnet: the module's top level is the body of ${name}, a worker's entry (docs/node_compat_design.md)\n` +
       kept.map((l) => l + "\n").join("") + `export function ${name}(): void {\n` + moved.map((l) => l + "\n").join("") + `}\n` + call);
   }
@@ -4055,15 +4090,30 @@ class Exporter {
     if (process.env.TSAOT_TDZ === "0") return;
     this.computeFieldInitReads();
     const scopes = (n: ts.Node): void => {
-      if (ts.isSourceFile(n) || ts.isBlock(n) || ts.isModuleBlock(n)) this.tdzScope(n.statements);
-      else if (ts.isCaseBlock(n)) this.tdzSwitch(n);
+      if (ts.isSourceFile(n)) {
+        // Lazy modules are analyzed per-file below; eager module top-levels are analyzed
+        // together in exact `__module_init` execution order right after this pass.
+        if (this.lazyModules.has(n)) this.tdzScope(n.statements);
+      } else if (ts.isBlock(n) || ts.isModuleBlock(n)) {
+        this.tdzScope(n.statements);
+      } else if (ts.isCaseBlock(n)) {
+        this.tdzSwitch(n);
+      }
       n.forEachChild(scopes);
     };
     for (const m of this.modules) scopes(m);
-    // Cyclic or self-imported module bindings (A1/A2): if module `i` imports from (or
-    // re-exports via a cycle) a binding declared in module `declIdx >= i`, that binding
-    // has not finished initializing when `i` starts running, so lexical (`let`/`const`/
-    // `using`/`class`) and value `export default` bindings must carry a TDZ hole cell.
+    const eagerStmts: ts.Statement[] = [];
+    for (const m of this.modules) {
+      if (!this.lazyModules.has(m)) {
+        for (const st of m.statements) eagerStmts.push(st);
+      }
+    }
+    if (eagerStmts.length > 0) this.tdzScope(eagerStmts, true);
+    // Cyclic or self-imported module bindings (A1/A2): namespace imports (`import * as ns`)
+    // and lazy-module cycles cannot be narrowed to named-identifier reachability alone, so
+    // any binding declared in module `declIdx >= importerIdx` reached through them keeps a
+    // TDZ hole cell. Eager named/default imports were already analyzed soundly in exact
+    // execution order by `tdzScope(eagerStmts, true)` above.
     const modIndex = new Map<ts.SourceFile, number>();
     this.modules.forEach((m, idx) => modIndex.set(m, idx));
     const markModuleTdz = (sym: ts.Symbol | undefined, importerIdx: number): void => {
@@ -4077,18 +4127,20 @@ class Exporter {
       const isClass = ts.isClassDeclaration(decl);
       const isDefaultVal = this.isValueDefaultExport(decl) && !ts.isFunctionDeclaration(decl);
       if (!isLexicalVar && !isClass && !isDefaultVal) return;
+      if (this.elideClassTdz && this.analyzedClassBindings.has(sym)) this.classTdzBindings.add(sym);
       this.tdzBindings.add(sym);
       this.cellBindings.add(sym);
       this.cellOnlySyms.add(sym);
     };
     for (let i = 0; i < this.modules.length; i++) {
       const m = this.modules[i];
+      const isLazy = this.lazyModules.has(m);
       for (const st of m.statements) {
         if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
         const clause = st.importClause;
-        if (clause.name) markModuleTdz(this.symbolOf(clause.name), i);
+        if (isLazy && clause.name) markModuleTdz(this.symbolOf(clause.name), i);
         if (clause.namedBindings) {
-          if (ts.isNamedImports(clause.namedBindings)) {
+          if (isLazy && ts.isNamedImports(clause.namedBindings)) {
             for (const el of clause.namedBindings.elements) markModuleTdz(this.symbolOf(el.name), i);
           } else if (ts.isNamespaceImport(clause.namedBindings)) {
             const target = this.resolveModuleSf(st.moduleSpecifier);
@@ -4152,7 +4204,7 @@ class Exporter {
   /** One pass over a scope's statements: what the code before a declaration can reach, through the names it mentions.
    *  A declaration's function, a class's methods and a closure a const holds run only if their name is
    *  mentioned; a closure anywhere else (an argument, an assignment) may run at once. */
-  private tdzScope(items: readonly (ts.Statement | ts.Expression)[]): void {
+  private tdzScope(items: readonly (ts.Statement | ts.Expression)[], wholeProgram: boolean = false): void {
     const K = ts.SyntaxKind;
     const lexical = new Set<ts.Symbol>();
     for (const it of items) for (const s of this.lexicalNames(it as ts.Statement)) {
@@ -4160,7 +4212,9 @@ class Exporter {
           || this.constBuiltinAliases.has(s) || this.constProtoMethodAliases.has(s))) {
         this.analyzedClassBindings.add(s);
         lexical.add(s);
-      } else if (this.cellBindings.has(s) || this.fieldInitReads.has(s)) lexical.add(s);
+      } else if (this.cellBindings.has(s) || this.fieldInitReads.has(s) || (wholeProgram && this.moduleScopeSyms.has(s))) {
+        lexical.add(s);
+      }
     }
     if (lexical.size === 0) return;
     const unwrap = (e: ts.Expression): ts.Expression => {
@@ -4181,9 +4235,13 @@ class Exporter {
     };
     const bodies = new Map<ts.Symbol, ts.Node>();
     for (const it of items) {
-      if ((ts.isFunctionDeclaration(it) || ts.isClassDeclaration(it)) && it.name) {
-        const s = this.symbolOf(it.name);
+      if (ts.isFunctionDeclaration(it) || ts.isClassDeclaration(it)) {
+        const s = it.name ? this.symbolOf(it.name) : this.defaultExportSymbolOf(it);
         if (s) bodies.set(s, it);
+        if (it.name) {
+          const ds = this.defaultExportSymbolOf(it);
+          if (ds && ds !== s) bodies.set(ds, it);
+        }
       } else if (ts.isVariableStatement(it)) {
         for (const d of it.declarationList.declarations) {
           if (d.initializer && ts.isIdentifier(d.name) && holder(d.initializer)) {
@@ -4259,14 +4317,14 @@ class Exporter {
         runClass(it);
         const s = this.elideClassTdz && it.name ? this.symbolOf(it.name) : undefined;
         if (s && (reached.has(s) || directClassReads.has(s))) this.classTdzBindings.add(s);
-        for (const ls of this.lexicalNames(it)) if ((reached.has(ls) || directClassReads.has(ls)) && this.cellBindings.has(ls)) {
-          this.tdzBindings.add(ls); this.cellOnlySyms.add(ls);
+        for (const ls of this.lexicalNames(it)) if ((reached.has(ls) || directClassReads.has(ls)) && (this.cellBindings.has(ls) || (wholeProgram && this.moduleScopeSyms.has(ls)))) {
+          this.tdzBindings.add(ls); this.cellBindings.add(ls); this.cellOnlySyms.add(ls);
         }
         continue;
       }
       if (ts.isExportAssignment(it) && !it.isExportEquals && !ts.isIdentifier(it.expression)) {
         if (!holder(it.expression)) walk(it.expression);
-        for (const ls of this.lexicalNames(it)) if (reached.has(ls) && lexical.has(ls)) { this.tdzBindings.add(ls); this.cellOnlySyms.add(ls); }
+        for (const ls of this.lexicalNames(it)) if (reached.has(ls) && lexical.has(ls)) { this.tdzBindings.add(ls); this.cellBindings.add(ls); this.cellOnlySyms.add(ls); }
         continue;
       }
       if (ts.isVariableStatement(it)) {
@@ -4278,7 +4336,7 @@ class Exporter {
         }
         for (const s of this.lexicalNames(it)) if (reached.has(s) && lexical.has(s)) {
           if (this.analyzedClassBindings.has(s)) this.classTdzBindings.add(s);
-          if (this.cellBindings.has(s) || this.fieldInitReads.has(s)) { this.tdzBindings.add(s); this.cellBindings.add(s); this.cellOnlySyms.add(s); }
+          if (this.cellBindings.has(s) || this.fieldInitReads.has(s) || (wholeProgram && this.moduleScopeSyms.has(s))) { this.tdzBindings.add(s); this.cellBindings.add(s); this.cellOnlySyms.add(s); }
         }
         continue;
       }
@@ -9894,7 +9952,7 @@ class Exporter {
     const decl = sym.valueDeclaration ?? sym.declarations?.[0];
     if (!decl) return true;
     if (this.classInKeys !== undefined && this.classSymToId.get(sym) === this.classInKeys) return true;
-    const cyclic = this.moduleScopeSyms.has(sym) && this.cyclicModules.has(decl.getSourceFile());
+    const cyclic = this.moduleScopeSyms.has(sym) && this.cyclicModules.has(decl.getSourceFile()) && this.lazyModules.has(decl.getSourceFile());
     return (cyclic || this.classTdzBindings.has(sym) || this.tdzBindings.has(sym)) && !this.tdzProvenAfter(ref, sym);
   }
 
@@ -10072,18 +10130,28 @@ class Exporter {
           this.lowerFunctionLike(m as unknown as FnLike, fid, false, true, newId);
         }
       }
-      // record specialized field types (concrete scalar -> "number")
+      // record specialized field types (concrete scalar -> "number", plus array tags for the generic family)
       let fm = this.instFieldTypes.get(newId);
       if (!fm) { fm = new Map(); this.instFieldTypes.set(newId, fm); }
+      const origUnsafe = this.unsafeStoreClasses.has(decl);
+      let om = origUnsafe ? undefined : this.instFieldTypes.get(origId);
+      if (!origUnsafe && !om) { om = new Map(); this.instFieldTypes.set(origId, om); }
       for (const fname of specInfo.ownFields) {
         const prop = this.checker.getPropertyOfType(t, fname);
         let ftag = "tsv";
+        let otag = "tsv";
         if (prop) {
           const ft = this.checker.getTypeOfSymbolAtLocation(prop, node);
-          ftag = this.classify(ft) === "primitive" ? "number" : "tsv";
+          const safeField = !(prop.declarations ?? []).some((d) => this.unsafeFieldDecls.has(d));
+          ftag = this.classify(ft) === "primitive" ? "number" : (safeField ? (this.arrayValuedTag(ft) ?? "tsv") : "tsv");
+          if (safeField) otag = this.arrayValuedTag(ft) ?? "tsv";
         }
         if (!fm.has(fname)) fm.set(fname, new Set());
         fm.get(fname)!.add(ftag);
+        if (om) {
+          if (!om.has(fname)) om.set(fname, new Set());
+          om.get(fname)!.add(otag);
+        }
       }
     } finally {
       this.typeSubst = savedSubst;
@@ -11497,7 +11565,8 @@ class Exporter {
         if (m.initializer) v = this.lowerExpr(ctx, m.initializer);
         else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
         if (added) this.pushPrivateAdd(ctx, dst, fname, "");
-        ctx.body.push({ kind: "StoreField", obj: dst, field: this.internField(fname), src: v });
+        const storeInst = { kind: "StoreField" as const, obj: dst, field: this.internField(fname), src: v };
+        ctx.body.push(!foreignThis && !ts.isPrivateIdentifier(m.name) ? this.withKnownClassHint(storeInst, classId) : storeInst);
       }
     } finally {
       ctx.thisLocal = savedThis;
@@ -15255,6 +15324,18 @@ class Exporter {
     }
     return inst;
   }
+  /** Attach a class hint when the receiver is known to be an instance of `classId`
+   *  (e.g., `this` in a class field initializer or constructor parameter property). */
+  private withKnownClassHint<T extends { kind: string }>(inst: T, classId: number | undefined): T {
+    if (classId === undefined) return inst;
+    if (process.env.TSAOT_CLASS_HINTS === "0" || !this.strictTypeOptimizationProfile().enabled) return inst;
+    const info = this.classInfos[classId];
+    if (!info || !this.classNodeOfId.has(classId)) return inst;
+    if (!info.stable && !this.classLayoutPreserved(classId)) return inst;
+    (inst as unknown as { cls?: number }).cls = classId + 1;
+    if (!info.stable) (inst as unknown as { sized?: boolean }).sized = true;
+    return inst;
+  }
   /** An unstable class whose instances keep the declared struct layout and prototype chain (the
    *  emitter's chain-preserving rule for class intervals): every reason is a static one. */
   private classLayoutPreserved(cid: number): boolean {
@@ -16124,6 +16205,7 @@ class Exporter {
     if (cur === undefined) return false;
     let r = recv;
     while (ts.isParenthesizedExpression(r)) r = r.expression;
+    if (ts.isNonNullExpression(r)) return false;
     return r.kind === ts.SyntaxKind.ThisKeyword ? this.closedReceivers.closed : !this.untyped && this.classExtractor.recvStableAt(recv);
   }
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
@@ -16872,13 +16954,13 @@ class Exporter {
       mod.kind === ts.SyntaxKind.ProtectedKeyword || mod.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
   }
   /** `constructor(public x)` implies `this.x = x` */
-  emitParameterProperties(ctx: FnCtx, ctor: ts.ConstructorDeclaration, thisLocal: number): void {
+  emitParameterProperties(ctx: FnCtx, ctor: ts.ConstructorDeclaration, thisLocal: number, classId?: number): void {
     for (const p of ctor.parameters) {
       if (!ts.isIdentifier(p.name) || !this.isParameterProperty(p)) continue;
       const psym = this.symbolOf(p.name);
       const src = psym ? this.ensureLocal(ctx, psym, this.refKindOf(p.name), p.name.text)
                        : this.newLocal(ctx, this.refKindOf(p.name), p.name.text);
-      ctx.body.push({ kind: "StoreField", obj: thisLocal, field: this.internField(p.name.text), src });
+      ctx.body.push(this.withKnownClassHint({ kind: "StoreField", obj: thisLocal, field: this.internField(p.name.text), src }, classId));
     }
   }
   /** A derived class's pending parameter properties and field initializers, once super() returned. */
@@ -16886,7 +16968,8 @@ class Exporter {
     const d = ctx.deferredCtorInits;
     if (d === undefined) return;
     d.emitted = true;
-    this.emitParameterProperties(ctx, d.ctor, d.thisLocal);
+    const safeClassId = this.baseMayReturnObject(d.classId) ? undefined : d.classId;
+    this.emitParameterProperties(ctx, d.ctor, d.thisLocal, safeClassId);
     this.emitFieldInitializers(ctx, d.classId, d.thisLocal);
   }
   lowerStmtInner(ctx: FnCtx, stmt: ts.Statement) {
@@ -18368,7 +18451,7 @@ class Exporter {
       if (ctx.currentClass !== undefined && this.classIsDerived(ctx.currentClass) && this.ctorHasInits(ctx.currentClass, ctor)) {
         ctx.deferredCtorInits = { classId: ctx.currentClass, thisLocal: ctx.thisLocal, ctor, emitted: false };
       } else {
-        this.emitParameterProperties(ctx, ctor, ctx.thisLocal);
+        this.emitParameterProperties(ctx, ctor, ctx.thisLocal, ctx.currentClass);
         if (ctx.currentClass !== undefined) this.emitFieldInitializers(ctx, ctx.currentClass, ctx.thisLocal);
       }
     }
@@ -19385,9 +19468,12 @@ class Exporter {
       // generic class's (a wrong value in a program that lies about nothing, Session 373).
       const isSpecializationClone = [...this.genClassSpecializations.values()].includes(c.id);
       const hasSpecializations = [...this.specializationOrigin.values()].includes(c.id);
-      const uft = isSpecializationClone || hasSpecializations ? {} : this.uniformFieldTypes(c.id);
+      const uft = isSpecializationClone ? {} : this.uniformFieldTypes(c.id);
       const fieldTypes: Record<string, string> = {};
       for (const [fname, tag] of Object.entries(uft)) {
+        // Specialized generic families share one boxed layout across the generic root and clones;
+        // emit only representation-preserving array tags on the family root.
+        if (hasSpecializations && tag !== "array" && tag !== "array?") continue;
         fieldTypes[String(this.internField(fname))] = tag;
       }
       // `class X extends Error` (built-in, no user-class parent): record the error

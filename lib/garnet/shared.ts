@@ -19,6 +19,7 @@ declare global {
     publish(graph: unknown): unknown;
     isPublished(value: unknown): boolean;
     sharesGraphs: boolean;
+    sharesPostMessage?: boolean;
   };
 }
 
@@ -34,3 +35,6 @@ export function isPublished(value: unknown): boolean {
 
 /** Whether posting a published graph to a worker shares it (garnet) or copies it (Node). */
 export const sharesGraphs: boolean = __garnet.sharesGraphs;
+
+/** Whether posting a published graph to an already-running worker shares it by reference (OS threads). */
+export const sharesPostMessage: boolean = __garnet.sharesPostMessage === true;

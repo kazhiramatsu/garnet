@@ -1557,9 +1557,14 @@ export class ClassExtractor {
   }
 
   /** Is the receiver at a call site trustworthy as its declared class? false if
-   *  the static type is `any` or the receiver is a cast (`expr as T`, `<T>expr`). */
+   *  the static type is `any` or the receiver is a cast (`expr as T`, `<T>expr`).
+   *  Non-null assertions (`expr!`) only strip null/undefined (runtime calls still
+   *  check `ts_is_obj(recv)` and throw on nullish receivers), so unwrap them. */
   recvStableAt(recv: ts.Expression): boolean {
-    if (ts.isAsExpression(recv) || ts.isTypeAssertionExpression(recv) || ts.isNonNullExpression(recv)) {
+    while (ts.isParenthesizedExpression(recv) || ts.isNonNullExpression(recv)) {
+      recv = recv.expression;
+    }
+    if (ts.isAsExpression(recv) || ts.isTypeAssertionExpression(recv)) {
       // a cast/assertion is exactly where the declared type may not hold
       return false;
     }

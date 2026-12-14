@@ -5,6 +5,11 @@
 TSAOT_RT_ABI_SUBDIR=""
 if [[ " ${CC:-} " == *" -DTSAOT_COLD_PATHS=0 "* ]]; then TSAOT_RT_ABI_SUBDIR="/cold-paths-off"; fi
 if [[ " ${CC:-} " == *" -DTSAOT_SELECTOR_PAIRS=0 "* ]]; then TSAOT_RT_ABI_SUBDIR+="/selector-pairs-off"; fi
+case " ${CC:-} " in
+  *" -DTS_ISO_MODE=1 "*) TSAOT_RT_ABI_SUBDIR+="/iso1" ;;
+  *" -DTS_ISO_MODE=2 "*) TSAOT_RT_ABI_SUBDIR+="/iso2" ;;
+  *" -DTS_ISO_MODE=3 "*) TSAOT_RT_ABI_SUBDIR+="/iso3" ;;
+esac
 
 TSAOT_REGEXP_OBJS=()
 TSAOT_REGEXP_OBJ_ARGS=""

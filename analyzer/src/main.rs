@@ -74,6 +74,7 @@ fn main() {
     let _ = run_devirt(&mut prog, true);
     report_phase(timings, &mut phase_started, "devirt");
     if mode == "emit" {
+        emit_c::optimize_ir_before_escape(&mut prog);
         emit_c::elide_repeated_data_reads(&mut prog);
     }
     let res = analyze_program(&prog);

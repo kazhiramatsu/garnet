@@ -551,6 +551,30 @@ static uint32_t test_prop_hash(ts_key key){
   return x ^ (x >> 16);
 }
 
+static int nested_string_slices(void){
+  uint16_t units[64];
+  for (int i = 0; i < 64; i++) units[i] = (uint16_t)(0x400 + i);
+  tsv text = ts_string_from_code_units(units, 64); ts_gc_root(&text);
+  tsv tail = text; ts_gc_root(&tail);
+  for (uint32_t n = 63; n >= 13; n--) tail = ts_str_slice_units(tail, 1, n);
+  const ts_string* view = ts_str_ptr(tail);
+  int ok = view && (view->flags & TS_STR_FLAG_VIEW) && view->parent == text && view->offset == 51;
+  text = TS_UNDEFINED;
+  ts_gc_collect_young();
+  ok = ok && ts_str_len_typed(tail) == 13 &&
+    ts_str_charcodeat_i64_typed(tail, 0) == units[51] && ts_str_charcodeat_i64_typed(tail, 12) == units[63];
+
+  /* A small slice of a window into a large text should release the large text. */
+  text = ts_str_repeat(ts_new_string("abcde", 5), 16000);
+  tail = ts_str_slice_units(text, 1, 10000);
+  tail = ts_str_slice_units(tail, 2, 13);
+  const ts_string* copy = ts_str_ptr(tail);
+  ok = ok && copy && !(copy->flags & TS_STR_FLAG_VIEW) && copy->len == 13 &&
+    !memcmp(copy->data, "deabcdeabcdea", 13);
+  ts_gc_unroot(2);
+  return ok;
+}
+
 static int replace_unit_metrics_match(tsv source){
   /* Compare the fused metrics with an independently materialized replacement.
      Include NUL, Latin-1, BMP, and each half of a surrogate pair. */
@@ -826,14 +850,17 @@ static int test_tenured_inline_sites(void){
     && ts_gc_debug_cell_gen(sized) == TS_GEN_OLD && ts_gc_debug_cell_gen(plain) == TS_GEN_OLD
     && ts_is_undef(ts_get(plain, key));
   ts_gc_unroot(3);
-  return kept && allocated;
+  /* With precise roots these two old cells now die, even if a later stack
+     scan can still find their addresses. Their allocation bits must go too. */
+  ts_gc_collect();
+  return kept && allocated && !ts_gc_debug_alloc_bit(plain) && !ts_gc_debug_alloc_bit(sized);
 }
 int main(){
   int kept_tenured = test_tenured_inline_sites();
   ts_gc_debug_log_young();
   int fail=0;
   #define CK(name,cond) do{ printf("[%s] %s\n",name,(cond)?"PASS":"*** FAIL ***"); if(!(cond))fail++; }while(0)
-  CK("tenured site bumps keep sized and layout prototypes alive", kept_tenured);
+  CK("tenured sites retain prototypes and clear allocation bits on death", kept_tenured);
   /* numbers round-trip and stay numbers */
   CK("num 3.5", ts_is_num(ts_num(3.5)) && ts_to_num(ts_num(3.5))==3.5);
   CK("num int", ts_is_num(ts_num(42)) && ts_to_num(ts_num(42))==42);
@@ -1165,6 +1192,41 @@ int main(){
   ts_gc_unroot(1);
   ts_gc_unroot(REGISTRY_TEST_COUNT);
 
+  /* A named property of a compact array is the only edge to a young object.
+     Check both the shaped map and the dictionary after deleting a property. */
+  {
+    ts_key key = ts_intern_field("sidecar", 7), extra = ts_intern_field("extra", 5);
+    tsv values[5] = { ts_num(1), ts_num(2), ts_num(3), ts_num(4), ts_num(5) };
+    int lazy = 1, saved = 1, dict = 1;
+    for (int mode = 0; mode < 6; mode++){
+      tsv a = mode == 0 ? ts_new_array(0) :
+              mode == 1 ? ts_new_array_pretenured(0) :
+              mode == 2 ? ts_new_array_compact(8) :
+              mode == 3 ? ts_new_array_lit4(4, values[0], values[1], values[2], values[3]) :
+              mode == 4 ? ts_new_array_lit(5, values) :
+                          ts_new_array_lit4_pretenured(1, values[0], TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE);
+      ts_gc_root(&a);
+      ts_array* cell = ts_ptr(a);
+      lazy &= (cell->o.h.flags & TS_HDR_SIDECAR) && !cell->o.dyn && !ts_obj_is_sized((ts_object*)cell);
+      ts_array_set(a, 0, ts_num(91));
+      ts_set(a, extra, ts_num(1));
+      tsv child = ts_new_object(); ts_gc_root(&child);
+      ts_set(child, key, ts_num(73));
+      ts_set(a, key, child);
+      ts_gc_unroot(1);
+      ts_gc_collect_young();
+      saved &= ts_to_num(ts_get(ts_get(a, key), key)) == 73 && ts_to_num(ts_array_get(a, 0)) == 91;
+      dict &= ts_delete_prop(a, extra);
+      ts_gc_collect();
+      dict &= ts_is_undef(ts_get(a, extra)) && ts_to_num(ts_get(ts_get(a, key), key)) == 73
+           && ts_to_num(ts_array_get(a, 0)) == 91;
+      ts_gc_unroot(1);
+    }
+    CK("array property map starts absent", lazy);
+    CK("array shaped properties survive young GC", saved);
+    CK("array dictionary properties survive full GC", dict);
+  }
+
   /* Frame slots are direct GC roots in both young and full collections. */
   frame_root_test root_frame;
   root_frame.slots[0]=TS_UNDEFINED;
@@ -1232,9 +1294,9 @@ int main(){
   }
   /* small integer keys take the direct table (docs/map_direct_index_design.md) in place of the hash index */
   CK("map side index (the direct table for these keys)",
-     ((ts_map*)ts_ptr(hash_map))->direct!=NULL &&
-     ((ts_map*)ts_ptr(hash_map))->direct_cap>=2048 &&
-     ((ts_map*)ts_ptr(hash_map))->index==NULL &&
+     ((ts_map*)ts_ptr(hash_map))->is_direct &&
+     ((ts_map*)ts_ptr(hash_map))->index!=NULL &&
+     ((ts_map*)ts_ptr(hash_map))->index_cap>=2048 &&
      ts_to_num(ts_map_get(hash_map,ts_num(1777)))==5331);
   CK("set open-addressing index",
      ((ts_set_t*)ts_ptr(hash_set))->index!=NULL &&
@@ -1254,6 +1316,67 @@ int main(){
   CK("set indexed churn", ts_set_size(hash_set)==2048 &&
      ts_set_has(hash_set,ts_num(0)) && ts_set_has(hash_set,ts_num(2047)));
   ts_gc_unroot(2);
+
+  /* Iteration starts with implicit ids. The two implementations of
+     deletion (shift and compaction) must preserve an active cursor. */
+  {
+    tsv m = ts_new_map(); ts_gc_root(&m);
+    tsv st = ts_new_set(); ts_gc_root(&st);
+    for (int i=0; i<3; i++) ts_map_set(m, ts_num(i), ts_num(i));
+    for (int i=0; i<200; i++) ts_set_add(st, ts_num(i));
+    double pos = ts_map_cursor_next(m, -1, -1);
+    double last = ts_map_cursor_order(m, pos);
+    double spos = ts_map_cursor_next(st, -1, -1);
+    double slast = ts_map_cursor_order(st, spos);
+    ts_map_clear(m);
+    ts_map_set(m, ts_num(4), ts_num(40));
+    ts_map_set(m, ts_num(5), ts_num(50));
+    pos = ts_map_cursor_next(m, last, pos);
+    last = ts_map_cursor_order(m, pos);
+    CK("implicit ids survive clear without an order buffer",
+       !((ts_map*)ts_ptr(m))->iteration_order && !((ts_set_t*)ts_ptr(st))->iteration_order &&
+       pos == 0 && ts_map_cursor_val(m, pos) == ts_num(40));
+    ts_map_delete(m, ts_num(4));
+    for (int i=0; i<100; i++) ts_set_delete(st, ts_num(i));
+    ts_gc_collect_young();
+    pos = ts_map_cursor_next(m, last, pos);
+    spos = ts_map_cursor_next(st, slast, spos);
+    CK("a shift and a compaction retain the remaining insertion ids",
+       pos == 0 && ts_map_cursor_val(m, pos) == ts_num(50) && ts_map_cursor_order(m, pos) > last &&
+       spos == 0 && ts_map_cursor_key(st, spos) == ts_num(100) && ts_map_cursor_order(st, spos) == 101);
+    ts_gc_unroot(2);
+  }
+  /* The index reused by a small map. Force an occupied run crossing slot
+     zero and visit its interior before its head. Also clear with tombstones. */
+  {
+    tsv m = ts_new_map(); ts_gc_root(&m);
+    for (int i=0; i<200; i++) ts_map_set_num(m, -1-i, ts_num(i));
+    ts_map_clear(m);
+    ts_map* table = ts_obj_ptr(m);
+    uint32_t mask = table->index_cap - 1u;
+    int clean = table->index != NULL && table->index_cap >= 64;
+    for (int round=0; round<2 && clean; round++){
+      int key = 0;
+      for (int i=0; i<4; i++){
+        uint32_t home = i == 0 ? 0 : mask;
+        do { key--; } while ((sv0_hash_num_d(key) & mask) != home && key > -1000000);
+        if (key <= -1000000){ clean = 0; break; }
+        ts_map_set_num(m, key, ts_num(i));
+      }
+      if (round) ts_map_delete(m, ts_num(key));
+      ts_map_clear(m);
+      for (uint32_t i=0; i<=mask; i++) if (table->index[i]) clean = 0;
+    }
+    CK("clear erases a wrapping hash run and leaves no tombstones", clean);
+    tsv direct = ts_new_map(); ts_gc_root(&direct);
+    for (int i=0; i<200; i++) ts_map_set_num(direct, i, ts_num(i));
+    ts_map_clear(direct);
+    ts_map_set_num(direct, 149, ts_bool(1));
+    ts_map_clear(direct);
+    ts_map_set_num(direct, 1, ts_bool(1));
+    CK("clear erases the reused direct index", !ts_map_has(direct, ts_num(149)) && ts_map_size(direct) == 1);
+    ts_gc_unroot(2);
+  }
 
   /* WeakMap is an ephemeron, not a strong map: a rooted key retains its value,
      dropping the key removes both, and value->key cycles do not self-retain. */
@@ -1819,6 +1942,8 @@ int main(){
     CK("builder + i64 rounds as a JS number", ts_strict_eq(result, expect));
     ts_gc_unroot(1);
   }
+  int slices_ok = nested_string_slices();
+  CK("nested slices point directly to storage and copy small windows", slices_ok);
   int replace_short_ok = replace_unit_metrics_match(ts_new_string("a-+a", 4));
   CK("replace unit metrics short", replace_short_ok);
   int replace_empty_ok = replace_unit_metrics_match(ts_new_string("", 0));
@@ -2508,7 +2633,7 @@ int main(){
     int hits = 0, wrong = 0;
     for (int i = 0; i < 10000; i++){ tsv v = ts_map_get(m, ts_num((double)i)); if (!ts_is_undef(v)){ hits++; if (ts_to_num(v) != (double)(i / 2) || (i & 1)) wrong++; } }
     ts_map* mp = (ts_map*)ts_ptr(m);
-    CK("map direct: 5000 even keys found and the odd ones absent, through the direct table", hits == 5000 && !wrong && mp->direct != NULL && mp->index == NULL);
+    CK("map direct: 5000 even keys found and the odd ones absent, through the direct table", hits == 5000 && !wrong && mp->is_direct && mp->index != NULL);
     CK("map direct: -0 finds +0; a fraction, NaN and a negative are absent",
        ts_to_num(ts_map_get(m, ts_num(-0.0))) == 0 && ts_is_undef(ts_map_get(m, ts_num(1.5))) && ts_is_undef(ts_map_get(m, ts_num(0.0 / 0.0))) && !ts_map_has(m, ts_num(-2)));
     for (int i = 0; i < 5000; i++) if (i % 3) ts_map_delete(m, ts_num((double)(i * 2)));
@@ -2517,17 +2642,17 @@ int main(){
     ts_map_set(m, ts_new_string("name", 4), ts_num(-1));   /* a string key: the hash index takes over */
     mp = (ts_map*)ts_ptr(m);
     CK("map direct: a string key moves the map to the hash index with every entry",
-       mp->direct == NULL && mp->index != NULL && ts_to_num(ts_map_get(m, ts_new_string("name", 4))) == -1 && ts_to_num(ts_map_get(m, ts_num(6))) == 3 && (int)ts_map_size(m) == 1668);
+       !mp->is_direct && mp->index != NULL && ts_to_num(ts_map_get(m, ts_new_string("name", 4))) == -1 && ts_to_num(ts_map_get(m, ts_num(6))) == 3 && (int)ts_map_size(m) == 1668);
     tsv sp = ts_new_map(); ts_gc_root(&sp);
     for (int i = 0; i < 64; i++) ts_map_set(sp, ts_num((double)i * 100003.0), ts_num((double)i));
-    CK("map direct: sparse keys stay hashed", ((ts_map*)ts_ptr(sp))->direct == NULL && ts_to_num(ts_map_get(sp, ts_num(63 * 100003.0))) == 63);
+    CK("map direct: sparse keys stay hashed", !((ts_map*)ts_ptr(sp))->is_direct && ts_to_num(ts_map_get(sp, ts_num(63 * 100003.0))) == 63);
     tsv g = ts_new_map(); ts_gc_root(&g);
     for (int i = 0; i < 1000; i++) ts_map_set(g, ts_num((double)i), ts_bool(1));
     ts_map_set(g, ts_num(3000), ts_bool(1));   /* within the density rule: the table grows */
-    int grew = ((ts_map*)ts_ptr(g))->direct != NULL && ((ts_map*)ts_ptr(g))->direct_cap >= 3001u;
+    int grew = ((ts_map*)ts_ptr(g))->is_direct && ((ts_map*)ts_ptr(g))->index != NULL && ((ts_map*)ts_ptr(g))->index_cap >= 3001u;
     ts_map_set(g, ts_num(50000), ts_bool(1));  /* past it: hashed */
     CK("map direct: a far key within the density rule grows the table, one past it gives it up",
-       grew && ((ts_map*)ts_ptr(g))->direct == NULL && ts_truthy(ts_map_get(g, ts_num(3000))) && ts_truthy(ts_map_get(g, ts_num(50000))) && ts_truthy(ts_map_get(g, ts_num(999))) && ts_is_undef(ts_map_get(g, ts_num(2999))));
+       grew && !((ts_map*)ts_ptr(g))->is_direct && ts_truthy(ts_map_get(g, ts_num(3000))) && ts_truthy(ts_map_get(g, ts_num(50000))) && ts_truthy(ts_map_get(g, ts_num(999))) && ts_is_undef(ts_map_get(g, ts_num(2999))));
     ts_map_clear(m); ts_map_set(m, ts_num(7), ts_num(1));
     CK("map direct: clear then reuse", (int)ts_map_size(m) == 1 && ts_to_num(ts_map_get(m, ts_num(7))) == 1 && ts_is_undef(ts_map_get(m, ts_num(6))));
     ts_gc_unroot(3);

@@ -31,7 +31,9 @@
 #endif
 extern char** environ;
 
+#if !TS_ISO_MODE
 static int nh_last_errno;
+#endif
 static struct timespec nh_start;
 static int nh_argc;
 static char** nh_argv;
@@ -51,14 +53,17 @@ enum {
   NH_VFS_STAT_L = 2,
   NH_VFS_REALPATH = 3,
   NH_VFS_READDIR = 4,
-  NH_VFS_FILE_SM = 5
+  NH_VFS_FILE_SM = 5,
+  NH_VFS_FILESIZE = 6
 };
 #define NH_VFS_SLOTS       131072u
 #define NH_VFS_SLOT_MASK   (NH_VFS_SLOTS - 1u)
 #define NH_VFS_PROBE_MAX   64u
 #define NH_VFS_TOTAL_BYTES (64u << 20)
-#define NH_VFS_MISSING     0xFFFFFFFFu   /* val_len: the path names nothing */
+#define NH_VFS_MISSING     0xFFFFFFFFu   /* val_len: the path names nothing (ENOENT / ENOTDIR) */
 #define NH_VFS_FOREIGN     0xFFFFFFFEu   /* val_len: a directory left to node:fs (nh_readdir_fetch_packed) */
+#define NH_VFS_UNREADABLE  0xFFFFFFFDu   /* val_len: readdir failed with EACCES/ELOOP/ENAMETOOLONG */
+#define NH_VFS_HAS_OTHER   0x80000000u   /* top bit of hdr[2] (ns): dir contains a non-REG/DIR/LNK entry */
 #define NH_VFS_SPIN_MAX    4096u
 
 typedef struct {
@@ -193,6 +198,94 @@ static tsv nh_disable_vfs_cache(tsv* a, int n){
 static int nh_is_json_path(const char* p, uint32_t len){
   return len >= 5u && p[len - 5] == '.' && p[len - 4] == 'j' && p[len - 3] == 's' && p[len - 2] == 'o' && p[len - 1] == 'n';
 }
+/* Answer stat(path, follow=1) from the parent directory's already-cached NH_VFS_READDIR listing
+   without making a syscall. Returns 1 and writes *out_kind when provably exact, 0 to fall back
+   to stat(). Safe on both case-sensitive (Linux) and case-insensitive (macOS) filesystems. */
+static int nh_vfs_stat_from_parent(const char* path, uint32_t plen, int follow, int* out_kind){
+  if (!g_vfs_enabled || !follow || plen <= 1u || path[0] != '/' || path[plen - 1u] == '/') return 0;
+  uint32_t slash = plen;
+  while (slash > 0u && path[slash - 1u] != '/') slash--;
+  if (slash == 0u) return 0;
+  slash--;
+  const char* base = path + slash + 1u;
+  uint32_t blen = plen - slash - 1u;
+  if (blen == 0u || (blen == 1u && base[0] == '.') || (blen == 2u && base[0] == '.' && base[1] == '.')) return 0;
+  uint32_t dlen = slash == 0u ? 1u : slash;
+  uint64_t dh = nh_vfs_hash(NH_VFS_READDIR, path, dlen);
+  const nh_vfs_slot* ds = nh_vfs_find(NH_VFS_READDIR, path, dlen, dh);
+  if (!ds || ds->val_len == NH_VFS_FOREIGN || ds->val_len == NH_VFS_UNREADABLE) return 0;
+  if (ds->val_len == NH_VFS_MISSING){ *out_kind = 0; return 1; }
+  if (ds->val_len < 12u) return 0;
+  const uint8_t* buf = (const uint8_t*)g_vfs + ds->val_off;
+  const uint8_t* end = buf + ds->val_len;
+  uint32_t hdr[3]; memcpy(hdr, buf, 12u);
+  uint32_t nf = hdr[0], nd = hdr[1];
+  int has_other = (hdr[2] & NH_VFS_HAS_OTHER) != 0;
+#ifdef __APPLE__
+  int base_ascii = 1;
+  for (uint32_t i = 0; i < blen; i++) if ((unsigned char)base[i] >= 0x80u){ base_ascii = 0; break; }
+  int ci_ambig = !base_ascii;
+#endif
+  const uint8_t* p = buf + 12u;
+  for (uint32_t i = 0; i < nf; i++){
+    if (p + 2u > end) return 0;
+    uint16_t l; memcpy(&l, p, 2u); p += 2u;
+    if (p + l > end) return 0;
+    if (l == blen && memcmp(p, base, blen) == 0){ *out_kind = 1; return 1; }
+#ifdef __APPLE__
+    if (!ci_ambig){
+      if (l == blen){
+        int eq = 1;
+        for (uint32_t k = 0; k < blen; k++){
+          unsigned char a = p[k], b = (unsigned char)base[k];
+          if (a >= 0x80u){ ci_ambig = 1; eq = 0; break; }
+          if (a != b){
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b){ eq = 0; break; }
+          }
+        }
+        if (eq) ci_ambig = 1;
+      } else {
+        for (uint32_t k = 0; k < l; k++) if (p[k] >= 0x80u){ ci_ambig = 1; break; }
+      }
+    }
+#endif
+    p += l;
+  }
+  for (uint32_t i = 0; i < nd; i++){
+    if (p + 2u > end) return 0;
+    uint16_t l; memcpy(&l, p, 2u); p += 2u;
+    if (p + l > end) return 0;
+    if (l == blen && memcmp(p, base, blen) == 0){ *out_kind = 2; return 1; }
+#ifdef __APPLE__
+    if (!ci_ambig){
+      if (l == blen){
+        int eq = 1;
+        for (uint32_t k = 0; k < blen; k++){
+          unsigned char a = p[k], b = (unsigned char)base[k];
+          if (a >= 0x80u){ ci_ambig = 1; eq = 0; break; }
+          if (a != b){
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b){ eq = 0; break; }
+          }
+        }
+        if (eq) ci_ambig = 1;
+      } else {
+        for (uint32_t k = 0; k < l; k++) if (p[k] >= 0x80u){ ci_ambig = 1; break; }
+      }
+    }
+#endif
+    p += l;
+  }
+  if (has_other) return 0;
+#ifdef __APPLE__
+  if (ci_ambig) return 0;
+#endif
+  *out_kind = 0;
+  return 1;
+}
 static int nh_stat_kind_raw(const char* path, uint32_t plen, int follow){
   uint8_t op = follow ? NH_VFS_STAT_F : NH_VFS_STAT_L;
   uint64_t h = 0;
@@ -200,6 +293,11 @@ static int nh_stat_kind_raw(const char* path, uint32_t plen, int follow){
     h = nh_vfs_hash(op, path, plen);
     const nh_vfs_slot* s = nh_vfs_find(op, path, plen, h);
     if (s) return (int)s->val_len;
+    int pkind = 0;
+    if (nh_vfs_stat_from_parent(path, plen, follow, &pkind)){
+      nh_vfs_put(op, path, plen, h, NULL, 0, (uint32_t)pkind);
+      return pkind;
+    }
   }
   struct stat st;
   int rc = follow ? stat(path, &st) : lstat(path, &st);
@@ -210,7 +308,13 @@ static int nh_stat_kind_raw(const char* path, uint32_t plen, int follow){
            S_ISFIFO(st.st_mode) ? 4 : S_ISSOCK(st.st_mode) ? 5 : S_ISCHR(st.st_mode) ? 6 :
            S_ISBLK(st.st_mode) ? 7 : 0;
   }
-  if (g_vfs_enabled && (!rc || nh_vfs_keeps_errno(e))) nh_vfs_put(op, path, plen, h, NULL, 0, (uint32_t)kind);
+  if (g_vfs_enabled && (!rc || nh_vfs_keeps_errno(e))){
+    nh_vfs_put(op, path, plen, h, NULL, 0, (uint32_t)kind);
+    if (follow && !rc && kind == 1 && (unsigned long long)st.st_size < (unsigned long long)NH_VFS_UNREADABLE){
+      uint64_t fh = nh_vfs_hash(NH_VFS_FILESIZE, path, plen);
+      nh_vfs_put(NH_VFS_FILESIZE, path, plen, fh, NULL, 0, (uint32_t)st.st_size);
+    }
+  }
   return kind;
 }
 
@@ -352,7 +456,7 @@ static tsv nh_read_file(tsv* a, int n){
 static tsv nh_read_file_utf8(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
-  int cache_json = 0; uint32_t plen = 0; uint64_t vh = 0;
+  int cache_json = 0, cache_miss = 0; uint32_t plen = 0; uint64_t vh = 0;
   if (g_vfs_enabled && n > 1 && ts_truthy(a[1])){
     plen = (uint32_t)strlen(path);
     if (nh_is_json_path(path, plen)){
@@ -365,13 +469,38 @@ static tsv nh_read_file_utf8(tsv* a, int n){
         if (s->val_len == 0u) return ts_new_string("", 0);
         return ts_decode_utf8_bytes((const uint8_t*)g_vfs + s->val_off, s->val_len, 0);
       }
+      int pkind = 0;
+      if (nh_vfs_stat_from_parent(path, plen, 1, &pkind) && pkind == 0){
+        nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+        free(owned);
+        nh_last_errno = ENOENT;
+        return TS_UNDEFINED;
+      }
+    } else {
+      cache_miss = 1;
+      vh = nh_vfs_hash(NH_VFS_STAT_F, path, plen);
+      const nh_vfs_slot* ss = nh_vfs_find(NH_VFS_STAT_F, path, plen, vh);
+      if (ss && (ss->val_len == 0u || ss->val_len == 2u)){
+        free(owned);
+        nh_last_errno = ss->val_len == 2u ? EISDIR : ENOENT;
+        return TS_UNDEFINED;
+      }
+      int pkind = 0;
+      if (!ss && nh_vfs_stat_from_parent(path, plen, 1, &pkind) && (pkind == 0 || pkind == 2)){
+        nh_vfs_put(NH_VFS_STAT_F, path, plen, vh, NULL, 0, (uint32_t)pkind);
+        free(owned);
+        nh_last_errno = pkind == 2 ? EISDIR : ENOENT;
+        return TS_UNDEFINED;
+      }
     }
   }
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0){
     int e = errno;
-    if (cache_json && (e == ENOENT || e == ENOTDIR))
-      nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+    if (e == ENOENT || e == ENOTDIR){
+      if (cache_json) nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+      else if (cache_miss) nh_vfs_put(NH_VFS_STAT_F, path, plen, vh, NULL, 0, 0u);
+    }
     free(owned);
     nh_last_errno = e;
     return TS_UNDEFINED;
@@ -397,6 +526,11 @@ static tsv nh_read_file_utf8(tsv* a, int n){
   }
   if ((unsigned long long)st.st_size > UINT32_MAX){ nh_last_errno = EFBIG; free(owned); close(fd); return TS_UNDEFINED; }
   size_t sz = (size_t)st.st_size;
+  if (g_vfs_enabled && sz < (size_t)NH_VFS_UNREADABLE){
+    if (!plen) plen = (uint32_t)strlen(path);
+    uint64_t fsh = nh_vfs_hash(NH_VFS_FILESIZE, path, plen);
+    nh_vfs_put(NH_VFS_FILESIZE, path, plen, fsh, NULL, 0, (uint32_t)sz);
+  }
   if (sz == 0){
     if (cache_json) nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, NULL, 0, 0);
     free(owned); close(fd); return ts_new_string("", 0);
@@ -550,8 +684,36 @@ static tsv nh_stat_kind(tsv* a, int n){
 static tsv nh_file_size(tsv* a, int n){
   char pbuf[1024]; char* owned = NULL;
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
+  uint32_t plen = g_vfs_enabled ? (uint32_t)strlen(path) : 0u;
+  uint64_t fh = 0;
+  if (g_vfs_enabled){
+    fh = nh_vfs_hash(NH_VFS_FILESIZE, path, plen);
+    const nh_vfs_slot* fs = nh_vfs_find(NH_VFS_FILESIZE, path, plen, fh);
+    if (fs){
+      free(owned);
+      return ts_num((double)fs->val_len);
+    }
+    int pkind = 0;
+    if (nh_vfs_stat_from_parent(path, plen, 1, &pkind) && pkind == 0){
+      nh_vfs_put(NH_VFS_FILESIZE, path, plen, fh, NULL, 0, 0u);
+      free(owned);
+      return ts_num(0.0);
+    }
+  }
   struct stat st;
   int rc = stat(path, &st);
+  if (g_vfs_enabled){
+    int e = rc ? errno : 0;
+    if (!rc || nh_vfs_keeps_errno(e)){
+      int kind = !rc ? (S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 :
+                        S_ISFIFO(st.st_mode) ? 4 : S_ISSOCK(st.st_mode) ? 5 : S_ISCHR(st.st_mode) ? 6 :
+                        S_ISBLK(st.st_mode) ? 7 : 0) : 0;
+      uint64_t sh = nh_vfs_hash(NH_VFS_STAT_F, path, plen);
+      nh_vfs_put(NH_VFS_STAT_F, path, plen, sh, NULL, 0, (uint32_t)kind);
+      if (rc || (unsigned long long)st.st_size < (unsigned long long)NH_VFS_UNREADABLE)
+        nh_vfs_put(NH_VFS_FILESIZE, path, plen, fh, NULL, 0, !rc ? (uint32_t)st.st_size : 0u);
+    }
+  }
   free(owned);
   return ts_num(!rc ? (double)st.st_size : 0.0);
 }
@@ -638,7 +800,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
     vh = nh_vfs_hash(NH_VFS_READDIR, path, plen);
     const nh_vfs_slot* s = nh_vfs_find(NH_VFS_READDIR, path, plen, vh);
     if (s){
-      if (s->val_len == NH_VFS_MISSING) return 0;
+      if (s->val_len == NH_VFS_MISSING || s->val_len == NH_VFS_UNREADABLE) return 0;
       if (s->val_len == NH_VFS_FOREIGN) return 2;
       *out_buf = (const uint8_t*)g_vfs + s->val_off;
       *out_len = s->val_len;
@@ -648,7 +810,9 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   DIR* dir = opendir(path);
   if (!dir){
     int oe = errno;
-    if (g_vfs_enabled && nh_vfs_keeps_errno(oe)) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0, NH_VFS_MISSING);
+    if (g_vfs_enabled && nh_vfs_keeps_errno(oe))
+      nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0,
+                 (oe == ENOENT || oe == ENOTDIR) ? NH_VFS_MISSING : NH_VFS_UNREADABLE);
     return 0;
   }
   nh_ent_item* files = NULL; uint32_t nf = 0, cf = 0;
@@ -656,6 +820,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   nh_ent_item* syms = NULL;  uint32_t ns = 0, cs = 0;
   uint32_t total_name_bytes = 0;
   int foreign = 0;
+  int has_other = 0;
   char fbuf[1536];
   struct dirent* e;
   while ((e = readdir(dir))){
@@ -672,6 +837,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
       memcpy(full, path, plen); full[plen] = '/'; memcpy(full + plen + 1, nm, nlen + 1);
       kind = nh_stat_kind_raw(full, (uint32_t)flen, 1);
       if (full != fbuf) free(full);
+      if (kind != 0 && kind != 1 && kind != 2) has_other = 1;
     } else if (e->d_type == DT_UNKNOWN){
       size_t nlen = strlen(nm);
       size_t flen = (size_t)plen + 1 + nlen;
@@ -681,6 +847,9 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
       if (lk == 3){ is_sym = 1; kind = nh_stat_kind_raw(full, (uint32_t)flen, 1); }
       else kind = lk;
       if (full != fbuf) free(full);
+      if (kind != 0 && kind != 1 && kind != 2) has_other = 1;
+    } else {
+      has_other = 1;
     }
     if (kind != 1 && kind != 2) continue;
     size_t nlen = strlen(nm);
@@ -715,7 +884,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   if (nd > 1) qsort(dirs, nd, sizeof *dirs, nh_ent_cmp);
   uint32_t packed_len = 12u + total_name_bytes;
   uint8_t* packed = (uint8_t*)malloc(packed_len);
-  uint32_t hdr[3] = { nf, nd, ns };
+  uint32_t hdr[3] = { nf, nd, ns | (has_other ? NH_VFS_HAS_OTHER : 0u) };
   memcpy(packed, hdr, 12);
   uint8_t* p = packed + 12;
   for (uint32_t i = 0; i < nf; i++){
@@ -754,7 +923,7 @@ static tsv nh_readdir_entries(tsv* a, int n){
   if (!ok) return TS_UNDEFINED;
   if (ok == 2) return TS_NULL;
   uint32_t hdr[3]; memcpy(hdr, buf, 12);
-  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2];
+  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & ~NH_VFS_HAS_OTHER;
   const uint8_t* p = buf + 12;
   tsv files = ts_new_array_compact(nf); ts_gc_root(&files);
   tsv dirs = ts_new_array_compact(nd);  ts_gc_root(&dirs);
@@ -782,35 +951,191 @@ static tsv nh_readdir_entries(tsv* a, int n){
   ts_gc_unroot(3);
   return out;
 }
-/* Parallel C pthread batch directory prefetch into g_vfs (flat list of exact directories
-   selected by the caller's glob matcher: zero wasted I/O on excluded dirs, zero JS/GC calls
-   in worker threads, and all threads pthread_join before returning for fork() safety). */
+/* Parallel C pthread batch directory prefetch into g_vfs (bounded 16-level recursive prefetch
+   skipping package/build/VCS dirs and symlinks: eliminates repeated pthread create/join waves
+   across nested source trees, zero JS/GC calls in worker threads, and all threads pthread_join
+   before returning for fork() safety). */
+#define NH_PFB_MAX_DIRS 2048u
+#define NH_PFB_MAX_DEPTH 8u
+#define NH_PFB_MAX_SKIPS 64u
 typedef struct {
-  char** paths;
-  uint32_t* lens;
+  char* paths[NH_PFB_MAX_DIRS];
+  uint32_t lens[NH_PFB_MAX_DIRS];
+  uint8_t depths[NH_PFB_MAX_DIRS];
+  uint8_t max_depth;
+  char* skip_names[NH_PFB_MAX_SKIPS];
+  uint16_t skip_nlens[NH_PFB_MAX_SKIPS];
+  uint32_t skip_ncnt;
+  char* skip_paths[NH_PFB_MAX_SKIPS];
+  uint32_t skip_plens[NH_PFB_MAX_SKIPS];
+  uint32_t skip_pcnt;
   uint32_t count;
-  uint32_t cursor; /* atomic */
+  uint32_t cursor;
+  uint32_t active;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
 } nh_pfb_batch;
+
+static int nh_pfb_skip_subdir(const char* name, uint16_t len){
+  if (len == 0u || name[0] == '.') return 1;
+  if (len == 12u && memcmp(name, "node_modules", 12u) == 0) return 1;
+  if (len == 4u && memcmp(name, "dist", 4u) == 0) return 1;
+  if (len == 5u && memcmp(name, "build", 5u) == 0) return 1;
+  if (len == 6u && memcmp(name, "target", 6u) == 0) return 1;
+  if (len == 8u && memcmp(name, "coverage", 8u) == 0) return 1;
+  if (len == 16u && memcmp(name, "bower_components", 16u) == 0) return 1;
+  if (len == 13u && memcmp(name, "jspm_packages", 13u) == 0) return 1;
+  return 0;
+}
+
+static void nh_pfb_enqueue_children(nh_pfb_batch* b, const char* parent, uint32_t plen,
+                                    uint8_t next_depth, const uint8_t* buf, uint32_t blen){
+  if (next_depth >= b->max_depth || blen < 12u) return;
+  uint32_t hdr[3]; memcpy(hdr, buf, 12u);
+  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & ~NH_VFS_HAS_OTHER;
+  if (nd == 0u || ns > 64u) return;
+  const uint8_t* end = buf + blen;
+  const uint8_t* p = buf + 12u;
+  for (uint32_t i = 0; i < nf; i++){
+    if (p + 2u > end) return;
+    uint16_t l; memcpy(&l, p, 2u); p += 2u + l;
+  }
+  const uint8_t* dirs_p = p;
+  for (uint32_t i = 0; i < nd; i++){
+    if (p + 2u > end) return;
+    uint16_t l; memcpy(&l, p, 2u); p += 2u + l;
+  }
+  const uint8_t* sym_ptrs[64];
+  uint16_t sym_lens[64];
+  for (uint32_t i = 0; i < ns; i++){
+    if (p + 2u > end) return;
+    uint16_t l; memcpy(&l, p, 2u); p += 2u;
+    if (p + l > end) return;
+    sym_ptrs[i] = p; sym_lens[i] = l;
+    p += l;
+  }
+  char* cand_paths[256];
+  uint32_t cand_lens[256];
+  uint32_t ncand = 0;
+  p = dirs_p;
+  for (uint32_t i = 0; i < nd && ncand < 256u; i++){
+    uint16_t l; memcpy(&l, p, 2u); p += 2u;
+    const char* dname = (const char*)p; p += l;
+    if (nh_pfb_skip_subdir(dname, l)) continue;
+    int skip_extra = 0;
+    for (uint32_t k = 0; k < b->skip_ncnt; k++){
+      if (b->skip_nlens[k] == l && memcmp(b->skip_names[k], dname, l) == 0){ skip_extra = 1; break; }
+    }
+    if (skip_extra) continue;
+    int is_sym = 0;
+    for (uint32_t s = 0; s < ns; s++){
+      if (sym_lens[s] == l && memcmp(sym_ptrs[s], dname, l) == 0){ is_sym = 1; break; }
+    }
+    if (is_sym) continue;
+    uint32_t clen = plen + 1u + (uint32_t)l;
+    char* copy = (char*)malloc(clen + 1u);
+    if (!copy) break;
+    memcpy(copy, parent, plen); copy[plen] = '/';
+    memcpy(copy + plen + 1u, dname, l); copy[clen] = '\0';
+    for (uint32_t k = 0; k < b->skip_pcnt; k++){
+      if (b->skip_plens[k] == clen && memcmp(b->skip_paths[k], copy, clen) == 0){ skip_extra = 1; break; }
+    }
+    if (skip_extra){ free(copy); continue; }
+    uint64_t vh = nh_vfs_hash(NH_VFS_READDIR, copy, clen);
+    if (nh_vfs_find(NH_VFS_READDIR, copy, clen, vh)){ free(copy); continue; }
+    cand_paths[ncand] = copy;
+    cand_lens[ncand] = clen;
+    ncand++;
+  }
+  if (!ncand) return;
+  pthread_mutex_lock(&b->mu);
+  uint32_t added = 0;
+  for (uint32_t i = 0; i < ncand; i++){
+    if (b->count < NH_PFB_MAX_DIRS){
+      b->paths[b->count] = cand_paths[i];
+      b->lens[b->count] = cand_lens[i];
+      b->depths[b->count] = next_depth;
+      b->count++;
+      added++;
+    } else {
+      free(cand_paths[i]);
+    }
+  }
+  if (added) pthread_cond_broadcast(&b->cv);
+  pthread_mutex_unlock(&b->mu);
+}
 
 static void* nh_pfb_worker(void* arg){
   nh_pfb_batch* b = (nh_pfb_batch*)arg;
   for (;;){
-    uint32_t i = __atomic_fetch_add(&b->cursor, 1u, __ATOMIC_RELAXED);
-    if (i >= b->count) return NULL;
+    pthread_mutex_lock(&b->mu);
+    while (b->cursor >= b->count && b->active > 0u)
+      pthread_cond_wait(&b->cv, &b->mu);
+    if (b->cursor >= b->count){
+      pthread_mutex_unlock(&b->mu);
+      return NULL;
+    }
+    uint32_t cur = b->cursor++;
+    const char* path = b->paths[cur];
+    uint32_t plen = b->lens[cur];
+    uint8_t depth = b->depths[cur];
+    b->active++;
+    pthread_mutex_unlock(&b->mu);
+
     const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
-    if (nh_readdir_fetch_packed(b->paths[i], b->lens[i], &buf, &blen, &owned) && owned)
-      free((void*)buf);
+    int ok = nh_readdir_fetch_packed(path, plen, &buf, &blen, &owned);
+    if (ok == 1 && buf)
+      nh_pfb_enqueue_children(b, path, plen, (uint8_t)(depth + 1u), buf, blen);
+    if (owned) free((void*)buf);
+
+    pthread_mutex_lock(&b->mu);
+    b->active--;
+    if (b->active == 0u && b->cursor >= b->count) pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
   }
 }
 static tsv nh_prefetch_dirs(tsv* a, int n){
   if (!g_vfs_enabled || n < 1 || !ts_is_array(a[0])) return TS_UNDEFINED;
   ts_array* arr = (ts_array*)ts_ptr(a[0]);
   uint32_t len = arr->len;
-  if (len < 4u || arr->sparse || !arr->data) return TS_UNDEFINED;
-  char** paths = (char**)malloc(sizeof(char*) * len);
-  uint32_t* lens = (uint32_t*)malloc(sizeof(uint32_t) * len);
+  if (len == 0u || arr->sparse || !arr->data) return TS_UNDEFINED;
+  nh_pfb_batch* batch = (nh_pfb_batch*)calloc(1, sizeof *batch);
+  if (!batch) return TS_UNDEFINED;
+  uint32_t max_depth = NH_PFB_MAX_DEPTH;
+  if (n >= 2 && ts_is_num(a[1])){
+    double d = ts_to_num(a[1]);
+    if (d >= 1.0 && d < (double)NH_PFB_MAX_DEPTH) max_depth = (uint32_t)d;
+  }
+  batch->max_depth = (uint8_t)max_depth;
+  if (n >= 3 && ts_is_array(a[2])){
+    ts_array* sarr = (ts_array*)ts_ptr(a[2]);
+    if (!sarr->sparse && sarr->data){
+      for (uint32_t i = 0; i < sarr->len; i++){
+        tsv item = sarr->data[i];
+        if (!ts_is_str(item)) continue;
+        char pbuf[1024]; char* owned = NULL;
+        const char* sp = nh_path_buf(item, pbuf, sizeof pbuf, &owned);
+        uint32_t slen = (uint32_t)strlen(sp);
+        while (slen > 1u && sp[slen - 1u] == '/') slen--;
+        if (slen > 0u){
+          if (sp[0] == '/'){
+            if (batch->skip_pcnt < NH_PFB_MAX_SKIPS){
+              char* copy = (char*)malloc(slen + 1u);
+              if (copy){ memcpy(copy, sp, slen); copy[slen] = '\0'; batch->skip_paths[batch->skip_pcnt] = copy; batch->skip_plens[batch->skip_pcnt] = slen; batch->skip_pcnt++; }
+            }
+          } else if (slen < 65535u && batch->skip_ncnt < NH_PFB_MAX_SKIPS){
+            char* copy = (char*)malloc(slen + 1u);
+            if (copy){ memcpy(copy, sp, slen); copy[slen] = '\0'; batch->skip_names[batch->skip_ncnt] = copy; batch->skip_nlens[batch->skip_ncnt] = (uint16_t)slen; batch->skip_ncnt++; }
+          }
+        }
+        free(owned);
+      }
+    }
+  }
+  pthread_mutex_init(&batch->mu, NULL);
+  pthread_cond_init(&batch->cv, NULL);
   uint32_t cnt = 0;
-  for (uint32_t i = 0; i < len; i++){
+  for (uint32_t i = 0; i < len && cnt < NH_PFB_MAX_DIRS; i++){
     tsv item = arr->data[i];
     if (!ts_is_str(item)) continue;
     char pbuf[1024]; char* owned = NULL;
@@ -821,34 +1146,50 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
     uint64_t vh = nh_vfs_hash(NH_VFS_READDIR, path, plen);
     if (!nh_vfs_find(NH_VFS_READDIR, path, plen, vh)){
       char* copy = (char*)malloc(plen + 1);
-      memcpy(copy, path, plen); copy[plen] = '\0';
-      paths[cnt] = copy; lens[cnt] = plen; cnt++;
+      if (copy){
+        memcpy(copy, path, plen); copy[plen] = '\0';
+        batch->paths[cnt] = copy; batch->lens[cnt] = plen; batch->depths[cnt] = 0u; cnt++;
+      }
     }
     free(owned);
   }
-  if (cnt >= 4u){
-    nh_pfb_batch batch = { paths, lens, cnt, 0u };
-    int nthreads = cnt < 6u ? (int)cnt : 6;
-    pthread_t th[6]; int started[6] = {0};
+  batch->count = cnt;
+  /* When seeded with 1..3 root directories, read them inline to discover their children before
+     deciding whether to spawn worker threads for the subtree. */
+  if (cnt >= 1u && cnt < 4u){
+    while (batch->cursor < batch->count && batch->count - batch->cursor < 4u){
+      uint32_t cur = batch->cursor++;
+      const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
+      int ok = nh_readdir_fetch_packed(batch->paths[cur], batch->lens[cur], &buf, &blen, &owned);
+      if (ok == 1 && buf)
+        nh_pfb_enqueue_children(batch, batch->paths[cur], batch->lens[cur], (uint8_t)(batch->depths[cur] + 1u), buf, blen);
+      if (owned) free((void*)buf);
+    }
+  }
+  uint32_t rem = batch->count - batch->cursor;
+  if (rem >= 4u){
+    int nthreads = rem < 8u ? (int)rem : 8;
+    pthread_t th[8]; int started[8] = {0};
     pthread_attr_t attr; pthread_attr_init(&attr);
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     for (int i = 0; i < nthreads; i++)
-      started[i] = (pthread_create(&th[i], &attr, nh_pfb_worker, &batch) == 0);
+      started[i] = (pthread_create(&th[i], &attr, nh_pfb_worker, batch) == 0);
     pthread_attr_destroy(&attr);
     int any = 0;
     for (int i = 0; i < nthreads; i++) if (started[i]){ any = 1; pthread_join(th[i], NULL); }
-    if (!any) nh_pfb_worker(&batch);
-  } else {
-    for (uint32_t i = 0; i < cnt; i++){
-      const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
-      if (nh_readdir_fetch_packed(paths[i], lens[i], &buf, &blen, &owned) && owned)
-        free((void*)buf);
-    }
+    if (!any) nh_pfb_worker(batch);
+  } else if (rem > 0u){
+    nh_pfb_worker(batch);
   }
-  for (uint32_t i = 0; i < cnt; i++) free(paths[i]);
-  free(paths); free(lens);
+  uint32_t total = batch->count;
+  for (uint32_t i = 0; i < total; i++) free(batch->paths[i]);
+  for (uint32_t i = 0; i < batch->skip_ncnt; i++) free(batch->skip_names[i]);
+  for (uint32_t i = 0; i < batch->skip_pcnt; i++) free(batch->skip_paths[i]);
+  pthread_cond_destroy(&batch->cv);
+  pthread_mutex_destroy(&batch->mu);
+  free(batch);
   return TS_UNDEFINED;
 }
 static int nh_mkdir_p(char* path, mode_t mode){
@@ -1024,7 +1365,12 @@ static tsv nh_exec_path(tsv* a, int n){
 static tsv nh_exit(tsv* a, int n){
   int code = (int)nh_num(a, n, 0, 0);
   fflush(stdout); fflush(stderr);
+#if TS_ISO_MODE
+  if (ts_worker_is_worker()) ts_worker_exit(code);
+#else
   if (ts_worker_is_worker()) _exit(code);
+#endif
+  if (!ts_has_atexit_hooks()) _exit(code);
   exit(code);
 }
 static tsv nh_pid(tsv* a, int n){ (void)a; (void)n; return ts_num((double)getpid()); }
@@ -1194,7 +1540,9 @@ static tsv nh_utf8_length_walk(ts_strview v){
 }
 /* The UTF-8 lengths of strings of a shared worker's region, kept by their readers (nh_utf8_length). */
 #define NH_UTF8LEN_SIDE 256u
+#if !TS_ISO_MODE
 static struct { const ts_string* s; uint32_t n; } g_nh_utf8len_side[NH_UTF8LEN_SIDE];
+#endif
 static tsv nh_utf8_length(tsv* a, int n){
   tsv s = nh_arg(a, n, 0);
   if (!ts_is_str(s)) return ts_num(0);
@@ -1247,7 +1595,9 @@ static tsv nh_random_bytes(tsv* a, int n){
 static tsv nh_inspect(tsv* a, int n){ return ts_util_inspect(nh_arg(a, n, 0), nh_arg(a, n, 1)); }
 /* atExit(hook): called once when the event loop ends (the program's natural end);
    a nonzero number it returns is the exit status (process.exitCode). */
+#if !TS_ISO_MODE
 static tsv nh_exit_hook = TS_UNDEFINED;
+#endif
 static tsv nh_at_exit(tsv* a, int n){
   static int rooted = 0;
   nh_exit_hook = nh_arg(a, n, 0);
@@ -1263,7 +1613,13 @@ static int nh_run_exit_hook_phase(int phase){
   tsv arg = ts_num((double)phase);
   tsv r = ts_call_value(hook, &arg, 1);
   nh_drain_ticks_and_microtasks();
-  if (phase == 1 && ts_is_num(r) && (int)ts_to_num(r) != 0){ fflush(stdout); fflush(stderr); exit((int)ts_to_num(r)); }
+  if (phase == 1 && ts_is_num(r) && (int)ts_to_num(r) != 0){
+    fflush(stdout); fflush(stderr);
+#if TS_ISO_MODE
+    if (ts_worker_is_worker()) ts_worker_exit((int)ts_to_num(r));
+#endif
+    exit((int)ts_to_num(r));
+  }
   return 1;
 }
 static void nh_run_exit_hook(void){ nh_run_exit_hook_phase(1); }
@@ -1279,16 +1635,18 @@ typedef struct nh_timer {
   int refed, active;
   struct nh_timer* next;
 } nh_timer;
+typedef struct nh_immediate { uint32_t id; tsv cb, args, ctx; int refed, active; struct nh_immediate* next; } nh_immediate;
+typedef struct nh_tick { tsv cb, args, ctx; struct nh_tick* next; } nh_tick;
+#if !TS_ISO_MODE
 static nh_timer* g_nh_timers = NULL;
 static uint32_t g_nh_next_id = 1;
 static int g_nh_refed_timers = 0;
-typedef struct nh_immediate { uint32_t id; tsv cb, args, ctx; int refed, active; struct nh_immediate* next; } nh_immediate;
 static nh_immediate* g_nh_imm_head = NULL;
 static nh_immediate* g_nh_imm_tail = NULL;
 static int g_nh_refed_immediates = 0;
-typedef struct nh_tick { tsv cb, args, ctx; struct nh_tick* next; } nh_tick;
 static nh_tick* g_nh_tick_head = NULL;
 static nh_tick* g_nh_tick_tail = NULL;
+#endif
 
 static double nh_mono_ms(void){
   struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1665,11 +2023,13 @@ static tsv nh_hash(tsv* a, int n){
    is reaped from the loop (SIGCHLD wakes the poll through a self-pipe) and its
    onExit callback gets the code or the signal's name. ---- */
 typedef struct nh_fdwatch { uint32_t id; int fd; tsv on_data, on_end; int active; struct nh_fdwatch* next; } nh_fdwatch;
+typedef struct nh_child { pid_t pid; tsv on_exit; int active; struct nh_child* next; } nh_child;
+#if !TS_ISO_MODE
 static nh_fdwatch* g_nh_fdwatches = NULL;
 static int g_nh_active_fdwatches = 0;
-typedef struct nh_child { pid_t pid; tsv on_exit; int active; struct nh_child* next; } nh_child;
 static nh_child* g_nh_children = NULL;
 static int g_nh_pending_children = 0;
+#endif
 static int g_nh_sigchld_pipe[2] = { -1, -1 };
 static void nh_sigchld(int sig){ (void)sig; int e = errno; if (g_nh_sigchld_pipe[1] >= 0){ char c = 1; (void)!write(g_nh_sigchld_pipe[1], &c, 1); } errno = e; }
 static void nh_ensure_sigchld(void){
@@ -1925,8 +2285,50 @@ static void nh_fdwatch_read(nh_fdwatch* w){
 static void nh_fdwatches_prune(void){
   for (nh_fdwatch** pp = &g_nh_fdwatches; *pp; ){ nh_fdwatch* w = *pp; if (!w->active){ *pp = w->next; free(w); } else pp = &w->next; }
 }
-/* the loop's wait: the workers' pipes, the parent's, the watched fds and the SIGCHLD pipe in one poll */
+/* the loop's wait: the workers' pipes (or thread inbox), the parent's, the watched fds and the SIGCHLD pipe */
 static void nh_wait(int timeout_ms){
+#if TS_ISO_MODE
+  if (ts_iso_inbox_drain()) return;
+  int nf = 0; for (nh_fdwatch* w = g_nh_fdwatches; w; w = w->next) if (w->active) nf++;
+  int sig = g_nh_sigchld_pipe[0] >= 0 && g_nh_pending_children > 0;
+  int has_workers = ISO()->child_workers != NULL || g_parent_watching;
+  if (nf == 0 && !sig){
+    if (has_workers) ts_iso_inbox_wait(timeout_ms);
+    else nh_sleep_ms(timeout_ms);
+    return;
+  }
+  int wake_fd = -1;
+  if (has_workers){
+    pthread_mutex_lock(&ISO()->inbox_mu);
+    if (ts_iso_inbox_has_deliverable_locked(ISO())){
+      pthread_mutex_unlock(&ISO()->inbox_mu);
+      (void)ts_iso_inbox_drain();
+      return;
+    }
+    wake_fd = ts_iso_inbox_ensure_wake_pipe_locked(ISO());
+    pthread_mutex_unlock(&ISO()->inbox_mu);
+  }
+  int total = (wake_fd >= 0 ? 1 : 0) + nf + sig;
+  if (total == 0){ nh_sleep_ms(timeout_ms); return; }
+  struct pollfd* fds = (struct pollfd*)calloc((size_t)total, sizeof *fds);
+  void** owners = (void**)calloc((size_t)total, sizeof(void*));
+  int* kinds = (int*)calloc((size_t)total, sizeof(int));   /* 0 inbox wake, 2 fdwatch, 3 sigchld */
+  int i = 0;
+  if (wake_fd >= 0){ fds[i].fd = wake_fd; fds[i].events = POLLIN; kinds[i] = 0; i++; }
+  for (nh_fdwatch* w = g_nh_fdwatches; w; w = w->next) if (w->active){ fds[i].fd = w->fd; fds[i].events = POLLIN; owners[i] = w; kinds[i] = 2; i++; }
+  if (sig){ fds[i].fd = g_nh_sigchld_pipe[0]; fds[i].events = POLLIN; kinds[i] = 3; i++; }
+  int r = poll(fds, (nfds_t)i, timeout_ms);
+  int woke_inbox = 0;
+  if (r > 0) for (int k = 0; k < i; k++){
+    if (!(fds[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+    if (kinds[k] == 0) woke_inbox = 1;
+    else if (kinds[k] == 2) nh_fdwatch_read((nh_fdwatch*)owners[k]);
+  }
+  free(fds); free(owners); free(kinds);
+  if (woke_inbox || has_workers) (void)ts_iso_inbox_drain();
+  nh_fdwatches_prune();
+  if (g_nh_pending_children) nh_reap_children();
+#else
   /* a worker that got no process has no pipe to end: its end ('error', then 'exit') is this turn's */
   for (ts_watch* w = g_watches; w; w = w->next) if (w->fd < 0){ watch_close(w); return; }
   int nw = 0; for (ts_watch* w = g_watches; w; w = w->next) nw++;
@@ -1953,10 +2355,12 @@ static void nh_wait(int timeout_ms){
   free(fds); free(owners); free(kinds);
   nh_fdwatches_prune();
   if (g_nh_pending_children) nh_reap_children();
+#endif
 }
 /* A forked worker starts with none of the parent's pending work (Node: a fresh isolate):
    the timers, immediates, ticks, watched fds and child processes are the parent's. The
    records are the child's copies of the parent's heap, left as they are. */
+#if !TS_ISO_MODE
 static void nh_fork_child_reset(void){
   g_nh_timers = NULL; g_nh_refed_timers = 0;
   g_nh_imm_head = g_nh_imm_tail = NULL; g_nh_refed_immediates = 0;
@@ -1965,6 +2369,7 @@ static void nh_fork_child_reset(void){
   g_nh_children = NULL; g_nh_pending_children = 0;
   if (g_nh_sigchld_pipe[0] >= 0){ close(g_nh_sigchld_pipe[0]); close(g_nh_sigchld_pipe[1]); g_nh_sigchld_pipe[0] = g_nh_sigchld_pipe[1] = -1; }
 }
+#endif
 static int nh_io_alive(void){ return g_nh_active_fdwatches > 0 || g_nh_pending_children > 0; }
 static void nh_mark_io_roots(gc_mark_mode mode){
   for (nh_fdwatch* w = g_nh_fdwatches; w; w = w->next){ gc_visit_slot(&w->on_data, mode, 0, 1); gc_visit_slot(&w->on_end, mode, 0, 1); }
@@ -2113,10 +2518,21 @@ static void nh_method(tsv host, const char* name, ts_code code, int arity){
   ts_set_fn_meta(fn, (uint32_t)arity, name); ts_set_cstr(host, name, fn); ts_gc_unroot(2);
 }
 static void zh_install(tsv host);   /* zlib_host.c: the zlib streams' methods */
-static void ts_garnet_node_global_init(tsv global){
-  ts_gc_root(&global);
+#if TS_ISO_MODE
+static pthread_once_t g_nh_init_once = PTHREAD_ONCE_INIT;
+static void nh_init_once(void){
   clock_gettime(CLOCK_MONOTONIC, &nh_start);
   nh_load_argv();
+}
+#endif
+static void ts_garnet_node_global_init(tsv global){
+  ts_gc_root(&global);
+#if TS_ISO_MODE
+  pthread_once(&g_nh_init_once, nh_init_once);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &nh_start);
+  nh_load_argv();
+#endif
   tsv host = ts_new_object(); ts_gc_root(&host);
   nh_method(host, "readFile", nh_read_file, 1);
   nh_method(host, "readFileUtf8", nh_read_file_utf8, 2);

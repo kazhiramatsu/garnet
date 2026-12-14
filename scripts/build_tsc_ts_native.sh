@@ -122,7 +122,11 @@ native_build() { # <extra cflags> <output executable> <pass directory>
   # the instrumented objects are keyed by this build's directory: they would
   # never be reused, so they bypass the shared cache
   case "$extra" in *-fprofile-generate*) local TSAOT_UNITS_CACHE="$pw/unit-cache" ;; esac
-  $CC -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$pw/rt.o"
+  local rt_lto=""
+  if [[ "$UNITS" == "1" && "${TSAOT_UNITS_LTO:-1}" == "1" && "${TSAOT_RT_LTO:-1}" == "1" ]]; then
+    rt_lto="-flto=thin"
+  fi
+  $CC $rt_lto -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$pw/rt.o"
   tsaot_prepare_regexp_objs "$MARKERS_C" "$pw"
   # the native matchers of the regexps the training run recorded (docs/regexp_vm_design.md)
   if [[ -n "${RX_PROFILE:-}" && -n "$TSAOT_REGEXP_OBJ_ARGS" ]]; then

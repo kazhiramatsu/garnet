@@ -54,13 +54,18 @@ tsaot_units_build() {
   fi
   # TSAOT_UNITS_INIT_OPT: the init units' flags (native -O1; "-flto=thin": like the rest)
   local initflag="${TSAOT_UNITS_INIT_OPT:--O1}"
-  if [[ "$cc $cflags" == *-fprofile-generate* ]]; then initflag="$coldflag -fno-profile-generate"; fi
+  # TSAOT_UNITS_WIDE_OPT: wide fallback units (native -Os: compact, non-LTO, cold-linked)
+  local wideflag="${TSAOT_UNITS_WIDE_OPT:--Os}"
+  if [[ "$cc $cflags" == *-fprofile-generate* ]]; then
+    initflag="$coldflag -fno-profile-generate"
+    wideflag="$coldflag -fno-profile-generate"
+  fi
   # one compile script: the cache lookup, the compile, the store
   cat > "$dir/.cc_unit.sh" <<EOF
 #!/usr/bin/env bash
 set -eu
 f="\$1"
-case "\$f" in cold_*) opt="$coldflag";; init_*) opt="$initflag";; *) opt="$ltoflag";; esac
+case "\$f" in cold_*) opt="$coldflag";; init_*) opt="$initflag";; zwide_*) opt="$wideflag";; *) opt="$ltoflag";; esac
 key=\$( { printf '%s\n' "$hhash" "$cc $cflags" "\$opt" "$ccver" "$pgohash"; cat "\$f"; } | shasum -a 256 | cut -c1-64)
 obj="$cache/\$key.o"
 if [[ -f "\$obj" ]]; then

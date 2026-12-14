@@ -33,7 +33,7 @@ export interface GarnetNodeHost {
   enableVfsCache(): boolean;
   disableVfsCache(): void;
   /** Reads directories into that cache on threads of the host's own; nothing where it is off. */
-  prefetchDirs(dirs: string[]): void;
+  prefetchDirs(dirs: string[], maxDepth?: number): void;
   mkdir(path: string, recursive: boolean, mode?: number): boolean;
   rmdir(path: string): boolean;
   unlink(path: string): boolean;

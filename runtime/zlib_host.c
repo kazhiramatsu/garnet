@@ -143,7 +143,11 @@ static int zh_run(zh_state* s, int flush){
   }
   return r;
 }
+#if TS_ISO_MODE
+static _Thread_local uint8_t zh_out[ZH_CHUNK];
+#else
 static uint8_t zh_out[ZH_CHUNK];
+#endif
 /* zlibWrite(handle, input, finish, out): the stream over the input (finishing it when `finish`),
    each piece of output pushed onto `out`. 0: the input was taken; 1: the compressed data ended
    with input left over (Node's caller decides: an error, or the end of a raw stream); -1: zlib

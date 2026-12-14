@@ -53,8 +53,13 @@ static void* tj_xrealloc(void* old, size_t n){
    GC), so no locking is needed. */
 #define TJ_CHUNK_CAP 16384u
 #define TJ_POOL_MAX 8
+#if TS_ISO_MODE
+static _Thread_local tjson_arena_chunk* g_tj_chunk_pool = NULL;
+static _Thread_local int g_tj_chunk_pool_n = 0;
+#else
 static tjson_arena_chunk* g_tj_chunk_pool = NULL;
 static int g_tj_chunk_pool_n = 0;
+#endif
 
 /* Pop the first pooled chunk large enough for `cap`; otherwise malloc one. */
 static tjson_arena_chunk* tj_chunk_get(size_t cap){

@@ -286,6 +286,28 @@ fn top_level_eq(text: &str) -> Option<usize> {
 /// The macro the emitter writes before a prototype whose function keeps its calls.
 const NO_TAIL_CALLS: &str = "TS_NO_TAIL_CALLS ";
 
+/// Executable body line count for cross-unit inlining: excludes pure local variable
+/// declarations emitted at the top of every function so small helpers with many IR temps
+/// (e.g. `CompactLinkTable.get`, `Relation.get`, `ActiveMapperCache.getCachedType`) still
+/// receive `static inline __i` copies in callers' units.
+fn inline_body_lines(body: &str) -> usize {
+    body.lines()
+        .filter(|l| {
+            let t = l.trim();
+            let is_prologue_decl = (t.starts_with("tsv v") && t.ends_with(" = TS_UNDEFINED;"))
+                || (t.ends_with(" = 0;")
+                    && (t.starts_with("long long d")
+                        || t.starts_with("int32_t d")
+                        || t.starts_with("double d")
+                        || t.starts_with("int b")))
+                || (t.starts_with("volatile ") && (t.ends_with(" = TS_UNDEFINED;") || t.ends_with(" = 0;")))
+                || t.starts_with("/* src:");
+            !is_prologue_decl
+        })
+        .count()
+        .max(1)
+}
+
 fn classify(text: String) -> Result<Item, String> {
     let t = text.trim_start();
     if t.is_empty()
@@ -472,8 +494,10 @@ fn demote_hinted_with_statics(items: Vec<Item>) -> Result<Vec<Item>, String> {
 }
 
 fn has_local_static(body: &str) -> bool {
-    // TS_ISO_IC: the threads accessor experiment keeps the plain build's copies
-    identifiers(body).iter().any(|&(s, e)| &body[s..e] == "static" || &body[s..e] == "TS_ISO_IC")
+    // TS_ISO_IC / TS_ISO_MIC: the threads accessor keeps the plain build's copies
+    identifiers(body).iter().any(|&(s, e)| {
+        matches!(&body[s..e], "static" | "TS_ISO_IC" | "TS_ISO_MIC")
+    })
 }
 
 // ---- The module initialization split (docs/startup_design.md, S1) ----
@@ -1448,11 +1472,14 @@ pub fn split(
                 name[k + 7..].chars().next().map_or(false, |c| c.is_ascii_uppercase())
             }))
     };
-    // module sizes (non-cold functions)
+    let is_wide = |name: &str| -> bool {
+        name.ends_with("__wide") || name.ends_with("__wide_d")
+    };
+    // module sizes (non-cold, non-wide functions)
     let mut module_lines: BTreeMap<u32, usize> = BTreeMap::new();
     for it in &items {
         if let Item::Func { name, lines, .. } = it {
-            if name != "main" && !is_cold(name, *lines) && !forced_unit.contains_key(name) {
+            if name != "main" && !is_cold(name, *lines) && !is_wide(name) && !forced_unit.contains_key(name) {
                 if let Some(m) = module_of(name, fn_module) {
                     *module_lines.entry(m).or_insert(0) += lines;
                 }
@@ -1474,10 +1501,12 @@ pub fn split(
     // A module above chunk_lines gets units of its own, in chunks of about
     // chunk_lines in emission order (a tail under a quarter of that joins the
     // chunk before it); smaller modules share the bins by a hash of their
-    // path; each cold function is a unit of its own. Every choice depends on
-    // the module alone, so an edit only moves functions within its module.
+    // path; each cold function is a unit of its own; wide fallback bodies are
+    // grouped into dedicated cold-linked `zwide_*.c` units so they never
+    // interleave with hot code or inflate ThinLTO hot units.
     let mut unit_of: HashMap<String, String> = HashMap::new();
     let mut module_fns: BTreeMap<u32, Vec<(String, usize)>> = BTreeMap::new();
+    let mut wide_fns: Vec<(String, usize)> = Vec::new();
     for it in &items {
         if let Item::Func { name, lines, .. } = it {
             let u = if let Some(u) = forced_unit.get(name) {
@@ -1487,6 +1516,9 @@ pub fn split(
             } else if is_cold(name, *lines) {
                 let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(48).collect();
                 Some(format!("cold_{}.c", slug))
+            } else if is_wide(name) {
+                wide_fns.push((name.clone(), *lines));
+                None
             } else if let Some(m) = module_of(name, fn_module) {
                 if module_lines[&m] > opt.chunk_lines {
                     module_fns.entry(m).or_default().push((name.clone(), *lines));
@@ -1500,6 +1532,31 @@ pub fn split(
             };
             if let Some(u) = u {
                 unit_of.insert(name.clone(), u);
+            }
+        }
+    }
+    if !wide_fns.is_empty() {
+        let mut chunks: Vec<Vec<&String>> = vec![vec![]];
+        let mut fill = 0usize;
+        let mut sizes: Vec<usize> = vec![0];
+        for (name, lines) in &wide_fns {
+            if fill > 0 && fill + lines > opt.chunk_lines {
+                chunks.push(vec![]);
+                sizes.push(0);
+                fill = 0;
+            }
+            chunks.last_mut().unwrap().push(name);
+            *sizes.last_mut().unwrap() += lines;
+            fill += lines;
+        }
+        if chunks.len() > 1 && sizes[chunks.len() - 1] < opt.chunk_lines / 4 {
+            let tail = chunks.pop().unwrap();
+            chunks.last_mut().unwrap().extend(tail);
+        }
+        for (k, chunk) in chunks.iter().enumerate() {
+            let u = format!("zwide_{}.c", k);
+            for name in chunk {
+                unit_of.insert((*name).clone(), u.clone());
             }
         }
     }
@@ -1540,9 +1597,9 @@ pub fn split(
             }
         }
     }
-    // the cold units and the module initialization's (run once) call the
-    // originals: no copies for them, and their calls make none
-    let no_copies = |u: &str| u.starts_with("cold_") || u.starts_with("init_");
+    // the cold units, wide fallback units, and the module initialization's (run once)
+    // call the originals: no copies for them, and their calls make none
+    let no_copies = |u: &str| u.starts_with("cold_") || u.starts_with("init_") || u.starts_with("zwide_");
     // A function whose calls stay calls (a recursion without an exit: its prototype says TS_NO_TAIL_CALLS)
     // has no copy: the copy would not carry the attribute, and its call of itself would become the loop
     // that spins where the program must overflow the stack (docs/exceptions_design.md).
@@ -1554,10 +1611,11 @@ pub fn split(
         })
         .collect();
     let mut cand: HashSet<String> = HashSet::new();
+    let mut same_unit_inline: HashSet<String> = HashSet::new();
     for it in &items {
-        if let Item::Func { name, body, lines, .. } = it {
+        if let Item::Func { name, body, .. } = it {
             let u = &unit_of[name];
-            if no_copies(u) || name == "main" || *lines > opt.inline_lines || has_local_static(body) || keeps_calls.contains(name.as_str()) {
+            if no_copies(u) || name == "main" || inline_body_lines(body) > opt.inline_lines || has_local_static(body) || keeps_calls.contains(name.as_str()) {
                 continue;
             }
             if callers_units.get(name).map_or(false, |us| us.iter().any(|x| x != u && !no_copies(x))) {
@@ -1565,6 +1623,11 @@ pub fn split(
                     return Err(format!("the copy's name {}__i is taken", name));
                 }
                 cand.insert(name.clone());
+            } else if callers_units.get(name).map_or(false, |us| us.contains(u)) {
+                // Small helper whose only external callers are cold/zwide/init units:
+                // still emit a C11 inline redeclaration in its own defining unit so
+                // Clang can inline same-unit calls (e.g. PendingInstantiatedMembers.state).
+                same_unit_inline.insert(name.clone());
             }
         }
     }
@@ -1673,6 +1736,16 @@ pub fn split(
                         let _ = writeln!(header, "{};", sig);
                     }
                     let entry = units.entry(u.clone()).or_default();
+                    if cand.contains(name) || same_unit_inline.contains(name) {
+                        // A C11 inline redeclaration alongside prog.h's non-inline extern prototype
+                        // preserves the single external definition while giving Clang LLVM's inlinehint
+                        // for same-unit calls (matching cross-unit static inline __i copies).
+                        let iproto = match sig.split_once(' ') {
+                            Some((attr @ ("TS_AOT_PURE" | "TS_AOT_CONST"), rest)) => format!("{attr} inline {rest}"),
+                            _ => format!("inline {sig}"),
+                        };
+                        let _ = writeln!(entry.0, "{};", iproto);
+                    }
                     let _ = writeln!(entry.1, "{}{}", sig, body.trim_end());
                 }
             }

@@ -129,6 +129,120 @@ pub fn decide_with_pretenure(
             collect_classed(&f.body, &mut coroutine_sites);
         }
     }
+    // Any cell captured by a heap-allocated closure or class value must stay on
+    // the heap: under conservative stack scanning (or minor-GC remembered-set
+    // scanning), a dead heap closure can outlive the frame in memory and be
+    // scanned after the frame's stack bytes have been reused by another call.
+    let escape_by_site: BTreeMap<u32, EscapeState> =
+        result.sites.iter().map(|se| (se.site.0, se.state)).collect();
+    let loop_stack = loop_stack_sites_enabled();
+    let mut heap_captured_bindings: BTreeSet<u32> = BTreeSet::new();
+    let mut cell_site_binding: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut heap_captured_cell_sites: BTreeSet<u32> = BTreeSet::new();
+    fn collect_heap_captures(
+        body: &[Inst],
+        in_coro: bool,
+        enable_pretenure: bool,
+        loop_stack: bool,
+        meta: &BTreeMap<u32, &SiteMeta>,
+        escape_by_site: &BTreeMap<u32, EscapeState>,
+        result: &EscapeResult,
+        local_cell_site: &BTreeMap<u32, u32>,
+        heap_bindings: &mut BTreeSet<u32>,
+        heap_sites: &mut BTreeSet<u32>,
+    ) {
+        for inst in body {
+            match inst {
+                Inst::AllocClosure { site, captures, .. } => {
+                    let pre = enable_pretenure && result.pretenure_sites.contains(&site.0);
+                    let m = meta.get(&site.0);
+                    let det = m.map(|m| m.layout_determinable).unwrap_or(false);
+                    let once = matches!(m.map(|m| m.multiplicity), Some(Multiplicity::Once));
+                    let contained = result.contained_sites.contains(&site.0);
+                    let on_stack = !in_coro
+                        && !pre
+                        && escape_by_site.get(&site.0) == Some(&EscapeState::NoEscape)
+                        && det
+                        && !contained
+                        && (once || loop_stack);
+                    if !on_stack {
+                        for cap in captures {
+                            heap_bindings.insert(cap.binding.0);
+                            if let Some(&cs) = local_cell_site.get(&cap.cell.0) {
+                                heap_sites.insert(cs);
+                            }
+                        }
+                    }
+                }
+                Inst::AllocClassValue { captures, .. } => {
+                    for cap in captures {
+                        heap_bindings.insert(cap.binding.0);
+                        if let Some(&cs) = local_cell_site.get(&cap.cell.0) {
+                            heap_sites.insert(cs);
+                        }
+                    }
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    collect_heap_captures(cond_body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                    collect_heap_captures(body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                }
+                Inst::If { then_body, else_body, .. } => {
+                    collect_heap_captures(then_body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                    collect_heap_captures(else_body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    collect_heap_captures(try_body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                    collect_heap_captures(catch_body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                    collect_heap_captures(finally_body, in_coro, enable_pretenure, loop_stack, meta, escape_by_site, result, local_cell_site, heap_bindings, heap_sites);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn collect_cell_locals(body: &[Inst], out: &mut BTreeMap<u32, u32>) {
+        for inst in body {
+            match inst {
+                Inst::AllocObject { dst, site, class_id: Some(_), .. } => {
+                    out.insert(dst.0, site.0);
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    collect_cell_locals(cond_body, out);
+                    collect_cell_locals(body, out);
+                }
+                Inst::If { then_body, else_body, .. } => {
+                    collect_cell_locals(then_body, out);
+                    collect_cell_locals(else_body, out);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    collect_cell_locals(try_body, out);
+                    collect_cell_locals(catch_body, out);
+                    collect_cell_locals(finally_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    for f in &program.functions {
+        let mut local_cell_site: BTreeMap<u32, u32> = BTreeMap::new();
+        collect_cell_locals(&f.body, &mut local_cell_site);
+        for l in &f.locals {
+            if let (Some(b), Some(&sid)) = (l.binding, local_cell_site.get(&l.id.0)) {
+                cell_site_binding.insert(sid, b.0);
+            }
+        }
+        collect_heap_captures(
+            &f.body,
+            f.is_generator || f.is_async,
+            enable_pretenure,
+            loop_stack,
+            &meta,
+            &escape_by_site,
+            result,
+            &local_cell_site,
+            &mut heap_captured_bindings,
+            &mut heap_captured_cell_sites,
+        );
+    }
     let stack_records = stack_records_enabled();
 
     result
@@ -144,6 +258,11 @@ pub fn decide_with_pretenure(
                 enable_pretenure && result.pretenure_sites.contains(&se.site.0);
             let is_cell = matches!(m.map(|m| m.kind), Some(AllocKind::Cell))
                 && classed_sites.contains(&se.site.0);
+            let cell_heap_captured = is_cell
+                && (heap_captured_cell_sites.contains(&se.site.0)
+                    || cell_site_binding
+                        .get(&se.site.0)
+                        .is_some_and(|b| heap_captured_bindings.contains(b)));
             let (strategy, reason) = if pretenured {
                 (
                     AllocStrategy::PretenuredHeap,
@@ -162,6 +281,8 @@ pub fn decide_with_pretenure(
                     && se.state == EscapeState::NoEscape
                     && once
                     && determinable
+                    && !contained
+                    && !cell_heap_captured
                     && !coroutine_sites.contains(&se.site.0)
                 {
                     (
@@ -177,22 +298,21 @@ pub fn decide_with_pretenure(
             } else {
                 match se.state {
                     EscapeState::NoEscape => {
-                        if determinable && (once || (loop_stack_sites_enabled() && !contained)) {
-                            // NoEscape + determinable -> stack. A loop-body site
+                        if determinable && !contained && (once || loop_stack) {
+                            // NoEscape + determinable + uncontained -> stack. A
+                            // site stored into a container (`contained`) can
+                            // land in a heap-allocated object/array that
+                            // outlives the C frame in memory until swept (and
+                            // can be visited by conservative stack scanning or
+                            // the minor-GC remembered set after the frame's
+                            // stack bytes are reused). A loop-body site
                             // (multiplicity Many) reuses one C slot per iteration,
-                            // which is sound ONLY if no reference outlives the
-                            // iteration; the analysis bounds containers (s316:
-                            // arr.push(new C()) collapsed every element onto one
-                            // reused stack cell) but not a local declared outside
-                            // the loop (`let a; for (...) { const o = new C(); if
-                            // (...) a = o; }` read `a` after the loop, Session 350),
-                            // so loop-body sites now take the frame arena unless
-                            // TSAOT_LOOP_STACK=1 restores the per-iteration slot
-                            // (parity oracle only).
+                            // so it stays on the frame arena unless
+                            // TSAOT_LOOP_STACK=1 is explicitly enabled.
                             (
                                 AllocStrategy::Stack,
                                 if once {
-                                    "no-escape + determinable + single-shot: stack slot / scalar-replace"
+                                    "no-escape + determinable + single-shot + uncontained: stack slot / scalar-replace"
                                 } else {
                                     "no-escape + determinable, loop-body, uncontained: per-iteration stack slot"
                                 },
@@ -200,7 +320,7 @@ pub fn decide_with_pretenure(
                         } else if determinable {
                             (
                                 AllocStrategy::FrameArena,
-                                "no-escape but loop-contained: value may outlive the iteration",
+                                "no-escape but contained or loop-body: value may outlive stack slot",
                             )
                         } else if !once {
                             (

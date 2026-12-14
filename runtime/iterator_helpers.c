@@ -4,10 +4,16 @@
    sees it like any object: the underlying iterator and its `next`, the function, the count, and, for flatMap,
    the inner iterator. */
 
+#if !TS_ISO_MODE
 static tsv g_iterator_proto = TS_NULL, g_iterator_ctor = TS_UNDEFINED, g_iter_helper_proto = TS_NULL, g_wrap_iter_proto = TS_NULL;
+#endif
 
 static ts_key ih_key(const char* name){ return ts_intern_field(name, (uint32_t)strlen(name)); }
+#if TS_ISO_MODE
+#define IH_KEY(var, text) static ts_key var##_s; ts_key var = __atomic_load_n(&var##_s, __ATOMIC_RELAXED); if (!var){ var = ih_key(text); __atomic_store_n(&var##_s, var, __ATOMIC_RELAXED); }
+#else
 #define IH_KEY(var, text) static ts_key var; if (!var) var = ih_key(text)
+#endif
 
 static int ih_object(tsv v){ return ts_object_like(v) && !ts_is_prim_cell(v); }
 

@@ -242,9 +242,12 @@ static ins_s ins_property(ins_ctx* c, tsv v, int rt, tsv key, int type, tsv desc
   if (ts_is_undef(desc)) desc = ts_get_own_property_descriptor(v, key);
   ins_s str;
   static ts_key k_value, k_get, k_set, k_enum;
-  if (!k_value){
-    k_value = ts_intern_field("value", 5); k_get = ts_intern_field("get", 3); k_set = ts_intern_field("set", 3);
-    k_enum = ts_intern_field("enumerable", 10);
+  if (!__atomic_load_n(&k_enum, __ATOMIC_ACQUIRE)){
+    ts_key kv = ts_intern_field("value", 5), kg = ts_intern_field("get", 3), ks = ts_intern_field("set", 3), ke = ts_intern_field("enumerable", 10);
+    __atomic_store_n(&k_value, kv, __ATOMIC_RELAXED);
+    __atomic_store_n(&k_get, kg, __ATOMIC_RELAXED);
+    __atomic_store_n(&k_set, ks, __ATOMIC_RELAXED);
+    __atomic_store_n(&k_enum, ke, __ATOMIC_RELEASE);
   }
   tsv value = ts_is_undef(desc) ? TS_UNDEFINED : ts_get(desc, k_value);
   if (!ts_is_undef(value)){
@@ -863,22 +866,10 @@ static int ins_iterator_preview(tsv v, ins_ctx* c, int rt, ins_list* out, char* 
   c->indentation += 2;
   if (!done){
     for (uint32_t i = 0; printed < (uint32_t)c->max_array; i++){
-      tsv key, val = TS_UNDEFINED;
-      uint64_t* order;
-      if (is_set){
-        ts_set_t* st = (ts_set_t*)ts_ptr(src);
-        if (i >= st->len) break;
-        key = st->elems[i];
-        order = st->iteration_order;
-        val = key;
-      } else {
-        ts_map* m = (ts_map*)ts_ptr(src);
-        if (i >= m->len) break;
-        key = m->keys[i];
-        order = m->iteration_order;
-        val = m->vals[i];
-      }
-      if (key == TS_MAPSET_HOLE || (double)(order ? order[i] : (uint64_t)i + 1u) <= last) continue;
+      mapset_view view = mapset_cursor_view(src);
+      if (i >= view.len) break;
+      tsv key = view.keys[i], val = view.vals[i];
+      if (key == TS_MAPSET_HOLE || mapset_order(view, i) <= last) continue;
       printed++;
       ts_gc_root(&val);
       if (entries){
@@ -899,9 +890,11 @@ static int ins_iterator_preview(tsv v, ins_ctx* c, int rt, ins_list* out, char* 
 static const char* ins_internal_iterator(tsv v){
   if (!ts_is_obj(v) || ((ts_gc_header*)ts_ptr(v))->kind != TS_KIND_OBJECT) return NULL;
   static ts_key k_ai, k_coro, k_rx;
-  if (!k_ai){
-    k_ai = ts_intern_field("__array_iterator_source", 23); k_coro = ts_intern_field("__coro", 6);
-    k_rx = ts_intern_field("__tsaot_rx_iter_re", 18);
+  if (!__atomic_load_n(&k_rx, __ATOMIC_ACQUIRE)){
+    ts_key kai = ts_intern_field("__array_iterator_source", 23), kc = ts_intern_field("__coro", 6), kr = ts_intern_field("__tsaot_rx_iter_re", 18);
+    __atomic_store_n(&k_ai, kai, __ATOMIC_RELAXED);
+    __atomic_store_n(&k_coro, kc, __ATOMIC_RELAXED);
+    __atomic_store_n(&k_rx, kr, __ATOMIC_RELEASE);
   }
   if (ts_has_own(v, k_ai)) return "Array Iterator";
   if (ts_has_own(v, k_rx)) return "RegExp String Iterator";
@@ -1125,7 +1118,9 @@ done:
   ts_gc_unroot(2);
   return early;
 }
+#if !TS_ISO_MODE
 static tsv g_inspect_custom_symbol = TS_UNDEFINED;
+#endif
 static tsv ins_inspect_fn(tsv* a, int n);
 static ins_s ins_value(ins_ctx* c, tsv v, int rt, int typed_array){
   if (ts_is_undef(v)) return ins_style(c, ins_z("undefined"), INS_S_UNDEFINED);

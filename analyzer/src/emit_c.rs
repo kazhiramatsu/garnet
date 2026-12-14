@@ -42,18 +42,22 @@ pub fn emit_program(program: &Program, result: &EscapeResult) -> String {
     }
 }
 
-/// Threads, slice A1's accessor experiment (docs/threads_design.md;
-/// `TSAOT_ISOLATE=1`): the program's per-isolate state (the site caches,
-/// GLOBALS, CLASS_PROTO, OBJECT_PROTO) is reached through `TS_ISO()`, which
-/// the runtime defines per `TS_ISO_MODE`. The default output is unchanged.
+/// Threads, per-isolate state (docs/threads_design.md; `TSAOT_ISOLATE=1` or
+/// `TSAOT_THREADS=1`): the program's per-isolate state (site caches,
+/// method site caches, GLOBALS, CLASS_PROTO, OBJECT_PROTO) is reached through
+/// `TS_ISO()`, which the runtime defines per `TS_ISO_MODE`. The default output
+/// is unchanged.
 fn iso_mode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TSAOT_ISOLATE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        std::env::var("TSAOT_ISOLATE").as_deref() == Ok("1")
+            || std::env::var("TSAOT_THREADS").as_deref() == Ok("1")
+    })
 }
 
-/// The experiment's site caches: every `static ts_prop_ic NAME =
-/// TS_PROP_IC_INIT;` becomes a pointer into the isolate's table,
-/// `ts_prop_ic* const NAME = TS_ISO_IC(k);`, and every `&NAME` the pointer.
+/// Rewrite static site caches into per-isolate table pointers:
+/// - `static ts_prop_ic NAME = TS_PROP_IC_INIT;` -> `ts_prop_ic* const NAME = TS_ISO_IC(k);`
+/// - `static ts_method_site_ic _ts_msic = { 0u, 0u, 0u, 0u, 0 };` -> `ts_method_site_ic* const _ts_msic = TS_ISO_MIC(m);`
 fn iso_site_caches(c: String) -> String {
     const DECL: &str = "static ts_prop_ic ";
     const INIT: &str = " = TS_PROP_IC_INIT;";
@@ -74,11 +78,24 @@ fn iso_site_caches(c: String) -> String {
         }
     }
     out.push_str(rest);
-    let out = out
+    const MDECL: &str = "static ts_method_site_ic _ts_msic = { 0u, 0u, 0u, 0u, 0 };";
+    let mut out2 = String::with_capacity(out.len() + out.len() / 32);
+    let mut m = 0usize;
+    let mut mrest = out.as_str();
+    while let Some(i) = mrest.find(MDECL) {
+        out2.push_str(&mrest[..i]);
+        let _ = write!(out2, "ts_method_site_ic* const _ts_msic = TS_ISO_MIC({});", m);
+        m += 1;
+        mrest = &mrest[i + MDECL.len()..];
+    }
+    out2.push_str(mrest);
+    let out2 = out2
         .replace("&_ts_pic_", "_ts_pic_")
         .replace("&_ts_method_field_ic", "_ts_method_field_ic")
-        .replace("&_ts_method_proto_ic", "_ts_method_proto_ic");
-    out.replace("@@TS_ISO_NICS@@", &k.max(1).to_string())
+        .replace("&_ts_method_proto_ic", "_ts_method_proto_ic")
+        .replace("&_ts_msic", "_ts_msic");
+    out2.replace("@@TS_ISO_NICS@@", &k.max(1).to_string())
+        .replace("@@TS_ISO_NMICS@@", &m.max(1).to_string())
 }
 
 pub fn emit_program_with_string_metrics(
@@ -393,6 +410,7 @@ fn emit_program_with_string_plans(
     set_class_dfs(&program.classes);
     set_param_class_hints(program);
     set_closed_receivers(program.closed_receivers.closed);
+    set_closed_no_proto_escape(closed_receivers() && !program_uses_get_proto_of(program));
     PRIVATE_DELETE_REACHABLE.set(private_delete_reachable(program));
     set_borrow_clones(program);
     set_method_classes(program);
@@ -428,9 +446,12 @@ fn emit_program_with_string_plans(
     set_fn_capture_counts(program);
     set_type_field_counts(program);
     set_length_fields(program);
+    *TO_INT32_PARAMS.write().unwrap() = infer_to_int32_params(program, &fclass);
+    *TO_BOOL_PARAMS.write().unwrap() = infer_to_bool_params(program, &fclass);
     let indirect_funcs = infer_indirect_funcs(program);
     set_int_store_fields(infer_int_store_fields(program, &indirect_funcs));
-    *ARRAY_FACTS.write().unwrap() = infer_array_facts(program);
+    *ARRAY_FACTS.write().unwrap() = infer_array_facts(program, &indirect_funcs);
+    *TA_FACTS.write().unwrap() = infer_typed_array_facts(program, &indirect_funcs);
     let param_facts_by_func = infer_program_param_facts(program, &indirect_funcs);
     let i64_fast = infer_i64_fast_funcs(program, &indirect_funcs, &param_facts_by_func);
     infer_int_record_slots(program, &param_facts_by_func, &i64_fast);
@@ -524,6 +545,9 @@ fn emit_program_with_string_plans(
             let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), cname(f));
         }
     }
+    // Parameter object/unfrozen facts and non-freezing call graph (Slice 2A/2B).
+    *PARAM_OBJECTS.write().unwrap() =
+        infer_param_objects_and_frozen(program, &indirect_funcs, &classes, &fclass, &direct_sigs);
     // The wide entries (docs/param_facts_design.md): the functions that have one, what a wide body
     // calls and under which names.
     let (wide_funcs_set, wide_sigs) = wide_entry_sigs(program, &fclass, &param_facts_by_func, &direct_sigs);
@@ -924,7 +948,7 @@ fn emit_program_with_string_plans(
     let nglobals = program.globals.iter().map(|g| g.id.0 as usize + 1).max().unwrap_or(0);
     if nglobals > 0 {
         if iso_mode() {
-            let _ = writeln!(s, "static tsv GLOBALS_ISO0[{}];\n#define GLOBALS (TS_ISO()->globals)", nglobals);
+            s.push_str("#define GLOBALS (TS_ISO()->globals)\n");
         } else {
             let _ = writeln!(s, "static tsv GLOBALS[{}];", nglobals);
         }
@@ -943,7 +967,7 @@ fn emit_program_with_string_plans(
 
     if let Some(maxc) = max_class {
         if iso_mode() {
-            let _ = writeln!(s, "static tsv CLASS_PROTO_ISO0[{}];\n#define CLASS_PROTO (TS_ISO()->class_proto)", maxc + 1);
+            s.push_str("#define CLASS_PROTO (TS_ISO()->class_proto)\n");
         } else {
             let _ = writeln!(s, "static tsv CLASS_PROTO[{}];", maxc + 1);
         }
@@ -1103,6 +1127,10 @@ fn emit_program_with_string_plans(
             let storage = direct_entry_storage(f);
             let _ = writeln!(direct_prototypes, "{}{} {}{} {}_d({});", keeps_calls(f), storage, attr, sig.c_ret(), cname(f), sig.c_params());
         }
+    }
+    // Emit all wide fallback bodies after all regular bodies so cold wide code
+    // never interleaves with hot functions in the binary's __TEXT segment.
+    for f in &program.functions {
         if wide_funcs_set.contains(&f.id.0) {
             // The wide entry: the body again with no fact of its parameters, calling the wide entries
             // of the functions that have one and nothing that takes an argument on trust (no numeric
@@ -1175,112 +1203,194 @@ fn emit_program_with_string_plans(
         }
     }
 
-    if iso_mode() {
-        // the site caches' table, sized once every cache is numbered
-        s.push_str("static ts_prop_ic TS_ICS_ISO0[@@TS_ISO_NICS@@];\n");
-    }
-    s.push_str("int main(void){\n");
-    if program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_species")) {
-        s.push_str("  g_species = 1;\n");
-    }
+    let has_species = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_species"));
     let names_proto_accessor = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_proto_accessor"));
+    let has_fn_poison = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_function_poison"));
+    let has_builtin_tags = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_builtin_tags"));
+    let has_has_instance = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_has_instance"));
+    let has_transfer = program.fields.iter().any(|f| matches!(f.name.as_deref(), Some("transfer") | Some("transferToFixedLength")));
+    let fn_values_init = program.functions.iter().find(|f| f.name.as_deref() == Some("__function_values_init"));
+    let has_module_init = program.functions.iter().any(|f| f.name.as_deref() == Some("__module_init"));
+
     if iso_mode() {
-        s.push_str("  TS_ISO()->ics = TS_ICS_ISO0;\n");
-        if !program.globals.is_empty() {
-            s.push_str("  TS_ISO()->globals = GLOBALS_ISO0;\n");
+        s.push_str("static void ts_iso_program_cleanup(ts_iso* iso){\n");
+        s.push_str("  free(iso->ics); iso->ics = NULL;\n");
+        s.push_str("  free(iso->mics); iso->mics = NULL;\n");
+        s.push_str("  free(iso->globals); iso->globals = NULL;\n");
+        s.push_str("  free(iso->class_proto); iso->class_proto = NULL;\n");
+        s.push_str("}\n");
+        s.push_str("static void ts_iso_program_init(int is_worker){\n");
+        s.push_str("  TS_ISO()->ics = (ts_prop_ic*)calloc(@@TS_ISO_NICS@@u, sizeof(ts_prop_ic));\n");
+        s.push_str("  TS_ISO()->mics = (ts_method_site_ic*)calloc(@@TS_ISO_NMICS@@u, sizeof(ts_method_site_ic));\n");
+        if nglobals > 0 {
+            let _ = writeln!(s, "  TS_ISO()->globals = (tsv*)calloc({}u, sizeof(tsv));", nglobals);
         }
+        if let Some(maxc) = max_class {
+            let _ = writeln!(s, "  TS_ISO()->class_proto = (tsv*)calloc({}u, sizeof(tsv));", maxc + 1);
+        }
+        s.push_str("  if (!is_worker){\n");
+        if has_species {
+            s.push_str("    g_species = 1;\n");
+        }
+        s.push_str("    ts_init_fields(FIELD_NAMES, FIELD_NAME_LENS, FIELD_NAMES_COUNT);\n");
+        if conservative_roots_enabled() {
+            s.push_str("    g_conservative_roots = 1;\n");
+        }
+        if has_transfer {
+            s.push_str("    ts_track_buffer_views();\n");
+        }
+        if site_stats_enabled() {
+            s.push_str("    ts_site_stats_init((const char**)FN_NAME, (uint32_t)(sizeof(FN_NAME) / sizeof(FN_NAME[0])));\n");
+        }
+        s.push_str("  }\n");
+        s.push_str("  ts_setup_object_proto();\n");
+        if names_proto_accessor {
+            s.push_str("  ts_define_proto_accessor();\n");
+        }
+        if has_fn_poison {
+            s.push_str("  ts_define_function_poison();\n");
+        }
+        s.push_str("  ts_setup_function_proto();\n");
+        s.push_str("  ts_setup_array_proto();\n");
+        s.push_str("  ts_setup_promise_proto();\n");
+        s.push_str("  ts_setup_map_proto();\n");
+        s.push_str("  ts_setup_set_proto();\n");
+        s.push_str("  ts_setup_weakmap_proto();\n");
+        s.push_str("  ts_setup_weakset_proto();\n");
+        s.push_str("  ts_setup_headers_proto();\n");
+        s.push_str("  ts_setup_string_proto();\n");
+        if needs_regexp {
+            s.push_str("  ts_setup_regexp_proto();\n");
+        }
+        if has_builtin_tags {
+            s.push_str("  ts_define_builtin_tags();\n");
+        }
+        if has_has_instance {
+            s.push_str("  ts_define_has_instance();\n");
+        }
+        s.push_str("  ts_setup_number_proto();\n");
+        s.push_str("  ts_setup_boolean_proto();\n");
+        s.push_str("  ts_setup_global_object();\n");
+        if closed_receivers() {
+            s.push_str("  g_closed_receivers = 1;\n");
+        }
+        s.push_str("  ts_setup_globals();\n");
         if max_class.is_some() {
-            s.push_str("  TS_ISO()->class_proto = CLASS_PROTO_ISO0;\n");
+            s.push_str("  ts_setup_prototypes();\n");
         }
-    }
-    s.push_str("  ts_init_fields(FIELD_NAMES, FIELD_NAME_LENS, FIELD_NAMES_COUNT);\n");
-    s.push_str("  ts_setup_object_proto();\n");
-    if names_proto_accessor {
-        s.push_str("  ts_define_proto_accessor();\n");
-    }
-    if program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_function_poison")) {
-        s.push_str("  ts_define_function_poison();\n");
-    }
-    // Function.prototype must be set up BEFORE the array/map/set prototypes: each
-    // proto method is boxed via ts_make_fn (which records Function.prototype
-    // at creation time), so if Function.prototype is still absent the boxed method has
-    // no prototype and `arr.push.call/.bind/.apply` (the method taken as a value)
-    // can't resolve Function.prototype.call. (object_proto stays first so the
-    // function proto can chain to Object.prototype.)
-    s.push_str("  ts_setup_function_proto();\n");
-    s.push_str("  ts_setup_array_proto();\n");
-    s.push_str("  ts_setup_promise_proto();\n");
-    s.push_str("  ts_setup_map_proto();\n");
-    s.push_str("  ts_setup_set_proto();\n");
-    s.push_str("  ts_setup_weakmap_proto();\n");
-    s.push_str("  ts_setup_weakset_proto();\n");
-    s.push_str("  ts_setup_headers_proto();\n");
-    s.push_str("  ts_setup_string_proto();\n");
-    if needs_regexp {
-        s.push_str("  ts_setup_regexp_proto();\n");
-    }
-    if program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_builtin_tags")) {
-        s.push_str("  ts_define_builtin_tags();\n");
-    }
-    if program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_has_instance")) {
-        s.push_str("  ts_define_has_instance();\n");
-    }
-    s.push_str("  ts_setup_number_proto();\n");
-    s.push_str("  ts_setup_boolean_proto();\n");
-    s.push_str("  ts_setup_global_object();\n");
-    if closed_receivers() {
-        // the runtime's raise points stop a closed program (an analysis miss)
-        s.push_str("  g_closed_receivers = 1;\n");
-    }
-    if conservative_roots_enabled() {
-        // the collectors scan the native stack for the roots the functions no
-        // longer keep in frames (docs/conservative_roots_design.md)
-        s.push_str("  g_conservative_roots = 1;\n");
-    }
-    // a program that can detach a buffer has every view registered with it (docs/resizable_buffers_design.md)
-    if program.fields.iter().any(|f| matches!(f.name.as_deref(), Some("transfer") | Some("transferToFixedLength"))) {
-        s.push_str("  ts_track_buffer_views();\n");
-    }
-    s.push_str("  ts_setup_globals();\n");
-    if site_stats_enabled() {
-        s.push_str("  ts_site_stats_init((const char**)FN_NAME, (uint32_t)(sizeof(FN_NAME) / sizeof(FN_NAME[0])));\n");
-    }
-    if max_class.is_some() {
-        s.push_str("  ts_setup_prototypes();\n");
-    }
-    s.push_str("  ts_register_classes();\n");
-    if let Some(ff) = program
-        .functions
-        .iter()
-        .find(|f| f.name.as_deref() == Some("__function_values_init"))
-    {
-        emit_entry_call(&mut s, ff);
-    }
-    // Step F: static initialization. When a __module_init exists it calls each
-    // class's __static_init at the class's source position (so static
-    // initializers observe earlier module bindings). Only when there is NO
-    // __module_init (no top-level statements at all) do we call them here, in
-    // function order, as a fallback.
-    let has_module_init = program
-        .functions
-        .iter()
-        .any(|f| f.name.as_deref() == Some("__module_init"));
-    if !has_module_init {
-        for f in program.functions.iter() {
-            if let Some(n) = f.name.as_deref() {
-                if n.starts_with("__static_init_") {
-                    emit_entry_call(&mut s, f);
+        s.push_str("  ts_register_classes();\n");
+        if let Some(ff) = fn_values_init {
+            emit_entry_call(&mut s, ff);
+        }
+        if !has_module_init {
+            for f in program.functions.iter() {
+                if let Some(n) = f.name.as_deref() {
+                    if n.starts_with("__static_init_") {
+                        emit_entry_call(&mut s, f);
+                    }
                 }
             }
         }
+        if let Some(mf) = entry_fn {
+            s.push_str("  if (!is_worker){\n");
+            emit_entry_call_noting(&mut s, mf);
+            s.push_str("  } else {\n");
+            emit_entry_call(&mut s, mf);
+            s.push_str("  }\n");
+        }
+        s.push_str("}\n");
+        s.push_str("int main(void){\n");
+        s.push_str("  ts_register_iso_hooks(ts_iso_program_init, ts_iso_program_cleanup);\n");
+        s.push_str("  ts_register_fn_table((const ts_code*)FN_TABLE, (uint32_t)(sizeof(FN_TABLE) / sizeof(FN_TABLE[0])));\n");
+        s.push_str("  ts_iso_program_init(0);\n");
+        s.push_str("  ts_run_event_loop();\n");
+        s.push_str("  if (getenv(\"TSAOT_GC_AT_EXIT\")) ts_gc_collect();\n  return 0;\n}\n");
+    } else {
+        s.push_str("int main(void){\n");
+        if has_species {
+            s.push_str("  g_species = 1;\n");
+        }
+        s.push_str("  ts_init_fields(FIELD_NAMES, FIELD_NAME_LENS, FIELD_NAMES_COUNT);\n");
+        s.push_str("  ts_setup_object_proto();\n");
+        if names_proto_accessor {
+            s.push_str("  ts_define_proto_accessor();\n");
+        }
+        if has_fn_poison {
+            s.push_str("  ts_define_function_poison();\n");
+        }
+        // Function.prototype must be set up BEFORE the array/map/set prototypes: each
+        // proto method is boxed via ts_make_fn (which records Function.prototype
+        // at creation time), so if Function.prototype is still absent the boxed method has
+        // no prototype and `arr.push.call/.bind/.apply` (the method taken as a value)
+        // can't resolve Function.prototype.call. (object_proto stays first so the
+        // function proto can chain to Object.prototype.)
+        s.push_str("  ts_setup_function_proto();\n");
+        s.push_str("  ts_setup_array_proto();\n");
+        s.push_str("  ts_setup_promise_proto();\n");
+        s.push_str("  ts_setup_map_proto();\n");
+        s.push_str("  ts_setup_set_proto();\n");
+        s.push_str("  ts_setup_weakmap_proto();\n");
+        s.push_str("  ts_setup_weakset_proto();\n");
+        s.push_str("  ts_setup_headers_proto();\n");
+        s.push_str("  ts_setup_string_proto();\n");
+        if needs_regexp {
+            s.push_str("  ts_setup_regexp_proto();\n");
+        }
+        if has_builtin_tags {
+            s.push_str("  ts_define_builtin_tags();\n");
+        }
+        if has_has_instance {
+            s.push_str("  ts_define_has_instance();\n");
+        }
+        s.push_str("  ts_setup_number_proto();\n");
+        s.push_str("  ts_setup_boolean_proto();\n");
+        s.push_str("  ts_setup_global_object();\n");
+        if closed_receivers() {
+            // the runtime's raise points stop a closed program (an analysis miss)
+            s.push_str("  g_closed_receivers = 1;\n");
+        }
+        if conservative_roots_enabled() {
+            // the collectors scan the native stack for the roots the functions no
+            // longer keep in frames (docs/conservative_roots_design.md)
+            s.push_str("  g_conservative_roots = 1;\n");
+        }
+        // a program that can detach a buffer has every view registered with it (docs/resizable_buffers_design.md)
+        if has_transfer {
+            s.push_str("  ts_track_buffer_views();\n");
+        }
+        s.push_str("  ts_setup_globals();\n");
+        if site_stats_enabled() {
+            s.push_str("  ts_site_stats_init((const char**)FN_NAME, (uint32_t)(sizeof(FN_NAME) / sizeof(FN_NAME[0])));\n");
+        }
+        if max_class.is_some() {
+            s.push_str("  ts_setup_prototypes();\n");
+        }
+        s.push_str("  ts_register_classes();\n");
+        if let Some(ff) = fn_values_init {
+            emit_entry_call(&mut s, ff);
+        }
+        // Step F: static initialization. When a __module_init exists it calls each
+        // class's __static_init at the class's source position (so static
+        // initializers observe earlier module bindings). Only when there is NO
+        // __module_init (no top-level statements at all) do we call them here, in
+        // function order, as a fallback.
+        if !has_module_init {
+            for f in program.functions.iter() {
+                if let Some(n) = f.name.as_deref() {
+                    if n.starts_with("__static_init_") {
+                        emit_entry_call(&mut s, f);
+                    }
+                }
+            }
+        }
+        if let Some(mf) = entry_fn {
+            emit_entry_call_noting(&mut s, mf);
+        }
+        // Drive the microtask/I/O event loop so async work (promises, fetch, awaits)
+        // completes before the program exits, like a JS runtime.
+        s.push_str("  ts_run_event_loop();\n");
+        s.push_str("  if (getenv(\"TSAOT_GC_AT_EXIT\")) ts_gc_collect();\n  return 0;\n}\n");
     }
-    if let Some(mf) = entry_fn {
-        emit_entry_call_noting(&mut s, mf);
-    }
-    // Drive the microtask/I/O event loop so async work (promises, fetch, awaits)
-    // completes before the program exits, like a JS runtime.
-    s.push_str("  ts_run_event_loop();\n");
-    s.push_str("  if (getenv(\"TSAOT_GC_AT_EXIT\")) ts_gc_collect();\n  return 0;\n}\n");
     let natives = crate::rx_native::take_texts();
     if !natives.is_empty() {
         s.insert_str(rx_native_at, &natives);
@@ -1505,6 +1615,7 @@ fn class_index_word(c: u32) -> u32 {
 /// the direct signature they all share (else the generic entries are used).
 struct VtPlan {
     table: String,
+    single_fn: Option<u32>,
     lo: u32,
     span: u32,
     sig: Option<DirectSig>,
@@ -1525,28 +1636,28 @@ fn vtables_enabled() -> bool {
     })
 }
 
-fn collect_method_calls(body: &[Inst], out: &mut BTreeSet<(u32, u32, Option<u32>)>) {
+fn collect_method_calls(body: &[Inst], include_unstable: bool, out: &mut BTreeSet<(u32, u32, Option<u32>)>) {
     for inst in body {
         match inst {
             Inst::Call {
-                callee: CalleeRef::Method { recv_class, method, recv_stable: true, method_field },
+                callee: CalleeRef::Method { recv_class, method, recv_stable, method_field },
                 recv: Some(_),
                 ..
-            } if recv_class.0 != u32::MAX => {
+            } if recv_class.0 != u32::MAX && (*recv_stable || include_unstable) => {
                 out.insert((recv_class.0, method.0, method_field.map(|f| f.0)));
             }
             Inst::If { then_body, else_body, .. } => {
-                collect_method_calls(then_body, out);
-                collect_method_calls(else_body, out);
+                collect_method_calls(then_body, include_unstable, out);
+                collect_method_calls(else_body, include_unstable, out);
             }
             Inst::Loop { cond_body, body, .. } => {
-                collect_method_calls(cond_body, out);
-                collect_method_calls(body, out);
+                collect_method_calls(cond_body, include_unstable, out);
+                collect_method_calls(body, include_unstable, out);
             }
             Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
-                collect_method_calls(try_body, out);
-                collect_method_calls(catch_body, out);
-                collect_method_calls(finally_body, out);
+                collect_method_calls(try_body, include_unstable, out);
+                collect_method_calls(catch_body, include_unstable, out);
+                collect_method_calls(finally_body, include_unstable, out);
             }
             _ => {}
         }
@@ -1554,14 +1665,14 @@ fn collect_method_calls(body: &[Inst], out: &mut BTreeSet<(u32, u32, Option<u32>
 }
 
 /// The implementations a call of `method` on a receiver of class `c` can
-/// reach, by class index, when a table can dispatch it: the interval's
-/// classes are stable (no prototype relinked, no method reassigned), no
-/// class on a chain has an own field of the method's name (an instance
-/// property would shadow the method), the implementations take `this` and
-/// capture nothing (a table entry has no environment), and there are two at
-/// least (one is a direct call already).
+/// reach, by class index, when a guarded direct call or table can dispatch it:
+/// the interval's classes (and defining ancestors) are stable (no prototype
+/// relinked, no method reassigned), no class on a chain has an own field or
+/// conflicting member of the same property name shadowing it, and the
+/// implementations take `this` and capture nothing.
 fn plan_vtable(
     classes: &BTreeMap<u32, &ClassDef>,
+    fields_by_units: &BTreeMap<Vec<u16>, Vec<u32>>,
     c: u32,
     method: u32,
     method_field: Option<u32>,
@@ -1569,12 +1680,38 @@ fn plan_vtable(
     takes_this: &BTreeMap<u32, bool>,
 ) -> Option<(Vec<Option<u32>>, Option<DirectSig>)> {
     let dfs = class_dfs();
+    if !dfs.ranged.contains(&c) {
+        return None;
+    }
     let lo = *dfs.index.get(&c)?;
     let span = *dfs.span.get(&c)?;
     let mut by_index: BTreeMap<u32, u32> = BTreeMap::new();
     for (&k, &i) in &dfs.index {
         if i >= lo && i < lo + span {
             by_index.insert(i, k);
+        }
+    }
+    let mut prop_units_set: BTreeSet<Vec<u16>> = BTreeSet::new();
+    let mut shadow_fields: BTreeSet<u32> = BTreeSet::new();
+    if let Some(mf) = method_field {
+        shadow_fields.insert(mf);
+    }
+    for i in lo..lo + span {
+        let k = *by_index.get(&i)?;
+        let mut cur = Some(k);
+        while let Some(id) = cur {
+            let cd = classes.get(&id)?;
+            for m in &cd.own_methods {
+                if m.name.0 == method {
+                    if let Some(u) = method_prop_name_units(m) {
+                        if let Some(fids) = fields_by_units.get(&u) {
+                            shadow_fields.extend(fids.iter().copied());
+                        }
+                        prop_units_set.insert(u);
+                    }
+                }
+            }
+            cur = cd.parent.map(|p| p.0);
         }
     }
     let mut impls: Vec<Option<u32>> = Vec::with_capacity(span as usize);
@@ -1588,14 +1725,34 @@ fn plan_vtable(
         let mut cur = Some(k);
         while let Some(id) = cur {
             let cd = classes.get(&id)?;
-            if let Some(mf) = method_field {
-                if cd.own_fields.iter().any(|f| f.0 == mf) {
-                    return None;
-                }
+            if !cd.stable {
+                return None;
+            }
+            if !shadow_fields.is_empty() && cd.own_fields.iter().any(|f| shadow_fields.contains(&f.0)) {
+                return None;
             }
             if found.is_none() {
-                if let Some(m) = cd.own_methods.iter().find(|m| m.name.0 == method && m.kind == MethodKind::Method) {
+                if let Some(m) = cd.own_methods.iter().find(|m| {
+                    m.name.0 == method && matches!(m.kind, MethodKind::Method | MethodKind::Getter | MethodKind::Setter)
+                }) {
+                    if let Some(u) = method_prop_name_units(m) {
+                        let conflict = cd.own_methods.iter().any(|o| {
+                            o.name.0 != method
+                                && method_prop_name_units(o).as_ref() == Some(&u)
+                                && (m.kind == MethodKind::Method || o.kind == MethodKind::Method)
+                        });
+                        if conflict {
+                            return None;
+                        }
+                    }
                     found = Some(m.func.0);
+                } else if !prop_units_set.is_empty() {
+                    let shadowed = cd.own_methods.iter().any(|o| {
+                        method_prop_name_units(o).is_some_and(|u| prop_units_set.contains(&u))
+                    });
+                    if shadowed {
+                        return None;
+                    }
                 }
             }
             cur = cd.parent.map(|p| p.0);
@@ -1603,7 +1760,7 @@ fn plan_vtable(
         impls.push(found);
     }
     let distinct: BTreeSet<u32> = impls.iter().flatten().copied().collect();
-    if distinct.len() < 2 {
+    if distinct.is_empty() {
         return None;
     }
     for &f in &distinct {
@@ -1634,8 +1791,8 @@ fn plan_vtable(
     Some((impls, sig))
 }
 
-/// Emit the dispatch tables of the program's virtual calls (after the
-/// function prototypes) and remember their plans for the call sites.
+/// Emit the dispatch tables of the program's virtual and guarded-cast calls
+/// (after the function prototypes) and remember their plans for the call sites.
 fn emit_vtables(
     s: &mut String,
     program: &Program,
@@ -1648,40 +1805,132 @@ fn emit_vtables(
     if !class_index_enabled() || !vtables_enabled() {
         return;
     }
+    let mut fields_by_units: BTreeMap<Vec<u16>, Vec<u32>> = BTreeMap::new();
+    for fi in &program.fields {
+        let u = field_name_units(fi);
+        if !u.is_empty() {
+            fields_by_units.entry(u).or_default().push(fi.id.0);
+        }
+    }
     let mut calls: BTreeSet<(u32, u32, Option<u32>)> = BTreeSet::new();
     for f in &program.functions {
-        collect_method_calls(&f.body, &mut calls);
+        collect_method_calls(&f.body, true, &mut calls);
     }
     let dfs = class_dfs();
     for (c, m, mf) in calls {
         if VT_PLANS.with(|p| p.borrow().contains_key(&(c, m))) {
             continue;
         }
-        let Some((impls, sig)) = plan_vtable(classes, c, m, mf, direct_sigs, takes_this) else { continue };
-        let table = format!("VT_{}_{}", c, m);
-        let entries: Vec<String> = impls
-            .iter()
-            .map(|f| match f {
-                Some(f) => {
-                    if sig.is_some() {
-                        format!("(void*){}_d", fn_name(*f))
-                    } else {
-                        format!("(void*){}", fn_name(*f))
+        let Some((impls, sig)) = plan_vtable(classes, &fields_by_units, c, m, mf, direct_sigs, takes_this) else { continue };
+        let distinct: BTreeSet<u32> = impls.iter().flatten().copied().collect();
+        let single_fn = if distinct.len() == 1 && impls.iter().all(|x| x.is_some()) {
+            distinct.into_iter().next()
+        } else {
+            None
+        };
+        let table = if single_fn.is_some() {
+            String::new()
+        } else {
+            let table = format!("VT_{}_{}", c, m);
+            let entries: Vec<String> = impls
+                .iter()
+                .map(|f| match f {
+                    Some(f) => {
+                        if sig.is_some() {
+                            format!("(void*){}_d", fn_name(*f))
+                        } else {
+                            format!("(void*){}", fn_name(*f))
+                        }
                     }
-                }
-                None => "(void*)0".to_string(),
-            })
-            .collect();
-        let _ = writeln!(s, "static void* const {}[{}] = {{{}}};", table, impls.len(), entries.join(", "));
-        let plan = VtPlan { table, lo: dfs.index[&c] + 1, span: dfs.span[&c], sig };
+                    None => "(void*)0".to_string(),
+                })
+                .collect();
+            let _ = writeln!(s, "static void* const {}[{}] = {{{}}};", table, impls.len(), entries.join(", "));
+            table
+        };
+        let plan = VtPlan { table, single_fn, lo: dfs.index[&c] + 1, span: dfs.span[&c], sig };
         VT_PLANS.with(|p| p.borrow_mut().insert((c, m), std::rc::Rc::new(plan)));
     }
 }
 
-/// A virtual call through its table: a sized instance of the receiver class
+fn compact_head_enabled() -> bool {
+    std::env::var("TSAOT_COMPACT_HEAD")
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or(true)
+}
+
+fn format_vtable_direct_args(ctx: &Ctx, sig: &DirectSig, argv: &[u32]) -> String {
+    let mut parts: Vec<String> = vec![ctx.val(argv[0])];
+    for (i, kind) in sig.kinds.iter().enumerate().skip(1) {
+        parts.push(match argv.get(i) {
+            Some(a) => match kind {
+                ParamKind::Boxed => ctx.val(*a),
+                ParamKind::F64 => ctx.num(*a),
+                ParamKind::I64 => {
+                    if ctx.int_local.contains(a) {
+                        format!("d{}", a)
+                    } else {
+                        format!("(long long)({})", ctx.num(*a))
+                    }
+                }
+                ParamKind::I32 => {
+                    if ctx.int_local.contains(a) {
+                        format!("(long long)(int32_t)(uint32_t)d{}", a)
+                    } else {
+                        format!("(long long)ts_to_int32({})", ctx.num(*a))
+                    }
+                }
+                ParamKind::Bool => ctx.truthy_arg(*a),
+            },
+            None => match kind {
+                ParamKind::Boxed => "TS_UNDEFINED".to_string(),
+                ParamKind::F64 => "0.0".to_string(),
+                ParamKind::I64 | ParamKind::I32 => "0LL".to_string(),
+                ParamKind::Bool => "0".to_string(),
+            },
+        });
+    }
+    parts.join(", ")
+}
+
+/// A virtual call through its table (or guarded direct call when all classes in
+/// the interval share one implementation): a sized instance of the receiver class
 /// or a subclass calls its class's implementation; anything else (or after a
 /// prototype was relinked) takes the prototype lookup that follows.
 fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst: &Option<LocalId>) {
+    let shadow = if shadow_guard_enabled() { " && !(_vo->shape & TS_SHAPE_HAS_EXT_BIT)" } else { "" };
+    if let Some(f) = plan.single_fn {
+        let recv_expr = if plan.sig.is_some() { ctx.val(argv[0]) } else { "_a[0]".to_string() };
+        let _ = writeln!(
+            s,
+            "    {{ ts_object* _vo = ts_is_obj({recv}) ? (ts_object*)ts_obj_ptr({recv}) : NULL; uint32_t _vk = _vo ? _vo->cls - {lo}u : UINT32_MAX;",
+            recv = recv_expr,
+            lo = plan.lo,
+        );
+        let _ = writeln!(
+            s,
+            "    if ({cond}) {{",
+            cond = branch_hint("TS_RT_LIKELY", &format!("_vk < {}u{}{}", plan.span, relink_guard(), shadow)),
+        );
+        match &plan.sig {
+            Some(sig) => {
+                let args_s = format_vtable_direct_args(ctx, sig, argv);
+                let call = format!("{}_d({})", ctx.fn_name_of(f), args_s);
+                s.push_str(&ctx.set_call_result(dst, &call, sig.ret));
+            }
+            None => {
+                let call = format!("{}(_a, {})", ctx.fn_name_of(f), argv.len());
+                match dst {
+                    Some(d) => s.push_str(&ctx.set_val(d.0, &call)),
+                    None => {
+                        let _ = writeln!(s, "    {};", call);
+                    }
+                }
+            }
+        }
+        s.push_str("    } else {\n");
+        return;
+    }
     let _ = writeln!(
         s,
         "    {{ ts_object* _vo = ts_is_obj(_a[0]) ? (ts_object*)ts_obj_ptr(_a[0]) : NULL; uint32_t _vk = _vo ? _vo->cls - {lo}u : UINT32_MAX; void* _vf = (_vk < {span}u{relinked}{shadow}) ? {t}[_vk] : NULL;",
@@ -1689,35 +1938,14 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
         span = plan.span,
         relinked = relink_guard(),
         // an instance with own dynamic properties may shadow the method: the lookup path
-        shadow = if shadow_guard_enabled() { " && !((const ts_sized_head*)_vo)->dyn" } else { "" },
+        shadow = shadow,
         t = plan.table
     );
-    s.push_str("    if (_vf) {
-");
+    let _ = writeln!(s, "    if ({}) {{", branch_hint("TS_RT_LIKELY", "_vf"));
     match &plan.sig {
         Some(sig) => {
-            let mut parts: Vec<String> = vec![ctx.val(argv[0])];
-            for (i, kind) in sig.kinds.iter().enumerate().skip(1) {
-                parts.push(match argv.get(i) {
-                    Some(a) => match kind {
-                        ParamKind::Boxed => ctx.val(*a),
-                        ParamKind::F64 => ctx.num(*a),
-                        ParamKind::I64 => {
-                            if ctx.int_local.contains(a) {
-                                format!("d{}", a)
-                            } else {
-                                format!("(long long)({})", ctx.num(*a))
-                            }
-                        }
-                    },
-                    None => match kind {
-                        ParamKind::Boxed => "TS_UNDEFINED".to_string(),
-                        ParamKind::F64 => "0.0".to_string(),
-                        ParamKind::I64 => "0".to_string(),
-                    },
-                });
-            }
-            let call = format!("(({} (*)({}))_vf)({})", sig.c_ret(), sig.c_params(), parts.join(", "));
+            let args_s = format_vtable_direct_args(ctx, sig, argv);
+            let call = format!("(({} (*)({}))_vf)({})", sig.c_ret(), sig.c_params(), args_s);
             s.push_str(&ctx.set_call_result(dst, &call, sig.ret));
         }
         None => {
@@ -1730,8 +1958,7 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
             }
         }
     }
-    s.push_str("    } else {
-");
+    s.push_str("    } else {\n");
 }
 
 /// Emit a class field-descriptor table + a registrar so the runtime inspector
@@ -1767,8 +1994,13 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
     for (cid, fields) in &typed {
         let _ = writeln!(s, "static ts_class_field CLASS_FIELDS_{}[] = {{", cid);
         for (fid, kind) in fields {
-            // (an array field's level, which the runtime's stores by key keep: `ts_class_field.fact`)
-            let fact = ARRAY_FACTS.read().unwrap().field_level(*cid, *fid, &classes);
+            // (an array or typed-array field's level, which the runtime's stores by key keep: `ts_class_field.fact`)
+            let arr_fact = ARRAY_FACTS.read().unwrap().field_level(*cid, *fid, &classes);
+            let fact = if arr_fact != ARR_NONE {
+                arr_fact
+            } else {
+                TA_FACTS.read().unwrap().field_c_fact(*cid, *fid, &classes)
+            };
             let _ = writeln!(
                 s,
                 "  {{ {}u, offsetof(struct {}, f{}), {}{} }},",
@@ -1776,7 +2008,7 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
                 struct_name(*cid),
                 fid,
                 kind,
-                if fact == ARR_NONE { String::new() } else { format!(", {}", fact) }
+                if fact == 0 { String::new() } else { format!(", {}", fact) }
             );
         }
         s.push_str("};\n");
@@ -1822,15 +2054,21 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
     // Class VALUE support: register each instantiated class's instance size +
     // prototype by class id, so a runtime `new K()` (K a class value) can
     // allocate the right typed instance and wire its prototype.
+    let reg_meta_fn = if compact_head_enabled() {
+        "ts_register_class_meta_compact"
+    } else {
+        "ts_register_class_meta"
+    };
     for c in &program.classes {
-        if c.instantiated && !fast_internal_ctx(c) {
+        if c.instantiated && (!fast_internal_ctx(c) || compact_head_enabled()) {
             if let Some((_, fields)) = typed.iter().find(|(cid, _)| *cid == c.id.0) {
-                let _ = writeln!(s, "  ts_register_class_meta({}u, sizeof(struct {}), CLASS_PROTO[{}], CLASS_FIELDS_{}, {});",
-                    c.id.0, struct_name(c.id.0), c.id.0, c.id.0, fields.len());
+                let _ = writeln!(s, "  {}({}u, sizeof(struct {}), CLASS_PROTO[{}], CLASS_FIELDS_{}, {});",
+                    reg_meta_fn, c.id.0, struct_name(c.id.0), c.id.0, c.id.0, fields.len());
             } else {
                 let _ = writeln!(
                     s,
-                    "  ts_register_class_meta({}u, sizeof(struct {}), CLASS_PROTO[{}], NULL, 0);",
+                    "  {}({}u, sizeof(struct {}), CLASS_PROTO[{}], NULL, 0);",
+                    reg_meta_fn,
                     c.id.0,
                     struct_name(c.id.0),
                     c.id.0
@@ -1862,11 +2100,13 @@ fn emit_class_layout(s: &mut String, classes: &BTreeMap<u32, &ClassDef>) {
         );
     }
     s.push('\n');
+    let head_ty = if compact_head_enabled() { "ts_compact_head" } else { "ts_sized_head" };
     for &cid in &order {
         let _ = writeln!(s, "struct {} {{", struct_name(cid));
-        s.push_str("  ts_sized_head header;\n");
+        let _ = writeln!(s, "  {} header;", head_ty);
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        emit_field_chain(s, cid, classes, &mut seen);
+        let mut cur_off: usize = 0;
+        emit_field_chain(s, cid, classes, &mut seen, &mut cur_off);
         let _ = writeln!(s, "}};");
     }
     s.push('\n');
@@ -1876,10 +2116,11 @@ fn emit_field_chain(
     cid: u32,
     classes: &BTreeMap<u32, &ClassDef>,
     seen: &mut std::collections::HashSet<u32>,
+    cur_off: &mut usize,
 ) {
     if let Some(c) = classes.get(&cid) {
         if let Some(p) = c.parent {
-            emit_field_chain(s, p.0, classes, seen);
+            emit_field_chain(s, p.0, classes, seen, cur_off);
         }
         let mut own: Vec<_> = c.own_fields.iter()
             .filter(|f| seen.insert(f.0))
@@ -1887,9 +2128,24 @@ fn emit_field_chain(
             .collect();
         if pack_structs_enabled() {
             // Keep the inherited prefix intact and preserve declaration order within each width.
-            own.sort_by_key(|(_, kind)| std::cmp::Reverse(kind.width()));
+            // When the inherited prefix ends at a 4-byte boundary (leaving a 4-byte trailing hole
+            // before any 8-byte field), place one 4-byte own field first to fill that hole.
+            let mut w8: Vec<_> = Vec::new();
+            let mut w4: Vec<_> = Vec::new();
+            for item in own {
+                if item.1.width() == 4 { w4.push(item); } else { w8.push(item); }
+            }
+            own = Vec::with_capacity(w8.len() + w4.len());
+            if *cur_off % 8 == 4 && !w4.is_empty() {
+                own.push(w4.remove(0));
+            }
+            own.extend(w8);
+            own.extend(w4);
         }
         for (field, kind) in own {
+            let w = kind.width();
+            *cur_off = (*cur_off + w - 1) & !(w - 1);
+            *cur_off += w;
             let _ = writeln!(s, "  {} f{};", kind.c_type(), field);
         }
     }
@@ -1953,11 +2209,16 @@ struct ScalarStringSlice {
 }
 
 struct Ctx<'a> {
+    use_pic: bool,
+    bool_params: BTreeSet<u32>,
     unboxed: BTreeSet<u32>,
     int_local: BTreeSet<u32>, // unboxed locals proven safe to store as int64_t
     /// Unboxed doubles whose every use is a bitwise operand (or a copy into
     /// such a local): ToInt32 once at each definition, `(int32_t)` at the uses.
     int32_use: BTreeSet<u32>,
+    /// Unboxed integer TypedArray loads whose every use is an equality comparison against an
+    /// `int_local`: stored as `long long` with `INT64_MIN` for out-of-bounds (`NaN` sentinel).
+    ta_int_cmp: BTreeSet<u32>,
     /// the integer locals stored as int32_t (int32_narrow_locals)
     narrow: BTreeSet<u32>,
     numeric_facts: BTreeMap<u32, NumFact>,
@@ -2007,6 +2268,10 @@ struct Ctx<'a> {
     frozen_elide: BTreeSet<usize>,
     /// Dominated private element checks, keyed by instruction address.
     private_elide: BTreeSet<usize>,
+    /// Flow-sensitive `instanceof.class:<cid>` class proofs for LoadField/StoreField, keyed by inst address.
+    narrowed_fields: BTreeMap<usize, u32>,
+    /// Flow-sensitive non-nullish (`!== undefined` on `Object | undefined`) receiver proofs, keyed by inst address.
+    narrowed_obj_fields: BTreeSet<usize>,
     /// the root frame is linked only around slow paths (see lazy_frames_enabled)
     lazy_frame: bool,
     /// the lazy frame's locals live in C locals (lazy_homes_enabled); the
@@ -2077,6 +2342,12 @@ struct Ctx<'a> {
     /// The proof-check build: the locals the program's array fields and returns give a level (`array_locals`),
     /// asserted where a field's read or a call defines one.
     fact_arrays: BTreeMap<u32, u8>,
+    /// Locals proven to hold a TypedArray of element kind `0..=8` at every use (`ta_locals`).
+    known_typedarrays: BTreeMap<u32, u8>,
+    /// Locals proven to hold a TypedArray of element kind `0..=8`, `undefined`, or `null`.
+    maybe_typedarrays: BTreeMap<u32, u8>,
+    /// The proof-check build: locals given a typed-array fact (`16+e` always, `32+e` maybe).
+    fact_tas: BTreeMap<u32, u8>,
     /// The entry without a frame being emitted (docs/frameless_entry_design.md): the statement by
     /// which a path that would call or store leaves for the function in full, and the name it
     /// calls. A guarded field read's failing side leaves too.
@@ -2084,9 +2355,12 @@ struct Ctx<'a> {
     /// label-id allocator for the plain finally lowering (interior mutability so
     /// emit_inst can allocate fresh labels through a shared &Ctx).
     label_ctr: std::cell::Cell<u32>,
-    /// Stack of (top_label, end_label, handler_depth) for loops emitted in the plain finally
-    /// path, so a break/continue crossing a finally can target the right loop.
-    loop_labels: std::cell::RefCell<Vec<(u32, u32, u32)>>,
+    /// Stack of (top_label, end_label, handler_depth, switch_depth) for loops, so a
+    /// break/continue crossing a finally or a synthesized C `switch` targets the right loop.
+    loop_labels: std::cell::RefCell<Vec<(u32, u32, u32, u32)>>,
+    /// Nesting depth of synthesized C `switch` statements (`emit_switch_chain`), so an
+    /// unlabeled `Inst::Break` inside a switch emits `goto L<end>;` instead of C `break;`.
+    switch_depth: std::cell::Cell<u32>,
     /// typed-array receivers hoisted by the enclosing loops (slice P):
     /// local -> (element kind, the loop's top label)
     ta_hoisted: std::cell::RefCell<BTreeMap<u32, (u8, u32)>>,
@@ -2290,6 +2564,8 @@ impl<'a> Ctx<'a> {
     fn val(&self, id: u32) -> String {
         if self.json_locals.contains(&id) {
             format!("ts_json_dom_to_tsv(j{})", id)
+        } else if self.bool_params.contains(&id) {
+            format!("ts_bool(b{})", id)
         } else if self.int_local.contains(&id) {
             format!("{}((double)d{})", nonnan_boxer(), id)
         } else if self.unboxed.contains(&id) {
@@ -2448,6 +2724,8 @@ impl<'a> Ctx<'a> {
         // AND not NaN (NaN != 0 is true in C but NaN is falsy in JS).
         if self.json_locals.contains(&id) {
             format!("tjson_truthy(j{})", id)
+        } else if self.bool_params.contains(&id) {
+            format!("b{}", id)
         } else if self.int_local.contains(&id) {
             format!("(d{} != 0)", id)
         } else if self.unboxed.contains(&id) {
@@ -2460,6 +2738,16 @@ impl<'a> Ctx<'a> {
             format!("ts_truthy_bool({})", self.vname(id))
         } else {
             format!("ts_truthy_fast({})", self.vname(id))
+        }
+    }
+    fn truthy_arg(&self, id: u32) -> String {
+        if self.bool_params.contains(&id) {
+            return format!("b{}", id);
+        }
+        match self.tag_consts.get(&id).copied() {
+            Some("TS_TRUE") => "1".to_string(),
+            Some("TS_FALSE" | "TS_UNDEFINED" | "TS_NULL") => "0".to_string(),
+            _ => self.truthy(id),
         }
     }
     fn fresh_label(&self) -> u32 {
@@ -3065,12 +3353,442 @@ fn may_freeze_instances() -> bool {
 fn frozen_tests_on() -> bool {
     frozen_stores_enabled() && may_freeze_instances()
 }
+fn frozen_elide_v2_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_FROZEN_ELIDE_V2").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+fn collect_block_defs(block: &[Inst], out: &mut BTreeSet<u32>) {
+    for inst in block {
+        if let Some(d) = inst_def(inst) {
+            out.insert(d);
+        }
+        match inst {
+            Inst::If { then_body, else_body, .. } => {
+                collect_block_defs(then_body, out);
+                collect_block_defs(else_body, out);
+            }
+            Inst::Loop { cond_body, body, .. } => {
+                collect_block_defs(cond_body, out);
+                collect_block_defs(body, out);
+            }
+            Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                if let Some(v) = catch_var {
+                    out.insert(v.0);
+                }
+                collect_block_defs(try_body, out);
+                collect_block_defs(catch_body, out);
+                collect_block_defs(finally_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+fn is_prim_local(l: u32, unboxed: &BTreeSet<u32>, int_local: &BTreeSet<u32>, prim_kind: &BTreeSet<u32>) -> bool {
+    unboxed.contains(&l) || int_local.contains(&l) || prim_kind.contains(&l)
+}
+/// Locals proven by their definitions to hold only JS primitive values (number, string, boolean,
+/// null, undefined, bigint, symbol), never an object with user `toString`/`valueOf` hooks.
+fn known_prim_locals(body: &[Inst], params: &[LocalId]) -> BTreeSet<u32> {
+    let mut flat = Vec::new();
+    flatten_inst(body, &mut flat);
+    let param_set: BTreeSet<u32> = params.iter().map(|p| p.0).collect();
+    let mut catch_set: BTreeSet<u32> = BTreeSet::new();
+    let mut defs: BTreeMap<u32, Vec<&Inst>> = BTreeMap::new();
+    for inst in &flat {
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            catch_set.insert(v.0);
+        }
+        if let Some(d) = inst_def_local(inst) {
+            defs.entry(d).or_default().push(*inst);
+        }
+    }
+    let mut prims: BTreeSet<u32> = defs
+        .keys()
+        .copied()
+        .filter(|d| !param_set.contains(d) && !catch_set.contains(d))
+        .collect();
+    loop {
+        let before = prims.len();
+        let snap = prims.clone();
+        prims.retain(|&d| {
+            defs[&d].iter().all(|inst| match inst {
+                Inst::Const { .. }
+                | Inst::ArrayLen { .. }
+                | Inst::StringLen { .. }
+                | Inst::GenericLen { .. }
+                | Inst::HasField { .. }
+                | Inst::HasFieldDynamic { .. } => true,
+                Inst::Copy { src, .. } => snap.contains(&src.0),
+                Inst::UnOp { op, .. } if matches!(op.as_str(), "!" | "typeof" | "void" | "~" | "nullish" | "isundef") => true,
+                Inst::BinOp { op, lhs, rhs, .. } => {
+                    matches!(op.as_str(), "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "^" | "<<" | ">>" | ">>>" | "-" | "*" | "/" | "%" | "**")
+                        || (op == "+" && snap.contains(&lhs.0) && snap.contains(&rhs.0))
+                }
+                Inst::CallBuiltin { builtin, recv, args, .. } => {
+                    matches!(
+                        builtin.as_str(),
+                        "string.charAt" | "string.charCodeAt" | "string.codePointAt" | "string.endsWith"
+                            | "string.includes" | "string.indexOf" | "string.lastIndexOf" | "string.padEnd"
+                            | "string.padStart" | "string.repeat" | "string.slice" | "string.startsWith"
+                            | "string.substring" | "string.toLowerCase" | "string.toUpperCase" | "string.trim"
+                            | "string.trimEnd" | "string.trimStart" | "number.toFixed" | "number.toString"
+                            | "map.has" | "map.size" | "map.delete" | "set.has" | "set.size" | "set.delete"
+                            | "array.indexOf" | "array.includes"
+                    ) && snap.contains(&recv.0)
+                        && args.iter().all(|a| snap.contains(&a.0))
+                }
+                Inst::CallBuiltinStatic { builtin, .. } => matches!(
+                    builtin.as_str(),
+                    "number.isNaN" | "number.isFinite" | "number.isInteger" | "array.isArray"
+                        | "arraybuffer.isView" | "bigint.toNumber" | "string.fromCharCode"
+                        | "string.fromCodePoint" | "string.concatMany" | "string.coerce"
+                        | "string.coerceTemplate" | "number.coerce" | "symbol.new" | "symbol.for"
+                ) || builtin.starts_with("math.")
+                    || builtin.starts_with("instanceof.class:")
+                    || builtin.starts_with("symbol.wksym:"),
+                _ => false,
+            })
+        });
+        if prims.len() == before {
+            break;
+        }
+    }
+    prims
+}
+/// True when `inst` cannot transitively invoke `Object.freeze`, `garnet:shared` `publish`,
+/// `garnet:arena` `arena.end`, or any user JS code that could do so.
+#[allow(clippy::too_many_arguments)]
+fn inst_never_freezes(
+    inst: &Inst,
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+    fresh: &BTreeSet<u32>,
+    unboxed: &BTreeSet<u32>,
+    int_local: &BTreeSet<u32>,
+    prim_kind: &BTreeSet<u32>,
+    known_prims: &BTreeSet<u32>,
+    known_arrays: &BTreeSet<u32>,
+    known_typedarrays: &BTreeMap<u32, u8>,
+    never_freezes: &BTreeSet<u32>,
+    by_name: &BTreeMap<u32, Vec<u32>>,
+    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+    getter_fields: &BTreeMap<u32, Vec<u32>>,
+    setter_fields: &BTreeMap<u32, Vec<u32>>,
+    dyn_acc_fields: &BTreeSet<u32>,
+    no_numeric_accessors: bool,
+) -> bool {
+    let is_ps = |l: u32| is_prim_local(l, unboxed, int_local, prim_kind) || known_prims.contains(&l);
+    match inst {
+        Inst::Const { .. }
+        | Inst::Copy { .. }
+        | Inst::LoadGlobal { .. }
+        | Inst::StoreGlobal { .. }
+        | Inst::LoadClassProto { .. }
+        | Inst::LoadMethodValue { .. }
+        | Inst::LoadBuiltinFn { .. }
+        | Inst::AllocArray { .. }
+        | Inst::AllocClosure { .. }
+        | Inst::AllocClassValue { .. }
+        | Inst::ConstructResult { .. }
+        | Inst::NewMap { .. }
+        | Inst::NewSet { .. }
+        | Inst::StringLen { .. }
+        | Inst::HasField { .. }
+        | Inst::GetProto { .. }
+        | Inst::Break { .. }
+        | Inst::Continue { .. }
+        | Inst::Return { .. }
+        | Inst::Throw { .. } => true,
+        Inst::HasFieldDynamic { key, .. } => closed_receivers() && no_numeric_accessors && is_ps(key.0),
+        Inst::AllocObject { proto: None, .. } | Inst::AllocObject { class_id: Some(_), .. } => true,
+        Inst::BinOp { op, lhs, rhs, .. } => {
+            matches!(op.as_str(), "===" | "!==")
+                || (is_prim_local(lhs.0, unboxed, int_local, prim_kind)
+                    && is_prim_local(rhs.0, unboxed, int_local, prim_kind))
+                || (matches!(op.as_str(), "+" | "==" | "!=") && is_ps(lhs.0) && is_ps(rhs.0))
+        }
+        Inst::UnOp { op, operand, .. } => {
+            matches!(op.as_str(), "!" | "typeof" | "void" | "nullish" | "isundef")
+                || is_prim_local(operand.0, unboxed, int_local, prim_kind)
+        }
+        Inst::LoadField { obj, field, cls, .. } => {
+            if !closed_receivers() {
+                return false;
+            }
+            if direct_only_class(local_class, classes, this_local, fresh, obj.0, *cls, field.0).is_some() {
+                return true;
+            }
+            no_numeric_accessors
+                && !dyn_acc_fields.contains(&field.0)
+                && getter_fields
+                    .get(&field.0)
+                    .map_or(true, |gs| gs.iter().all(|g| never_freezes.contains(g)))
+        }
+        Inst::StoreField { obj, field, cls, .. } => {
+            if !closed_receivers() {
+                return false;
+            }
+            if direct_only_class(local_class, classes, this_local, fresh, obj.0, *cls, field.0).is_some() {
+                return true;
+            }
+            no_numeric_accessors
+                && !dyn_acc_fields.contains(&field.0)
+                && setter_fields
+                    .get(&field.0)
+                    .map_or(true, |ss| ss.iter().all(|g| never_freezes.contains(g)))
+        }
+        Inst::ArrayLen { arr, .. } => {
+            closed_receivers() && (known_arrays.contains(&arr.0) || no_numeric_accessors)
+        }
+        Inst::GenericLen { .. } => {
+            closed_receivers() && no_numeric_accessors
+        }
+        Inst::ArrayPush { arr, .. } => {
+            closed_receivers() && no_numeric_accessors && known_arrays.contains(&arr.0)
+        }
+        Inst::ArraySlice { arr, start, .. } => {
+            closed_receivers()
+                && no_numeric_accessors
+                && known_arrays.contains(&arr.0)
+                && is_prim_local(start.0, unboxed, int_local, prim_kind)
+        }
+        Inst::ArrayPushAll { arr, src } => {
+            closed_receivers()
+                && no_numeric_accessors
+                && known_arrays.contains(&arr.0)
+                && known_arrays.contains(&src.0)
+        }
+        Inst::LoadIndex { arr, index, elem, .. } => {
+            if !closed_receivers() || !is_prim_local(index.0, unboxed, int_local, prim_kind) {
+                return false;
+            }
+            if known_typedarrays.get(&arr.0).is_some_and(|&e| *elem == 0 || *elem - 1 == e) {
+                return true;
+            }
+            no_numeric_accessors && *elem == 0 && known_arrays.contains(&arr.0)
+        }
+        Inst::StoreIndex { arr, index, src, elem, .. } => {
+            if !closed_receivers() || !is_prim_local(index.0, unboxed, int_local, prim_kind) {
+                return false;
+            }
+            if known_typedarrays.get(&arr.0).is_some_and(|&e| *elem == 0 || *elem - 1 == e) {
+                return is_prim_local(src.0, unboxed, int_local, prim_kind);
+            }
+            no_numeric_accessors && *elem == 0 && known_arrays.contains(&arr.0)
+        }
+        Inst::Call { callee, .. } => match callee {
+            CalleeRef::Direct { func } => never_freezes.contains(&func.0),
+            CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| never_freezes.contains(&g.0)),
+            CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                callee_method_targets(recv_class.0, method.0, true, by_name, by_class)
+                    .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| never_freezes.contains(g)))
+            }
+            _ => false,
+        },
+        Inst::CallBuiltinStatic { builtin, args, .. } => {
+            let b = builtin.as_str();
+            if matches!(
+                b,
+                "number.isNaN" | "number.isFinite" | "number.isInteger" | "array.isArray"
+                    | "arraybuffer.isView" | "tdz.hole" | "regexp.newLiteral"
+                    | "map.cursorKey" | "map.cursorVal" | "map.cursorOrder"
+                    | "map.seed" | "set.seed" | "bigint.toNumber"
+                    | "object.is" | "performance.now"
+            ) || b.starts_with("binding.check:")
+                || b.starts_with("tdz.check:")
+                || b.starts_with("instanceof.class:")
+                || b.starts_with("map.cursorSource:")
+                || b.starts_with("symbol.wksym:")
+            {
+                return true;
+            }
+            if b.starts_with("math.")
+                || b.starts_with("typedarray.new:")
+                || b == "array.newLength"
+                || b.starts_with("arraybuffer.new:")
+                || b == "string.fromCharCode"
+                || b == "string.fromCodePoint"
+                || b == "global.isNaN"
+                || b == "global.isFinite"
+            {
+                return args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            }
+            if matches!(
+                b,
+                "string.concatMany" | "string.coerce" | "string.coerceTemplate"
+                    | "number.coerce" | "symbol.new" | "symbol.for"
+                    | "global.parseInt" | "global.parseFloat"
+            ) {
+                return args.iter().all(|a| is_ps(a.0));
+            }
+            if b == "forof.arraySource" {
+                return closed_receivers()
+                    && no_numeric_accessors
+                    && args.first().is_some_and(|a| known_arrays.contains(&a.0));
+            }
+            if b.starts_with("atomics.") {
+                return args.first().is_some_and(|a| known_typedarrays.contains_key(&a.0))
+                    && args[1..].iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            }
+            false
+        }
+        Inst::CallBuiltin { recv, builtin, args, .. } => {
+            let b = builtin.as_str();
+            if matches!(
+                b,
+                "map.clear" | "map.delete" | "map.get" | "map.has" | "map.keys" | "map.set" | "map.size" | "map.values"
+                    | "set.add" | "set.clear" | "set.delete" | "set.has" | "set.size"
+            ) {
+                return true;
+            }
+            if matches!(
+                b,
+                "array.pop" | "array.push" | "array.shift" | "array.unshift"
+                    | "array.indexOf" | "array.includes" | "array.reverse" | "array.fill"
+                    | "array.spliceDrop" | "array.spliceEnd" | "array.lastIndexOf"
+            ) {
+                return closed_receivers() && no_numeric_accessors && known_arrays.contains(&recv.0);
+            }
+            if matches!(b, "array.slice") {
+                return closed_receivers()
+                    && no_numeric_accessors
+                    && known_arrays.contains(&recv.0)
+                    && args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            }
+            if matches!(b, "typedarray.fill" | "typedarray.subarray" | "typedarray.slice") {
+                return known_typedarrays.contains_key(&recv.0)
+                    && args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            }
+            if b == "typedarray.set" {
+                return known_typedarrays.contains_key(&recv.0)
+                    && args.first().is_some_and(|a| known_typedarrays.contains_key(&a.0))
+                    && args[1..].iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            }
+            if matches!(
+                b,
+                "string.charAt" | "string.charCodeAt" | "string.codePointAt" | "string.endsWith"
+                    | "string.includes" | "string.indexOf" | "string.lastIndexOf" | "string.padEnd"
+                    | "string.padStart" | "string.repeat" | "string.slice" | "string.split"
+                    | "string.startsWith" | "string.substring" | "string.toLowerCase" | "string.toUpperCase"
+                    | "string.trim" | "string.trimEnd" | "string.trimStart"
+            ) {
+                return is_ps(recv.0) && args.iter().all(|a| is_ps(a.0));
+            }
+            if matches!(b, "number.toFixed" | "number.toString") {
+                return is_prim_local(recv.0, unboxed, int_local, prim_kind)
+                    && args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            }
+            false
+        }
+        Inst::If { then_body, else_body, .. } => {
+            block_never_freezes(then_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+                && block_never_freezes(else_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+        }
+        Inst::Loop { cond_body, body, .. } => {
+            block_never_freezes(cond_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+                && block_never_freezes(body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+        }
+        Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+            block_never_freezes(try_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+                && block_never_freezes(catch_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+                && block_never_freezes(finally_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+        }
+        _ => false,
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn block_never_freezes(
+    block: &[Inst],
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+    fresh: &BTreeSet<u32>,
+    unboxed: &BTreeSet<u32>,
+    int_local: &BTreeSet<u32>,
+    prim_kind: &BTreeSet<u32>,
+    known_prims: &BTreeSet<u32>,
+    known_arrays: &BTreeSet<u32>,
+    known_typedarrays: &BTreeMap<u32, u8>,
+    never_freezes: &BTreeSet<u32>,
+    by_name: &BTreeMap<u32, Vec<u32>>,
+    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+    getter_fields: &BTreeMap<u32, Vec<u32>>,
+    setter_fields: &BTreeMap<u32, Vec<u32>>,
+    dyn_acc_fields: &BTreeSet<u32>,
+    no_numeric_accessors: bool,
+) -> bool {
+    block.iter().all(|inst| {
+        inst_never_freezes(
+            inst, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind,
+            known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class,
+            getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors,
+        )
+    })
+}
+
+fn loop_has_continue(block: &[Inst], depth: u32) -> bool {
+    for inst in block {
+        match inst {
+            Inst::Continue { up } if *up == depth => return true,
+            Inst::If { then_body, else_body, .. } => {
+                if loop_has_continue(then_body, depth) || loop_has_continue(else_body, depth) {
+                    return true;
+                }
+            }
+            Inst::Loop { cond_body, body, .. } => {
+                if loop_has_continue(cond_body, depth + 1) || loop_has_continue(body, depth + 1) {
+                    return true;
+                }
+            }
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                if loop_has_continue(try_body, depth)
+                    || loop_has_continue(catch_body, depth)
+                    || loop_has_continue(finally_body, depth)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_always_exits_or_breaks(block: &[Inst], depth: u32) -> bool {
+    for inst in block {
+        match inst {
+            Inst::Return { .. } | Inst::Throw { .. } => return true,
+            Inst::Break { up } if *up >= depth => return true,
+            Inst::If { then_body, else_body, .. } => {
+                if block_always_exits_or_breaks(then_body, depth)
+                    && block_always_exits_or_breaks(else_body, depth)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when an `Inst::Loop` executes its body at most once (e.g. a lowered `switch` wrapper):
+/// no condition side effects, no `continue` targeting this loop, and every fallthrough path exits
+/// or breaks the loop. Because there is no back-edge, entry state flows directly into `body`.
+fn is_one_shot_loop(cond_body: &[Inst], body: &[Inst]) -> bool {
+    cond_body.is_empty() && !loop_has_continue(body, 0) && block_always_exits_or_breaks(body, 0)
+}
 /// Typed direct stores whose frozen test the emitter omits: a store to a
-/// receiver that an earlier direct store of the same straight-line run has
-/// tested, with nothing between them that could run user code (the only way
-/// an instance becomes frozen) or redefine the receiver. A constructor's
-/// field initialization pays one test instead of one per field.
-fn frozen_elision_for(f: &Function, ctx: &Ctx) -> BTreeSet<usize> {
+/// receiver that an earlier direct store, fresh allocation, or proven-unfrozen
+/// parameter has already established unfrozen, with nothing between them that
+/// could freeze an object or redefine the receiver.
+fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     if !frozen_tests_on() {
         return out;
@@ -3079,54 +3797,275 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx) -> BTreeSet<usize> {
         let (class, hinted) = receiver_class(ctx, obj, cls, field);
         class.map_or(false, |c| struct_offset_for(ctx, obj, c, field, &hinted).is_some())
     }
-    fn numeric_operands(inst: &Inst, ctx: &Ctx) -> bool {
-        inst_refs(inst).iter().all(|l| ctx.unboxed.contains(l) || ctx.int_local.contains(l))
+    if !frozen_elide_v2_enabled() {
+        fn numeric_operands(inst: &Inst, ctx: &Ctx) -> bool {
+            inst_refs(inst).iter().all(|l| ctx.unboxed.contains(l) || ctx.int_local.contains(l))
+        }
+        fn walk_v1(block: &[Inst], ctx: &Ctx, out: &mut BTreeSet<usize>) {
+            let mut checked: BTreeSet<u32> = BTreeSet::new();
+            for inst in block {
+                match inst {
+                    Inst::StoreField { obj, field, cls, .. } if direct(ctx, obj.0, *cls, field.0) => {
+                        if !checked.insert(obj.0) {
+                            out.insert(inst as *const Inst as usize);
+                        }
+                    }
+                    Inst::LoadField { obj, field, .. } if direct(ctx, obj.0, 0, field.0) => {
+                        if let Some(d) = inst_def(inst) {
+                            checked.remove(&d);
+                        }
+                    }
+                    Inst::Const { .. } | Inst::Copy { .. } => {
+                        if let Some(d) = inst_def(inst) {
+                            checked.remove(&d);
+                        }
+                    }
+                    Inst::BinOp { .. } | Inst::UnOp { .. } if numeric_operands(inst, ctx) => {
+                        if let Some(d) = inst_def(inst) {
+                            checked.remove(&d);
+                        }
+                    }
+                    Inst::If { then_body, else_body, .. } => {
+                        walk_v1(then_body, ctx, out);
+                        walk_v1(else_body, ctx, out);
+                        checked.clear();
+                    }
+                    Inst::Loop { cond_body, body, .. } => {
+                        walk_v1(cond_body, ctx, out);
+                        walk_v1(body, ctx, out);
+                        checked.clear();
+                    }
+                    Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                        walk_v1(try_body, ctx, out);
+                        walk_v1(catch_body, ctx, out);
+                        walk_v1(finally_body, ctx, out);
+                        checked.clear();
+                    }
+                    _ => checked.clear(),
+                }
+            }
+        }
+        walk_v1(&f.body, ctx, &mut out);
+        return out;
     }
-    fn walk(block: &[Inst], ctx: &Ctx, out: &mut BTreeSet<usize>) {
-        let mut checked: BTreeSet<u32> = BTreeSet::new();
+    let facts = PARAM_OBJECTS.read().unwrap();
+    let known_prims = known_prim_locals(&f.body, &f.params);
+    let mut seed: BTreeSet<u32> = BTreeSet::new();
+    if use_param_unfrozen {
+        if let Some(up) = facts.unfrozen_params.get(&f.id.0) {
+            seed.extend(up.iter().copied());
+        }
+    }
+    let nf_arrays: BTreeSet<u32> = ctx.known_arrays.union(&ctx.maybe_arrays).copied().collect();
+    let mut nf_typedarrays: BTreeMap<u32, u8> = ctx.maybe_typedarrays.clone();
+    nf_typedarrays.extend(ctx.known_typedarrays.iter().map(|(&k, &v)| (k, v)));
+    fn walk_v2(
+        block: &[Inst],
+        ctx: &Ctx,
+        facts: &ParamObjectFacts,
+        known_prims: &BTreeSet<u32>,
+        nf_arrays: &BTreeSet<u32>,
+        nf_typedarrays: &BTreeMap<u32, u8>,
+        checked: &mut BTreeSet<u32>,
+        non_obj: &mut BTreeSet<u32>,
+        out: &mut BTreeSet<usize>,
+    ) {
+        let nf = |inst: &Inst| {
+            inst_never_freezes(
+                inst, &ctx.local_class, ctx.classes, ctx.this_local, &ctx.fresh_objects,
+                &ctx.unboxed, &ctx.int_local, &ctx.prim_kind, known_prims, nf_arrays,
+                nf_typedarrays, &facts.never_freezes, &facts.by_name, &facts.by_class,
+                &facts.getter_fields, &facts.setter_fields, &facts.dyn_acc_fields,
+                facts.no_numeric_accessors,
+            )
+        };
+        let is_non_obj = |l: u32, non_obj: &BTreeSet<u32>| {
+            non_obj.contains(&l)
+                || is_prim_local(l, &ctx.unboxed, &ctx.int_local, &ctx.prim_kind)
+                || known_prims.contains(&l)
+        };
         for inst in block {
             match inst {
+                Inst::AllocObject { dst, proto: None, .. } | Inst::AllocObject { dst, class_id: Some(_), .. } => {
+                    checked.insert(dst.0);
+                    non_obj.remove(&dst.0);
+                }
+                Inst::Copy { dst, src } => {
+                    if checked.contains(&src.0) {
+                        checked.insert(dst.0);
+                    } else {
+                        checked.remove(&dst.0);
+                    }
+                    if is_non_obj(src.0, non_obj) {
+                        non_obj.insert(dst.0);
+                    } else {
+                        non_obj.remove(&dst.0);
+                    }
+                }
+                Inst::ConstructResult { dst, inst, ret } => {
+                    if checked.contains(&inst.0) && (checked.contains(&ret.0) || is_non_obj(ret.0, non_obj)) {
+                        checked.insert(dst.0);
+                    } else {
+                        checked.remove(&dst.0);
+                    }
+                    non_obj.remove(&dst.0);
+                }
                 Inst::StoreField { obj, field, cls, .. } if direct(ctx, obj.0, *cls, field.0) => {
                     if !checked.insert(obj.0) {
                         out.insert(inst as *const Inst as usize);
                     }
                 }
-                Inst::LoadField { obj, field, .. } if direct(ctx, obj.0, 0, field.0) => {
-                    if let Some(d) = inst_def(inst) {
-                        checked.remove(&d);
-                    }
-                }
-                Inst::Const { .. } | Inst::Copy { .. } => {
-                    if let Some(d) = inst_def(inst) {
-                        checked.remove(&d);
-                    }
-                }
-                Inst::BinOp { .. } | Inst::UnOp { .. } if numeric_operands(inst, ctx) => {
-                    if let Some(d) = inst_def(inst) {
-                        checked.remove(&d);
+                Inst::Call { dst, callee, .. } => {
+                    let ret_uf = match callee {
+                        CalleeRef::Direct { func } => facts.unfrozen_returns.contains(&func.0),
+                        CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| facts.unfrozen_returns.contains(&g.0)),
+                        _ => false,
+                    };
+                    let ret_no = match callee {
+                        CalleeRef::Direct { func } => facts.returns_non_obj.contains(&func.0),
+                        CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| facts.returns_non_obj.contains(&g.0)),
+                        _ => false,
+                    };
+                    if nf(inst) {
+                        if let Some(d) = dst {
+                            if ret_uf {
+                                checked.insert(d.0);
+                            } else {
+                                checked.remove(&d.0);
+                            }
+                            if ret_no {
+                                non_obj.insert(d.0);
+                            } else {
+                                non_obj.remove(&d.0);
+                            }
+                        }
+                    } else {
+                        checked.clear();
+                        if let Some(d) = dst {
+                            if ret_uf {
+                                checked.insert(d.0);
+                            }
+                            if ret_no {
+                                non_obj.insert(d.0);
+                            } else {
+                                non_obj.remove(&d.0);
+                            }
+                        }
                     }
                 }
                 Inst::If { then_body, else_body, .. } => {
-                    walk(then_body, ctx, out);
-                    walk(else_body, ctx, out);
-                    checked.clear();
+                    let mut t = checked.clone();
+                    let mut e = checked.clone();
+                    let mut tn = non_obj.clone();
+                    let mut en = non_obj.clone();
+                    walk_v2(then_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut t, &mut tn, out);
+                    walk_v2(else_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut e, &mut en, out);
+                    *checked = t.intersection(&e).copied().collect();
+                    *non_obj = tn.intersection(&en).copied().collect();
                 }
                 Inst::Loop { cond_body, body, .. } => {
-                    walk(cond_body, ctx, out);
-                    walk(body, ctx, out);
-                    checked.clear();
+                    let loop_nf = cond_body.iter().all(&nf) && body.iter().all(&nf);
+                    let one_shot = is_one_shot_loop(cond_body, body);
+                    let mut defs = BTreeSet::new();
+                    collect_block_defs(cond_body, &mut defs);
+                    collect_block_defs(body, &mut defs);
+                    if one_shot {
+                        let mut b_chk = checked.clone();
+                        let mut b_no = non_obj.clone();
+                        walk_v2(body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut b_chk, &mut b_no, out);
+                        for d in &defs {
+                            non_obj.remove(d);
+                        }
+                        if loop_nf {
+                            for d in &defs {
+                                checked.remove(d);
+                            }
+                        } else {
+                            checked.clear();
+                        }
+                    } else if loop_nf {
+                        for d in &defs {
+                            non_obj.remove(d);
+                            checked.remove(d);
+                        }
+                        let mut c_chk = checked.clone();
+                        let mut c_no = non_obj.clone();
+                        walk_v2(cond_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut c_chk, &mut c_no, out);
+                        let mut b_chk = c_chk.clone();
+                        let mut b_no = c_no.clone();
+                        walk_v2(body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut b_chk, &mut b_no, out);
+                    } else {
+                        for d in &defs {
+                            non_obj.remove(d);
+                        }
+                        checked.clear();
+                        let mut c_chk = BTreeSet::new();
+                        let mut c_no = non_obj.clone();
+                        walk_v2(cond_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut c_chk, &mut c_no, out);
+                        let mut b_chk = BTreeSet::new();
+                        let mut b_no = c_no.clone();
+                        walk_v2(body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut b_chk, &mut b_no, out);
+                    }
                 }
-                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
-                    walk(try_body, ctx, out);
-                    walk(catch_body, ctx, out);
-                    walk(finally_body, ctx, out);
-                    checked.clear();
+                Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                    let try_nf = try_body.iter().all(&nf);
+                    let mut try_defs = BTreeSet::new();
+                    collect_block_defs(try_body, &mut try_defs);
+                    let mut t_chk = checked.clone();
+                    let mut t_no = non_obj.clone();
+                    walk_v2(try_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut t_chk, &mut t_no, out);
+
+                    let mut c_chk = if try_nf {
+                        let mut c = checked.clone();
+                        for d in &try_defs { c.remove(d); }
+                        if let Some(v) = catch_var { c.remove(&v.0); }
+                        c
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let mut c_no = non_obj.clone();
+                    for d in &try_defs { c_no.remove(d); }
+                    if let Some(v) = catch_var { c_no.remove(&v.0); }
+                    let catch_nf = catch_body.iter().all(&nf);
+                    let mut catch_defs = BTreeSet::new();
+                    collect_block_defs(catch_body, &mut catch_defs);
+                    walk_v2(catch_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut c_chk, &mut c_no, out);
+
+                    let mut f_chk = if try_nf && catch_nf {
+                        let mut f = checked.clone();
+                        for d in &try_defs { f.remove(d); }
+                        for d in &catch_defs { f.remove(d); }
+                        if let Some(v) = catch_var { f.remove(&v.0); }
+                        f
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let mut f_no = non_obj.clone();
+                    for d in &try_defs { f_no.remove(d); }
+                    for d in &catch_defs { f_no.remove(d); }
+                    if let Some(v) = catch_var { f_no.remove(&v.0); }
+                    walk_v2(finally_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut f_chk, &mut f_no, out);
+                    *checked = f_chk;
+                    *non_obj = f_no;
                 }
-                _ => checked.clear(),
+                _ => {
+                    if nf(inst) {
+                        if let Some(d) = inst_def(inst) {
+                            checked.remove(&d);
+                            non_obj.remove(&d);
+                        }
+                    } else {
+                        checked.clear();
+                        if let Some(d) = inst_def(inst) {
+                            non_obj.remove(&d);
+                        }
+                    }
+                }
             }
         }
     }
-    walk(&f.body, ctx, &mut out);
+    let mut non_obj = BTreeSet::new();
+    walk_v2(&f.body, ctx, &facts, &known_prims, &nf_arrays, &nf_typedarrays, &mut seed, &mut non_obj, &mut out);
     out
 }
 thread_local! {
@@ -3239,6 +4178,713 @@ fn private_check_elision_for(f: &Function) -> BTreeSet<usize> {
         walk(&f.body, &mut BTreeSet::new(), &mut elide);
     }
     elide
+}
+
+/// Flow-sensitive `instanceof.class:<cid>` narrowing for closed programs without prototype
+/// escape: records LoadField/StoreField instruction addresses whose receiver is proven to be a
+/// sized instance of class `cid` (or a subclass), eliminating redundant `!ts_is_obj || cls`
+/// guards and cold calls inside `if (x instanceof C)` and after `if (!(x instanceof C)) return;`.
+fn instanceof_narrowing_for(f: &Function) -> BTreeMap<usize, u32> {
+    if !closed_no_proto_escape() || !class_index_enabled() {
+        return BTreeMap::new();
+    }
+    type Proven = BTreeMap<u32, u32>;
+    // cond_local -> (obj_local, cid, negated)
+    type Pending = BTreeMap<u32, (u32, u32, bool)>;
+
+    fn kill_local(d: u32, proven: &mut Proven, pending: &mut Pending) {
+        proven.remove(&d);
+        pending.retain(|&k, v| k != d && v.0 != d);
+    }
+    fn kill_inst(inst: &Inst, proven: &mut Proven, pending: &mut Pending) {
+        if proven.is_empty() && pending.is_empty() {
+            return;
+        }
+        let def = match inst {
+            Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+            Inst::TryCatch { catch_var, .. } => catch_var.map(|l| l.0),
+            _ => inst_def(inst),
+        };
+        if let Some(d) = def {
+            kill_local(d, proven, pending);
+        }
+    }
+    fn kill_region(block: &[Inst], proven: &mut Proven, pending: &mut Pending) {
+        if proven.is_empty() && pending.is_empty() {
+            return;
+        }
+        let mut flat = Vec::new();
+        flatten_inst(block, &mut flat);
+        for inst in flat {
+            kill_inst(inst, proven, pending);
+        }
+    }
+    fn walk(
+        block: &[Inst],
+        proven: &mut Proven,
+        pending: &mut Pending,
+        out: &mut BTreeMap<usize, u32>,
+    ) -> bool {
+        let dfs = class_dfs();
+        for inst in block {
+            match inst {
+                Inst::If { cond, then_body, else_body } => {
+                    let branch = pending.get(&cond.0).copied();
+                    let mut else_proven = proven.clone();
+                    let mut else_pending = pending.clone();
+                    if let Some((obj, cid, neg)) = branch {
+                        if !neg {
+                            proven.insert(obj, cid);
+                        } else {
+                            else_proven.insert(obj, cid);
+                        }
+                    }
+                    let then_live = walk(then_body, proven, pending, out);
+                    let else_live = walk(else_body, &mut else_proven, &mut else_pending, out);
+                    match (then_live, else_live) {
+                        (true, true) => {
+                            proven.retain(|k, v| else_proven.get(k) == Some(v));
+                            pending.retain(|k, v| else_pending.get(k) == Some(v));
+                        }
+                        (false, true) => {
+                            *proven = else_proven;
+                            *pending = else_pending;
+                        }
+                        (false, false) => return false,
+                        (true, false) => {}
+                    }
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    kill_region(cond_body, proven, pending);
+                    kill_region(body, proven, pending);
+                    let mut iter_proven = proven.clone();
+                    let mut iter_pending = pending.clone();
+                    if walk(cond_body, &mut iter_proven, &mut iter_pending, out) {
+                        walk(body, &mut iter_proven, &mut iter_pending, out);
+                    }
+                }
+                Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                    let mut tp = proven.clone();
+                    let mut tq = pending.clone();
+                    walk(try_body, &mut tp, &mut tq, out);
+                    kill_region(try_body, proven, pending);
+                    if let Some(var) = catch_var {
+                        kill_local(var.0, proven, pending);
+                    }
+                    let mut cp = proven.clone();
+                    let mut cq = pending.clone();
+                    walk(catch_body, &mut cp, &mut cq, out);
+                    kill_region(catch_body, proven, pending);
+                    if !walk(finally_body, proven, pending, out) {
+                        return false;
+                    }
+                }
+                Inst::Return { .. } | Inst::Throw { .. } | Inst::Continue { .. } | Inst::Break { .. } => {
+                    return false;
+                }
+                Inst::Copy { dst, src } => {
+                    let p_cls = proven.get(&src.0).copied();
+                    let p_iof = pending.get(&src.0).copied();
+                    kill_local(dst.0, proven, pending);
+                    if let Some(c) = p_cls {
+                        proven.insert(dst.0, c);
+                    }
+                    if let Some(iof) = p_iof {
+                        if iof.0 != dst.0 {
+                            pending.insert(dst.0, iof);
+                        }
+                    }
+                }
+                Inst::UnOp { dst, op, operand } if op == "!" => {
+                    let p_iof = pending.get(&operand.0).copied();
+                    kill_local(dst.0, proven, pending);
+                    if let Some((obj, cid, neg)) = p_iof {
+                        if obj != dst.0 {
+                            pending.insert(dst.0, (obj, cid, !neg));
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(d), builtin, args }
+                    if builtin.starts_with("instanceof.class:") && !args.is_empty() =>
+                {
+                    let obj = args[0].0;
+                    let cid = builtin["instanceof.class:".len()..].parse::<u32>().unwrap_or(u32::MAX);
+                    kill_local(d.0, proven, pending);
+                    if obj != d.0 && dfs.ranged.contains(&cid) {
+                        pending.insert(d.0, (obj, cid, false));
+                    }
+                }
+                Inst::LoadField { obj, .. } | Inst::StoreField { obj, .. } => {
+                    if let Some(&nc) = proven.get(&obj.0) {
+                        out.insert(inst as *const Inst as usize, nc);
+                    }
+                    kill_inst(inst, proven, pending);
+                }
+                _ => {
+                    kill_inst(inst, proven, pending);
+                }
+            }
+        }
+        true
+    }
+    let mut out = BTreeMap::new();
+    walk(&f.body, &mut BTreeMap::new(), &mut BTreeMap::new(), &mut out);
+    out
+}
+
+fn narrowed_class_covers(ctx: &Ctx, addr: usize, target_cls: u32) -> bool {
+    let Some(&nc) = ctx.narrowed_fields.get(&addr) else { return false };
+    let dfs = class_dfs();
+    match (dfs.index.get(&nc), dfs.index.get(&target_cls), dfs.span.get(&target_cls)) {
+        (Some(&ni), Some(&ci), Some(&cspan)) => ni >= ci && ni < ci + cspan,
+        _ => false,
+    }
+}
+
+/// Flow-sensitive `x !== undefined` narrowing on locals proven `ts_is_obj(v) || v == TS_UNDEFINED`
+/// (from `maybe_undef_object_fields` / `maybe_undef_object_returns` plus dominated noreturn guards).
+/// Records LoadField/StoreField and array-op instruction addresses where the receiver is proven
+/// `ts_is_obj(v)`, eliding redundant `!ts_is_obj` (`ts_get_no_object`) and `ts_array_*_maybe` guards.
+fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> BTreeSet<usize> {
+    if !closed_receivers() || !param_objects_enabled() || nullish_receivers_mode() == 0 {
+        return BTreeSet::new();
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("TSAOT_NON_NULLISH_NARROW").as_deref() != Ok("0")) {
+        return BTreeSet::new();
+    }
+    let facts = PARAM_OBJECTS.read().unwrap();
+    let arr_facts = ARRAY_FACTS.read().unwrap();
+    let ta_facts = TA_FACTS.read().unwrap();
+
+    #[derive(Clone, Default)]
+    struct State {
+        undef_consts: BTreeSet<u32>,
+        mu: BTreeSet<u32>,
+        proven: BTreeSet<u32>,
+        // cond_local -> (obj_local, true_means_not_undef)
+        pending: BTreeMap<u32, (u32, bool)>,
+        // cond_local -> (obj_locals, true_means_is_obj): one-sided implication
+        // (truthy(cond) == flag ==> every x in obj_locals satisfies ts_is_obj(x)).
+        pending_obj: BTreeMap<u32, (Vec<u32>, bool)>,
+    }
+    impl State {
+        fn kill(&mut self, d: u32) {
+            self.undef_consts.remove(&d);
+            self.mu.remove(&d);
+            self.proven.remove(&d);
+            self.pending.retain(|&k, v| k != d && v.0 != d);
+            self.pending_obj.retain(|&k, v| {
+                if k == d {
+                    return false;
+                }
+                v.0.retain(|&x| x != d);
+                !v.0.is_empty()
+            });
+        }
+        fn kill_inst(&mut self, inst: &Inst) {
+            if self.undef_consts.is_empty()
+                && self.mu.is_empty()
+                && self.proven.is_empty()
+                && self.pending.is_empty()
+                && self.pending_obj.is_empty()
+            {
+                return;
+            }
+            let def = match inst {
+                Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+                Inst::TryCatch { catch_var, .. } => catch_var.map(|l| l.0),
+                _ => inst_def(inst),
+            };
+            if let Some(d) = def {
+                self.kill(d);
+            }
+        }
+        fn kill_region(&mut self, block: &[Inst]) {
+            if self.undef_consts.is_empty()
+                && self.mu.is_empty()
+                && self.proven.is_empty()
+                && self.pending.is_empty()
+                && self.pending_obj.is_empty()
+            {
+                return;
+            }
+            let mut flat = Vec::new();
+            flatten_inst(block, &mut flat);
+            for inst in flat {
+                self.kill_inst(inst);
+            }
+        }
+        fn intersect_with(&mut self, other: &State) {
+            self.undef_consts.retain(|k| other.undef_consts.contains(k));
+            self.mu.retain(|k| other.mu.contains(k));
+            self.proven.retain(|k| other.proven.contains(k));
+            self.pending.retain(|k, v| other.pending.get(k) == Some(v));
+            self.pending_obj.retain(|k, v| other.pending_obj.get(k) == Some(v));
+        }
+    }
+
+    fn inst_preserves_mu(
+        inst: &Inst,
+        ctx: &Ctx,
+        facts: &ParamObjectFacts,
+        arr_facts: &ArrayFacts,
+        ta_facts: &TypedArrayFacts,
+        empty_fresh: &BTreeSet<u32>,
+        inv_mu: &BTreeSet<u32>,
+    ) -> bool {
+        match inst {
+            Inst::Const { value: ConstVal::Undef, .. } => true,
+            Inst::AllocObject { .. }
+            | Inst::AllocArray { .. }
+            | Inst::ArraySlice { .. }
+            | Inst::ObjectRest { .. }
+            | Inst::NewMap { .. }
+            | Inst::NewSet { .. }
+            | Inst::LoadClassProto { .. } => true,
+            Inst::Copy { src, .. } => inv_mu.contains(&src.0),
+            Inst::ConstructResult { inst: obj_inst, .. } => inv_mu.contains(&obj_inst.0),
+            Inst::LoadField { obj, field, cls, .. } => {
+                let dc_opt = direct_only_class(&ctx.local_class, ctx.classes, ctx.this_local, empty_fresh, obj.0, *cls, field.0);
+                dc_opt.is_some_and(|dc| {
+                    facts.is_object_field(dc, field.0, ctx.classes)
+                        || facts.is_maybe_undef_object_field(dc, field.0, ctx.classes)
+                        || arr_facts.field_level(dc, field.0, ctx.classes) != 0
+                        || matches!(ta_facts.field_level(dc, field.0, ctx.classes), TaLevel::Always(_) | TaLevel::Maybe(_))
+                })
+            }
+            Inst::Call { callee, .. } => match callee {
+                CalleeRef::Direct { func } => {
+                    facts.returns.contains(&func.0)
+                        || facts.maybe_undef_object_returns.contains(&func.0)
+                        || arr_facts.returns.get(&func.0).copied().is_some_and(|v| v == ARR_ALWAYS || v == ARR_MAYBE)
+                        || matches!(ta_facts.returns.get(&func.0), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                }
+                CalleeRef::Set { funcs } if !funcs.is_empty() => funcs.iter().all(|g| {
+                    facts.returns.contains(&g.0)
+                        || facts.maybe_undef_object_returns.contains(&g.0)
+                        || arr_facts.returns.get(&g.0).copied().is_some_and(|v| v == ARR_ALWAYS || v == ARR_MAYBE)
+                        || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                }),
+                _ => false,
+            },
+            Inst::CallBuiltinStatic { builtin, .. } => {
+                builtin == "forof.arraySource" || ta_ctor_elem(builtin).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    fn walk(
+        block: &[Inst],
+        ctx: &Ctx,
+        facts: &ParamObjectFacts,
+        arr_facts: &ArrayFacts,
+        ta_facts: &TypedArrayFacts,
+        empty_fresh: &BTreeSet<u32>,
+        st: &mut State,
+        out: &mut BTreeSet<usize>,
+    ) -> bool {
+        for inst in block {
+            let addr = inst as *const Inst as usize;
+            match inst {
+                Inst::If { cond, then_body, else_body } => {
+                    let branch = st.pending.get(&cond.0).copied();
+                    let obj_branch = st.pending_obj.get(&cond.0).cloned();
+                    let mut else_st = st.clone();
+                    if let Some((x, is_ne)) = branch {
+                        if is_ne {
+                            if st.mu.contains(&x) {
+                                st.proven.insert(x);
+                            }
+                        } else if else_st.mu.contains(&x) {
+                            else_st.proven.insert(x);
+                        }
+                    }
+                    if let Some((xs, is_obj)) = obj_branch {
+                        if is_obj {
+                            for x in xs {
+                                st.proven.insert(x);
+                                st.mu.insert(x);
+                            }
+                        } else {
+                            for x in xs {
+                                else_st.proven.insert(x);
+                                else_st.mu.insert(x);
+                            }
+                        }
+                    }
+                    let then_live = walk(then_body, ctx, facts, arr_facts, ta_facts, empty_fresh, st, out);
+                    let else_live = walk(else_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut else_st, out);
+                    match (then_live, else_live) {
+                        (true, true) => {
+                            // Short-circuit `&&` lowers to `if (cond) { ... cond = rhs; }` with empty `else_body`.
+                            // Since `else_body` is empty, `cond` stays falsy on the `else` path, so `cond` being
+                            // truthy after the join proves we completed `then_body` (all `then_st.proven` hold).
+                            let newly_proven: Vec<u32> = if else_body.is_empty() {
+                                st.proven
+                                    .iter()
+                                    .copied()
+                                    .filter(|x| !else_st.proven.contains(x))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            st.intersect_with(&else_st);
+                            if !newly_proven.is_empty() {
+                                st.pending_obj.insert(cond.0, (newly_proven, true));
+                            }
+                        }
+                        (false, true) => *st = else_st,
+                        (false, false) => return false,
+                        (true, false) => {}
+                    }
+                }
+                Inst::Loop { cond, cond_body, body, .. } => {
+                    // Greatest fixed point of `mu` preserved across all writes in the loop.
+                    let mut flat = Vec::new();
+                    flatten_inst(cond_body, &mut flat);
+                    flatten_inst(body, &mut flat);
+                    let mut inv_mu = st.mu.clone();
+                    if !inv_mu.is_empty() {
+                        loop {
+                            let mut changed = false;
+                            for &sub in &flat {
+                                let def = match sub {
+                                    Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+                                    Inst::TryCatch { catch_var, .. } => catch_var.map(|l| l.0),
+                                    _ => inst_def(sub),
+                                };
+                                if let Some(d) = def {
+                                    if inv_mu.contains(&d)
+                                        && !inst_preserves_mu(sub, ctx, facts, arr_facts, ta_facts, empty_fresh, &inv_mu)
+                                    {
+                                        inv_mu.remove(&d);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+                    }
+                    st.kill_region(cond_body);
+                    st.kill_region(body);
+                    st.mu.extend(inv_mu);
+                    let mut iter_st = st.clone();
+                    if walk(cond_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, out) {
+                        if let Some((x, true)) = iter_st.pending.get(&cond.0).copied() {
+                            if iter_st.mu.contains(&x) {
+                                iter_st.proven.insert(x);
+                            }
+                        }
+                        if let Some((xs, true)) = iter_st.pending_obj.get(&cond.0).cloned() {
+                            for x in xs {
+                                iter_st.proven.insert(x);
+                                iter_st.mu.insert(x);
+                            }
+                        }
+                        walk(body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, out);
+                    }
+                }
+                Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                    let mut t_st = st.clone();
+                    walk(try_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut t_st, out);
+                    st.kill_region(try_body);
+                    if let Some(var) = catch_var {
+                        st.kill(var.0);
+                    }
+                    let mut c_st = st.clone();
+                    walk(catch_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut c_st, out);
+                    st.kill_region(catch_body);
+                    if !walk(finally_body, ctx, facts, arr_facts, ta_facts, empty_fresh, st, out) {
+                        return false;
+                    }
+                }
+                Inst::Return { .. } | Inst::Throw { .. } | Inst::Continue { .. } | Inst::Break { .. } => {
+                    return false;
+                }
+                Inst::Const { dst, value } => {
+                    st.kill(dst.0);
+                    if matches!(value, ConstVal::Undef) {
+                        st.undef_consts.insert(dst.0);
+                        st.mu.insert(dst.0);
+                    }
+                }
+                Inst::AllocObject { dst, .. }
+                | Inst::AllocArray { dst, .. }
+                | Inst::ArraySlice { dst, .. }
+                | Inst::ObjectRest { dst, .. }
+                | Inst::NewMap { dst }
+                | Inst::NewSet { dst }
+                | Inst::LoadClassProto { dst, .. } => {
+                    st.kill(dst.0);
+                    st.proven.insert(dst.0);
+                    st.mu.insert(dst.0);
+                }
+                Inst::Copy { dst, src } => {
+                    let u = st.undef_consts.contains(&src.0);
+                    let m = st.mu.contains(&src.0);
+                    let p = st.proven.contains(&src.0);
+                    let pend = st.pending.get(&src.0).copied();
+                    let pend_obj = st.pending_obj.get(&src.0).cloned();
+                    st.kill(dst.0);
+                    if u { st.undef_consts.insert(dst.0); }
+                    if m { st.mu.insert(dst.0); }
+                    if p { st.proven.insert(dst.0); }
+                    if let Some(pe) = pend {
+                        if pe.0 != dst.0 {
+                            st.pending.insert(dst.0, pe);
+                        }
+                    }
+                    if let Some((mut xs, is_obj)) = pend_obj {
+                        xs.retain(|&x| x != dst.0);
+                        if !xs.is_empty() {
+                            st.pending_obj.insert(dst.0, (xs, is_obj));
+                        }
+                    }
+                }
+                Inst::ConstructResult { dst, inst: obj_inst, .. } => {
+                    let p = st.proven.contains(&obj_inst.0);
+                    let m = st.mu.contains(&obj_inst.0);
+                    st.kill(dst.0);
+                    if p { st.proven.insert(dst.0); }
+                    if m { st.mu.insert(dst.0); }
+                }
+                Inst::BinOp { dst, op, lhs, rhs } if op == "===" || op == "!==" => {
+                    let is_ne = op == "!==";
+                    let target = if st.undef_consts.contains(&rhs.0) && st.mu.contains(&lhs.0) {
+                        Some(lhs.0)
+                    } else if st.undef_consts.contains(&lhs.0) && st.mu.contains(&rhs.0) {
+                        Some(rhs.0)
+                    } else {
+                        None
+                    };
+                    st.kill(dst.0);
+                    if let Some(x) = target {
+                        if x != dst.0 {
+                            st.pending.insert(dst.0, (x, is_ne));
+                        }
+                    }
+                }
+                Inst::UnOp { dst, op, operand } if op == "!" => {
+                    let pend = st.pending.get(&operand.0).copied();
+                    let pend_obj = st.pending_obj.get(&operand.0).cloned();
+                    st.kill(dst.0);
+                    if let Some((x, is_ne)) = pend {
+                        if x != dst.0 {
+                            st.pending.insert(dst.0, (x, !is_ne));
+                        }
+                    }
+                    if let Some((mut xs, is_obj)) = pend_obj {
+                        xs.retain(|&x| x != dst.0);
+                        if !xs.is_empty() {
+                            st.pending_obj.insert(dst.0, (xs, !is_obj));
+                        }
+                    }
+                }
+                Inst::UnOp { dst, op, operand } if op == "isundef" => {
+                    let is_mu = st.mu.contains(&operand.0);
+                    st.kill(dst.0);
+                    if is_mu && operand.0 != dst.0 {
+                        st.pending.insert(dst.0, (operand.0, false));
+                    }
+                }
+                Inst::LoadField { dst, obj, field, cls, .. } => {
+                    if st.proven.contains(&obj.0) {
+                        out.insert(addr);
+                    }
+                    let (class, hinted) = receiver_class(ctx, obj.0, *cls, field.0);
+                    if let Some(c) = class {
+                        if struct_offset_for(ctx, obj.0, c, field.0, &hinted).is_some()
+                            && guard_noreturn(&hinted, &format!("v{}", obj.0), c)
+                        {
+                            st.proven.insert(obj.0);
+                            st.mu.insert(obj.0);
+                        }
+                    }
+                    let dc_opt = direct_only_class(&ctx.local_class, ctx.classes, ctx.this_local, empty_fresh, obj.0, *cls, field.0);
+                    let is_obj = dc_opt.is_some_and(|dc| {
+                        facts.is_object_field(dc, field.0, ctx.classes)
+                            || arr_facts.field_level(dc, field.0, ctx.classes) == ARR_ALWAYS
+                            || matches!(ta_facts.field_level(dc, field.0, ctx.classes), TaLevel::Always(_))
+                    });
+                    let is_mu = is_obj || dc_opt.is_some_and(|dc| facts.is_maybe_undef_object_field(dc, field.0, ctx.classes));
+                    st.kill(dst.0);
+                    if is_obj {
+                        st.proven.insert(dst.0);
+                        st.mu.insert(dst.0);
+                    } else if is_mu {
+                        st.mu.insert(dst.0);
+                    }
+                }
+                Inst::StoreField { obj, field, cls, .. } => {
+                    if st.proven.contains(&obj.0) {
+                        out.insert(addr);
+                    }
+                    let (class, hinted) = receiver_class(ctx, obj.0, *cls, field.0);
+                    if let Some(c) = class {
+                        if struct_offset_for(ctx, obj.0, c, field.0, &hinted).is_some()
+                            && guard_noreturn(&hinted, &format!("v{}", obj.0), c)
+                        {
+                            st.proven.insert(obj.0);
+                            st.mu.insert(obj.0);
+                        }
+                    }
+                }
+                Inst::LoadIndex { dst, arr, .. } => {
+                    if st.proven.contains(&arr.0) {
+                        out.insert(addr);
+                    }
+                    st.kill(dst.0);
+                }
+                Inst::StoreIndex { arr, .. } | Inst::ArrayPush { arr, .. } | Inst::ArrayPushAll { arr, .. } => {
+                    if st.proven.contains(&arr.0) {
+                        out.insert(addr);
+                    }
+                }
+                Inst::ArrayLen { dst, arr } => {
+                    if st.proven.contains(&arr.0) {
+                        out.insert(addr);
+                    }
+                    st.kill(dst.0);
+                }
+                Inst::Call { dst, callee, recv, .. } => {
+                    if let Some(r) = recv {
+                        if st.proven.contains(&r.0) {
+                            out.insert(addr);
+                        }
+                        if nullish_receivers_mode() & 2 != 0
+                            && !ctx.unboxed.contains(&r.0)
+                            && call_named_method(callee, ctx.classes).is_some()
+                        {
+                            st.proven.insert(r.0);
+                            st.mu.insert(r.0);
+                        }
+                    }
+                    if let Some(d) = dst {
+                        let (ret_obj, ret_mu) = match callee {
+                            CalleeRef::Direct { func } => {
+                                let ro = facts.returns.contains(&func.0)
+                                    || arr_facts.returns.get(&func.0).copied() == Some(ARR_ALWAYS)
+                                    || matches!(ta_facts.returns.get(&func.0), Some(TaLevel::Always(_)));
+                                (ro, ro || facts.maybe_undef_object_returns.contains(&func.0)
+                                    || arr_facts.returns.get(&func.0).copied() == Some(ARR_MAYBE)
+                                    || matches!(ta_facts.returns.get(&func.0), Some(TaLevel::Maybe(_))))
+                            }
+                            CalleeRef::Set { funcs } if !funcs.is_empty() => {
+                                let ro = funcs.iter().all(|g| {
+                                    facts.returns.contains(&g.0)
+                                        || arr_facts.returns.get(&g.0).copied() == Some(ARR_ALWAYS)
+                                        || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_)))
+                                });
+                                let rmu = ro
+                                    || funcs.iter().all(|g| {
+                                        facts.returns.contains(&g.0)
+                                            || facts.maybe_undef_object_returns.contains(&g.0)
+                                            || arr_facts.returns.get(&g.0).copied() == Some(ARR_ALWAYS)
+                                            || arr_facts.returns.get(&g.0).copied() == Some(ARR_MAYBE)
+                                            || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                                    });
+                                (ro, rmu)
+                            }
+                            _ => (false, false),
+                        };
+                        st.kill(d.0);
+                        if ret_obj {
+                            st.proven.insert(d.0);
+                            st.mu.insert(d.0);
+                        } else if ret_mu {
+                            st.mu.insert(d.0);
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(d), builtin, args } => {
+                    let is_obj = builtin == "forof.arraySource" || ta_ctor_elem(builtin).is_some();
+                    let inst_arg = if builtin.starts_with("instanceof.class:") && !args.is_empty() && args[0].0 != d.0 {
+                        Some(args[0].0)
+                    } else {
+                        None
+                    };
+                    st.kill(d.0);
+                    if is_obj {
+                        st.proven.insert(d.0);
+                        st.mu.insert(d.0);
+                    }
+                    if let Some(x) = inst_arg {
+                        st.pending_obj.insert(d.0, (vec![x], true));
+                    }
+                }
+                _ => st.kill_inst(inst),
+            }
+        }
+        true
+    }
+
+    let mut st = State::default();
+    // Every non-parameter boxed local is initialized to TS_UNDEFINED at function entry, which is `mu`.
+    if !f.is_async && !f.is_generator {
+        for l in &f.locals {
+            let id = l.id.0;
+            if !ctx.unboxed.contains(&id)
+                && !ctx.json_locals.contains(&id)
+                && ctx.this_local != Some(id)
+                && !f.params.iter().any(|p| p.0 == id)
+            {
+                st.mu.insert(id);
+            }
+        }
+    }
+    for &x in &ctx.fresh_objects {
+        st.proven.insert(x);
+        st.mu.insert(x);
+    }
+    if let Some(t) = ctx.this_local {
+        st.proven.insert(t);
+        st.mu.insert(t);
+    }
+    if use_param_facts {
+        if let Some(ps) = facts.params.get(&f.id.0) {
+            for &p in ps {
+                st.proven.insert(p);
+                st.mu.insert(p);
+            }
+        }
+        if let Some(mps) = facts.mu_params.get(&f.id.0) {
+            for &p in mps {
+                st.mu.insert(p);
+            }
+        }
+        if let Some(aps) = arr_facts.params.get(&f.id.0) {
+            for (&p, &lv) in aps {
+                if lv == ARR_ALWAYS {
+                    st.proven.insert(p);
+                    st.mu.insert(p);
+                } else if lv == ARR_MAYBE {
+                    st.mu.insert(p);
+                }
+            }
+        }
+        if let Some(tps) = ta_facts.params.get(&f.id.0) {
+            for (&p, &lv) in tps {
+                match lv {
+                    TaLevel::Always(_) => {
+                        st.proven.insert(p);
+                        st.mu.insert(p);
+                    }
+                    TaLevel::Maybe(_) => {
+                        st.mu.insert(p);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let empty_fresh = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    walk(&f.body, ctx, &facts, &arr_facts, &ta_facts, &empty_fresh, &mut st, &mut out);
+    out
 }
 
 /// The class names the runtime prints in messages (`#<C>`) and `console.log`
@@ -3486,6 +5132,424 @@ fn collect_accessor_keys(block: &[Inst], keys: &mut BTreeSet<Vec<u16>>) -> bool 
         if !known { return false; }
     }
     true
+}
+
+pub(crate) fn optimize_ir_before_escape(program: &mut Program) {
+    if std::env::var("TSAOT_IR_OPT").as_deref() == Ok("0") {
+        return;
+    }
+    let internal_ctx_classes: BTreeSet<u32> = if internal_ctx_fast_enabled() {
+        program
+            .classes
+            .iter()
+            .filter(|c| c.is_internal_ctx)
+            .map(|c| c.id.0)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    for f in &mut program.functions {
+        let local_class = local_class_map(f);
+        let mut consts: BTreeMap<u32, ConstVal> = BTreeMap::new();
+        fold_const_seq(&mut f.body, &mut consts);
+        loop {
+            let mut reads = BTreeSet::new();
+            collect_read_locals_seq(&f.body, &mut reads);
+            let mut removed = false;
+            prune_dead_pure_seq(&mut f.body, &reads, &local_class, &internal_ctx_classes, &mut removed);
+            if !removed {
+                break;
+            }
+        }
+    }
+}
+
+fn js_fold_to_uint32(x: f64) -> Option<u32> {
+    if !x.is_finite() || x.abs() >= 9007199254740992.0 {
+        return None;
+    }
+    if x == 0.0 {
+        return Some(0);
+    }
+    Some(x.trunc().rem_euclid(4294967296.0) as u32)
+}
+
+fn js_fold_to_int32(x: f64) -> Option<i32> {
+    js_fold_to_uint32(x).map(|u| u as i32)
+}
+
+fn collect_written_locals_seq(body: &[Inst], out: &mut BTreeSet<u32>) {
+    for inst in body {
+        if let Some(d) = inst_def(inst) {
+            out.insert(d);
+        }
+        match inst {
+            Inst::If { then_body, else_body, .. } => {
+                collect_written_locals_seq(then_body, out);
+                collect_written_locals_seq(else_body, out);
+            }
+            Inst::Loop { cond_body, body, .. } => {
+                collect_written_locals_seq(cond_body, out);
+                collect_written_locals_seq(body, out);
+            }
+            Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                if let Some(cv) = catch_var {
+                    out.insert(cv.0);
+                }
+                collect_written_locals_seq(try_body, out);
+                collect_written_locals_seq(catch_body, out);
+                collect_written_locals_seq(finally_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fold_const_seq(body: &mut [Inst], consts: &mut BTreeMap<u32, ConstVal>) {
+    for inst in body.iter_mut() {
+        match inst {
+            Inst::Const { dst, value } => {
+                match value {
+                    ConstVal::Num { .. } | ConstVal::Bool { .. } | ConstVal::Undef | ConstVal::Null => {
+                        consts.insert(dst.0, value.clone());
+                    }
+                    _ => {
+                        consts.remove(&dst.0);
+                    }
+                }
+            }
+            Inst::Copy { dst, src } => {
+                let d = *dst;
+                if let Some(val) = consts.get(&src.0).cloned() {
+                    consts.insert(d.0, val.clone());
+                    *inst = Inst::Const { dst: d, value: val };
+                } else {
+                    consts.remove(&d.0);
+                }
+            }
+            Inst::BinOp { dst, op, lhs, rhs } => {
+                let d = *dst;
+                let folded = match (consts.get(&lhs.0), consts.get(&rhs.0)) {
+                    (Some(ConstVal::Num { value: a }), Some(ConstVal::Num { value: b })) => {
+                        match op.as_str() {
+                            "|" => js_fold_to_int32(*a)
+                                .zip(js_fold_to_int32(*b))
+                                .map(|(x, y)| (x | y) as f64),
+                            "&" => js_fold_to_int32(*a)
+                                .zip(js_fold_to_int32(*b))
+                                .map(|(x, y)| (x & y) as f64),
+                            "^" => js_fold_to_int32(*a)
+                                .zip(js_fold_to_int32(*b))
+                                .map(|(x, y)| (x ^ y) as f64),
+                            "<<" => js_fold_to_int32(*a)
+                                .zip(js_fold_to_uint32(*b))
+                                .map(|(x, y)| x.wrapping_shl(y & 31) as f64),
+                            ">>" => js_fold_to_int32(*a)
+                                .zip(js_fold_to_uint32(*b))
+                                .map(|(x, y)| x.wrapping_shr(y & 31) as f64),
+                            ">>>" => js_fold_to_uint32(*a)
+                                .zip(js_fold_to_uint32(*b))
+                                .map(|(x, y)| x.wrapping_shr(y & 31) as f64),
+                            "+" | "-" | "*" if a.is_finite() && b.is_finite() => {
+                                let r = match op.as_str() {
+                                    "+" => *a + *b,
+                                    "-" => *a - *b,
+                                    _ => *a * *b,
+                                };
+                                if r.is_finite() && !(r == 0.0 && r.is_sign_negative()) {
+                                    Some(r)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                        .map(|value| ConstVal::Num { value })
+                    }
+                    _ => None,
+                };
+                if let Some(val) = folded {
+                    consts.insert(d.0, val.clone());
+                    *inst = Inst::Const { dst: d, value: val };
+                } else {
+                    consts.remove(&d.0);
+                }
+            }
+            Inst::UnOp { dst, op, operand } => {
+                let d = *dst;
+                let folded = match (op.as_str(), consts.get(&operand.0)) {
+                    ("~", Some(ConstVal::Num { value: a })) => {
+                        js_fold_to_int32(*a).map(|x| ConstVal::Num { value: (!x) as f64 })
+                    }
+                    ("-", Some(ConstVal::Num { value: a })) if a.is_finite() && *a != 0.0 => {
+                        Some(ConstVal::Num { value: -*a })
+                    }
+                    ("+", Some(ConstVal::Num { value: a })) if a.is_finite() && !(*a == 0.0 && a.is_sign_negative()) => {
+                        Some(ConstVal::Num { value: *a })
+                    }
+                    ("!", Some(ConstVal::Bool { value: b })) => Some(ConstVal::Bool { value: !*b }),
+                    _ => None,
+                };
+                if let Some(val) = folded {
+                    consts.insert(d.0, val.clone());
+                    *inst = Inst::Const { dst: d, value: val };
+                } else {
+                    consts.remove(&d.0);
+                }
+            }
+            Inst::CallBuiltinStatic { dst, builtin, args } => {
+                // `instanceof.class:<cid>` tests the receiver's class id / prototype directly and
+                // never reads operand 1 (the constructor value). Dropping the unread operand lets
+                // dead-code elimination remove the module-env load that only fed `instanceof`.
+                if builtin.starts_with("instanceof.class:") && args.len() > 1 {
+                    args.truncate(1);
+                }
+                if let Some(d) = dst {
+                    consts.remove(&d.0);
+                }
+            }
+            Inst::If { then_body, else_body, .. } => {
+                let mut then_c = consts.clone();
+                let mut else_c = consts.clone();
+                fold_const_seq(then_body, &mut then_c);
+                fold_const_seq(else_body, &mut else_c);
+                let mut written = BTreeSet::new();
+                collect_written_locals_seq(then_body, &mut written);
+                collect_written_locals_seq(else_body, &mut written);
+                for w in written {
+                    consts.remove(&w);
+                }
+            }
+            Inst::Loop { cond_body, body, .. } => {
+                let mut written = BTreeSet::new();
+                collect_written_locals_seq(cond_body, &mut written);
+                collect_written_locals_seq(body, &mut written);
+                for w in &written {
+                    consts.remove(w);
+                }
+                let mut cond_c = consts.clone();
+                fold_const_seq(cond_body, &mut cond_c);
+                let mut body_c = consts.clone();
+                fold_const_seq(body, &mut body_c);
+                for w in written {
+                    consts.remove(&w);
+                }
+            }
+            Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                let mut written = BTreeSet::new();
+                collect_written_locals_seq(try_body, &mut written);
+                if let Some(cv) = catch_var {
+                    written.insert(cv.0);
+                }
+                collect_written_locals_seq(catch_body, &mut written);
+                collect_written_locals_seq(finally_body, &mut written);
+                let mut try_c = consts.clone();
+                fold_const_seq(try_body, &mut try_c);
+                for w in &written {
+                    consts.remove(w);
+                }
+                let mut catch_c = consts.clone();
+                fold_const_seq(catch_body, &mut catch_c);
+                let mut fin_c = consts.clone();
+                fold_const_seq(finally_body, &mut fin_c);
+            }
+            other => {
+                if let Some(d) = inst_def(other) {
+                    consts.remove(&d);
+                }
+            }
+        }
+    }
+}
+
+fn collect_read_locals_seq(body: &[Inst], out: &mut BTreeSet<u32>) {
+    for inst in body {
+        match inst {
+            Inst::AllocObject { proto, .. } => {
+                if let Some(p) = proto { out.insert(p.0); }
+            }
+            Inst::AllocArray { .. }
+            | Inst::LoadBuiltinFn { .. }
+            | Inst::LoadGlobal { .. }
+            | Inst::Const { .. }
+            | Inst::Break { .. }
+            | Inst::Continue { .. }
+            | Inst::LoadClassProto { .. }
+            | Inst::NewMap { .. }
+            | Inst::NewSet { .. } => {}
+            Inst::AllocClosure { captures, .. } | Inst::AllocClassValue { captures, .. } => {
+                for c in captures { out.insert(c.cell.0); }
+            }
+            Inst::Copy { src, .. }
+            | Inst::StoreGlobal { src, .. }
+            | Inst::StoreProtoMethod { src, .. }
+            | Inst::StringLen { src, .. }
+            | Inst::GenericLen { src, .. }
+            | Inst::ObjectRest { src, .. }
+            | Inst::Throw { src }
+            | Inst::Print { src } => {
+                out.insert(src.0);
+            }
+            Inst::LoadField { obj, .. }
+            | Inst::HasField { obj, .. }
+            | Inst::DeleteField { obj, .. }
+            | Inst::GetProto { obj, .. } => {
+                out.insert(obj.0);
+            }
+            Inst::StoreField { obj, src, .. } | Inst::StoreMethod { obj, src, .. } => {
+                out.insert(obj.0);
+                out.insert(src.0);
+            }
+            Inst::LoadMethodValue { recv, .. } => {
+                out.insert(recv.0);
+            }
+            Inst::NewDynamic { callee, args, .. } => {
+                out.insert(callee.0);
+                for a in args { out.insert(a.0); }
+            }
+            Inst::LoadElem { arr, .. } | Inst::ArrayLen { arr, .. } => {
+                out.insert(arr.0);
+            }
+            Inst::StoreElem { arr, src }
+            | Inst::ArrayPush { arr, src }
+            | Inst::ArrayPushAll { arr, src } => {
+                out.insert(arr.0);
+                out.insert(src.0);
+            }
+            Inst::Call { callee, recv, args, .. } => {
+                match callee {
+                    CalleeRef::Direct { .. } | CalleeRef::Set { .. } | CalleeRef::Method { .. } | CalleeRef::Unknown => {}
+                    CalleeRef::Value { local } => { out.insert(local.0); }
+                }
+                if let Some(r) = recv { out.insert(r.0); }
+                for a in args { out.insert(a.0); }
+            }
+            Inst::CallSpread { callee, recv, arg_specs, .. } => {
+                match callee {
+                    CalleeRef::Direct { .. } | CalleeRef::Set { .. } | CalleeRef::Method { .. } | CalleeRef::Unknown => {}
+                    CalleeRef::Value { local } => { out.insert(local.0); }
+                }
+                if let Some(r) = recv { out.insert(r.0); }
+                for sp in arg_specs {
+                    match sp {
+                        ArgSpec::Single { local } | ArgSpec::Spread { local } => { out.insert(local.0); }
+                    }
+                }
+            }
+            Inst::Return { src } => {
+                if let Some(s) = src { out.insert(s.0); }
+            }
+            Inst::Yield { operand, .. } | Inst::Await { operand, .. } | Inst::UnOp { operand, .. } => {
+                out.insert(operand.0);
+            }
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                collect_read_locals_seq(try_body, out);
+                collect_read_locals_seq(catch_body, out);
+                collect_read_locals_seq(finally_body, out);
+            }
+            Inst::BinOp { lhs, rhs, .. } => {
+                out.insert(lhs.0);
+                out.insert(rhs.0);
+            }
+            Inst::LoadIndex { arr, index, .. } => {
+                out.insert(arr.0);
+                out.insert(index.0);
+            }
+            Inst::StoreIndex { arr, index, src, .. } => {
+                out.insert(arr.0);
+                out.insert(index.0);
+                out.insert(src.0);
+            }
+            Inst::HasFieldDynamic { obj, key, .. } | Inst::LoadFieldDynamic { obj, key, .. } => {
+                out.insert(obj.0);
+                out.insert(key.0);
+            }
+            Inst::StoreFieldDynamic { obj, key, src } => {
+                out.insert(obj.0);
+                out.insert(key.0);
+                out.insert(src.0);
+            }
+            Inst::ArraySlice { arr, start, .. } => {
+                out.insert(arr.0);
+                out.insert(start.0);
+            }
+            Inst::ObjectCopyProps { dst, src } => {
+                out.insert(dst.0);
+                out.insert(src.0);
+            }
+            Inst::ConstructResult { inst, ret, .. } => {
+                out.insert(inst.0);
+                out.insert(ret.0);
+            }
+            Inst::CallBuiltin { recv, args, .. } => {
+                out.insert(recv.0);
+                for a in args { out.insert(a.0); }
+            }
+            Inst::CallBuiltinStatic { args, .. } => {
+                for a in args { out.insert(a.0); }
+            }
+            Inst::SetProto { obj, proto, .. } => {
+                out.insert(obj.0);
+                out.insert(proto.0);
+            }
+            Inst::Loop { cond, cond_body, body } => {
+                out.insert(cond.0);
+                collect_read_locals_seq(cond_body, out);
+                collect_read_locals_seq(body, out);
+            }
+            Inst::If { cond, then_body, else_body } => {
+                out.insert(cond.0);
+                collect_read_locals_seq(then_body, out);
+                collect_read_locals_seq(else_body, out);
+            }
+        }
+    }
+}
+
+fn prune_dead_pure_seq(
+    body: &mut Vec<Inst>,
+    reads: &BTreeSet<u32>,
+    local_class: &BTreeMap<u32, u32>,
+    internal_ctx_classes: &BTreeSet<u32>,
+    removed: &mut bool,
+) {
+    body.retain_mut(|inst| {
+        match inst {
+            Inst::If { then_body, else_body, .. } => {
+                prune_dead_pure_seq(then_body, reads, local_class, internal_ctx_classes, removed);
+                prune_dead_pure_seq(else_body, reads, local_class, internal_ctx_classes, removed);
+                true
+            }
+            Inst::Loop { cond_body, body, .. } => {
+                prune_dead_pure_seq(cond_body, reads, local_class, internal_ctx_classes, removed);
+                prune_dead_pure_seq(body, reads, local_class, internal_ctx_classes, removed);
+                true
+            }
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                prune_dead_pure_seq(try_body, reads, local_class, internal_ctx_classes, removed);
+                prune_dead_pure_seq(catch_body, reads, local_class, internal_ctx_classes, removed);
+                prune_dead_pure_seq(finally_body, reads, local_class, internal_ctx_classes, removed);
+                true
+            }
+            Inst::Const { dst, .. } | Inst::Copy { dst, .. } | Inst::LoadGlobal { dst, .. }
+                if !reads.contains(&dst.0) =>
+            {
+                *removed = true;
+                false
+            }
+            Inst::LoadField { dst, obj, cls, .. }
+                if !reads.contains(&dst.0)
+                    && ((*cls > 0 && internal_ctx_classes.contains(&(*cls - 1)))
+                        || local_class
+                            .get(&obj.0)
+                            .is_some_and(|c| internal_ctx_classes.contains(c))) =>
+            {
+                *removed = true;
+                false
+            }
+            _ => true,
+        }
+    });
 }
 
 /// Rewrite the IR before escape and frame analysis, so the first result stays
@@ -4855,7 +6919,6 @@ struct SwitchCase {
     values: Vec<i64>,
     /// a string chain's labels: (hash, literal id, length)
     str_values: Vec<(u32, usize, u32, String)>,
-    body: Vec<Inst>,
     /// else-body indices from the head `If` down to this case's `If`
     path: Vec<usize>,
 }
@@ -4863,7 +6926,6 @@ struct SwitchCase {
 struct SwitchChain {
     disc: u32,
     cases: Vec<SwitchCase>,
-    default_body: Vec<Inst>,
     default_path: Vec<usize>,
     /// a switch on string literals (docs/switch_strings_design.md): the
     /// discriminant's hash selects the case, which verifies its literals
@@ -5071,14 +7133,10 @@ fn switch_plan_for(
                 let mut path: Vec<usize> = Vec::new();
                 let mut cur_values = values;
                 let mut cur_if = &block[head_ix];
-                let (default_body, default_path);
+                let default_path;
                 loop {
-                    let (then_body, else_body) = match cur_if {
-                        Inst::If {
-                            then_body,
-                            else_body,
-                            ..
-                        } => (then_body, else_body),
+                    let else_body = match cur_if {
+                        Inst::If { else_body, .. } => else_body,
                         _ => unreachable!(),
                     };
                     for v in &cur_values {
@@ -5104,7 +7162,6 @@ fn switch_plan_for(
                             .iter()
                             .filter_map(|k| if let SwitchKey::Str(h, id, len, lit) = k { Some((*h, *id, *len, lit.clone())) } else { None })
                             .collect(),
-                        body: then_body.clone(),
                         path: path.clone(),
                     });
                     // a pure chain segment as the whole else-body continues the chain
@@ -5115,7 +7172,6 @@ fn switch_plan_for(
                             cur_if = &else_body[ix];
                         }
                         _ => {
-                            default_body = else_body.clone();
                             default_path = path.clone();
                             break;
                         }
@@ -5127,7 +7183,6 @@ fn switch_plan_for(
                         SwitchChain {
                             disc,
                             cases,
-                            default_body,
                             default_path,
                             string,
                         },
@@ -5176,7 +7231,20 @@ fn switch_no_case_value(chain: &SwitchChain) -> String {
     if v == i32::MIN as i64 { "INT32_MIN".to_string() } else { v.to_string() }
 }
 
-fn emit_switch_chain(s: &mut String, chain: &SwitchChain, ctx: &Ctx) {
+fn switch_target_if<'a>(mut cur: &'a Inst, path: &[usize]) -> (&'a [Inst], &'a [Inst]) {
+    for &ix in path {
+        match cur {
+            Inst::If { else_body, .. } => cur = &else_body[ix],
+            _ => unreachable!(),
+        }
+    }
+    match cur {
+        Inst::If { then_body, else_body, .. } => (then_body, else_body),
+        _ => unreachable!(),
+    }
+}
+
+fn emit_switch_chain(s: &mut String, chain: &SwitchChain, head_if: &Inst, ctx: &Ctx) {
     let l = ctx.fresh_label();
     let is_int = ctx.int_local.contains(&chain.disc);
     if chain.string {
@@ -5225,6 +7293,8 @@ fn emit_switch_chain(s: &mut String, chain: &SwitchChain, ctx: &Ctx) {
             ctx.emit_path.borrow_mut().pop();
         }
     };
+    let prev_sw_depth = ctx.switch_depth.get();
+    ctx.switch_depth.set(prev_sw_depth + 1);
     for case in &chain.cases {
         if chain.string {
             let mut labels: BTreeSet<u32> = BTreeSet::new();
@@ -5246,16 +7316,19 @@ fn emit_switch_chain(s: &mut String, chain: &SwitchChain, ctx: &Ctx) {
             s.push_str("  {\n");
         }
         push_path(ctx, &case.path);
-        emit_seq(s, &case.body, ctx, PathEdge::IfThen);
+        let (then_body, _) = switch_target_if(head_if, &case.path);
+        emit_seq(s, then_body, ctx, PathEdge::IfThen);
         pop_path(ctx, &case.path);
         s.push_str("  break; }\n");
     }
     let _ = writeln!(s, "  default: L{}_sw: ;", l);
     s.push_str("  {\n");
     push_path(ctx, &chain.default_path);
-    emit_seq(s, &chain.default_body, ctx, PathEdge::IfElse);
+    let (_, default_body) = switch_target_if(head_if, &chain.default_path);
+    emit_seq(s, default_body, ctx, PathEdge::IfElse);
     pop_path(ctx, &chain.default_path);
     s.push_str("  break; }\n");
+    ctx.switch_depth.set(prev_sw_depth);
     if is_int && !chain.string {
         s.push_str("  }\n");
     } else {
@@ -5592,12 +7665,39 @@ fn layout_plan_for(f: &Function) -> LayoutPlan {
     // (tsc-ts: the Node constructor, `FlowState.reset`).
     if f.takes_this {
         if let Some(this) = f.params.get(f.capture_count as usize) {
+            fn block_has_hinted_this_store(block: &[Inst], this_id: u32) -> bool {
+                for inst in block {
+                    match inst {
+                        Inst::StoreField { obj, cls, .. } if obj.0 == this_id && *cls != 0 => return true,
+                        Inst::If { then_body, else_body, .. } => {
+                            if block_has_hinted_this_store(then_body, this_id)
+                                || block_has_hinted_this_store(else_body, this_id)
+                            {
+                                return true;
+                            }
+                        }
+                        Inst::Loop { cond_body, body, .. } => {
+                            if block_has_hinted_this_store(cond_body, this_id)
+                                || block_has_hinted_this_store(body, this_id)
+                            {
+                                return true;
+                            }
+                        }
+                        Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                            if block_has_hinted_this_store(try_body, this_id)
+                                || block_has_hinted_this_store(catch_body, this_id)
+                                || block_has_hinted_this_store(finally_body, this_id)
+                            {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
             let (keys, addrs, srcs) = collect_layout_stores(&f.body, 0, this.0, true);
-            let hinted = addrs.iter().any(|a| {
-                f.body.iter().any(|inst| {
-                    inst as *const Inst as usize == *a && matches!(inst, Inst::StoreField { cls, .. } if *cls != 0)
-                })
-            });
+            let hinted = block_has_hinted_this_store(&f.body, this.0);
             if keys.len() >= 2 && !hinted {
                 for (slot, a) in addrs.iter().enumerate() {
                     plan.store.insert(*a, (slot as u32, true));
@@ -5697,7 +7797,8 @@ fn infer_int_record_slots(program: &Program, param_facts_by_func: &BTreeMap<u32,
             }
             let unboxed = unboxed_candidates(f, &local_class);
             let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty);
-            let analysis = infer_numeric_analysis(&f.body, &unboxed, pf, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
+            let pf_eff = merge_to_int32_facts(f.id.0, pf);
+            let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
             for (addr, (key, src)) in &plan.store_src {
                 if friendly.contains(key) && analysis.int_local.contains(src) {
                     stores.insert(*addr);
@@ -5822,6 +7923,319 @@ enum ParamKind {
     Boxed,
     F64,
     I64,
+    /// Numeric parameter whose every use in the body only depends on `ToInt32(p)`.
+    /// Always sound even for indirect/generic calls (the wrapper converts via `ts_to_int32`).
+    I32,
+    /// Parameter whose every use in the body only depends on `ToBoolean(p)`.
+    /// Always sound even for indirect/generic calls (the wrapper converts via `ts_truthy_fast`).
+    Bool,
+}
+
+static TO_INT32_PARAMS: std::sync::RwLock<BTreeMap<u32, BTreeSet<u32>>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+static TO_BOOL_PARAMS: std::sync::RwLock<BTreeMap<u32, BTreeSet<u32>>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+fn is_to_bool_param(func_id: u32, local_id: u32) -> bool {
+    TO_BOOL_PARAMS
+        .read()
+        .unwrap()
+        .get(&func_id)
+        .is_some_and(|s| s.contains(&local_id))
+}
+
+fn is_raw_bool_builtin(builtin: &str) -> bool {
+    matches!(
+        builtin,
+        "string.startsWith"
+            | "string.endsWith"
+            | "string.includes"
+            | "array.includes"
+            | "map.has"
+            | "weakmap.has"
+            | "set.has"
+            | "weakset.has"
+    )
+}
+
+fn is_raw_bool_static_builtin(builtin: &str) -> bool {
+    builtin.starts_with("instanceof.class:") || builtin == "array.isArray"
+}
+
+fn is_to_int32_param(func_id: u32, local_id: u32) -> bool {
+    TO_INT32_PARAMS
+        .read()
+        .unwrap()
+        .get(&func_id)
+        .is_some_and(|s| s.contains(&local_id))
+}
+
+fn merge_to_int32_facts<'a>(
+    func_id: u32,
+    pf: &'a BTreeMap<u32, NumFact>,
+) -> std::borrow::Cow<'a, BTreeMap<u32, NumFact>> {
+    let guard = TO_INT32_PARAMS.read().unwrap();
+    let Some(set) = guard.get(&func_id) else {
+        return std::borrow::Cow::Borrowed(pf);
+    };
+    let mut out: Option<BTreeMap<u32, NumFact>> = None;
+    for &p in set {
+        if !pf.get(&p).is_some_and(|f| f.i64_safe) {
+            let m = out.get_or_insert_with(|| pf.clone());
+            m.insert(
+                p,
+                NumFact {
+                    i64_safe: true,
+                    nonneg: false,
+                    maybe_zero: true,
+                    const_i64: None,
+                    min_i64: Some(i32::MIN as i64),
+                    max_i64: Some(i32::MAX as i64),
+                },
+            );
+        }
+    }
+    match out {
+        Some(m) => std::borrow::Cow::Owned(m),
+        None => std::borrow::Cow::Borrowed(pf),
+    }
+}
+
+fn check_to_int32_uses(body: &[Inst], cand: &mut BTreeSet<u32>, used: &mut BTreeSet<u32>) {
+    for inst in body {
+        match inst {
+            Inst::BinOp { dst, op, lhs, rhs }
+                if matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>" | ">>>") =>
+            {
+                cand.remove(&dst.0);
+                if cand.contains(&lhs.0) {
+                    used.insert(lhs.0);
+                }
+                if cand.contains(&rhs.0) {
+                    used.insert(rhs.0);
+                }
+            }
+            Inst::UnOp { dst, op, operand } if op == "~" => {
+                cand.remove(&dst.0);
+                if cand.contains(&operand.0) {
+                    used.insert(operand.0);
+                }
+            }
+            Inst::CallBuiltinStatic { dst, builtin, args }
+                if builtin == "math.imul" && args.len() == 2 =>
+            {
+                if let Some(d) = dst {
+                    cand.remove(&d.0);
+                }
+                for a in args {
+                    if cand.contains(&a.0) {
+                        used.insert(a.0);
+                    }
+                }
+            }
+            Inst::If { cond, then_body, else_body } => {
+                cand.remove(&cond.0);
+                check_to_int32_uses(then_body, cand, used);
+                check_to_int32_uses(else_body, cand, used);
+            }
+            Inst::Loop { cond_body, cond, body } => {
+                cand.remove(&cond.0);
+                check_to_int32_uses(cond_body, cand, used);
+                check_to_int32_uses(body, cand, used);
+            }
+            Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                if let Some(v) = catch_var {
+                    cand.remove(&v.0);
+                }
+                check_to_int32_uses(try_body, cand, used);
+                check_to_int32_uses(catch_body, cand, used);
+                check_to_int32_uses(finally_body, cand, used);
+            }
+            leaf => {
+                for r in inst_refs(leaf) {
+                    cand.remove(&r);
+                }
+            }
+        }
+    }
+}
+
+fn infer_to_int32_params(program: &Program, fclass: &BTreeMap<u32, u32>) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut out = BTreeMap::new();
+    if !direct_entry_enabled() {
+        return out;
+    }
+    for f in &program.functions {
+        if !direct_entry_eligible(f) {
+            continue;
+        }
+        let mut local_class = local_class_map(f);
+        if let Some(&c) = fclass.get(&f.id.0) {
+            if let Some(p0) = this_param(f) {
+                local_class.insert(p0.0, c);
+            }
+        }
+        let unboxed = unboxed_candidates(f, &local_class);
+        let ncap = own_capture_count(f);
+        let tp = this_param(f).map(|p| p.0);
+        let mut cand: BTreeSet<u32> = f
+            .params
+            .iter()
+            .skip(ncap)
+            .map(|p| p.0)
+            .filter(|id| unboxed.contains(id) && Some(*id) != tp)
+            .collect();
+        if cand.is_empty() {
+            continue;
+        }
+        let mut used = BTreeSet::new();
+        check_to_int32_uses(&f.body, &mut cand, &mut used);
+        cand.retain(|p| used.contains(p));
+        if !cand.is_empty() {
+            out.insert(f.id.0, cand);
+        }
+    }
+    out
+}
+
+fn bool_params_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_BOOL_PARAMS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+
+fn infer_to_bool_params(program: &Program, fclass: &BTreeMap<u32, u32>) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut out: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    if !direct_entry_enabled() || !bool_params_enabled() {
+        return out;
+    }
+    let fn_by_id: BTreeMap<u32, &Function> = program.functions.iter().map(|f| (f.id.0, f)).collect();
+    // Seed candidates: non-capture, non-this, non-rest, non-numeric, never-reassigned parameters.
+    let mut cands: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for f in &program.functions {
+        if !direct_entry_eligible(f) {
+            continue;
+        }
+        let mut local_class = local_class_map(f);
+        if let Some(&c) = fclass.get(&f.id.0) {
+            if let Some(p0) = this_param(f) {
+                local_class.insert(p0.0, c);
+            }
+        }
+        let unboxed = unboxed_candidates(f, &local_class);
+        let ncap = own_capture_count(f);
+        let tp = this_param(f).map(|p| p.0);
+        let mut defined: BTreeSet<u32> = collect_catch_vars(&f.body).into_iter().collect();
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in &flat {
+            if let Some(d) = inst_def(inst) {
+                defined.insert(d);
+            }
+        }
+        let cand: BTreeSet<u32> = f
+            .params
+            .iter()
+            .skip(ncap)
+            .map(|p| p.0)
+            .filter(|id| {
+                Some(*id) != tp
+                    && Some(*id) != f.rest_param
+                    && !unboxed.contains(id)
+                    && !defined.contains(id)
+            })
+            .collect();
+        if !cand.is_empty() {
+            cands.insert(f.id.0, cand);
+        }
+    }
+    // Fixed point: remove any candidate used outside If/Loop cond, UnOp("!"),
+    // or a Direct call argument slot whose callee parameter is also a candidate.
+    loop {
+        let mut changed = false;
+        let ids: Vec<u32> = cands.keys().copied().collect();
+        for fid in ids {
+            let Some(f) = fn_by_id.get(&fid) else { continue };
+            let mut cur = cands.get(&fid).cloned().unwrap_or_default();
+            let orig_len = cur.len();
+            let mut used: BTreeSet<u32> = BTreeSet::new();
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in &flat {
+                if cur.is_empty() {
+                    break;
+                }
+                match inst {
+                    Inst::If { cond, .. } | Inst::Loop { cond, .. } => {
+                        if cur.contains(&cond.0) {
+                            used.insert(cond.0);
+                        }
+                    }
+                    Inst::UnOp { op, operand, .. } if op == "!" => {
+                        if cur.contains(&operand.0) {
+                            used.insert(operand.0);
+                        }
+                    }
+                    Inst::Call {
+                        callee: CalleeRef::Direct { func },
+                        recv,
+                        args,
+                        ..
+                    } => {
+                        if let Some(r) = recv {
+                            cur.remove(&r.0);
+                        }
+                        let offset = usize::from(recv.is_some());
+                        let callee_fn = fn_by_id.get(&func.0);
+                        let callee_cands = cands.get(&func.0);
+                        for (k, a) in args.iter().enumerate() {
+                            if !cur.contains(&a.0) {
+                                continue;
+                            }
+                            let pidx = k + offset;
+                            let ok = callee_fn
+                                .and_then(|cf| cf.params.get(pidx))
+                                .is_some_and(|cp| callee_cands.is_some_and(|s| s.contains(&cp.0)));
+                            if ok {
+                                used.insert(a.0);
+                            } else {
+                                cur.remove(&a.0);
+                            }
+                        }
+                    }
+                    Inst::TryCatch { .. } => {}
+                    other => {
+                        for r in inst_refs(other) {
+                            cur.remove(&r);
+                        }
+                    }
+                }
+            }
+            cur.retain(|p| used.contains(p));
+            if cur.len() != orig_len {
+                changed = true;
+                if cur.is_empty() {
+                    cands.remove(&fid);
+                } else {
+                    cands.insert(fid, cur);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (fid, set) in cands {
+        if !set.is_empty() {
+            out.insert(fid, set);
+        }
+    }
+    out
 }
 
 /// How a direct entry returns its value: boxed, or raw when every `return`
@@ -5868,7 +8282,8 @@ impl DirectSig {
             .map(|(i, k)| match k {
                 ParamKind::Boxed => format!("tsv _p{}", i),
                 ParamKind::F64 => format!("double _p{}", i),
-                ParamKind::I64 => format!("long long _p{}", i),
+                ParamKind::I64 | ParamKind::I32 => format!("long long _p{}", i),
+                ParamKind::Bool => format!("int _p{}", i),
             })
             .collect();
         if params.is_empty() { "void".to_string() } else { params.join(", ") }
@@ -6007,11 +8422,12 @@ fn direct_entry_sigs(
         }
         let unboxed = unboxed_candidates(f, &local_class);
         let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty);
-        let numeric = infer_numeric_analysis(&f.body, &unboxed, pf, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
+        let pf_eff = merge_to_int32_facts(f.id.0, pf);
+        let numeric = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
         let kinds = f
             .params
             .iter()
-            .map(|p| param_kind(p.0, &numeric.int_local, &unboxed))
+            .map(|p| param_kind(f.id.0, p.0, pf, &numeric.int_local, &unboxed))
             .collect();
         let ret = direct_return_kind(f, &unboxed, &numeric.int_local);
         assert_eq!(ret == RetKind::Bool, bool_callees.contains(&f.id.0), "raw boolean return of function {} outside its fixed point", f.id.0);
@@ -6050,10 +8466,13 @@ fn wide_entry_sigs(
     if !wide_entries_enabled() {
         return (wide, direct_sigs.clone());
     }
+    let pof = PARAM_OBJECTS.read().unwrap();
     let has_fact = |f: &Function| {
         param_facts_by_func
             .get(&f.id.0)
             .is_some_and(|m| f.params.iter().any(|p| m.get(&p.0).is_some_and(|fact| *fact != NumFact::unknown())))
+            || pof.params.get(&f.id.0).is_some_and(|s| !s.is_empty())
+            || pof.unfrozen_params.get(&f.id.0).is_some_and(|s| !s.is_empty())
     };
     let narrowed: BTreeMap<u32, &Function> = program
         .functions
@@ -6096,8 +8515,9 @@ fn wide_entry_sigs(
             }
         }
         let unboxed = unboxed_candidates(f, &local_class);
-        let numeric = infer_numeric_analysis(&f.body, &unboxed, &empty, &empty, &int32_field_loads(&f.body, &local_class, &classes));
-        let kinds = f.params.iter().map(|p| param_kind(p.0, &numeric.int_local, &unboxed)).collect();
+        let pf_eff = merge_to_int32_facts(f.id.0, &empty);
+        let numeric = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &empty, &int32_field_loads(&f.body, &local_class, &classes));
+        let kinds = f.params.iter().map(|p| param_kind(f.id.0, p.0, &empty, &numeric.int_local, &unboxed)).collect();
         let ret = direct_return_kind(f, &unboxed, &numeric.int_local);
         let narrow = &direct_sigs[&id];
         // (a raw boolean is the body's, whatever its parameters are: the callers of both entries read it)
@@ -6108,11 +8528,17 @@ fn wide_entry_sigs(
     (wide, sigs)
 }
 
-fn param_kind(id: u32, int_local: &BTreeSet<u32>, unboxed: &BTreeSet<u32>) -> ParamKind {
+fn param_kind(func_id: u32, id: u32, pf: &BTreeMap<u32, NumFact>, int_local: &BTreeSet<u32>, unboxed: &BTreeSet<u32>) -> ParamKind {
     if int_local.contains(&id) {
-        ParamKind::I64
+        if !pf.get(&id).is_some_and(|f| f.i64_safe) && is_to_int32_param(func_id, id) {
+            ParamKind::I32
+        } else {
+            ParamKind::I64
+        }
     } else if unboxed.contains(&id) {
         ParamKind::F64
+    } else if is_to_bool_param(func_id, id) {
+        ParamKind::Bool
     } else {
         ParamKind::Boxed
     }
@@ -6169,15 +8595,34 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
     let wide_entry = WIDE_ENTRIES.with(|w| w.borrow().get(&f.id.0).cloned());
     if let Some(wide_entry) = &wide_entry {
         let mut fits: Vec<String> = Vec::new();
+        let pof = PARAM_OBJECTS.read().unwrap();
+        let obj_params = pof.params.get(&f.id.0);
+        let unfrozen_params = pof.unfrozen_params.get(&f.id.0);
         for (i, p) in f.params.iter().enumerate() {
             if sig.is_dead_cap(i) {
                 continue;
             }
-            let Some(fact) = param_facts.get(&p.0).filter(|fact| **fact != NumFact::unknown()) else { continue };
-            let (lo, hi, nonzero) = param_fact_bounds(Some(fact));
-            let value = if i < ncap { format!("_env[{}]", i) } else { format!("args[{}]", i - ncap) };
-            let test = format!("ts_param_i64_fits({value}, {lo}LL, {hi}LL, {})", i32::from(nonzero));
-            fits.push(if i < ncap { test } else { format!("nargs > {} && {test}", i - ncap) });
+            if let Some(fact) = param_facts.get(&p.0).filter(|fact| **fact != NumFact::unknown()) {
+                let (lo, hi, nonzero) = param_fact_bounds(Some(fact));
+                let value = if i < ncap { format!("_env[{}]", i) } else { format!("args[{}]", i - ncap) };
+                let test = format!("ts_param_i64_fits({value}, {lo}LL, {hi}LL, {})", i32::from(nonzero));
+                fits.push(if i < ncap { test } else { format!("nargs > {} && {test}", i - ncap) });
+            }
+            let need_obj = obj_params.is_some_and(|s| s.contains(&p.0));
+            let need_unfrozen = unfrozen_params.is_some_and(|s| s.contains(&p.0));
+            if need_obj || need_unfrozen {
+                let value = if i < ncap { format!("_env[{}]", i) } else { format!("args[{}]", i - ncap) };
+                if need_obj && need_unfrozen {
+                    let test = format!("ts_is_obj({value}) && !ts_store_frozen({value})");
+                    fits.push(if i < ncap { test } else { format!("nargs > {} && {test}", i - ncap) });
+                } else if need_obj {
+                    let test = format!("ts_is_obj({value})");
+                    fits.push(if i < ncap { test } else { format!("nargs > {} && {test}", i - ncap) });
+                } else {
+                    let test = format!("(!ts_is_obj({value}) || !ts_store_frozen({value}))");
+                    fits.push(if i < ncap { test } else { format!("(nargs <= {} || {test})", i - ncap) });
+                }
+            }
         }
         if !fits.is_empty() {
             let _ = writeln!(s, "  if (TS_RT_UNLIKELY(!({}))) return {}(args, nargs);", fits.join(" && "), wide_entry);
@@ -6196,6 +8641,8 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
                     ParamKind::Boxed => format!("_env[{}]", i),
                     ParamKind::F64 => format!("ts_to_num(_env[{}])", i),
                     ParamKind::I64 => i64_read(format!("_env[{}]", i)),
+                    ParamKind::I32 => format!("(long long)ts_to_int32(ts_to_num(_env[{}]))", i),
+                    ParamKind::Bool => format!("ts_truthy_fast(_env[{}])", i),
                 }
             } else {
                 let j = i - ncap;
@@ -6207,6 +8654,8 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
                         i64_read(format!("args[{}]", j)),
                         param_i64_read(f, j, fact, None)
                     ),
+                    ParamKind::I32 => format!("(nargs > {0} ? (long long)ts_to_int32(ts_to_num(args[{0}])) : 0LL)", j),
+                    ParamKind::Bool => format!("(nargs > {0} ? ts_truthy_fast(args[{0}]) : 0)", j),
                 }
             }
         })
@@ -6465,7 +8914,7 @@ fn entry_split_enabled() -> bool {
 /// 20, 30 and 50 on tsc-ts: the short entries alone are a loss, docs/frameless_entry_design.md).
 fn entry_split_max() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("TSAOT_ENTRY_SPLIT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(50))
+    *N.get_or_init(|| std::env::var("TSAOT_ENTRY_SPLIT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(135))
 }
 /// TSAOT_ENTRY_SPLIT_MIN: the fewest instructions a function needs to be given an entry (default
 /// 25; measured with 0, 25, 40, 60, 80 and 160). A smaller one the C compiler inlines whole into
@@ -6490,6 +8939,11 @@ const ENTRY_PURE_CALLS: &[&str] = &[
     "TS_RT_UNLIKELY", "TS_RT_LIKELY", "TS_BOX", "ts_str_v",
     "ts_obj_ptr", "ts_is_obj", "ts_is_num", "ts_is_undef", "ts_is_null", "ts_is_nullish_fast",
     "ts_is_str", "ts_is_bool", "ts_is_func", "ts_is_undefined_fast",
+    "ts_is_indexed_array_fast", "ts_array_len_known", "ts_str_len_fast",
+    "ts_eq_str", "ts_eq_strlit", "ts_array_get_pure_try", "ts_ta_try_load_i",
+    "ts_map_get_str", "ts_map_get_num", "ts_map_get_ref", "ts_map_get",
+    "ts_map_has_str", "ts_map_has_num", "ts_map_has_ref", "ts_map_has", "ts_map_size",
+    "ts_set_has_str", "ts_set_has_ref", "ts_set_has", "ts_set_size",
     "ts_typeof_is_number", "ts_typeof_is_string", "ts_typeof_is_boolean", "ts_typeof_is_undefined",
     "ts_bool", "ts_num", "ts_num_nonnan", "ts_to_num", "ts_to_int32", "ts_to_uint32",
     "ts_truthy_fast", "ts_truthy_ref", "ts_truthy_str", "ts_truthy_bool", "ts_eq_num",
@@ -6570,8 +9024,15 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
         let _ = writeln!(s, "  {}", ctx.entry_leave.as_deref().expect("entry mode"));
         n.leaves += 1;
     };
+    let max_insts = entry_split_max();
     for (index, inst) in body.iter().enumerate() {
-        n.insts += 1;
+        if n.insts >= max_insts {
+            leave(s, n, inst, "(budget)");
+            return true;
+        }
+        if !matches!(inst, Inst::LoadGlobal { .. } | Inst::Const { .. } | Inst::Copy { .. }) {
+            n.insts += 1;
+        }
         match inst {
             Inst::If { cond, then_body, else_body } => {
                 // (a chain the full body emits as a `switch` is its `if`s here: the plan is the
@@ -6584,16 +9045,31 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 ctx.emit_path.borrow_mut().push(PathSegment { edge, index });
                 let _ = writeln!(s, "  if ({}) {{", c);
                 let t = emit_entry_seq(s, then_body, ctx, PathEdge::IfThen, full, n);
-                s.push_str("  } else {\n");
-                let e = emit_entry_seq(s, else_body, ctx, PathEdge::IfElse, full, n);
-                s.push_str("  }\n");
+                let e = if else_body.is_empty() {
+                    s.push_str("  }\n");
+                    false
+                } else {
+                    s.push_str("  } else {\n");
+                    let e = emit_entry_seq(s, else_body, ctx, PathEdge::IfElse, full, n);
+                    s.push_str("  }\n");
+                    e
+                };
                 ctx.emit_path.borrow_mut().pop();
                 if t && e {
                     return true;
                 }
             }
-            Inst::Const { .. } | Inst::Copy { .. } | Inst::BinOp { .. } | Inst::UnOp { .. } | Inst::LoadField { .. }
-            | Inst::LoadGlobal { .. } | Inst::Return { .. } => {
+            Inst::Const { .. }
+            | Inst::Copy { .. }
+            | Inst::BinOp { .. }
+            | Inst::UnOp { .. }
+            | Inst::LoadField { .. }
+            | Inst::LoadGlobal { .. }
+            | Inst::LoadIndex { .. }
+            | Inst::ArrayLen { .. }
+            | Inst::StringLen { .. }
+            | Inst::CallBuiltinStatic { .. }
+            | Inst::Return { .. } => {
                 let mut t = String::new();
                 emit_inst_at(&mut t, inst, ctx, edge, index, false);
                 if !entry_text_pure(&t, full) {
@@ -6605,6 +9081,17 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     n.returns += 1;
                     return true;
                 }
+            }
+            Inst::CallBuiltin { builtin, .. }
+                if matches!(builtin.as_str(), "map.get" | "map.has" | "map.size" | "set.has" | "set.size") =>
+            {
+                let mut t = String::new();
+                emit_inst_at(&mut t, inst, ctx, edge, index, false);
+                if !entry_text_pure(&t, full) {
+                    leave(s, n, inst, "(text)");
+                    return true;
+                }
+                s.push_str(&t);
             }
             _ => {
                 leave(s, n, inst, "");
@@ -6646,12 +9133,14 @@ struct ArrayFacts {
     fields: BTreeMap<(u32, u32), u8>,
     /// function -> the level of its result
     returns: BTreeMap<u32, u8>,
+    /// func_id -> (param_local -> ARR_MAYBE or ARR_ALWAYS) for direct-entry calls
+    params: BTreeMap<u32, BTreeMap<u32, u8>>,
     /// a specialization clone -> its generic class: each runs the other's methods on its instances, through
     /// one layout (the exporter's note at `uniformFieldTypes`), so their fields are one
     family: BTreeMap<u32, u32>,
 }
 static ARRAY_FACTS: std::sync::RwLock<ArrayFacts> =
-    std::sync::RwLock::new(ArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), family: BTreeMap::new() });
+    std::sync::RwLock::new(ArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), params: BTreeMap::new(), family: BTreeMap::new() });
 impl ArrayFacts {
     fn owner(&self, c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> Option<(u32, u32)> {
         let d = declaring_class(c, field, classes)?;
@@ -6665,12 +9154,17 @@ impl ArrayFacts {
         self.owner(c, field, classes).and_then(|k| self.fields.get(&k).copied()).unwrap_or(ARR_NONE)
     }
 }
+fn array_params_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_ARRAY_PARAMS").as_deref() != Ok("0"))
+}
 /// The levels of a function's locals under `facts`: ARR_ALWAYS for a local that holds an array at every use
 /// (one definition, by an array literal, the array a `for..of` walks, a read of an always-array field, a call
-/// of functions that always return one, or a copy of such a local; and no use that could come before the
-/// definition: `known_arrays_walk`), ARR_MAYBE for a local whose every definition is an array, undefined or
-/// null (a local read before any of them ran is undefined). A field read counts only where it has no side
-/// that answers from anything but the field (`direct_only_class`). Locals of no level are left out.
+/// of functions that always return one, a proven always-array parameter, or a copy of such a local; and no use
+/// that could come before the definition: `known_arrays_walk`), ARR_MAYBE for a local whose every definition is
+/// an array, undefined or null (a local read before any of them ran is undefined). A field read counts only
+/// where it has no side that answers from anything but the field (`direct_only_class`). Locals of no level are
+/// left out.
 fn array_locals(
     f: &Function,
     facts: &ArrayFacts,
@@ -6678,6 +9172,7 @@ fn array_locals(
     classes: &BTreeMap<u32, &ClassDef>,
     this_local: Option<u32>,
     fresh: &BTreeSet<u32>,
+    use_param_facts: bool,
 ) -> BTreeMap<u32, u8> {
     enum Def {
         Level(u8),
@@ -6686,8 +9181,10 @@ fn array_locals(
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
     let mut defs: BTreeMap<u32, Vec<Def>> = BTreeMap::new();
+    let fparams = if use_param_facts { facts.params.get(&f.id.0) } else { None };
     for p in &f.params {
-        defs.entry(p.0).or_default().push(Def::Level(ARR_NONE));
+        let plv = fparams.and_then(|m| m.get(&p.0).copied()).unwrap_or(ARR_NONE);
+        defs.entry(p.0).or_default().push(Def::Level(plv));
     }
     for inst in &flat {
         if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
@@ -6695,7 +9192,7 @@ fn array_locals(
         }
         let Some(d) = inst_def_local(inst) else { continue };
         let def = match inst {
-            Inst::AllocArray { .. } => Def::Level(ARR_ALWAYS),
+            Inst::AllocArray { .. } | Inst::ArraySlice { .. } => Def::Level(ARR_ALWAYS),
             Inst::CallBuiltinStatic { builtin, .. } if builtin == "forof.arraySource" => Def::Level(ARR_ALWAYS),
             Inst::Const { value: ConstVal::Undef | ConstVal::Null, .. } => Def::Level(ARR_MAYBE),
             Inst::Copy { src, .. } => Def::Copy(src.0),
@@ -6744,7 +9241,8 @@ fn array_locals(
     let strong: BTreeSet<u32> = first.iter().filter(|(_, l)| **l == ARR_ALWAYS).map(|(x, _)| *x).collect();
     let single: BTreeSet<u32> = strong.iter().copied().filter(|x| defs[x].len() == 1).collect();
     let mut early: BTreeSet<u32> = BTreeSet::new();
-    known_arrays_walk(&f.body, &single, &mut BTreeSet::new(), &mut early);
+    let mut defined_entry: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    known_arrays_walk(&f.body, &single, &mut defined_entry, &mut early);
     let cap: BTreeSet<u32> = strong.iter().copied().filter(|x| !single.contains(x) || early.contains(x)).collect();
     let mut level = if cap.is_empty() { first } else { solve(&cap) };
     level.retain(|_, l| *l != ARR_NONE);
@@ -6787,10 +9285,23 @@ impl<'a> FirstStores<'a> {
         r
     }
     fn scan(&mut self, seq: &'a [Inst], inst: u32, class: u32, in_callee: bool) -> BTreeSet<u32> {
-        let classes = self.classes;
-        let own = |field: u32| struct_direct_offset(class, field, classes).is_some();
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut read_early: BTreeSet<u32> = BTreeSet::new();
+        self.scan_into(seq, inst, class, in_callee, &mut done, &mut read_early);
+        done.retain(|x| !read_early.contains(x));
+        done
+    }
+    fn scan_into(
+        &mut self,
+        seq: &'a [Inst],
+        inst: u32,
+        class: u32,
+        in_callee: bool,
+        done: &mut BTreeSet<u32>,
+        read_early: &mut BTreeSet<u32>,
+    ) -> bool {
+        let classes = self.classes;
+        let own = |field: u32| struct_direct_offset(class, field, classes).is_some();
         for i in seq {
             match i {
                 Inst::StoreField { obj, field, src, .. } if obj.0 == inst && src.0 != inst && own(field.0) => {
@@ -6801,7 +9312,24 @@ impl<'a> FirstStores<'a> {
                     if r.0 == inst && !args.iter().any(|x| x.0 == inst) && dst.map_or(true, |d| d.0 != inst) =>
                 {
                     done.extend(self.of_call(func.0, class));
-                    break;
+                    return true;
+                }
+                Inst::If { cond, then_body, else_body } => {
+                    if cond.0 == inst {
+                        return true;
+                    }
+                    let mut dt = done.clone();
+                    let mut rt = read_early.clone();
+                    let esc_t = self.scan_into(then_body, inst, class, in_callee, &mut dt, &mut rt);
+                    let mut de = done.clone();
+                    let mut re = read_early.clone();
+                    let esc_e = self.scan_into(else_body, inst, class, in_callee, &mut de, &mut re);
+                    *done = dt.intersection(&de).copied().collect();
+                    *read_early = rt.union(&re).copied().collect();
+                    if esc_t || esc_e {
+                        return true;
+                    }
+                    continue;
                 }
                 _ => {}
             }
@@ -6815,7 +9343,7 @@ impl<'a> FirstStores<'a> {
                             read_early.insert(field.0);
                         }
                     }
-                    // a store under a condition: no initialization, and nothing that shows the instance
+                    // a store under a loop/try: no initialization, and nothing that shows the instance
                     Inst::StoreField { obj, field, src, .. } if obj.0 == inst && src.0 != inst && own(field.0) => {}
                     Inst::Return { .. } if in_callee => ends = true,
                     other => {
@@ -6826,11 +9354,10 @@ impl<'a> FirstStores<'a> {
                 }
             }
             if ends {
-                break;
+                return true;
             }
         }
-        done.retain(|x| !read_early.contains(x));
-        done
+        false
     }
 }
 /// Per class, the fields stored first at every place the program makes an instance of it: every allocation
@@ -6893,8 +9420,8 @@ fn always_returns(body: &[Inst]) -> bool {
 /// return or a constructor that does not bear a level lowers its field or function, and the rounds end when
 /// one lowers nothing. TSAOT_ARRAY_FIELDS_LOG=1 prints the rounds and what is left; =<name>,... also the
 /// first store that lowered a field of that name.
-fn infer_array_facts(program: &Program) -> ArrayFacts {
-    let mut facts = ArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), family: BTreeMap::new() };
+fn infer_array_facts(program: &Program, indirect: &BTreeSet<u32>) -> ArrayFacts {
+    let mut facts = ArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), params: BTreeMap::new(), family: BTreeMap::new() };
     if !array_fields_enabled() || !known_arrays_enabled() || !inline_index_enabled() || !index_keys_enabled() {
         return facts;
     }
@@ -7007,7 +9534,55 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
             facts.fields.insert((c.id.0, fld.0), if first && !nullable { ARR_ALWAYS } else { ARR_MAYBE });
         }
     }
-    if facts.fields.is_empty() {
+    let by_name = methods_by_name(program);
+    let by_class = methods_by_class(program, &classes);
+    let targets_of = |callee: &CalleeRef| -> Vec<u32> {
+        match callee {
+            CalleeRef::Direct { func } => vec![func.0],
+            CalleeRef::Set { funcs } => funcs.iter().map(|f| f.0).collect(),
+            CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                callee_method_targets(recv_class.0, method.0, *recv_stable, &by_name, &by_class)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let mut seen_targets: BTreeSet<u32> = BTreeSet::new();
+    let mut fn_params: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for f in &program.functions {
+        fn_params.insert(f.id.0, f.params.iter().map(|p| p.0).collect());
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } = inst {
+                for t in targets_of(callee) {
+                    seen_targets.insert(t);
+                }
+            }
+        }
+    }
+    if array_params_enabled() {
+        for f in &program.functions {
+            if indirect.contains(&f.id.0)
+                || (f.capture_count > 0 && fclass.contains_key(&f.id.0))
+                || !seen_targets.contains(&f.id.0)
+            {
+                continue;
+            }
+            let this_local = this_local_of(f, &fclass);
+            let mut ps: BTreeMap<u32, u8> = BTreeMap::new();
+            for p in f.params.iter().skip(f.capture_count as usize) {
+                if this_local != Some(p.0) {
+                    ps.insert(p.0, ARR_ALWAYS);
+                }
+            }
+            if !ps.is_empty() {
+                facts.params.insert(f.id.0, ps);
+            }
+        }
+    }
+    if facts.fields.is_empty() && facts.params.is_empty() {
         return facts;
     }
     let mut by_field: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -7030,6 +9605,7 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
         rounds += 1;
         let mut lower_fields: BTreeMap<(u32, u32), u8> = BTreeMap::new();
         let mut lower_returns: BTreeMap<u32, u8> = BTreeMap::new();
+        let mut lower_params: BTreeMap<(u32, u32), u8> = BTreeMap::new();
         for f in &program.functions {
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
@@ -7047,7 +9623,7 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
                 .copied()
                 .filter(|_| f.takes_this && !fclass.contains_key(&f.id.0))
                 .zip(this_param(f).map(|p| p.0));
-            let level = array_locals(f, &facts, &local_class, &classes, this_local, &fresh);
+            let level = array_locals(f, &facts, &local_class, &classes, this_local, &fresh, true);
             let lv = |x: u32| level.get(&x).copied().unwrap_or(ARR_NONE);
             let mut flat: Vec<&Inst> = Vec::new();
             flatten_inst(&f.body, &mut flat);
@@ -7110,6 +9686,33 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
                             }
                         }
                     }
+                    Inst::Call { callee, recv, args, .. } if !facts.params.is_empty() => {
+                        let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                        if let Some(r) = recv {
+                            argv.push(r.0);
+                        }
+                        argv.extend(args.iter().map(|a| a.0));
+                        for t in targets_of(callee) {
+                            let (Some(tp), Some(fps)) = (facts.params.get(&t), fn_params.get(&t)) else { continue };
+                            for (idx, p) in fps.iter().enumerate() {
+                                let Some(&cur) = tp.get(p) else { continue };
+                                let al = argv.get(idx).map_or(ARR_MAYBE, |&a| lv(a));
+                                if al < cur {
+                                    let e = lower_params.entry((t, *p)).or_insert(al);
+                                    *e = (*e).min(al);
+                                }
+                            }
+                        }
+                    }
+                    Inst::CallSpread { callee, .. } if !facts.params.is_empty() => {
+                        for t in targets_of(callee) {
+                            if let Some(tp) = facts.params.get(&t) {
+                                for &p in tp.keys() {
+                                    lower_params.insert((t, p), ARR_NONE);
+                                }
+                            }
+                        }
+                    }
                     Inst::Return { src } => {
                         ret = ret.min(src.map_or(ARR_MAYBE, |v| lv(v.0)));
                     }
@@ -7120,22 +9723,33 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
                 lower_returns.insert(f.id.0, ret);
             }
         }
-        let lowered = lower_fields.len() + lower_returns.len();
+        let lowered = lower_fields.len() + lower_returns.len() + lower_params.len();
         for (k, l) in lower_fields {
             facts.fields.insert(k, l);
         }
         for (k, l) in lower_returns {
             facts.returns.insert(k, l);
         }
+        for ((fid, p), l) in lower_params {
+            if let Some(tp) = facts.params.get_mut(&fid) {
+                if l == ARR_NONE {
+                    tp.remove(&p);
+                } else {
+                    tp.insert(p, l);
+                }
+            }
+        }
+        facts.params.retain(|_, tp| !tp.is_empty());
         if log.is_some() {
             eprintln!(
-                "[array-fields] round {}: {} lowered; fields {} always, {} maybe; returns {} always, {} maybe",
+                "[array-fields] round {}: {} lowered; fields {} always, {} maybe; returns {} always, {} maybe; params {}",
                 rounds,
                 lowered,
                 facts.fields.values().filter(|l| **l == ARR_ALWAYS).count(),
                 facts.fields.values().filter(|l| **l == ARR_MAYBE).count(),
                 facts.returns.values().filter(|l| **l == ARR_ALWAYS).count(),
-                facts.returns.values().filter(|l| **l == ARR_MAYBE).count()
+                facts.returns.values().filter(|l| **l == ARR_MAYBE).count(),
+                facts.params.values().map(|m| m.len()).sum::<usize>(),
             );
         }
         if lowered == 0 {
@@ -7144,6 +9758,10 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
     }
     facts.fields.retain(|_, l| *l != ARR_NONE);
     facts.returns.retain(|_, l| *l != ARR_NONE);
+    for tp in facts.params.values_mut() {
+        tp.retain(|_, l| *l != ARR_NONE);
+    }
+    facts.params.retain(|_, tp| !tp.is_empty());
     // a field no read uses the level of is left as it was: nothing to gain, and its stores by key unchecked
     // (a level another fact rests on is a level some read took, so nothing that stays loses its ground)
     let mut read: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -7179,6 +9797,623 @@ fn infer_array_facts(program: &Program) -> ArrayFacts {
             .collect();
         names.sort();
         eprintln!("[array-fields] fields: {}", names.join(" "));
+    }
+    facts
+}
+// ---- Store-proven TypedArray fields (`TYPED_ARRAY_FACTS`) ----
+fn ta_fields_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_TA_FIELDS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaLevel {
+    Top,
+    Always(u8),
+    Nullish,
+    Maybe(u8),
+    None,
+}
+impl TaLevel {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (TaLevel::Top, x) | (x, TaLevel::Top) => x,
+            (TaLevel::None, _) | (_, TaLevel::None) => TaLevel::None,
+            (TaLevel::Always(a), TaLevel::Always(b)) => if a == b { TaLevel::Always(a) } else { TaLevel::None },
+            (TaLevel::Always(a), TaLevel::Nullish) | (TaLevel::Nullish, TaLevel::Always(a)) => TaLevel::Maybe(a),
+            (TaLevel::Always(a), TaLevel::Maybe(b)) | (TaLevel::Maybe(b), TaLevel::Always(a)) => if a == b { TaLevel::Maybe(a) } else { TaLevel::None },
+            (TaLevel::Maybe(a), TaLevel::Nullish) | (TaLevel::Nullish, TaLevel::Maybe(a)) => TaLevel::Maybe(a),
+            (TaLevel::Maybe(a), TaLevel::Maybe(b)) => if a == b { TaLevel::Maybe(a) } else { TaLevel::None },
+            (TaLevel::Nullish, TaLevel::Nullish) => TaLevel::Nullish,
+        }
+    }
+    fn c_fact(self) -> u8 {
+        match self {
+            TaLevel::Always(e) => 16 + e,
+            TaLevel::Maybe(e) => 32 + e,
+            _ => 0,
+        }
+    }
+}
+#[derive(Default)]
+struct TypedArrayFacts {
+    fields: BTreeMap<(u32, u32), TaLevel>,
+    returns: BTreeMap<u32, TaLevel>,
+    params: BTreeMap<u32, BTreeMap<u32, TaLevel>>,
+    family: BTreeMap<u32, u32>,
+}
+impl TypedArrayFacts {
+    fn owner(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> Option<(u32, u32)> {
+        let mut decl = declaring_class(class, field, classes)?;
+        if let Some(&g) = self.family.get(&decl) {
+            decl = g;
+        }
+        Some((decl, field))
+    }
+    fn field_level(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> TaLevel {
+        self.owner(class, field, classes)
+            .and_then(|k| self.fields.get(&k).copied())
+            .unwrap_or(TaLevel::None)
+    }
+    fn field_c_fact(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> u8 {
+        self.field_level(class, field, classes).c_fact()
+    }
+}
+static TA_FACTS: std::sync::RwLock<TypedArrayFacts> =
+    std::sync::RwLock::new(TypedArrayFacts { fields: BTreeMap::new(), returns: BTreeMap::new(), params: BTreeMap::new(), family: BTreeMap::new() });
+
+fn ta_params_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_TA_PARAMS").as_deref() != Ok("0"))
+}
+
+fn ta_ctor_elem(builtin: &str) -> Option<u8> {
+    builtin
+        .strip_prefix("typedarray.new:")
+        .or_else(|| builtin.strip_prefix("typedarray.of:"))
+        .or_else(|| builtin.strip_prefix("typedarray.from:"))
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|&e| e <= 8)
+}
+
+fn ta_locals(
+    f: &Function,
+    facts: &TypedArrayFacts,
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+    fresh: &BTreeSet<u32>,
+    use_param_facts: bool,
+) -> BTreeMap<u32, TaLevel> {
+    enum Def {
+        Level(TaLevel),
+        Copy(u32),
+    }
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut defs: BTreeMap<u32, Vec<Def>> = BTreeMap::new();
+    let fparams = if use_param_facts { facts.params.get(&f.id.0) } else { None };
+    for p in &f.params {
+        let plv = fparams.and_then(|m| m.get(&p.0).copied()).unwrap_or(TaLevel::None);
+        defs.entry(p.0).or_default().push(Def::Level(plv));
+    }
+    for inst in &flat {
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            defs.entry(v.0).or_default().push(Def::Level(TaLevel::None));
+        }
+        let Some(d) = inst_def_local(inst) else { continue };
+        let def = match inst {
+            Inst::CallBuiltinStatic { builtin, .. } if ta_ctor_elem(builtin).is_some() => {
+                Def::Level(TaLevel::Always(ta_ctor_elem(builtin).unwrap()))
+            }
+            Inst::Const { value: ConstVal::Undef | ConstVal::Null, .. } => Def::Level(TaLevel::Nullish),
+            Inst::Copy { src, .. } => Def::Copy(src.0),
+            Inst::LoadField { obj, field, cls, .. } if !facts.fields.is_empty() => Def::Level(
+                direct_only_class(local_class, classes, this_local, fresh, obj.0, *cls, field.0)
+                    .map_or(TaLevel::None, |c| facts.field_level(c, field.0, classes)),
+            ),
+            Inst::Call { callee: CalleeRef::Direct { func }, .. } if !facts.returns.is_empty() => {
+                Def::Level(facts.returns.get(&func.0).copied().unwrap_or(TaLevel::None))
+            }
+            Inst::Call { callee: CalleeRef::Set { funcs }, .. } if !funcs.is_empty() && !facts.returns.is_empty() => {
+                let mut acc = TaLevel::Top;
+                for g in funcs {
+                    acc = acc.meet(facts.returns.get(&g.0).copied().unwrap_or(TaLevel::None));
+                }
+                Def::Level(acc)
+            }
+            _ => Def::Level(TaLevel::None),
+        };
+        defs.entry(d).or_default().push(def);
+    }
+    if !defs.values().any(|ds| ds.iter().any(|d| matches!(d, Def::Level(TaLevel::Top | TaLevel::Always(_) | TaLevel::Maybe(_) | TaLevel::Nullish)))) {
+        return BTreeMap::new();
+    }
+    let solve = |cap: &BTreeSet<u32>| -> BTreeMap<u32, TaLevel> {
+        let mut level: BTreeMap<u32, TaLevel> = defs.keys().map(|k| (*k, TaLevel::Top)).collect();
+        loop {
+            let mut changed = false;
+            for (x, ds) in &defs {
+                let mut lv = TaLevel::Top;
+                for d in ds {
+                    let v = match d {
+                        Def::Level(l) => *l,
+                        Def::Copy(y) => level.get(y).copied().unwrap_or(TaLevel::None),
+                    };
+                    lv = lv.meet(v);
+                }
+                if cap.contains(x) {
+                    if let TaLevel::Always(e) = lv {
+                        lv = TaLevel::Maybe(e);
+                    }
+                }
+                if level[x] != lv {
+                    level.insert(*x, lv);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return level;
+            }
+        }
+    };
+    let first = solve(&BTreeSet::new());
+    let strong: BTreeSet<u32> = first
+        .iter()
+        .filter(|(_, l)| matches!(l, TaLevel::Always(_)))
+        .map(|(x, _)| *x)
+        .collect();
+    let single: BTreeSet<u32> = strong.iter().copied().filter(|x| defs[x].len() == 1).collect();
+    let mut early: BTreeSet<u32> = BTreeSet::new();
+    let mut defined_entry: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    known_arrays_walk(&f.body, &single, &mut defined_entry, &mut early);
+    let cap: BTreeSet<u32> = strong.iter().copied().filter(|x| !single.contains(x) || early.contains(x)).collect();
+    let mut level = if cap.is_empty() { first } else { solve(&cap) };
+    level.retain(|_, l| !matches!(l, TaLevel::None));
+    level
+}
+
+fn infer_typed_array_facts(program: &Program, indirect: &BTreeSet<u32>) -> TypedArrayFacts {
+    let mut facts = TypedArrayFacts::default();
+    if !ta_fields_enabled() || !closed_receivers() || program.version < 3 {
+        return facts;
+    }
+    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+    let fclass = func_class(program);
+    let arr_facts = ARRAY_FACTS.read().unwrap();
+    let log = std::env::var("TSAOT_TA_FIELDS_LOG").ok();
+
+    let mut members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        if let Some(g) = c.specialization_of {
+            facts.family.insert(c.id.0, g.0);
+            members.entry(g.0).or_default().push(c.id.0);
+        }
+    }
+    let mut ctor_of: BTreeMap<u32, u32> = BTreeMap::new();
+    for f in &program.functions {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::AllocClassValue { class_id, ctor, .. } = inst {
+                ctor_of.insert(*class_id, ctor.0);
+            }
+        }
+    }
+    let mut ctor_class: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ctor_twice: BTreeSet<u32> = BTreeSet::new();
+    for (class, ctor) in &ctor_of {
+        if ctor_class.insert(*ctor, *class).is_some() {
+            ctor_twice.insert(*ctor);
+        }
+    }
+    ctor_class.retain(|k, _| !ctor_twice.contains(k));
+    let first_stored = first_stored_fields(program, &classes, &ctor_of);
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        if let Some(p) = c.parent {
+            children.entry(p.0).or_default().push(c.id.0);
+        }
+    }
+    let below = |c: u32| -> Vec<u32> {
+        let mut all = vec![c];
+        let mut k = 0;
+        while k < all.len() {
+            if let Some(cs) = children.get(&all[k]) {
+                all.extend(cs.iter().copied());
+            }
+            k += 1;
+        }
+        all
+    };
+
+    // Eligible root-class boxed fields (not already proven as plain Array fields).
+    // Include internal module-context classes (`is_internal_ctx`) with `first = false` (`Maybe`)
+    // so module-level `const` TypedArray tables (e.g. `asciiIdentPart`) avoid `ts_ta_as` and slow
+    // generic element fallbacks while remaining 100% sound before module initialization.
+    let mut eligible: BTreeMap<(u32, u32), bool> = BTreeMap::new(); // (owner, fld) -> first_stored
+    for c in &program.classes {
+        if facts.family.contains_key(&c.id.0) {
+            continue;
+        }
+        let mut family: Vec<u32> = vec![c.id.0];
+        family.extend(members.get(&c.id.0).into_iter().flatten().copied());
+        if family.iter().any(|m| classes.get(m).is_some_and(|cd| cd.parent.is_some())) {
+            continue;
+        }
+        for fld in &c.own_fields {
+            if arr_facts.fields.contains_key(&(c.id.0, fld.0)) {
+                continue;
+            }
+            if declaring_class(c.id.0, fld.0, &classes) != Some(c.id.0) {
+                continue;
+            }
+            let plain = family.iter().all(|m| {
+                classes.get(m).is_some_and(|cd| cd.stable)
+                    && struct_direct_offset(*m, fld.0, &classes).is_some()
+                    && field_kind(*m, fld.0, &classes) == FieldKind::Boxed
+            });
+            if !plain {
+                continue;
+            }
+            let first = !c.is_internal_ctx
+                && family
+                    .iter()
+                    .flat_map(|m| below(*m))
+                    .all(|m| first_stored.get(&m).map_or(true, |got| got.contains(&fld.0)));
+            eligible.insert((c.id.0, fld.0), first);
+        }
+    }
+
+    // Seed candidate fields by finding direct stores of typedarray.new/of/from (plus helper returns).
+    let empty_facts = TypedArrayFacts::default();
+    let mut seed_returns: BTreeMap<u32, TaLevel> = BTreeMap::new();
+    for f in &program.functions {
+        if f.is_async || f.is_generator {
+            continue;
+        }
+        let local_class = local_class_map(f);
+        let this_local = this_local_of(f, &fclass);
+        let fresh = fresh_object_locals(f);
+        let lv = ta_locals(f, &empty_facts, &local_class, &classes, this_local, &fresh, false);
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let mut ret = if always_returns(&f.body) { TaLevel::Top } else { TaLevel::Nullish };
+        let mut any_ret = false;
+        for inst in &flat {
+            if let Inst::Return { src } = inst {
+                any_ret = true;
+                ret = ret.meet(src.map_or(TaLevel::Nullish, |v| lv.get(&v.0).copied().unwrap_or(TaLevel::None)));
+            }
+        }
+        if any_ret && matches!(ret, TaLevel::Always(_) | TaLevel::Maybe(_)) {
+            seed_returns.insert(f.id.0, ret);
+        }
+    }
+    let mut seed_facts = TypedArrayFacts { fields: BTreeMap::new(), returns: seed_returns, params: BTreeMap::new(), family: facts.family.clone() };
+    let mut cand_elem: BTreeMap<(u32, u32), TaLevel> = BTreeMap::new();
+    // Iterate seeding to a fixpoint so mutually-recursive field pools (e.g. `Scanner.chars` <->
+    // module-level `pooledChars`) are both seeded before the sound refinement fixpoint verifies all stores.
+    for _seed_round in 0..4 {
+        let before_cand = cand_elem.len();
+        for f in &program.functions {
+            let mut local_class = local_class_map(f);
+            if let Some(&c) = fclass.get(&f.id.0) {
+                if let Some(p0) = this_param(f) {
+                    local_class.insert(p0.0, c);
+                }
+            }
+            let this_local = this_local_of(f, &fclass);
+            let fresh = fresh_object_locals(f);
+            let lv = ta_locals(f, &seed_facts, &local_class, &classes, this_local, &fresh, false);
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            // Also seed fields assigned from a reused local that has a direct TypedArray ctor def
+            // (e.g. `let s = this.slots; if (!s) { s = new Int32Array(16); this.slots = s; }`);
+            // the refinement fixpoint below verifies all stores soundly.
+            let mut any_ta_def: BTreeMap<u32, TaLevel> = BTreeMap::new();
+            for inst in &flat {
+                if let Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } = inst {
+                    if let Some(e) = ta_ctor_elem(builtin) {
+                        let cur = any_ta_def.entry(d.0).or_insert(TaLevel::Always(e));
+                        *cur = cur.meet(TaLevel::Always(e));
+                    }
+                }
+            }
+            if !any_ta_def.is_empty() {
+                loop {
+                    let before = any_ta_def.len();
+                    for inst in &flat {
+                        if let Inst::Copy { dst, src } = inst {
+                            if let Some(&slv) = any_ta_def.get(&src.0) {
+                                let cur = any_ta_def.entry(dst.0).or_insert(slv);
+                                *cur = cur.meet(slv);
+                            }
+                        }
+                    }
+                    if any_ta_def.len() == before {
+                        break;
+                    }
+                }
+            }
+            for inst in &flat {
+                if let Inst::StoreField { obj, field, src, cls, .. } = inst {
+                    let slv = lv
+                        .get(&src.0)
+                        .copied()
+                        .or_else(|| any_ta_def.get(&src.0).copied());
+                    let Some(slv) = slv else { continue };
+                    let e = match slv {
+                        TaLevel::Always(e) | TaLevel::Maybe(e) => e,
+                        _ => continue,
+                    };
+                    if let Some(c) = direct_only_class(&local_class, &classes, this_local, &fresh, obj.0, *cls, field.0) {
+                        if let Some(k) = facts.owner(c, field.0, &classes) {
+                            if let Some(&first) = eligible.get(&k) {
+                                let init = if first { TaLevel::Always(e) } else { TaLevel::Maybe(e) };
+                                let cur = cand_elem.entry(k).or_insert(init);
+                                *cur = cur.meet(init);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cand_elem.len() == before_cand {
+            break;
+        }
+        seed_facts.fields.clear();
+        for (&k, &lv) in &cand_elem {
+            if matches!(lv, TaLevel::Always(_) | TaLevel::Maybe(_)) {
+                seed_facts.fields.insert(k, lv);
+            }
+        }
+    }
+    for (k, lv) in cand_elem {
+        if matches!(lv, TaLevel::Always(_) | TaLevel::Maybe(_)) {
+            facts.fields.insert(k, lv);
+        }
+    }
+    let by_name = methods_by_name(program);
+    let by_class = methods_by_class(program, &classes);
+    let targets_of = |callee: &CalleeRef| -> Vec<u32> {
+        match callee {
+            CalleeRef::Direct { func } => vec![func.0],
+            CalleeRef::Set { funcs } => funcs.iter().map(|f| f.0).collect(),
+            CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                callee_method_targets(recv_class.0, method.0, *recv_stable, &by_name, &by_class)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    };
+    let mut seen_targets: BTreeSet<u32> = BTreeSet::new();
+    let mut fn_params: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for f in &program.functions {
+        fn_params.insert(f.id.0, f.params.iter().map(|p| p.0).collect());
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } = inst {
+                for t in targets_of(callee) {
+                    seen_targets.insert(t);
+                }
+            }
+        }
+    }
+    if ta_params_enabled() {
+        for f in &program.functions {
+            if indirect.contains(&f.id.0)
+                || (f.capture_count > 0 && fclass.contains_key(&f.id.0))
+                || !seen_targets.contains(&f.id.0)
+            {
+                continue;
+            }
+            let this_local = this_local_of(f, &fclass);
+            let mut ps: BTreeMap<u32, TaLevel> = BTreeMap::new();
+            for p in f.params.iter().skip(f.capture_count as usize) {
+                if this_local != Some(p.0) {
+                    ps.insert(p.0, TaLevel::Top);
+                }
+            }
+            if !ps.is_empty() {
+                facts.params.insert(f.id.0, ps);
+            }
+        }
+    }
+    if facts.fields.is_empty() && facts.params.is_empty() {
+        return facts;
+    }
+
+    let mut by_field: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (c, fld) in facts.fields.keys() {
+        by_field.entry(*fld).or_default().push(*c);
+    }
+    for f in &program.functions {
+        if !f.is_async && !f.is_generator {
+            facts.returns.insert(f.id.0, TaLevel::Top);
+        }
+    }
+
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let mut next_fields: BTreeMap<(u32, u32), TaLevel> = facts.fields.clone();
+        let mut next_returns: BTreeMap<u32, TaLevel> = BTreeMap::new();
+        let mut next_params: BTreeMap<u32, BTreeMap<u32, TaLevel>> = facts
+            .params
+            .iter()
+            .map(|(&fid, ps)| (fid, ps.keys().map(|&p| (p, TaLevel::Top)).collect()))
+            .collect();
+        for f in &program.functions {
+            let mut local_class = local_class_map(f);
+            if let Some(&c) = fclass.get(&f.id.0) {
+                if let Some(p0) = this_param(f) {
+                    local_class.insert(p0.0, c);
+                }
+            }
+            let this_local = this_local_of(f, &fclass);
+            let fresh = fresh_object_locals(f);
+            let synth_this: Option<(u32, u32)> = ctor_class
+                .get(&f.id.0)
+                .copied()
+                .filter(|_| f.takes_this && !fclass.contains_key(&f.id.0))
+                .zip(this_param(f).map(|p| p.0));
+            let level = ta_locals(f, &facts, &local_class, &classes, this_local, &fresh, true);
+            let lv = |x: u32| level.get(&x).copied().unwrap_or(TaLevel::None);
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            let mut ndefs: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+            for inst in &flat {
+                if let Some(d) = inst_def_local(inst) {
+                    let e = ndefs.entry(d).or_insert((0, 0));
+                    e.0 += 1;
+                    if matches!(inst, Inst::AllocObject { class_id: None, .. }) {
+                        e.1 += 1;
+                    }
+                }
+            }
+            let params: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+            let literal = |x: u32| !params.contains(&x) && ndefs.get(&x).is_some_and(|(n, lit)| *n == *lit && *n > 0);
+            let mut ret = if always_returns(&f.body) { TaLevel::Top } else { TaLevel::Nullish };
+            let mut any_ret = false;
+            for inst in &flat {
+                match inst {
+                    Inst::StoreField { obj, field, src, cls, .. } => {
+                        let Some(owners) = by_field.get(&field.0) else { continue };
+                        let sl = lv(src.0);
+                        let mut lower = |k: (u32, u32)| {
+                            if let Some(cur) = next_fields.get_mut(&k) {
+                                *cur = cur.meet(sl);
+                            }
+                        };
+                        match direct_only_class(&local_class, &classes, this_local, &fresh, obj.0, *cls, field.0) {
+                            Some(c) => {
+                                if let Some(k) = facts.owner(c, field.0, &classes) {
+                                    lower(k);
+                                }
+                            }
+                            None if literal(obj.0) => {}
+                            None if synth_this.is_some_and(|(_, this)| this == obj.0) => {
+                                match synth_this.and_then(|(class, _)| facts.owner(class, field.0, &classes)) {
+                                    Some(k) => lower(k),
+                                    None => {
+                                        for c in owners {
+                                            lower((*c, field.0));
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                for c in owners {
+                                    lower((*c, field.0));
+                                }
+                            }
+                        }
+                    }
+                    Inst::Call { callee, recv, args, .. } if !next_params.is_empty() => {
+                        let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                        if let Some(r) = recv {
+                            argv.push(r.0);
+                        }
+                        argv.extend(args.iter().map(|a| a.0));
+                        for t in targets_of(callee) {
+                            let (Some(tp), Some(fps)) = (next_params.get_mut(&t), fn_params.get(&t)) else { continue };
+                            for (idx, p) in fps.iter().enumerate() {
+                                if let Some(cur) = tp.get_mut(p) {
+                                    let al = argv.get(idx).map_or(TaLevel::Nullish, |&a| lv(a));
+                                    *cur = cur.meet(al);
+                                }
+                            }
+                        }
+                    }
+                    Inst::CallSpread { callee, .. } if !next_params.is_empty() => {
+                        for t in targets_of(callee) {
+                            if let Some(tp) = next_params.get_mut(&t) {
+                                for cur in tp.values_mut() {
+                                    *cur = TaLevel::None;
+                                }
+                            }
+                        }
+                    }
+                    Inst::Return { src } => {
+                        any_ret = true;
+                        ret = ret.meet(src.map_or(TaLevel::Nullish, |v| lv(v.0)));
+                    }
+                    _ => {}
+                }
+            }
+            if facts.returns.contains_key(&f.id.0) {
+                let final_ret = if !any_ret { TaLevel::Nullish } else { ret };
+                next_returns.insert(f.id.0, final_ret);
+            }
+        }
+        for tp in next_params.values_mut() {
+            tp.retain(|_, l| *l != TaLevel::None);
+        }
+        next_params.retain(|_, tp| !tp.is_empty());
+        let changed = next_fields != facts.fields || next_returns != facts.returns || next_params != facts.params;
+        facts.fields = next_fields;
+        facts.returns = next_returns;
+        facts.params = next_params;
+        if !changed || rounds >= 16 {
+            break;
+        }
+    }
+    facts.fields.retain(|_, l| matches!(l, TaLevel::Always(_) | TaLevel::Maybe(_)));
+    facts.returns.retain(|_, l| matches!(l, TaLevel::Always(_) | TaLevel::Maybe(_)));
+    for tp in facts.params.values_mut() {
+        tp.retain(|_, l| matches!(l, TaLevel::Always(_) | TaLevel::Maybe(_)));
+    }
+    facts.params.retain(|_, tp| !tp.is_empty());
+
+    let mut read: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for f in &program.functions {
+        let mut local_class = local_class_map(f);
+        if let Some(&c) = fclass.get(&f.id.0) {
+            if let Some(p0) = this_param(f) {
+                local_class.insert(p0.0, c);
+            }
+        }
+        let this_local = this_local_of(f, &fclass);
+        let fresh = fresh_object_locals(f);
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in &flat {
+            if let Inst::LoadField { obj, field, cls, .. } = inst {
+                if !by_field.contains_key(&field.0) {
+                    continue;
+                }
+                if let Some(k) = direct_only_class(&local_class, &classes, this_local, &fresh, obj.0, *cls, field.0)
+                    .and_then(|c| facts.owner(c, field.0, &classes))
+                {
+                    read.insert(k);
+                }
+            }
+        }
+    }
+    facts.fields.retain(|k, _| read.contains(k));
+    if log.is_some() {
+        let field_name = |id: u32| -> String {
+            program.fields.iter().find(|fi| fi.id.0 == id).and_then(|fi| fi.name.clone()).unwrap_or_else(|| format!("f{}", id))
+        };
+        let class_name = |id: u32| -> String { classes.get(&id).and_then(|c| c.name.clone()).unwrap_or_else(|| format!("Class{}", id)) };
+        let mut names: Vec<String> = facts
+            .fields
+            .iter()
+            .map(|((c, fld), l)| match l {
+                TaLevel::Always(e) => format!("{}.{}!({})", class_name(*c), field_name(*fld), e),
+                TaLevel::Maybe(e) => format!("{}.{}?({})", class_name(*c), field_name(*fld), e),
+                _ => String::new(),
+            })
+            .collect();
+        names.sort();
+        eprintln!("[ta-fields] rounds={} fields={} returns={}: {}", rounds, facts.fields.len(), facts.returns.len(), names.join(" "));
     }
     facts
 }
@@ -7387,21 +10622,48 @@ fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str
         }
         return None;
     }
-    let uses = |name: &str| -> bool {
-        let b = prefix.as_bytes();
+    // Strip dead `vN = GLOBALS[M];` lines whose LHS is never referenced elsewhere in the entry
+    // (typical for module-env loads only needed on the full body's slow paths), avoiding a
+    // needless TS_ISO() TLS lookup on frameless fast paths.
+    let count_ident = |text: &str, name: &str| -> usize {
+        let b = text.as_bytes();
         let mut from = 0;
-        while let Some(k) = prefix[from..].find(name) {
+        let mut count = 0;
+        while let Some(k) = text[from..].find(name) {
             let at = from + k;
             let end = at + name.len();
             let before = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
             let after = end >= b.len() || !(b[end].is_ascii_alphanumeric() || b[end] == b'_');
             if before && after {
-                return true;
+                count += 1;
             }
             from = end;
         }
-        false
+        count
     };
+    let mut cleaned = String::with_capacity(prefix.len());
+    for line in prefix.split_inclusive('\n') {
+        let t = line.trim();
+        let is_dead_global = t.strip_prefix('v').and_then(|rest| {
+            let sp = rest.find(" = GLOBALS[")?;
+            let digits = &rest[..sp];
+            if !digits.is_empty()
+                && digits.bytes().all(|c| c.is_ascii_digit())
+                && rest[sp + 11..].ends_with("];")
+                && rest[sp + 11..rest.len() - 2].bytes().all(|c| c.is_ascii_digit())
+            {
+                let lhs = &t[..1 + sp];
+                Some(count_ident(&prefix, lhs) == 1)
+            } else {
+                None
+            }
+        }) == Some(true);
+        if !is_dead_global {
+            cleaned.push_str(line);
+        }
+    }
+    prefix = cleaned;
+    let uses = |name: &str| -> bool { count_ident(&prefix, name) > 0 };
     let mut out = String::new();
     for (k, line) in head.lines().enumerate() {
         let t = line.trim();
@@ -7414,9 +10676,15 @@ fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str
             continue;
         }
         // a local's declaration, or a parameter's copy into its local: kept where the entry names the local
-        let decl = ["volatile tsv ", "tsv ", "volatile long long ", "long long ", "volatile double ", "double ", "volatile int32_t ", "int32_t "]
-            .iter()
-            .find_map(|ty| t.strip_prefix(ty));
+        let decl = [
+            "volatile tsv ", "tsv ",
+            "volatile long long ", "long long ",
+            "volatile double ", "double ",
+            "volatile int32_t ", "int32_t ",
+            "volatile int ", "int ",
+        ]
+        .iter()
+        .find_map(|ty| t.strip_prefix(ty));
         let (name, known) = match decl {
             Some(rest) => (rest.split(' ').next().unwrap_or(""), rest.ends_with(" = TS_UNDEFINED;") || rest.ends_with(" = 0;")),
             None => {
@@ -7424,7 +10692,7 @@ fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str
                 (name, t.strip_prefix(name).is_some_and(|r| r.starts_with(" = _p") && r.ends_with(';') && r[5..r.len() - 1].bytes().all(|c| c.is_ascii_digit())))
             }
         };
-        let local = name.len() > 1 && (name.starts_with('v') || name.starts_with('d')) && name[1..].bytes().all(|c| c.is_ascii_digit());
+        let local = name.len() > 1 && (name.starts_with('v') || name.starts_with('d') || name.starts_with('b')) && name[1..].bytes().all(|c| c.is_ascii_digit());
         if !known || !local {
             if entry_log() {
                 eprintln!("[entry] fn {}: none (head line not known: {})", cname(f), t);
@@ -7473,11 +10741,14 @@ fn emit_inst_at(s: &mut String, inst: &Inst, ctx: &Ctx, edge: PathEdge, index: u
     ctx.emit_path.borrow_mut().push(PathSegment { edge, index });
     emit_inst_with_field_guard(s, inst, ctx, field_guard_proven);
     ctx.emit_path.borrow_mut().pop();
-    // the proof-check build: what a field's read or a call hands over under an array fact is one
-    if !ctx.fact_arrays.is_empty() && matches!(inst, Inst::LoadField { .. } | Inst::Call { .. }) {
+    // the proof-check build: what a field's read or a call hands over under an array or typed-array fact
+    if matches!(inst, Inst::LoadField { .. } | Inst::Call { .. }) {
         if let Some(d) = inst_def_local(inst) {
             if let Some(level) = ctx.fact_arrays.get(&d) {
                 let _ = writeln!(s, "  ts_proof_check_array({}, {}, __func__, {});", ctx.val(d), level, d);
+            }
+            if let Some(fact) = ctx.fact_tas.get(&d) {
+                let _ = writeln!(s, "  ts_proof_check_ta({}, {}, __func__, {});", ctx.val(d), fact, d);
             }
         }
     }
@@ -7581,8 +10852,18 @@ impl NumFact {
             (Some(a_min), Some(a_max), Some(b_min), Some(b_max)) => {
                 let min = a_min.min(b_min);
                 let max = a_max.max(b_max);
-                if range_width_ok(min, max) {
+                if range_width_ok(min, max) || (min == a_min && max == a_max) || (min == b_min && max == b_max) {
                     (Some(min), Some(max))
+                } else if min >= 0 && max <= 65535 {
+                    (Some(0), Some(65535))
+                } else if min >= -65536 && max <= 65535 {
+                    (Some(-65536), Some(65535))
+                } else if min >= 0 && max <= 4294967295 {
+                    (Some(0), Some(4294967295))
+                } else if min >= -2147483648 && max <= 2147483647 {
+                    (Some(-2147483648), Some(2147483647))
+                } else if min >= -4294967296 && max <= 4294967295 {
+                    (Some(-4294967296), Some(4294967295))
                 } else {
                     (None, None)
                 }
@@ -7655,6 +10936,31 @@ fn checked_range(min: i128, max: i128) -> Option<NumFact> {
     }
 }
 
+/// Like `checked_range`, but when the exact width exceeds `NUMFACT_RANGE_MAX_WIDTH`, falls back to
+/// the tightest fixed coarse bucket (matching `NumFact::join`, so fixpoint convergence stays O(1)).
+fn checked_range_or_bucket(min: i128, max: i128) -> Option<NumFact> {
+    let min = checked_safe_i64(min)?;
+    let max = checked_safe_i64(max)?;
+    if min > max {
+        return None;
+    }
+    if range_width_ok(min, max) {
+        Some(NumFact::range(min, max))
+    } else if min >= 0 && max <= 65535 {
+        Some(NumFact::range(0, 65535))
+    } else if min >= -65536 && max <= 65535 {
+        Some(NumFact::range(-65536, 65535))
+    } else if min >= 0 && max <= 4294967295 {
+        Some(NumFact::range(0, 4294967295))
+    } else if min >= -2147483648 && max <= 2147483647 {
+        Some(NumFact::range(-2147483648, 2147483647))
+    } else if min >= -4294967296 && max <= 4294967295 {
+        Some(NumFact::range(-4294967296, 4294967295))
+    } else {
+        None
+    }
+}
+
 fn range_of(f: &NumFact) -> Option<(i64, i64)> {
     match (f.min_i64, f.max_i64) {
         (Some(min), Some(max)) => Some((min, max)),
@@ -7693,6 +10999,2190 @@ fn fresh_object_locals(f: &Function) -> BTreeSet<u32> {
     drop_reassigned_classes(&f.body, &BTreeSet::new(), &mut made);
     made.into_keys().collect()
 }
+#[derive(Default)]
+struct ParamObjectFacts {
+    /// func_id -> parameter local ids proven `ts_is_obj(v)` at every direct entry.
+    params: BTreeMap<u32, BTreeSet<u32>>,
+    /// func_id -> parameter local ids proven `ts_is_obj(v) || v == TS_UNDEFINED` at every direct entry.
+    mu_params: BTreeMap<u32, BTreeSet<u32>>,
+    /// func_id -> every path of the direct entry returns a proven object.
+    returns: BTreeSet<u32>,
+    /// Root-class boxed fields `(owner_class, field_id)` proven `ts_is_obj(v)` at every read.
+    object_fields: BTreeSet<(u32, u32)>,
+    /// Stable-class boxed fields `(owner_class, field_id)` proven `ts_is_obj(v) || v == TS_UNDEFINED` at every read.
+    maybe_undef_object_fields: BTreeSet<(u32, u32)>,
+    /// Direct functions whose every return path yields `ts_is_obj(v) || v == TS_UNDEFINED`.
+    maybe_undef_object_returns: BTreeSet<u32>,
+    /// Specialization class id -> generic family root id (mirrors ArrayFacts/TypedArrayFacts).
+    obj_family: BTreeMap<u32, u32>,
+    /// func_id -> parameter local ids proven `!ts_store_frozen(v)` (or non-object) at every direct entry.
+    unfrozen_params: BTreeMap<u32, BTreeSet<u32>>,
+    /// func_id -> every path of the direct entry returns an unfrozen object (or non-object).
+    unfrozen_returns: BTreeSet<u32>,
+    /// func_id -> every return path yields a primitive or undefined (never an object).
+    returns_non_obj: BTreeSet<u32>,
+    /// func_id -> function cannot transitively freeze any existing object.
+    never_freezes: BTreeSet<u32>,
+    /// Cached methods_by_name for `inst_never_freezes`.
+    by_name: BTreeMap<u32, Vec<u32>>,
+    /// Cached narrow subtree method targets for `CalleeRef::Method { recv_stable: true }`.
+    by_class: BTreeMap<(u32, u32), Vec<u32>>,
+    /// Cached class getters/setters by field id for `inst_never_freezes`.
+    getter_fields: BTreeMap<u32, Vec<u32>>,
+    setter_fields: BTreeMap<u32, Vec<u32>>,
+    /// Field ids touched by static `object.defineAccessor` / `object.definePropertyDyn`.
+    dyn_acc_fields: BTreeSet<u32>,
+    /// True if no numeric-index or `"length"` accessor can exist in the program.
+    no_numeric_accessors: bool,
+}
+impl ParamObjectFacts {
+    fn is_object_field(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
+        if self.object_fields.is_empty() {
+            return false;
+        }
+        let Some(d) = declaring_class(class, field, classes) else { return false };
+        let owner = self.obj_family.get(&d).copied().unwrap_or(d);
+        self.object_fields.contains(&(owner, field))
+    }
+    fn is_maybe_undef_object_field(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
+        if self.maybe_undef_object_fields.is_empty() {
+            return false;
+        }
+        let Some(d) = declaring_class(class, field, classes) else { return false };
+        let owner = self.obj_family.get(&d).copied().unwrap_or(d);
+        self.maybe_undef_object_fields.contains(&(owner, field))
+    }
+}
+static PARAM_OBJECTS: std::sync::RwLock<ParamObjectFacts> = std::sync::RwLock::new(ParamObjectFacts {
+    params: BTreeMap::new(),
+    mu_params: BTreeMap::new(),
+    returns: BTreeSet::new(),
+    object_fields: BTreeSet::new(),
+    maybe_undef_object_fields: BTreeSet::new(),
+    maybe_undef_object_returns: BTreeSet::new(),
+    obj_family: BTreeMap::new(),
+    unfrozen_params: BTreeMap::new(),
+    unfrozen_returns: BTreeSet::new(),
+    returns_non_obj: BTreeSet::new(),
+    never_freezes: BTreeSet::new(),
+    by_name: BTreeMap::new(),
+    by_class: BTreeMap::new(),
+    getter_fields: BTreeMap::new(),
+    setter_fields: BTreeMap::new(),
+    dyn_acc_fields: BTreeSet::new(),
+    no_numeric_accessors: false,
+});
+fn param_objects_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_PARAM_OBJECTS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+fn is_numeric_or_length_units(u: &[u16]) -> bool {
+    if u.is_empty() {
+        return false;
+    }
+    if u.len() == 6 && u.iter().copied().eq("length".encode_utf16()) {
+        return true;
+    }
+    u.iter().all(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
+}
+fn program_numeric_accessors(program: &Program) -> Option<(Vec<u32>, BTreeSet<u32>)> {
+    if !closed_receivers() {
+        return None;
+    }
+    let log = std::env::var("TSAOT_PARAM_OBJECTS_LOG").as_deref() == Ok("1");
+    let mut acc_fns: Vec<u32> = Vec::new();
+    for class in &program.classes {
+        for m in &class.own_methods {
+            if matches!(m.kind, MethodKind::Getter | MethodKind::Setter) {
+                let Some(units) = method_prop_name_units(m) else {
+                    if log { eprintln!("[param-objects] no_num_acc=false: unnamed class accessor"); }
+                    return None;
+                };
+                if is_numeric_or_length_units(&units) {
+                    acc_fns.push(m.func.0);
+                }
+            }
+        }
+    }
+    fn is_accessor_installer_name(nm: &str) -> bool {
+        matches!(nm, "defineProperty" | "defineProperties" | "__defineGetter__" | "__defineSetter__")
+    }
+    fn collect_gt_locals(flat: &[&Inst]) -> BTreeSet<u32> {
+        let mut gt: BTreeSet<u32> = BTreeSet::new();
+        for inst in flat {
+            match inst {
+                Inst::LoadBuiltinFn { dst, builtin } if builtin == "globalThis" => { gt.insert(dst.0); }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, .. }
+                | Inst::CallBuiltin { dst: Some(dst), builtin, .. } if builtin == "globalThis" => {
+                    gt.insert(dst.0);
+                }
+                _ => {}
+            }
+        }
+        if !gt.is_empty() {
+            loop {
+                let before = gt.len();
+                for inst in flat {
+                    if let Inst::Copy { dst, src } = inst {
+                        if gt.contains(&src.0) {
+                            gt.insert(dst.0);
+                        }
+                    }
+                }
+                if gt.len() == before {
+                    break;
+                }
+            }
+        }
+        gt
+    }
+    // Pass 1: collect any property on `globalThis` that holds `globalThis` itself (e.g. `globalThis.global = globalThis`).
+    let mut gt_self_aliases: BTreeSet<String> = BTreeSet::new();
+    for f in &program.functions {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let gt = collect_gt_locals(&flat);
+        if gt.is_empty() {
+            continue;
+        }
+        for inst in &flat {
+            if let Inst::StoreField { obj, field, src, .. } = inst {
+                if gt.contains(&obj.0) && gt.contains(&src.0) {
+                    let nm = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()).unwrap_or("");
+                    if nm.is_empty() {
+                        if log { eprintln!("[param-objects] no_num_acc=false: unnamed globalThis alias in {}", cname(f)); }
+                        return None;
+                    }
+                    gt_self_aliases.insert(nm.to_string());
+                }
+            }
+        }
+    }
+    fn global_this_safe_in(f: &Function, program: &Program, aliases: &BTreeSet<String>) -> bool {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let gt = collect_gt_locals(&flat);
+        if gt.is_empty() {
+            return true;
+        }
+        for inst in &flat {
+            match inst {
+                Inst::Copy { .. } => {}
+                Inst::LoadField { obj, field, .. } | Inst::HasField { obj, field, .. } if gt.contains(&obj.0) => {
+                    let nm = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()).unwrap_or("");
+                    if matches!(nm, "" | "Object" | "Reflect" | "globalThis" | "window" | "self" | "__defineGetter__" | "__defineSetter__")
+                        || aliases.contains(nm)
+                    {
+                        return false;
+                    }
+                }
+                Inst::StoreField { obj, field, src, .. } if gt.contains(&obj.0) => {
+                    let nm = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()).unwrap_or("");
+                    if matches!(nm, "" | "Object" | "Reflect" | "globalThis" | "window" | "self" | "__defineGetter__" | "__defineSetter__") {
+                        return false;
+                    }
+                    if gt.contains(&src.0) && !aliases.contains(nm) {
+                        return false;
+                    }
+                }
+                Inst::UnOp { op, operand, .. } if matches!(op.as_str(), "typeof" | "!") && gt.contains(&operand.0) => {}
+                Inst::BinOp { op, lhs, rhs, .. } if matches!(op.as_str(), "===" | "!==" | "==" | "!=") && (gt.contains(&lhs.0) || gt.contains(&rhs.0)) => {}
+                _ => {
+                    let mut bad = false;
+                    any_used_local_shallow(inst, &mut |u| {
+                        if gt.contains(&u) {
+                            bad = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if bad {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    // Map property-name UTF-16 units to all FieldIds with that name so static
+    // `object.defineAccessor` / `object.definePropertyDyn` keys are recorded in `dyn_acc_fields`.
+    let mut fields_by_units: BTreeMap<Vec<u16>, Vec<u32>> = BTreeMap::new();
+    for fi in &program.fields {
+        let u = field_name_units(fi);
+        if !u.is_empty() {
+            fields_by_units.entry(u).or_default().push(fi.id.0);
+        }
+    }
+    let fn_by_id: BTreeMap<u32, &Function> = program.functions.iter().map(|f| (f.id.0, f)).collect();
+    // Soundness check for static-only installer names ("defineProperty" / "defineProperties"):
+    // when `Object`/`Reflect`/`globalThis` never escape, `Object["defineProperty"]` can only be
+    // reached dynamically if `.constructor` escapes to a dynamic load/call or if a `LoadFieldDynamic`
+    // result is used as an object of another `LoadFieldDynamic` or invoked as a dynamic callee.
+    let param_used_only_for_type_check = |callee_id: u32, param_idx: usize| -> bool {
+        let Some(cf) = fn_by_id.get(&callee_id) else { return false };
+        let Some(p) = cf.params.get(param_idx) else { return false };
+        let mut flat = Vec::new();
+        flatten_inst(&cf.body, &mut flat);
+        let mut tracked: BTreeSet<u32> = std::iter::once(p.0).collect();
+        loop {
+            let before = tracked.len();
+            for inst in &flat {
+                if let Inst::Copy { dst, src } = inst {
+                    if tracked.contains(&src.0) {
+                        tracked.insert(dst.0);
+                    }
+                }
+            }
+            if tracked.len() == before {
+                break;
+            }
+        }
+        for inst in &flat {
+            match inst {
+                Inst::Copy { .. } => {}
+                Inst::UnOp { op, operand, .. } if matches!(op.as_str(), "typeof" | "!" | "nullish" | "isundef") && tracked.contains(&operand.0) => {}
+                Inst::BinOp { op, lhs, rhs, .. } if matches!(op.as_str(), "===" | "!==" | "==" | "!=") && (tracked.contains(&lhs.0) || tracked.contains(&rhs.0)) => {}
+                Inst::If { cond, .. } if tracked.contains(&cond.0) => {}
+                _ => {
+                    let mut bad = false;
+                    any_used_local_shallow(inst, &mut |u| {
+                        if tracked.contains(&u) { bad = true; true } else { false }
+                    });
+                    if bad {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+    let constructor_and_lfd_safe = || -> bool {
+        // 1) Check every `LoadField("constructor")` never escapes to a dynamic load/call.
+        for f in &program.functions {
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            let mut ctors: BTreeSet<u32> = BTreeSet::new();
+            for inst in &flat {
+                if let Inst::LoadField { dst, field, .. } = inst {
+                    if program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()) == Some("constructor") {
+                        ctors.insert(dst.0);
+                    }
+                }
+            }
+            if ctors.is_empty() {
+                continue;
+            }
+            loop {
+                let before = ctors.len();
+                for inst in &flat {
+                    if let Inst::Copy { dst, src } = inst {
+                        if ctors.contains(&src.0) {
+                            ctors.insert(dst.0);
+                        }
+                    }
+                }
+                if ctors.len() == before {
+                    break;
+                }
+            }
+            for inst in &flat {
+                match inst {
+                    Inst::Copy { .. } => {}
+                    Inst::LoadField { obj, field, .. } if ctors.contains(&obj.0) => {
+                        let nm = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()).unwrap_or("");
+                        if nm != "name" {
+                            return false;
+                        }
+                    }
+                    Inst::UnOp { op, operand, .. } if matches!(op.as_str(), "typeof" | "!" | "nullish" | "isundef") && ctors.contains(&operand.0) => {}
+                    Inst::BinOp { op, lhs, rhs, .. } if matches!(op.as_str(), "===" | "!==" | "==" | "!=") && (ctors.contains(&lhs.0) || ctors.contains(&rhs.0)) => {}
+                    Inst::If { cond, .. } if ctors.contains(&cond.0) => {}
+                    Inst::CallBuiltinStatic { builtin, args, .. } if builtin == "symbol.get" && args.first().is_some_and(|a| ctors.contains(&a.0)) => {}
+                    Inst::Call { callee: CalleeRef::Direct { func }, recv: None, args, .. }
+                        if args.iter().any(|a| ctors.contains(&a.0)) =>
+                    {
+                        for (idx, a) in args.iter().enumerate() {
+                            if ctors.contains(&a.0) && !param_used_only_for_type_check(func.0, idx) {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut bad = false;
+                        any_used_local_shallow(inst, &mut |u| {
+                            if ctors.contains(&u) { bad = true; true } else { false }
+                        });
+                        if bad {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        // 2) Check no `LoadFieldDynamic` result (even through helper returns) is ever used as
+        //    `LoadFieldDynamic.obj`, `CalleeRef::Value`, or `NewDynamic.callee`.
+        let mut lfd_ret_fns: BTreeSet<u32> = BTreeSet::new();
+        loop {
+            let before = lfd_ret_fns.len();
+            for f in &program.functions {
+                let mut flat = Vec::new();
+                flatten_inst(&f.body, &mut flat);
+                let mut lfds: BTreeSet<u32> = BTreeSet::new();
+                for inst in &flat {
+                    match inst {
+                        Inst::LoadFieldDynamic { dst, .. } => { lfds.insert(dst.0); }
+                        Inst::Call { dst: Some(dst), callee: CalleeRef::Direct { func }, .. } if lfd_ret_fns.contains(&func.0) => {
+                            lfds.insert(dst.0);
+                        }
+                        Inst::Call { dst: Some(dst), callee: CalleeRef::Set { funcs }, .. } if funcs.iter().any(|g| lfd_ret_fns.contains(&g.0)) => {
+                            lfds.insert(dst.0);
+                        }
+                        _ => {}
+                    }
+                }
+                if lfds.is_empty() {
+                    continue;
+                }
+                loop {
+                    let b2 = lfds.len();
+                    for inst in &flat {
+                        if let Inst::Copy { dst, src } = inst {
+                            if lfds.contains(&src.0) {
+                                lfds.insert(dst.0);
+                            }
+                        }
+                    }
+                    if lfds.len() == b2 {
+                        break;
+                    }
+                }
+                for inst in &flat {
+                    match inst {
+                        Inst::LoadFieldDynamic { obj, .. } if lfds.contains(&obj.0) => return false,
+                        Inst::Call { callee: CalleeRef::Value { local }, .. } if lfds.contains(&local.0) => return false,
+                        Inst::CallSpread { callee: CalleeRef::Value { local }, .. } if lfds.contains(&local.0) => return false,
+                        Inst::NewDynamic { callee, .. } if lfds.contains(&callee.0) => return false,
+                        Inst::Return { src: Some(s) } if lfds.contains(&s.0) => {
+                            lfd_ret_fns.insert(f.id.0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if lfd_ret_fns.len() == before {
+                break;
+            }
+        }
+        true
+    };
+    let mut ctor_lfd_safe_cached: Option<bool> = None;
+    let mut dyn_acc_fields: BTreeSet<u32> = BTreeSet::new();
+    fn check_block(
+        block: &[Inst],
+        program: &Program,
+        aliases: &BTreeSet<String>,
+        fields_by_units: &BTreeMap<Vec<u16>, Vec<u32>>,
+        dyn_acc_fields: &mut BTreeSet<u32>,
+        ctor_lfd_safe: &mut Option<bool>,
+        check_ctor_lfd: &dyn Fn() -> bool,
+        log: bool,
+    ) -> bool {
+        for (i, inst) in block.iter().enumerate() {
+            match inst {
+                Inst::If { then_body, else_body, .. } => {
+                    if !check_block(then_body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                        || !check_block(else_body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                    {
+                        return false;
+                    }
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    if !check_block(cond_body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                        || !check_block(body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                    {
+                        return false;
+                    }
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    if !check_block(try_body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                        || !check_block(catch_body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                        || !check_block(finally_body, program, aliases, fields_by_units, dyn_acc_fields, ctor_lfd_safe, check_ctor_lfd, log)
+                    {
+                        return false;
+                    }
+                }
+                Inst::CallBuiltinStatic { builtin, args, .. } if builtin.starts_with("object.defineAccessor:") => {
+                    let Some(key) = args.get(1) else { return false };
+                    let mut cur_idx = i;
+                    let mut cur_local = key.0;
+                    let mut def: Option<&Inst> = None;
+                    for _ in 0..4 {
+                        let found = block[..cur_idx].iter().enumerate().rev()
+                            .take_while(|(_, j)| !matches!(j, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+                            .find(|(_, j)| inst_def(j) == Some(cur_local));
+                        match found {
+                            Some((j_idx, Inst::Copy { src, .. })) => {
+                                cur_idx = j_idx;
+                                cur_local = src.0;
+                            }
+                            Some((j_idx, Inst::CallBuiltinStatic { builtin: kb, args: kargs, .. }))
+                                if kb == "key.normalize" && !kargs.is_empty() =>
+                            {
+                                cur_idx = j_idx;
+                                cur_local = kargs[0].0;
+                            }
+                            Some((_, inst_found)) => {
+                                def = Some(inst_found);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    match def {
+                        Some(Inst::CallBuiltinStatic { builtin: kb, .. })
+                            if kb.starts_with("symbol.wellKnown:") || kb.starts_with("symbol.wksym:") => {}
+                        Some(Inst::Const { value: ConstVal::Str { value }, .. }) => {
+                            let u = str_units(value);
+                            if is_numeric_or_length_units(&u) {
+                                if log { eprintln!("[param-objects] no_num_acc=false: defineAccessor key {}", value); }
+                                return false;
+                            }
+                            if let Some(fids) = fields_by_units.get(&u) {
+                                dyn_acc_fields.extend(fids.iter().copied());
+                            }
+                        }
+                        Some(Inst::Const { value: ConstVal::Str16 { units }, .. }) => {
+                            if is_numeric_or_length_units(units) {
+                                if log { eprintln!("[param-objects] no_num_acc=false: defineAccessor str16"); }
+                                return false;
+                            }
+                            if let Some(fids) = fields_by_units.get(units) {
+                                dyn_acc_fields.extend(fids.iter().copied());
+                            }
+                        }
+                        _ => {
+                            if log { eprintln!("[param-objects] no_num_acc=false: defineAccessor non-const {}", builtin); }
+                            return false;
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { builtin, args, .. } if builtin == "object.definePropertyDyn" => {
+                    let Some(key) = args.get(1) else { return false };
+                    let mut cur_idx = i;
+                    let mut cur_local = key.0;
+                    let mut def: Option<&Inst> = None;
+                    for _ in 0..4 {
+                        let found = block[..cur_idx].iter().enumerate().rev()
+                            .take_while(|(_, j)| !matches!(j, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+                            .find(|(_, j)| inst_def(j) == Some(cur_local));
+                        match found {
+                            Some((j_idx, Inst::Copy { src, .. })) => {
+                                cur_idx = j_idx;
+                                cur_local = src.0;
+                            }
+                            Some((j_idx, Inst::CallBuiltinStatic { builtin: kb, args: kargs, .. }))
+                                if kb == "key.normalize" && !kargs.is_empty() =>
+                            {
+                                cur_idx = j_idx;
+                                cur_local = kargs[0].0;
+                            }
+                            Some((_, inst_found)) => {
+                                def = Some(inst_found);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    match def {
+                        Some(Inst::CallBuiltinStatic { builtin: kb, .. })
+                            if kb.starts_with("symbol.wellKnown:") || kb.starts_with("symbol.wksym:") => {}
+                        Some(Inst::Const { value: ConstVal::Str { value }, .. }) if !is_numeric_or_length_units(&str_units(value)) => {
+                            if let Some(fids) = fields_by_units.get(&str_units(value)) {
+                                dyn_acc_fields.extend(fids.iter().copied());
+                            }
+                        }
+                        Some(Inst::Const { value: ConstVal::Str16 { units }, .. }) if !is_numeric_or_length_units(units) => {
+                            if let Some(fids) = fields_by_units.get(units) {
+                                dyn_acc_fields.extend(fids.iter().copied());
+                            }
+                        }
+                        _ => {
+                            if log { eprintln!("[param-objects] no_num_acc=false: definePropertyDyn non-const"); }
+                            return false;
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { builtin, args, .. } if builtin == "object.create" => {
+                    if args.len() > 1 {
+                        if log { eprintln!("[param-objects] no_num_acc=false: object.create with props"); }
+                        return false;
+                    }
+                }
+                Inst::LoadBuiltinFn { builtin, .. } | Inst::CallBuiltinStatic { builtin, .. } | Inst::CallBuiltin { builtin, .. } => {
+                    let b = builtin.as_str();
+                    if b == "globalThis" {
+                        continue; // checked per-function by `global_this_safe_in`
+                    }
+                    if let Some(aname) = b.strip_prefix("globalobj.").or_else(|| b.strip_prefix("globalref.")) {
+                        if aliases.contains(aname) {
+                            if log { eprintln!("[param-objects] no_num_acc=false: globalThis alias {}", b); }
+                            return false;
+                        }
+                    }
+                    if matches!(b, "globalobj.Object" | "globalref.Object" | "globalobj.Reflect" | "globalref.Reflect"
+                        | "globalobj.globalThis" | "globalref.globalThis"
+                        | "reflect.defineProperty" | "object.defineProperty" | "object.defineProperties")
+                        || b.starts_with("object.definePropert")
+                        || b.starts_with("object.createProperties")
+                        || b.contains("defineAccessor")
+                        || b.contains("__defineGetter__")
+                        || b.contains("__defineSetter__")
+                    {
+                        if log { eprintln!("[param-objects] no_num_acc=false: builtin {}", b); }
+                        return false;
+                    }
+                }
+                Inst::Call { callee: CalleeRef::Method { recv_stable: false, method_field: Some(mf), .. }, .. } => {
+                    if let Some(fi) = program.fields.get(mf.0 as usize) {
+                        if let Some(nm) = fi.name.as_deref() {
+                            if is_accessor_installer_name(nm) {
+                                if log { eprintln!("[param-objects] no_num_acc=false: dyn method {}", nm); }
+                                return false;
+                            }
+                        }
+                    }
+                }
+                Inst::LoadField { field, .. } => {
+                    if let Some(nm) = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()) {
+                        if is_accessor_installer_name(nm) {
+                            if log { eprintln!("[param-objects] no_num_acc=false: load field {}", nm); }
+                            return false;
+                        }
+                    }
+                }
+                Inst::Const { value: ConstVal::Str { value }, .. } if is_accessor_installer_name(value) => {
+                    let proto_installer = matches!(value.as_str(), "__defineGetter__" | "__defineSetter__");
+                    if proto_installer || !*ctor_lfd_safe.get_or_insert_with(check_ctor_lfd) {
+                        if log { eprintln!("[param-objects] no_num_acc=false: const str {}", value); }
+                        return false;
+                    }
+                }
+                Inst::Const { value: ConstVal::Str16 { units }, .. } => {
+                    let is_proto = ["__defineGetter__", "__defineSetter__"]
+                        .iter()
+                        .any(|s| units.iter().copied().eq(s.encode_utf16()));
+                    let is_static = ["defineProperty", "defineProperties"]
+                        .iter()
+                        .any(|s| units.iter().copied().eq(s.encode_utf16()));
+                    if is_proto || (is_static && !*ctor_lfd_safe.get_or_insert_with(check_ctor_lfd)) {
+                        if log { eprintln!("[param-objects] no_num_acc=false: const str16 installer"); }
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    if program.functions.iter().all(|f| {
+        if !global_this_safe_in(f, program, &gt_self_aliases) {
+            if log { eprintln!("[param-objects] no_num_acc=false: globalThis escaped in {}", cname(f)); }
+            return false;
+        }
+        check_block(
+            &f.body,
+            program,
+            &gt_self_aliases,
+            &fields_by_units,
+            &mut dyn_acc_fields,
+            &mut ctor_lfd_safe_cached,
+            &constructor_and_lfd_safe,
+            log,
+        )
+    }) {
+        Some((acc_fns, dyn_acc_fields))
+    } else {
+        None
+    }
+}
+fn always_exits_block(block: &[Inst]) -> bool {
+    for inst in block {
+        match inst {
+            Inst::Return { .. } | Inst::Throw { .. } => return true,
+            Inst::If { then_body, else_body, .. } => {
+                if always_exits_block(then_body) && always_exits_block(else_body) {
+                    return true;
+                }
+            }
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                if always_exits_block(finally_body)
+                    || (always_exits_block(try_body) && (catch_body.is_empty() || always_exits_block(catch_body)))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+fn call_named_method(
+    callee: &CalleeRef,
+    classes: &BTreeMap<u32, &ClassDef>,
+) -> Option<(String, bool)> {
+    match callee {
+        CalleeRef::Method { recv_class, method, recv_stable: true, .. } if recv_class.0 != u32::MAX => {
+            class_method_name(recv_class.0, method.0, classes)
+        }
+        CalleeRef::Direct { func } => instance_method_name(func.0),
+        CalleeRef::Set { funcs } if !funcs.is_empty() => {
+            let first = instance_method_name(funcs[0].0);
+            if funcs.iter().all(|g| instance_method_name(g.0) == first) { first } else { None }
+        }
+        _ => None,
+    }
+}
+fn infer_param_objects_and_frozen(
+    program: &Program,
+    indirect: &BTreeSet<u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    fclass: &BTreeMap<u32, u32>,
+    direct_sigs: &BTreeMap<u32, DirectSig>,
+) -> ParamObjectFacts {
+    let by_name = methods_by_name(program);
+    let by_class = methods_by_class(program, classes);
+    let mut getter_fields: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut setter_fields: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    {
+        let mut fields_by_units: BTreeMap<Vec<u16>, Vec<u32>> = BTreeMap::new();
+        for fi in &program.fields {
+            let u = field_name_units(fi);
+            if !u.is_empty() {
+                fields_by_units.entry(u).or_default().push(fi.id.0);
+            }
+        }
+        for c in &program.classes {
+            for m in &c.own_methods {
+                if !matches!(m.kind, MethodKind::Getter | MethodKind::Setter) {
+                    continue;
+                }
+                let Some(units) = method_prop_name_units(m) else { continue };
+                let Some(fids) = fields_by_units.get(&units) else { continue };
+                let map = if matches!(m.kind, MethodKind::Getter) { &mut getter_fields } else { &mut setter_fields };
+                for &fid in fids {
+                    map.entry(fid).or_default().push(m.func.0);
+                }
+            }
+        }
+    }
+    let num_acc_res = program_numeric_accessors(program);
+    let num_acc_fns = num_acc_res.as_ref().map(|(v, _)| v.clone());
+    let dyn_acc_fields = num_acc_res.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
+    let mut facts = ParamObjectFacts {
+        by_name: by_name.clone(),
+        by_class: by_class.clone(),
+        getter_fields: getter_fields.clone(),
+        setter_fields: setter_fields.clone(),
+        dyn_acc_fields: dyn_acc_fields.clone(),
+        no_numeric_accessors: false,
+        ..ParamObjectFacts::default()
+    };
+    let arr_facts = ARRAY_FACTS.read().unwrap();
+    let ta_facts = TA_FACTS.read().unwrap();
+
+    // Per-function precomputed metadata reused across fixpoint rounds.
+    struct FnMeta {
+        local_class: BTreeMap<u32, u32>,
+        this_local: Option<u32>,
+        fresh: BTreeSet<u32>,
+        unboxed: BTreeSet<u32>,
+        int_local: BTreeSet<u32>,
+        prim_kind: BTreeSet<u32>,
+        known_prims: BTreeSet<u32>,
+        known_arrays: BTreeSet<u32>,
+        known_typedarrays: BTreeMap<u32, u8>,
+        body_defs: BTreeSet<u32>,
+        plain_literals: BTreeSet<u32>,
+    }
+    let mut metas: Vec<FnMeta> = Vec::with_capacity(program.functions.len());
+    let mut fn_params: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut meta_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    for (idx, f) in program.functions.iter().enumerate() {
+        let mut local_class = local_class_map(f);
+        let this_local = this_local_of(f, fclass);
+        if let (Some(&c), Some(t)) = (fclass.get(&f.id.0), this_local) {
+            local_class.insert(t, c);
+        }
+        let fresh = fresh_object_locals(f);
+        let unboxed = unboxed_candidates(f, &local_class);
+        let int_local: BTreeSet<u32> = BTreeSet::new();
+        let prim_kind = prim_kind_locals(f);
+        let known_prims = known_prim_locals(&f.body, &f.params);
+        let mut known_arrays = known_array_locals(f);
+        if !arr_facts.fields.is_empty() || !arr_facts.params.is_empty() || !arr_facts.returns.is_empty() {
+            for (x, l) in array_locals(f, &arr_facts, &local_class, classes, this_local, &fresh, true) {
+                // Both Always and Maybe arrays never invoke user code / freeze on index or method ops
+                // (null/undefined throws TypeError directly).
+                if l == ARR_ALWAYS || l == ARR_MAYBE {
+                    known_arrays.insert(x);
+                }
+            }
+        }
+        let mut known_typedarrays = BTreeMap::new();
+        for (x, l) in ta_locals(f, &ta_facts, &local_class, classes, this_local, &fresh, true) {
+            if let TaLevel::Always(e) | TaLevel::Maybe(e) = l {
+                known_typedarrays.insert(x, e);
+            }
+        }
+        let mut body_defs = BTreeSet::new();
+        collect_block_defs(&f.body, &mut body_defs);
+        let mut ndefs: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut flat_l = Vec::new();
+        flatten_inst(&f.body, &mut flat_l);
+        for inst in &flat_l {
+            if let Some(d) = inst_def_local(inst) {
+                let e = ndefs.entry(d).or_insert((0, 0));
+                e.0 += 1;
+                if matches!(inst, Inst::AllocObject { class_id: None, .. }) {
+                    e.1 += 1;
+                }
+            }
+        }
+        let f_param_set: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+        let plain_literals: BTreeSet<u32> = ndefs
+            .into_iter()
+            .filter(|(k, (n, lit))| !f_param_set.contains(k) && *n == *lit && *n > 0)
+            .map(|(k, _)| k)
+            .collect();
+        fn_params.insert(f.id.0, f.params.iter().map(|p| p.0).collect());
+        meta_idx.insert(f.id.0, idx);
+        metas.push(FnMeta {
+            local_class,
+            this_local,
+            fresh,
+            unboxed,
+            int_local,
+            prim_kind,
+            known_prims,
+            known_arrays,
+            known_typedarrays,
+            body_defs,
+            plain_literals,
+        });
+    }
+
+    // 1) Greatest fixpoint for `never_freezes`: functions that cannot transitively freeze any object.
+    if frozen_tests_on() && frozen_elide_v2_enabled() {
+        let mut nf: BTreeSet<u32> = program.functions.iter().map(|f| f.id.0).collect();
+        loop {
+            let before = nf.len();
+            let no_num_acc = num_acc_fns.as_ref().is_some_and(|v| v.iter().all(|g| nf.contains(g)));
+            let mut drop = Vec::new();
+            for (f, m) in program.functions.iter().zip(metas.iter()) {
+                if !nf.contains(&f.id.0) {
+                    continue;
+                }
+                if !block_never_freezes(
+                    &f.body, &m.local_class, classes, m.this_local, &m.fresh,
+                    &m.unboxed, &m.int_local, &m.prim_kind, &m.known_prims, &m.known_arrays,
+                    &m.known_typedarrays, &nf, &by_name, &by_class, &getter_fields, &setter_fields,
+                    &dyn_acc_fields, no_num_acc,
+                ) {
+                    drop.push(f.id.0);
+                }
+            }
+            for id in drop {
+                nf.remove(&id);
+            }
+            if nf.len() == before {
+                break;
+            }
+        }
+        facts.no_numeric_accessors = num_acc_fns.as_ref().is_some_and(|v| v.iter().all(|g| nf.contains(g)));
+        facts.never_freezes = nf;
+    }
+    let no_numeric_accessors = facts.no_numeric_accessors;
+
+    if !closed_receivers() || !wide_entries_enabled() {
+        return facts;
+    }
+
+    let targets_of = |callee: &CalleeRef| -> Vec<u32> {
+        match callee {
+            CalleeRef::Direct { func } => vec![func.0],
+            CalleeRef::Set { funcs } => funcs.iter().map(|f| f.0).collect(),
+            CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                callee_method_targets(recv_class.0, method.0, *recv_stable, &by_name, &by_class)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    };
+
+    // Collect all call targets actually invoked somewhere in the program.
+    let mut seen_targets: BTreeSet<u32> = BTreeSet::new();
+    for f in &program.functions {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            if let Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } = inst {
+                for t in targets_of(callee) {
+                    seen_targets.insert(t);
+                }
+            }
+        }
+    }
+
+    let eligible = |f: &Function| -> bool {
+        !indirect.contains(&f.id.0)
+            && direct_sigs.contains_key(&f.id.0)
+            && (f.capture_count == 0 || !fclass.contains_key(&f.id.0))
+            && seen_targets.contains(&f.id.0)
+    };
+
+    // 2) Greatest fixpoint for `param_objects`, `return_objects`, and `object_fields`.
+    if param_objects_enabled() && nullish_receivers_mode() != 0 {
+        let mut obj_family: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut fam_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for c in &program.classes {
+            if let Some(g) = c.specialization_of {
+                obj_family.insert(c.id.0, g.0);
+                fam_members.entry(g.0).or_default().push(c.id.0);
+            }
+        }
+        let mut ctor_of: BTreeMap<u32, u32> = BTreeMap::new();
+        for f in &program.functions {
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in flat {
+                if let Inst::AllocClassValue { class_id, ctor, .. } = inst {
+                    ctor_of.insert(*class_id, ctor.0);
+                }
+            }
+        }
+        let mut ctor_class: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut ctor_twice: BTreeSet<u32> = BTreeSet::new();
+        for (class, ctor) in &ctor_of {
+            if ctor_class.insert(*ctor, *class).is_some() {
+                ctor_twice.insert(*ctor);
+            }
+        }
+        ctor_class.retain(|k, _| !ctor_twice.contains(k));
+        let first_stored = first_stored_fields(program, classes, &ctor_of);
+        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for c in &program.classes {
+            if let Some(p) = c.parent {
+                children.entry(p.0).or_default().push(c.id.0);
+            }
+        }
+        let below = |c: u32| -> Vec<u32> {
+            let mut all = vec![c];
+            let mut k = 0;
+            while k < all.len() {
+                if let Some(cs) = children.get(&all[k]) {
+                    all.extend(cs.iter().copied());
+                }
+                k += 1;
+            }
+            all
+        };
+        let mut object_fields: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut obj_field_owners: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        if program.version >= 3 {
+            for c in &program.classes {
+                if obj_family.contains_key(&c.id.0) || c.is_internal_ctx {
+                    continue;
+                }
+                let mut family: Vec<u32> = vec![c.id.0];
+                family.extend(fam_members.get(&c.id.0).into_iter().flatten().copied());
+                if family.iter().any(|m| classes.get(m).is_some_and(|cd| cd.parent.is_some())) {
+                    continue;
+                }
+                for fld in &c.own_fields {
+                    if declaring_class(c.id.0, fld.0, classes) != Some(c.id.0) {
+                        continue;
+                    }
+                    let plain = family.iter().all(|m| {
+                        classes.get(m).is_some_and(|cd| cd.stable && !cd.is_internal_ctx)
+                            && struct_direct_offset(*m, fld.0, classes).is_some()
+                            && field_kind(*m, fld.0, classes) == FieldKind::Boxed
+                    });
+                    if !plain {
+                        continue;
+                    }
+                    let first = family
+                        .iter()
+                        .flat_map(|m| below(*m))
+                        .all(|m| first_stored.get(&m).map_or(true, |got| got.contains(&fld.0)));
+                    if first {
+                        object_fields.insert((c.id.0, fld.0));
+                        obj_field_owners.entry(fld.0).or_default().push(c.id.0);
+                    }
+                }
+            }
+        }
+        let mut mu_fields: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut mu_field_owners: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        if closed_receivers() && program.version >= 3 {
+            for c in &program.classes {
+                if obj_family.contains_key(&c.id.0) || c.is_internal_ctx {
+                    continue;
+                }
+                let mut family: Vec<u32> = vec![c.id.0];
+                family.extend(fam_members.get(&c.id.0).into_iter().flatten().copied());
+                for fld in &c.own_fields {
+                    if declaring_class(c.id.0, fld.0, classes) != Some(c.id.0) {
+                        continue;
+                    }
+                    let plain = family.iter().all(|m| {
+                        classes.get(m).is_some_and(|cd| cd.stable && !cd.is_internal_ctx)
+                            && struct_direct_offset(*m, fld.0, classes).is_some()
+                            && field_kind(*m, fld.0, classes) == FieldKind::Boxed
+                    });
+                    if plain {
+                        mu_fields.insert((c.id.0, fld.0));
+                        mu_field_owners.entry(fld.0).or_default().push(c.id.0);
+                    }
+                }
+            }
+        }
+        let mut params: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut mu_params: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut returns: BTreeSet<u32> = BTreeSet::new();
+        let mut mu_returns: BTreeSet<u32> = BTreeSet::new();
+        for (f, m) in program.functions.iter().zip(metas.iter()) {
+            if eligible(f) {
+                let ps: BTreeSet<u32> = f.params.iter().skip(f.capture_count as usize).map(|p| p.0)
+                    .filter(|p| m.this_local != Some(*p))
+                    .collect();
+                if !ps.is_empty() {
+                    params.insert(f.id.0, ps.clone());
+                    mu_params.insert(f.id.0, ps);
+                }
+            }
+            if direct_sigs.contains_key(&f.id.0) && !f.is_async && !f.is_generator {
+                if always_exits_block(&f.body) {
+                    returns.insert(f.id.0);
+                }
+                mu_returns.insert(f.id.0);
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct JointState {
+            undef_consts: BTreeSet<u32>,
+            proven: BTreeSet<u32>,
+            mu: BTreeSet<u32>,
+            pending: BTreeMap<u32, (u32, bool)>,
+        }
+        impl JointState {
+            fn kill(&mut self, d: u32) {
+                self.undef_consts.remove(&d);
+                self.proven.remove(&d);
+                self.mu.remove(&d);
+                self.pending.retain(|&k, v| k != d && v.0 != d);
+            }
+            fn kill_set(&mut self, defs: &BTreeSet<u32>) {
+                for &d in defs {
+                    self.undef_consts.remove(&d);
+                    self.proven.remove(&d);
+                    self.mu.remove(&d);
+                }
+                self.pending.retain(|k, v| !defs.contains(k) && !defs.contains(&v.0));
+            }
+            fn intersect_with(&mut self, other: &JointState) {
+                self.undef_consts.retain(|k| other.undef_consts.contains(k));
+                self.proven.retain(|k| other.proven.contains(k));
+                self.mu.retain(|k| other.mu.contains(k));
+                self.pending.retain(|k, v| other.pending.get(k) == Some(v));
+            }
+        }
+
+        let empty_fresh: BTreeSet<u32> = BTreeSet::new();
+        for _ in 0..32 {
+            let mut changed = false;
+            for (f, m) in program.functions.iter().zip(metas.iter()) {
+                let mut st = JointState::default();
+                if let Some(t) = m.this_local {
+                    st.proven.insert(t);
+                    st.mu.insert(t);
+                }
+                if let Some(ps) = params.get(&f.id.0) {
+                    for &p in ps {
+                        st.proven.insert(p);
+                        st.mu.insert(p);
+                    }
+                }
+                if let Some(mps) = mu_params.get(&f.id.0) {
+                    for &p in mps {
+                        st.mu.insert(p);
+                    }
+                }
+                if let Some(aps) = arr_facts.params.get(&f.id.0) {
+                    for (&p, &lv) in aps {
+                        if lv == ARR_ALWAYS {
+                            st.proven.insert(p);
+                            st.mu.insert(p);
+                        } else if lv == ARR_MAYBE {
+                            st.mu.insert(p);
+                        }
+                    }
+                }
+                if let Some(tps) = ta_facts.params.get(&f.id.0) {
+                    for (&p, &lv) in tps {
+                        match lv {
+                            TaLevel::Always(_) => {
+                                st.proven.insert(p);
+                                st.mu.insert(p);
+                            }
+                            TaLevel::Maybe(_) => {
+                                st.mu.insert(p);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let synth_this: Option<(u32, u32)> = ctor_class
+                    .get(&f.id.0)
+                    .copied()
+                    .filter(|_| f.takes_this && !fclass.contains_key(&f.id.0))
+                    .zip(this_param(f).map(|p| p.0));
+                #[allow(clippy::too_many_arguments)]
+                fn walk_joint(
+                    block: &[Inst],
+                    fn_id: u32,
+                    m: &FnMeta,
+                    synth_this: Option<(u32, u32)>,
+                    classes: &BTreeMap<u32, &ClassDef>,
+                    arr_facts: &ArrayFacts,
+                    ta_facts: &TypedArrayFacts,
+                    obj_family: &BTreeMap<u32, u32>,
+                    obj_field_owners: &BTreeMap<u32, Vec<u32>>,
+                    mu_field_owners: &BTreeMap<u32, Vec<u32>>,
+                    fn_params: &BTreeMap<u32, Vec<u32>>,
+                    by_name: &BTreeMap<u32, Vec<u32>>,
+                    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+                    empty_fresh: &BTreeSet<u32>,
+                    st: &mut JointState,
+                    params: &mut BTreeMap<u32, BTreeSet<u32>>,
+                    mu_params: &mut BTreeMap<u32, BTreeSet<u32>>,
+                    returns: &mut BTreeSet<u32>,
+                    mu_returns: &mut BTreeSet<u32>,
+                    object_fields: &mut BTreeSet<(u32, u32)>,
+                    mu_fields: &mut BTreeSet<(u32, u32)>,
+                    changed: &mut bool,
+                ) -> bool {
+                    let owner_of = |dc: u32, fid: u32| -> Option<(u32, u32)> {
+                        let d = declaring_class(dc, fid, classes)?;
+                        Some((obj_family.get(&d).copied().unwrap_or(d), fid))
+                    };
+                    for inst in block {
+                        match inst {
+                            Inst::Const { dst, value } => {
+                                st.kill(dst.0);
+                                if matches!(value, ConstVal::Undef) {
+                                    st.undef_consts.insert(dst.0);
+                                    st.mu.insert(dst.0);
+                                }
+                            }
+                            Inst::AllocObject { dst, .. }
+                            | Inst::AllocArray { dst, .. }
+                            | Inst::ArraySlice { dst, .. }
+                            | Inst::ObjectRest { dst, .. }
+                            | Inst::NewMap { dst }
+                            | Inst::NewSet { dst }
+                            | Inst::LoadClassProto { dst, .. } => {
+                                st.kill(dst.0);
+                                st.proven.insert(dst.0);
+                                st.mu.insert(dst.0);
+                            }
+                            Inst::Copy { dst, src } => {
+                                let u = st.undef_consts.contains(&src.0);
+                                let p = st.proven.contains(&src.0);
+                                let mu = st.mu.contains(&src.0);
+                                let pend = st.pending.get(&src.0).copied();
+                                st.kill(dst.0);
+                                if u { st.undef_consts.insert(dst.0); }
+                                if p { st.proven.insert(dst.0); }
+                                if mu { st.mu.insert(dst.0); }
+                                if let Some(pe) = pend {
+                                    if pe.0 != dst.0 {
+                                        st.pending.insert(dst.0, pe);
+                                    }
+                                }
+                            }
+                            Inst::ConstructResult { dst, inst, .. } => {
+                                let p = st.proven.contains(&inst.0);
+                                let mu = st.mu.contains(&inst.0);
+                                st.kill(dst.0);
+                                if p { st.proven.insert(dst.0); }
+                                if mu { st.mu.insert(dst.0); }
+                            }
+                            Inst::BinOp { dst, op, lhs, rhs } if op == "===" || op == "!==" => {
+                                let is_ne = op == "!==";
+                                let target = if st.undef_consts.contains(&rhs.0) && st.mu.contains(&lhs.0) {
+                                    Some(lhs.0)
+                                } else if st.undef_consts.contains(&lhs.0) && st.mu.contains(&rhs.0) {
+                                    Some(rhs.0)
+                                } else {
+                                    None
+                                };
+                                st.kill(dst.0);
+                                if let Some(x) = target {
+                                    if x != dst.0 {
+                                        st.pending.insert(dst.0, (x, is_ne));
+                                    }
+                                }
+                            }
+                            Inst::UnOp { dst, op, operand } if op == "!" => {
+                                let pend = st.pending.get(&operand.0).copied();
+                                st.kill(dst.0);
+                                if let Some((x, is_ne)) = pend {
+                                    if x != dst.0 {
+                                        st.pending.insert(dst.0, (x, !is_ne));
+                                    }
+                                }
+                            }
+                            Inst::UnOp { dst, op, operand } if op == "isundef" => {
+                                let is_mu = st.mu.contains(&operand.0);
+                                st.kill(dst.0);
+                                if is_mu && operand.0 != dst.0 {
+                                    st.pending.insert(dst.0, (operand.0, false));
+                                }
+                            }
+                            Inst::LoadField { dst, obj, field, cls, .. } => {
+                                let (class, hinted) = receiver_class_in(
+                                    &m.local_class, classes, m.this_local, empty_fresh, obj.0, *cls, field.0,
+                                );
+                                if let Some(c) = class {
+                                    if struct_offset_in(classes, m.this_local, obj.0, c, field.0, &hinted).is_some()
+                                        && guard_noreturn(&hinted, &format!("v{}", obj.0), c)
+                                    {
+                                        st.proven.insert(obj.0);
+                                        st.mu.insert(obj.0);
+                                    }
+                                }
+                                let dc_opt = direct_only_class(&m.local_class, classes, m.this_local, empty_fresh, obj.0, *cls, field.0);
+                                let is_obj_fld = dc_opt.is_some_and(|dc| {
+                                    arr_facts.field_level(dc, field.0, classes) == ARR_ALWAYS
+                                        || matches!(ta_facts.field_level(dc, field.0, classes), TaLevel::Always(_))
+                                        || owner_of(dc, field.0).is_some_and(|k| object_fields.contains(&k))
+                                });
+                                let is_mu_fld = is_obj_fld
+                                    || dc_opt.is_some_and(|dc| {
+                                        arr_facts.field_level(dc, field.0, classes) == ARR_MAYBE
+                                            || matches!(ta_facts.field_level(dc, field.0, classes), TaLevel::Maybe(_))
+                                            || owner_of(dc, field.0).is_some_and(|k| mu_fields.contains(&k))
+                                    });
+                                st.kill(dst.0);
+                                if is_obj_fld {
+                                    st.proven.insert(dst.0);
+                                    st.mu.insert(dst.0);
+                                } else if is_mu_fld {
+                                    st.mu.insert(dst.0);
+                                }
+                            }
+                            Inst::StoreField { obj, field, src, cls, .. } => {
+                                let (class, hinted) = receiver_class_in(
+                                    &m.local_class, classes, m.this_local, empty_fresh, obj.0, *cls, field.0,
+                                );
+                                if let Some(c) = class {
+                                    if struct_offset_in(classes, m.this_local, obj.0, c, field.0, &hinted).is_some()
+                                        && guard_noreturn(&hinted, &format!("v{}", obj.0), c)
+                                    {
+                                        st.proven.insert(obj.0);
+                                        st.mu.insert(obj.0);
+                                    }
+                                }
+                                let dc_opt = direct_only_class(&m.local_class, classes, m.this_local, empty_fresh, obj.0, *cls, field.0);
+                                if !st.proven.contains(&src.0) {
+                                    if let Some(owners) = obj_field_owners.get(&field.0) {
+                                        match dc_opt {
+                                            Some(dc) => {
+                                                if let Some(k) = owner_of(dc, field.0) {
+                                                    if object_fields.remove(&k) {
+                                                        *changed = true;
+                                                    }
+                                                }
+                                            }
+                                            None if m.plain_literals.contains(&obj.0) => {}
+                                            None if synth_this.is_some_and(|(_, th)| th == obj.0) => {
+                                                match synth_this.and_then(|(sc, _)| owner_of(sc, field.0)) {
+                                                    Some(k) => {
+                                                        if object_fields.remove(&k) {
+                                                            *changed = true;
+                                                        }
+                                                    }
+                                                    None => {
+                                                        for &oc in owners {
+                                                            if object_fields.remove(&(oc, field.0)) {
+                                                                *changed = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            None => {
+                                                for &oc in owners {
+                                                    if object_fields.remove(&(oc, field.0)) {
+                                                        *changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !st.mu.contains(&src.0) {
+                                    if let Some(owners) = mu_field_owners.get(&field.0) {
+                                        match dc_opt {
+                                            Some(dc) => {
+                                                if let Some(k) = owner_of(dc, field.0) {
+                                                    if mu_fields.remove(&k) {
+                                                        *changed = true;
+                                                    }
+                                                }
+                                            }
+                                            None if m.plain_literals.contains(&obj.0) => {}
+                                            None if synth_this.is_some_and(|(_, th)| th == obj.0) => {
+                                                match synth_this.and_then(|(sc, _)| owner_of(sc, field.0)) {
+                                                    Some(k) => {
+                                                        if mu_fields.remove(&k) {
+                                                            *changed = true;
+                                                        }
+                                                    }
+                                                    None => {
+                                                        for &oc in owners {
+                                                            if mu_fields.remove(&(oc, field.0)) {
+                                                                *changed = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            None => {
+                                                for &oc in owners {
+                                                    if mu_fields.remove(&(oc, field.0)) {
+                                                        *changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Inst::CallSpread { dst, callee, .. } => {
+                                let targets: Vec<u32> = match callee {
+                                    CalleeRef::Direct { func } => vec![func.0],
+                                    CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                                    CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                                        callee_method_targets(recv_class.0, method.0, *recv_stable, by_name, by_class)
+                                            .map(|s| s.to_vec())
+                                            .unwrap_or_default()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                for t in targets {
+                                    if let Some(tp) = params.get_mut(&t) {
+                                        if !tp.is_empty() {
+                                            tp.clear();
+                                            *changed = true;
+                                        }
+                                    }
+                                    if let Some(mtp) = mu_params.get_mut(&t) {
+                                        if !mtp.is_empty() {
+                                            mtp.clear();
+                                            *changed = true;
+                                        }
+                                    }
+                                }
+                                if let Some(d) = dst {
+                                    st.kill(d.0);
+                                }
+                            }
+                            Inst::Call { dst, callee, recv, args, .. } => {
+                                if let Some(r) = recv {
+                                    if nullish_receivers_mode() & 2 != 0
+                                        && !m.unboxed.contains(&r.0)
+                                        && call_named_method(callee, classes).is_some()
+                                    {
+                                        st.proven.insert(r.0);
+                                        st.mu.insert(r.0);
+                                    }
+                                }
+                                let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                                if let Some(r) = recv {
+                                    argv.push(r.0);
+                                }
+                                argv.extend(args.iter().map(|a| a.0));
+                                let targets: Vec<u32> = match callee {
+                                    CalleeRef::Direct { func } => vec![func.0],
+                                    CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                                    CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                                        callee_method_targets(recv_class.0, method.0, *recv_stable, by_name, by_class)
+                                            .map(|s| s.to_vec())
+                                            .unwrap_or_default()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                for t in &targets {
+                                    let Some(fps) = fn_params.get(t) else { continue };
+                                    if let Some(tp) = params.get_mut(t) {
+                                        if !tp.is_empty() {
+                                            for (idx, p) in fps.iter().enumerate() {
+                                                if tp.contains(p) && !argv.get(idx).is_some_and(|a| st.proven.contains(a)) {
+                                                    tp.remove(p);
+                                                    *changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(mtp) = mu_params.get_mut(t) {
+                                        if !mtp.is_empty() {
+                                            for (idx, p) in fps.iter().enumerate() {
+                                                if mtp.contains(p) && argv.get(idx).is_some_and(|a| !st.mu.contains(a)) {
+                                                    mtp.remove(p);
+                                                    *changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(d) = dst {
+                                    let (ret_obj, ret_mu) = match callee {
+                                        CalleeRef::Direct { func } => {
+                                            let ro = returns.contains(&func.0)
+                                                || arr_facts.returns.get(&func.0).copied() == Some(ARR_ALWAYS)
+                                                || matches!(ta_facts.returns.get(&func.0), Some(TaLevel::Always(_)));
+                                            let rmu = ro
+                                                || mu_returns.contains(&func.0)
+                                                || arr_facts.returns.get(&func.0).copied() == Some(ARR_MAYBE)
+                                                || matches!(ta_facts.returns.get(&func.0), Some(TaLevel::Maybe(_)));
+                                            (ro, rmu)
+                                        }
+                                        CalleeRef::Set { funcs } if !funcs.is_empty() => {
+                                            let ro = funcs.iter().all(|g| {
+                                                returns.contains(&g.0)
+                                                    || arr_facts.returns.get(&g.0).copied() == Some(ARR_ALWAYS)
+                                                    || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_)))
+                                            });
+                                            let rmu = ro
+                                                || funcs.iter().all(|g| {
+                                                    returns.contains(&g.0)
+                                                        || mu_returns.contains(&g.0)
+                                                        || arr_facts.returns.get(&g.0).copied() == Some(ARR_ALWAYS)
+                                                        || arr_facts.returns.get(&g.0).copied() == Some(ARR_MAYBE)
+                                                        || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                                                });
+                                            (ro, rmu)
+                                        }
+                                        _ => (false, false),
+                                    };
+                                    st.kill(d.0);
+                                    if ret_obj {
+                                        st.proven.insert(d.0);
+                                        st.mu.insert(d.0);
+                                    } else if ret_mu {
+                                        st.mu.insert(d.0);
+                                    }
+                                }
+                            }
+                            Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } => {
+                                let is_obj = builtin == "forof.arraySource" || ta_ctor_elem(builtin).is_some();
+                                st.kill(d.0);
+                                if is_obj {
+                                    st.proven.insert(d.0);
+                                    st.mu.insert(d.0);
+                                }
+                            }
+                            Inst::Return { src } => {
+                                if returns.contains(&fn_id) && !src.is_some_and(|s| st.proven.contains(&s.0)) {
+                                    returns.remove(&fn_id);
+                                    *changed = true;
+                                }
+                                if mu_returns.contains(&fn_id) && src.is_some_and(|s| !st.mu.contains(&s.0)) {
+                                    mu_returns.remove(&fn_id);
+                                    *changed = true;
+                                }
+                                return false;
+                            }
+                            Inst::Throw { .. } | Inst::Continue { .. } | Inst::Break { .. } => {
+                                return false;
+                            }
+                            Inst::If { cond, then_body, else_body } => {
+                                let branch = st.pending.get(&cond.0).copied();
+                                let mut else_st = st.clone();
+                                if let Some((x, is_ne)) = branch {
+                                    if is_ne {
+                                        if st.mu.contains(&x) {
+                                            st.proven.insert(x);
+                                        }
+                                    } else if else_st.mu.contains(&x) {
+                                        else_st.proven.insert(x);
+                                    }
+                                }
+                                let then_live = walk_joint(
+                                    then_body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                    obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                    st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                );
+                                let else_live = walk_joint(
+                                    else_body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                    obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                    &mut else_st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                );
+                                match (then_live, else_live) {
+                                    (true, true) => st.intersect_with(&else_st),
+                                    (false, true) => *st = else_st,
+                                    (false, false) => return false,
+                                    (true, false) => {}
+                                }
+                            }
+                            Inst::Loop { cond_body, body, .. } => {
+                                let mut defs = BTreeSet::new();
+                                collect_block_defs(cond_body, &mut defs);
+                                collect_block_defs(body, &mut defs);
+                                st.kill_set(&defs);
+                                let mut iter_st = st.clone();
+                                if walk_joint(
+                                    cond_body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                    obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                    &mut iter_st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                ) {
+                                    walk_joint(
+                                        body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                        obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                        &mut iter_st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                    );
+                                }
+                            }
+                            Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                                let mut try_defs = BTreeSet::new();
+                                collect_block_defs(try_body, &mut try_defs);
+                                let mut catch_defs = BTreeSet::new();
+                                collect_block_defs(catch_body, &mut catch_defs);
+                                let mut fin_defs = BTreeSet::new();
+                                collect_block_defs(finally_body, &mut fin_defs);
+
+                                let mut t_st = st.clone();
+                                walk_joint(
+                                    try_body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                    obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                    &mut t_st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                );
+
+                                let mut c_st = st.clone();
+                                c_st.kill_set(&try_defs);
+                                if let Some(v) = catch_var { c_st.kill(v.0); }
+                                walk_joint(
+                                    catch_body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                    obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                    &mut c_st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                );
+
+                                st.kill_set(&try_defs);
+                                st.kill_set(&catch_defs);
+                                if let Some(v) = catch_var { st.kill(v.0); }
+                                let fin_live = walk_joint(
+                                    finally_body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
+                                    obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
+                                    st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
+                                );
+                                if !fin_live {
+                                    return false;
+                                }
+                                st.kill_set(&fin_defs);
+                            }
+                            _ => {
+                                if let Some(d) = match inst {
+                                    Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+                                    _ => inst_def(inst),
+                                } {
+                                    st.kill(d);
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                walk_joint(
+                    &f.body, f.id.0, m, synth_this, classes, &arr_facts, &ta_facts, &obj_family,
+                    &obj_field_owners, &mu_field_owners, &fn_params, &by_name, &by_class, &empty_fresh,
+                    &mut st, &mut params, &mut mu_params, &mut returns, &mut mu_returns,
+                    &mut object_fields, &mut mu_fields, &mut changed,
+                );
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Backward usefulness pruning for `params`: keep only facts used by a receiver guard,
+        // an `object_fields` store, a `return_object`, or a callee that itself needs the fact.
+        let mut useful_obj: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut param_edges: Vec<((u32, u32), (u32, u32))> = Vec::new();
+        for (f, m) in program.functions.iter().zip(metas.iter()) {
+            let mut copy_root: BTreeMap<u32, u32> = BTreeMap::new();
+            for p in &f.params {
+                if !m.body_defs.contains(&p.0) {
+                    copy_root.insert(p.0, p.0);
+                }
+            }
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in &flat {
+                if let Inst::Copy { dst, src } = inst {
+                    if let Some(&r) = copy_root.get(&src.0) {
+                        copy_root.insert(dst.0, r);
+                    }
+                }
+            }
+            if let Some(ps) = params.get(&f.id.0) {
+                for &p in ps {
+                    if !m.body_defs.contains(&p) && m.local_class.contains_key(&p) {
+                        useful_obj.insert((f.id.0, p));
+                    }
+                    if returns.contains(&f.id.0) {
+                        useful_obj.insert((f.id.0, p));
+                    }
+                }
+            }
+            for inst in &flat {
+                match inst {
+                    Inst::LoadField { obj, cls, .. } if *cls != 0 => {
+                        if let Some(&op) = copy_root.get(&obj.0) {
+                            if params.get(&f.id.0).is_some_and(|ps| ps.contains(&op)) {
+                                useful_obj.insert((f.id.0, op));
+                            }
+                        }
+                    }
+                    Inst::StoreField { obj, field, src, cls, .. } => {
+                        if *cls != 0 {
+                            if let Some(&op) = copy_root.get(&obj.0) {
+                                if params.get(&f.id.0).is_some_and(|ps| ps.contains(&op)) {
+                                    useful_obj.insert((f.id.0, op));
+                                }
+                            }
+                        }
+                        if obj_field_owners.contains_key(&field.0) {
+                            if let Some(&sp) = copy_root.get(&src.0) {
+                                if params.get(&f.id.0).is_some_and(|ps| ps.contains(&sp)) {
+                                    useful_obj.insert((f.id.0, sp));
+                                }
+                            }
+                        }
+                    }
+                    Inst::Call { callee, recv, args, .. } => {
+                        if let Some(r) = recv {
+                            if let Some(&rp) = copy_root.get(&r.0) {
+                                if params.get(&f.id.0).is_some_and(|ps| ps.contains(&rp))
+                                    && call_named_method(callee, classes).is_some()
+                                {
+                                    useful_obj.insert((f.id.0, rp));
+                                }
+                            }
+                        }
+                        let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                        if let Some(r) = recv {
+                            argv.push(r.0);
+                        }
+                        argv.extend(args.iter().map(|a| a.0));
+                        for t in targets_of(callee) {
+                            if let (Some(tp), Some(fps)) = (params.get(&t), fn_params.get(&t)) {
+                                for (idx, p_callee) in fps.iter().enumerate() {
+                                    if tp.contains(p_callee) {
+                                        if let Some(&arg) = argv.get(idx) {
+                                            if let Some(&p_caller) = copy_root.get(&arg) {
+                                                if params.get(&f.id.0).is_some_and(|ps| ps.contains(&p_caller)) {
+                                                    param_edges.push(((f.id.0, p_caller), (t, *p_callee)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        loop {
+            let before = useful_obj.len();
+            for &(caller_p, callee_p) in &param_edges {
+                if useful_obj.contains(&callee_p) {
+                    useful_obj.insert(caller_p);
+                }
+            }
+            if useful_obj.len() == before {
+                break;
+            }
+        }
+        for (&fid, ps) in params.iter_mut() {
+            ps.retain(|p| useful_obj.contains(&(fid, *p)));
+        }
+        params.retain(|_, ps| !ps.is_empty());
+        mu_params.retain(|_, ps| !ps.is_empty());
+        facts.params = params;
+        facts.mu_params = mu_params;
+        facts.returns = returns;
+        facts.object_fields = object_fields;
+        facts.obj_family = obj_family;
+        facts.maybe_undef_object_fields = mu_fields;
+        facts.maybe_undef_object_returns = mu_returns;
+    }
+
+    // 3) Greatest fixpoint for `unfrozen_params` and `unfrozen_returns`.
+    if frozen_tests_on() && frozen_elide_v2_enabled() {
+        let mut returns_non_obj: BTreeSet<u32> = BTreeSet::new();
+        for (f, m) in program.functions.iter().zip(metas.iter()) {
+            if f.is_async || f.is_generator {
+                continue;
+            }
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            let all_non_obj = flat.iter().all(|inst| match inst {
+                Inst::Return { src: None } => true,
+                Inst::Return { src: Some(s) } => {
+                    is_prim_local(s.0, &m.unboxed, &m.int_local, &m.prim_kind) || m.known_prims.contains(&s.0)
+                }
+                _ => true,
+            });
+            if all_non_obj {
+                returns_non_obj.insert(f.id.0);
+            }
+        }
+        facts.returns_non_obj = returns_non_obj;
+
+        let mut unfrozen_params: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut unfrozen_returns: BTreeSet<u32> = BTreeSet::new();
+        for f in &program.functions {
+            if eligible(f) {
+                let ps: BTreeSet<u32> = f.params.iter().skip(f.capture_count as usize).map(|p| p.0).collect();
+                if !ps.is_empty() {
+                    unfrozen_params.insert(f.id.0, ps);
+                }
+            }
+            if direct_sigs.contains_key(&f.id.0) && !f.is_async && !f.is_generator && always_exits_block(&f.body) {
+                unfrozen_returns.insert(f.id.0);
+            }
+        }
+        let nf_set = &facts.never_freezes;
+        let rno_set = &facts.returns_non_obj;
+        for _ in 0..32 {
+            let mut changed = false;
+            for (f, m) in program.functions.iter().zip(metas.iter()) {
+                let mut unfrozen: BTreeSet<u32> = unfrozen_params.get(&f.id.0).cloned().unwrap_or_default();
+                let mut non_obj: BTreeSet<u32> = BTreeSet::new();
+                #[allow(clippy::too_many_arguments)]
+                fn walk_uf(
+                    block: &[Inst],
+                    fn_id: u32,
+                    m: &FnMeta,
+                    classes: &BTreeMap<u32, &ClassDef>,
+                    fn_params: &BTreeMap<u32, Vec<u32>>,
+                    by_name: &BTreeMap<u32, Vec<u32>>,
+                    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+                    getter_fields: &BTreeMap<u32, Vec<u32>>,
+                    setter_fields: &BTreeMap<u32, Vec<u32>>,
+                    dyn_acc_fields: &BTreeSet<u32>,
+                    nf_set: &BTreeSet<u32>,
+                    rno_set: &BTreeSet<u32>,
+                    no_numeric_accessors: bool,
+                    unfrozen: &mut BTreeSet<u32>,
+                    non_obj: &mut BTreeSet<u32>,
+                    unfrozen_params: &mut BTreeMap<u32, BTreeSet<u32>>,
+                    unfrozen_returns: &mut BTreeSet<u32>,
+                    changed: &mut bool,
+                ) {
+                    let nf = |inst: &Inst| {
+                        inst_never_freezes(
+                            inst, &m.local_class, classes, m.this_local, &m.fresh,
+                            &m.unboxed, &m.int_local, &m.prim_kind, &m.known_prims, &m.known_arrays,
+                            &m.known_typedarrays, nf_set, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, no_numeric_accessors,
+                        )
+                    };
+                    let is_no = |l: u32, non_obj: &BTreeSet<u32>| {
+                        non_obj.contains(&l)
+                            || is_prim_local(l, &m.unboxed, &m.int_local, &m.prim_kind)
+                            || m.known_prims.contains(&l)
+                    };
+                    for inst in block {
+                        match inst {
+                            Inst::AllocObject { dst, proto: None, .. } | Inst::AllocObject { dst, class_id: Some(_), .. } => {
+                                unfrozen.insert(dst.0);
+                                non_obj.remove(&dst.0);
+                            }
+                            Inst::Copy { dst, src } => {
+                                if unfrozen.contains(&src.0) {
+                                    unfrozen.insert(dst.0);
+                                } else {
+                                    unfrozen.remove(&dst.0);
+                                }
+                                if is_no(src.0, non_obj) {
+                                    non_obj.insert(dst.0);
+                                } else {
+                                    non_obj.remove(&dst.0);
+                                }
+                            }
+                            Inst::ConstructResult { dst, inst, ret } => {
+                                if unfrozen.contains(&inst.0) && (unfrozen.contains(&ret.0) || is_no(ret.0, non_obj)) {
+                                    unfrozen.insert(dst.0);
+                                } else {
+                                    unfrozen.remove(&dst.0);
+                                }
+                                non_obj.remove(&dst.0);
+                            }
+                            Inst::StoreField { obj, field, cls, .. }
+                                if direct_only_class(&m.local_class, classes, m.this_local, &m.fresh, obj.0, *cls, field.0).is_some() =>
+                            {
+                                unfrozen.insert(obj.0);
+                            }
+                            Inst::CallSpread { dst, callee, .. } => {
+                                let targets: Vec<u32> = match callee {
+                                    CalleeRef::Direct { func } => vec![func.0],
+                                    CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                                    CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                                        callee_method_targets(recv_class.0, method.0, *recv_stable, by_name, by_class)
+                                            .map(|s| s.to_vec())
+                                            .unwrap_or_default()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                for t in targets {
+                                    if let Some(up) = unfrozen_params.get_mut(&t) {
+                                        if !up.is_empty() {
+                                            up.clear();
+                                            *changed = true;
+                                        }
+                                    }
+                                }
+                                unfrozen.clear();
+                                if let Some(d) = dst {
+                                    non_obj.remove(&d.0);
+                                }
+                            }
+                            Inst::Call { dst, callee, recv, args, .. } => {
+                                let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                                if let Some(r) = recv {
+                                    argv.push(r.0);
+                                }
+                                argv.extend(args.iter().map(|a| a.0));
+                                let targets: Vec<u32> = match callee {
+                                    CalleeRef::Direct { func } => vec![func.0],
+                                    CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                                    CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                                        callee_method_targets(recv_class.0, method.0, *recv_stable, by_name, by_class)
+                                            .map(|s| s.to_vec())
+                                            .unwrap_or_default()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                for t in &targets {
+                                    if let (Some(up), Some(fps)) = (unfrozen_params.get_mut(t), fn_params.get(t)) {
+                                        if up.is_empty() {
+                                            continue;
+                                        }
+                                        for (idx, p) in fps.iter().enumerate() {
+                                            if up.contains(p) {
+                                                if let Some(a) = argv.get(idx) {
+                                                    if !unfrozen.contains(a) {
+                                                        up.remove(p);
+                                                        *changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let ret_uf = match callee {
+                                    CalleeRef::Direct { func } => unfrozen_returns.contains(&func.0),
+                                    CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| unfrozen_returns.contains(&g.0)),
+                                    _ => false,
+                                };
+                                let ret_no = match callee {
+                                    CalleeRef::Direct { func } => rno_set.contains(&func.0),
+                                    CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| rno_set.contains(&g.0)),
+                                    _ => false,
+                                };
+                                if nf(inst) {
+                                    if let Some(d) = dst {
+                                        if ret_uf {
+                                            unfrozen.insert(d.0);
+                                        } else {
+                                            unfrozen.remove(&d.0);
+                                        }
+                                        if ret_no {
+                                            non_obj.insert(d.0);
+                                        } else {
+                                            non_obj.remove(&d.0);
+                                        }
+                                    }
+                                } else {
+                                    unfrozen.clear();
+                                    if let Some(d) = dst {
+                                        if ret_uf {
+                                            unfrozen.insert(d.0);
+                                        }
+                                        if ret_no {
+                                            non_obj.insert(d.0);
+                                        } else {
+                                            non_obj.remove(&d.0);
+                                        }
+                                    }
+                                }
+                            }
+                            Inst::Return { src } => {
+                                if unfrozen_returns.contains(&fn_id) && !src.is_some_and(|s| unfrozen.contains(&s.0)) {
+                                    unfrozen_returns.remove(&fn_id);
+                                    *changed = true;
+                                }
+                            }
+                            Inst::If { then_body, else_body, .. } => {
+                                let mut t = unfrozen.clone();
+                                let mut e = unfrozen.clone();
+                                let mut tn = non_obj.clone();
+                                let mut en = non_obj.clone();
+                                walk_uf(then_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut t, &mut tn, unfrozen_params, unfrozen_returns, changed);
+                                walk_uf(else_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut e, &mut en, unfrozen_params, unfrozen_returns, changed);
+                                *unfrozen = t.intersection(&e).copied().collect();
+                                *non_obj = tn.intersection(&en).copied().collect();
+                            }
+                            Inst::Loop { cond_body, body, .. } => {
+                                let loop_nf = cond_body.iter().all(&nf) && body.iter().all(&nf);
+                                let one_shot = is_one_shot_loop(cond_body, body);
+                                let mut defs = BTreeSet::new();
+                                collect_block_defs(cond_body, &mut defs);
+                                collect_block_defs(body, &mut defs);
+                                if one_shot {
+                                    let mut b_u = unfrozen.clone();
+                                    let mut b_n = non_obj.clone();
+                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                    for d in &defs {
+                                        non_obj.remove(d);
+                                    }
+                                    if loop_nf {
+                                        for d in &defs {
+                                            unfrozen.remove(d);
+                                        }
+                                    } else {
+                                        unfrozen.clear();
+                                    }
+                                } else if loop_nf {
+                                    for d in &defs {
+                                        non_obj.remove(d);
+                                        unfrozen.remove(d);
+                                    }
+                                    let mut c_u = unfrozen.clone();
+                                    let mut c_n = non_obj.clone();
+                                    walk_uf(cond_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
+                                    let mut b_u = c_u.clone();
+                                    let mut b_n = c_n.clone();
+                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                } else {
+                                    for d in &defs {
+                                        non_obj.remove(d);
+                                    }
+                                    unfrozen.clear();
+                                    let mut c_u = BTreeSet::new();
+                                    let mut c_n = non_obj.clone();
+                                    walk_uf(cond_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
+                                    let mut b_u = BTreeSet::new();
+                                    let mut b_n = c_n.clone();
+                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                }
+                            }
+                            Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                                let try_nf = try_body.iter().all(&nf);
+                                let mut try_defs = BTreeSet::new();
+                                collect_block_defs(try_body, &mut try_defs);
+                                let mut t_u = unfrozen.clone();
+                                let mut t_n = non_obj.clone();
+                                walk_uf(try_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut t_u, &mut t_n, unfrozen_params, unfrozen_returns, changed);
+
+                                let mut c_u = if try_nf {
+                                    let mut c = unfrozen.clone();
+                                    for d in &try_defs { c.remove(d); }
+                                    if let Some(v) = catch_var { c.remove(&v.0); }
+                                    c
+                                } else {
+                                    BTreeSet::new()
+                                };
+                                let mut c_n = non_obj.clone();
+                                for d in &try_defs { c_n.remove(d); }
+                                if let Some(v) = catch_var { c_n.remove(&v.0); }
+                                let catch_nf = catch_body.iter().all(&nf);
+                                let mut catch_defs = BTreeSet::new();
+                                collect_block_defs(catch_body, &mut catch_defs);
+                                walk_uf(catch_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
+
+                                let mut f_u = if try_nf && catch_nf {
+                                    let mut fu = unfrozen.clone();
+                                    for d in &try_defs { fu.remove(d); }
+                                    for d in &catch_defs { fu.remove(d); }
+                                    if let Some(v) = catch_var { fu.remove(&v.0); }
+                                    fu
+                                } else {
+                                    BTreeSet::new()
+                                };
+                                let mut f_n = non_obj.clone();
+                                for d in &try_defs { f_n.remove(d); }
+                                for d in &catch_defs { f_n.remove(d); }
+                                if let Some(v) = catch_var { f_n.remove(&v.0); }
+                                walk_uf(finally_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut f_u, &mut f_n, unfrozen_params, unfrozen_returns, changed);
+                                *unfrozen = f_u;
+                                *non_obj = f_n;
+                            }
+                            _ => {
+                                if nf(inst) {
+                                    if let Some(d) = inst_def(inst) {
+                                        unfrozen.remove(&d);
+                                        non_obj.remove(&d);
+                                    }
+                                } else {
+                                    unfrozen.clear();
+                                    if let Some(d) = inst_def(inst) {
+                                        non_obj.remove(&d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                walk_uf(
+                    &f.body, f.id.0, m, classes, &fn_params, &by_name, &by_class, &getter_fields,
+                    &setter_fields, &dyn_acc_fields, nf_set, rno_set, no_numeric_accessors,
+                    &mut unfrozen, &mut non_obj, &mut unfrozen_params, &mut unfrozen_returns, &mut changed,
+                );
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Backward usefulness pruning for `unfrozen_params`.
+        let mut useful_uf: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut uf_edges: Vec<((u32, u32), (u32, u32))> = Vec::new();
+        for (f, m) in program.functions.iter().zip(metas.iter()) {
+            let mut copy_root: BTreeMap<u32, u32> = BTreeMap::new();
+            for p in &f.params {
+                copy_root.insert(p.0, p.0);
+            }
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in &flat {
+                if let Inst::Copy { dst, src } = inst {
+                    if let Some(&r) = copy_root.get(&src.0) {
+                        copy_root.insert(dst.0, r);
+                    }
+                }
+            }
+            if unfrozen_returns.contains(&f.id.0) {
+                if let Some(up) = unfrozen_params.get(&f.id.0) {
+                    for &p in up {
+                        useful_uf.insert((f.id.0, p));
+                    }
+                }
+            }
+            for inst in &flat {
+                match inst {
+                    Inst::StoreField { obj, field, cls, .. }
+                        if direct_only_class(&m.local_class, classes, m.this_local, &m.fresh, obj.0, *cls, field.0).is_some() =>
+                    {
+                        if let Some(&rp) = copy_root.get(&obj.0) {
+                            if unfrozen_params.get(&f.id.0).is_some_and(|up| up.contains(&rp)) {
+                                useful_uf.insert((f.id.0, rp));
+                            }
+                        }
+                    }
+                    Inst::Call { callee, recv, args, .. } => {
+                        let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                        if let Some(r) = recv {
+                            argv.push(r.0);
+                        }
+                        argv.extend(args.iter().map(|a| a.0));
+                        for t in targets_of(callee) {
+                            if let (Some(up), Some(fps)) = (unfrozen_params.get(&t), fn_params.get(&t)) {
+                                for (idx, p_callee) in fps.iter().enumerate() {
+                                    if up.contains(p_callee) {
+                                        if let Some(&arg) = argv.get(idx) {
+                                            if let Some(&p_caller) = copy_root.get(&arg) {
+                                                if unfrozen_params.get(&f.id.0).is_some_and(|cp| cp.contains(&p_caller)) {
+                                                    uf_edges.push(((f.id.0, p_caller), (t, *p_callee)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        loop {
+            let before = useful_uf.len();
+            for &(caller_p, callee_p) in &uf_edges {
+                if useful_uf.contains(&callee_p) {
+                    useful_uf.insert(caller_p);
+                }
+            }
+            if useful_uf.len() == before {
+                break;
+            }
+        }
+        for (&fid, up) in unfrozen_params.iter_mut() {
+            up.retain(|p| useful_uf.contains(&(fid, *p)));
+        }
+        unfrozen_params.retain(|_, up| !up.is_empty());
+        facts.unfrozen_params = unfrozen_params;
+        facts.unfrozen_returns = unfrozen_returns;
+    }
+
+    if std::env::var("TSAOT_PARAM_OBJECTS_LOG").as_deref() == Ok("1") {
+        let n_obj_p: usize = facts.params.values().map(|s| s.len()).sum();
+        let n_uf_p: usize = facts.unfrozen_params.values().map(|s| s.len()).sum();
+        eprintln!(
+            "[param-objects] no_num_acc={} never_freezes={}/{} obj_fields={} obj_params={} ({} fns) returns={} unfrozen_params={} ({} fns) unfrozen_returns={}",
+            facts.no_numeric_accessors,
+            facts.never_freezes.len(),
+            program.functions.len(),
+            facts.object_fields.len(),
+            n_obj_p,
+            facts.params.len(),
+            facts.returns.len(),
+            n_uf_p,
+            facts.unfrozen_params.len(),
+            facts.unfrozen_returns.len(),
+        );
+    }
+    facts
+}
+/// Fresh allocations plus direct-entry parameters, object fields, and call results proven `ts_is_obj(v)`.
+fn proven_object_locals(
+    f: &Function,
+    facts: &ParamObjectFacts,
+    local_class: &BTreeMap<u32, u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    this_local: Option<u32>,
+) -> BTreeSet<u32> {
+    let mut out = fresh_object_locals(f);
+    if !param_objects_enabled()
+        || (facts.params.is_empty() && facts.returns.is_empty() && facts.object_fields.is_empty())
+    {
+        return out;
+    }
+    let arr_facts = ARRAY_FACTS.read().unwrap();
+    let ta_facts = TA_FACTS.read().unwrap();
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut defs: BTreeMap<u32, u32> = BTreeMap::new();
+    for p in &f.params {
+        *defs.entry(p.0).or_insert(0) += 1;
+    }
+    for inst in &flat {
+        if let Some(d) = inst_def(inst) {
+            *defs.entry(d).or_insert(0) += 1;
+        }
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            *defs.entry(v.0).or_insert(0) += 1;
+        }
+    }
+    let once = |d: u32| defs.get(&d) == Some(&1);
+    let mut extra: BTreeSet<u32> = BTreeSet::new();
+    let mut arrived: BTreeSet<u32> = BTreeSet::new();
+    if let Some(ps) = facts.params.get(&f.id.0) {
+        for &p in ps {
+            if once(p) {
+                extra.insert(p);
+                arrived.insert(p);
+            }
+        }
+    }
+    let empty_fresh: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        match inst {
+            Inst::Call { dst: Some(d), callee, .. } => {
+                if once(d.0) {
+                    let ret_obj = match callee {
+                        CalleeRef::Direct { func } => {
+                            facts.returns.contains(&func.0)
+                                || arr_facts.returns.get(&func.0).copied() == Some(ARR_ALWAYS)
+                                || matches!(ta_facts.returns.get(&func.0), Some(TaLevel::Always(_)))
+                        }
+                        CalleeRef::Set { funcs } => {
+                            !funcs.is_empty()
+                                && funcs.iter().all(|g| {
+                                    facts.returns.contains(&g.0)
+                                        || arr_facts.returns.get(&g.0).copied() == Some(ARR_ALWAYS)
+                                        || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_)))
+                                })
+                        }
+                        _ => false,
+                    };
+                    if ret_obj {
+                        extra.insert(d.0);
+                    }
+                }
+            }
+            Inst::LoadField { dst, obj, field, cls, .. } if once(dst.0) => {
+                if let Some(dc) = direct_only_class(local_class, classes, this_local, &empty_fresh, obj.0, *cls, field.0) {
+                    if facts.is_object_field(dc, field.0, classes)
+                        || arr_facts.field_level(dc, field.0, classes) == ARR_ALWAYS
+                        || matches!(ta_facts.field_level(dc, field.0, classes), TaLevel::Always(_))
+                    {
+                        extra.insert(dst.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if extra.is_empty() {
+        return out;
+    }
+    loop {
+        let before = extra.len();
+        for inst in &flat {
+            if let Inst::Copy { dst, src } = inst {
+                if once(dst.0) && (extra.contains(&src.0) || out.contains(&src.0)) {
+                    extra.insert(dst.0);
+                }
+            }
+        }
+        if extra.len() == before {
+            break;
+        }
+    }
+    let mut early: BTreeSet<u32> = BTreeSet::new();
+    let mut defined: BTreeSet<u32> = arrived;
+    known_arrays_walk(&f.body, &extra, &mut defined, &mut early);
+    loop {
+        let before = extra.len();
+        extra.retain(|d| !early.contains(d));
+        for inst in &flat {
+            if let Inst::Copy { dst, src } = inst {
+                if extra.contains(&dst.0) && !extra.contains(&src.0) && !out.contains(&src.0) {
+                    early.insert(dst.0);
+                }
+            }
+        }
+        extra.retain(|d| !early.contains(d));
+        if extra.len() == before {
+            break;
+        }
+    }
+    out.extend(extra);
+    out
+}
 /// TSAOT_PROOF_CHECK=1 (docs/receiver_proofs_design.md, "Checking what the compiler trusts"): what the generated
 /// code uses without a test is asserted where a function is entered. The first of those facts: a parameter
 /// typed with a stable class, and a method's `this`, hold an instance of the class (the class word in the
@@ -7704,7 +13194,7 @@ fn proof_check_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| matches!(std::env::var("TSAOT_PROOF_CHECK").as_deref(), Ok("1") | Ok("report")))
 }
-fn emit_proof_checks(s: &mut String, f: &Function, ctx: &Ctx) {
+fn emit_proof_checks(s: &mut String, f: &Function, ctx: &Ctx, check_param_facts: bool) {
     if !proof_check_enabled() || !class_index_enabled() {
         return;
     }
@@ -7751,6 +13241,19 @@ fn emit_proof_checks(s: &mut String, f: &Function, ctx: &Ctx) {
             k,
             name
         );
+    }
+    if check_param_facts && !WIDE_BODY.with(|w| w.get()) {
+        let pof = PARAM_OBJECTS.read().unwrap();
+        let obj_ps = pof.params.get(&f.id.0);
+        let uf_ps = pof.unfrozen_params.get(&f.id.0);
+        for (k, p) in f.params.iter().enumerate() {
+            if obj_ps.is_some_and(|set| set.contains(&p.0)) {
+                let _ = writeln!(s, "  ts_proof_check_object({}, \"{}\", {});", ctx.val(p.0), cname(f), k);
+            }
+            if uf_ps.is_some_and(|set| set.contains(&p.0)) {
+                let _ = writeln!(s, "  ts_proof_check_unfrozen({}, \"{}\", {});", ctx.val(p.0), cname(f), k);
+            }
+        }
     }
 }
 /// How many fields the instances of class `c` have in their struct (its own and its ancestors').
@@ -9900,6 +15403,111 @@ fn int32_use_locals(f: &Function, unboxed: &BTreeSet<u32>, int_local: &BTreeSet<
     cands
 }
 
+/// Unboxed locals defined exclusively by integer TypedArray loads (`Int8..Uint32`) on a known or
+/// maybe TypedArray with an integer index, and used exclusively in `==`/`!=`/`===`/`!==` against an
+/// `int_local`. Storing them as `long long` (with `INT64_MIN` for out-of-bounds, which can never
+/// equal any safe JS integer in `[-2^53, 2^53]`) eliminates `double` conversions and `fcmp`.
+fn ta_int_cmp_locals(
+    f: &Function,
+    unboxed: &BTreeSet<u32>,
+    int_local: &BTreeSet<u32>,
+    int32_use: &BTreeSet<u32>,
+    known_ta: &BTreeMap<u32, u8>,
+    maybe_ta: &BTreeMap<u32, u8>,
+) -> BTreeSet<u32> {
+    if !int32_codegen_enabled() || f.is_async || f.is_generator {
+        return BTreeSet::new();
+    }
+    let mut flat = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut excluded: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    excluded.extend(collect_catch_vars(&f.body));
+    let mut cands: BTreeSet<u32> = BTreeSet::new();
+    let mut bad: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        if let Some(d) = inst_def_local(inst) {
+            if !unboxed.contains(&d)
+                || int_local.contains(&d)
+                || int32_use.contains(&d)
+                || excluded.contains(&d)
+            {
+                continue;
+            }
+            let ok = match inst {
+                Inst::LoadIndex { arr, index, elem, .. }
+                    if *elem >= 1
+                        && *elem <= 7
+                        && unboxed.contains(&index.0)
+                        && int_local.contains(&index.0)
+                        && (known_ta.get(&arr.0) == Some(&(*elem - 1))
+                            || maybe_ta.get(&arr.0) == Some(&(*elem - 1))) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if ok {
+                cands.insert(d);
+            } else {
+                bad.insert(d);
+            }
+        }
+    }
+    for b in &bad {
+        cands.remove(b);
+    }
+    if cands.is_empty() {
+        return cands;
+    }
+    let mut used: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        match inst {
+            Inst::BinOp { op, lhs, rhs, .. }
+                if matches!(op.as_str(), "==" | "!=" | "===" | "!==") =>
+            {
+                let l_cand = cands.contains(&lhs.0);
+                let r_cand = cands.contains(&rhs.0);
+                if l_cand && r_cand {
+                    // INT64_MIN == INT64_MIN would be true, whereas NaN == NaN is false.
+                    cands.remove(&lhs.0);
+                    cands.remove(&rhs.0);
+                } else if l_cand {
+                    if int_local.contains(&rhs.0) {
+                        used.insert(lhs.0);
+                    } else {
+                        cands.remove(&lhs.0);
+                    }
+                } else if r_cand {
+                    if int_local.contains(&lhs.0) {
+                        used.insert(rhs.0);
+                    } else {
+                        cands.remove(&rhs.0);
+                    }
+                }
+            }
+            Inst::If { cond, .. } | Inst::Loop { cond, .. } => {
+                cands.remove(&cond.0);
+            }
+            Inst::TryCatch { .. } => {}
+            other => {
+                // Any non-equality use (including copies, stores, arithmetic, returns, calls) disqualifies.
+                let mut drop_list = Vec::new();
+                for &c in &cands {
+                    let one: BTreeSet<u32> = std::iter::once(c).collect();
+                    if inst_uses_any(other, &one) {
+                        drop_list.push(c);
+                    }
+                }
+                for c in drop_list {
+                    cands.remove(&c);
+                }
+            }
+        }
+    }
+    cands.retain(|c| used.contains(c));
+    cands
+}
+
 /// The field loads of a body that read an integer slot (an int32-tagged field
 /// of the receiver's hinted class, the declaring ancestor's tag deciding):
 /// their values are int32 for the numeric analysis.
@@ -9998,6 +15606,15 @@ fn infer_numeric_analysis(
         &proven_wide
     } else {
         &proven_all
+    };
+    let proven_i32_all = INT32_RETURNS.read().unwrap();
+    let proven_i32_wide: BTreeSet<u32>;
+    let proven_int32_returns: &BTreeSet<u32> = if wide_body() {
+        let wide = wide_funcs();
+        proven_i32_wide = proven_i32_all.iter().copied().filter(|g| !wide.contains(g)).collect();
+        &proven_i32_wide
+    } else {
+        &proven_i32_all
     };
     let mut loop_nonneg_subs = BTreeSet::new();
     collect_loop_nonneg_subs(body, &mut loop_nonneg_subs);
@@ -10107,6 +15724,7 @@ fn infer_numeric_analysis(
             _ => {}
         }
     }
+    let dead_undef = dead_undef_consts(body);
     let mut dirty = InstructionWorklist::new(flat.len(), true);
     let mut next_sweep = InstructionWorklist::new(flat.len(), false);
     while !dirty.is_empty() {
@@ -10114,31 +15732,30 @@ fn infer_numeric_analysis(
             let inst = flat[index];
             let def: Option<(u32, NumFact)> = match inst {
                 Inst::Const { dst, value } => {
-                    let f = match value {
-                        ConstVal::Num { value } => safe_i64_num(*value)
-                            .map(NumFact::int_const)
-                            .unwrap_or_else(NumFact::unknown),
-                        ConstVal::Bool { value } => NumFact::int_const(if *value { 1 } else { 0 }),
-                        ConstVal::NegZero | ConstVal::NaN | ConstVal::PosInf | ConstVal::NegInf => {
-                            NumFact::unknown()
-                        }
-                        _ => NumFact::unknown(),
-                    };
-                    Some((dst.0, f))
+                    if matches!(value, ConstVal::Undef)
+                        && dead_undef.contains(&(inst as *const Inst as usize))
+                    {
+                        None
+                    } else {
+                        let f = match value {
+                            ConstVal::Num { value } => safe_i64_num(*value)
+                                .map(NumFact::int_const)
+                                .unwrap_or_else(NumFact::unknown),
+                            ConstVal::Bool { value } => NumFact::int_const(if *value { 1 } else { 0 }),
+                            ConstVal::NegZero | ConstVal::NaN | ConstVal::PosInf | ConstVal::NegInf => {
+                                NumFact::unknown()
+                            }
+                            _ => NumFact::unknown(),
+                        };
+                        Some((dst.0, f))
+                    }
                 }
                 Inst::Copy { dst, src } => Some((dst.0, get(&facts, src.0))),
                 Inst::UnOp { dst, op, operand } => {
                     let a = get(&facts, operand.0);
                     let f = match op.as_str() {
                         "!" | "nullish" | "isundef" => NumFact::bool_value(),
-                        "~" => NumFact {
-                            i64_safe: true,
-                            nonneg: false,
-                            maybe_zero: true,
-                            const_i64: None,
-                            min_i64: None,
-                            max_i64: None,
-                        },
+                        "~" => NumFact::int32_value(),
                         "+" => a,
                         "-" => {
                             if let Some(c) = a.const_i64 {
@@ -10219,7 +15836,7 @@ fn infer_numeric_analysis(
                                 if let (Some((lmin, lmax)), Some((rmin, rmax))) =
                                     (range_of(&l), range_of(&r))
                                 {
-                                    checked_range(
+                                    checked_range_or_bucket(
                                         lmin as i128 + rmin as i128,
                                         lmax as i128 + rmax as i128,
                                     )
@@ -10256,7 +15873,7 @@ fn infer_numeric_analysis(
                                 if let (Some((lmin, lmax)), Some((rmin, rmax))) =
                                     (range_of(&l), range_of(&r))
                                 {
-                                    checked_range(
+                                    checked_range_or_bucket(
                                         lmin as i128 - rmax as i128,
                                         lmax as i128 - rmin as i128,
                                     )
@@ -10428,7 +16045,7 @@ fn infer_numeric_analysis(
                     ..
                 } => {
                     let args_int = recv.iter().chain(args.iter()).all(|a| get(&facts, a.0).i64_safe);
-                    Some((d.0, call_return_fact(func.0, args_int, return_facts, proven_returns)))
+                    Some((d.0, call_return_fact(func.0, args_int, return_facts, proven_returns, proven_int32_returns)))
                 }
                 Inst::Call {
                     dst: Some(d),
@@ -10440,9 +16057,9 @@ fn infer_numeric_analysis(
                     let args_int = recv.iter().chain(args.iter()).all(|a| get(&facts, a.0).i64_safe);
                     let mut it = funcs.iter();
                     let f = if let Some(first) = it.next() {
-                        let mut acc = call_return_fact(first.0, args_int, return_facts, proven_returns);
+                        let mut acc = call_return_fact(first.0, args_int, return_facts, proven_returns, proven_int32_returns);
                         for func in it {
-                            acc = acc.join(&call_return_fact(func.0, args_int, return_facts, proven_returns));
+                            acc = acc.join(&call_return_fact(func.0, args_int, return_facts, proven_returns, proven_int32_returns));
                         }
                         acc
                     } else {
@@ -10460,6 +16077,7 @@ fn infer_numeric_analysis(
                         // static TypeScript type is number.
                         "string.charCodeAt" => NumFact::unknown(),
                         "string.indexOf" | "string.lastIndexOf" => NumFact::i64_value(),
+                        b if is_raw_bool_builtin(b) => NumFact::range(0, 1),
                         _ => NumFact::unknown(),
                     };
                     Some((d.0, f))
@@ -10476,6 +16094,7 @@ fn infer_numeric_analysis(
                         // (a BigInt array's is no number, a float array is a TypeError)
                         "atomics.load" | "atomics.add" | "atomics.sub" | "atomics.and" | "atomics.or" | "atomics.xor"
                         | "atomics.exchange" | "atomics.compareExchange" => NumFact::i64_value(),
+                        b if is_raw_bool_static_builtin(b) => NumFact::range(0, 1),
                         _ => NumFact::unknown(),
                     };
                     Some((d.0, f))
@@ -10590,12 +16209,118 @@ fn methods_by_name(program: &Program) -> BTreeMap<u32, Vec<u32>> {
     let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for c in &program.classes {
         for m in &c.own_methods {
-            if matches!(m.kind, MethodKind::Method) {
+            if matches!(m.kind, MethodKind::Method | MethodKind::Getter | MethodKind::Setter) {
                 out.entry(m.name.0).or_default().push(m.func.0);
             }
         }
     }
     out
+}
+
+/// Narrow method-call target sets for `CalleeRef::Method { recv_class, method, recv_stable: true }`
+/// under closed receivers: when every class in `recv_class`'s subtree (subclasses + generic
+/// specializations) is stable and resolves `method` without a shadowing own field, the call can only
+/// enter those implementations rather than every unrelated class sharing the method name.
+fn methods_by_class(
+    program: &Program,
+    classes: &BTreeMap<u32, &ClassDef>,
+) -> BTreeMap<(u32, u32), Vec<u32>> {
+    let mut out: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    if !closed_receivers() {
+        return out;
+    }
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        if let Some(p) = c.parent {
+            children.entry(p.0).or_default().push(c.id.0);
+        }
+        if let Some(g) = c.specialization_of {
+            children.entry(g.0).or_default().push(c.id.0);
+        }
+    }
+    let mut pairs: BTreeSet<(u32, u32, Option<u32>)> = BTreeSet::new();
+    for f in &program.functions {
+        collect_method_calls(&f.body, false, &mut pairs);
+    }
+    // Group by (recv_class, method); collect all method_fields seen for that pair.
+    let mut query: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for (rc, m, mf) in pairs {
+        let entry = query.entry((rc, m)).or_default();
+        if let Some(f) = mf {
+            if !entry.contains(&f) {
+                entry.push(f);
+            }
+        }
+    }
+    for ((rc, method), mfs) in query {
+        let root = classes.get(&rc).and_then(|cd| cd.specialization_of).map_or(rc, |g| g.0);
+        let mut sub: Vec<u32> = vec![root];
+        let mut seen: BTreeSet<u32> = std::iter::once(root).collect();
+        let mut idx = 0;
+        while idx < sub.len() {
+            let cur = sub[idx];
+            idx += 1;
+            if let Some(cs) = children.get(&cur) {
+                for &ch in cs {
+                    if seen.insert(ch) {
+                        sub.push(ch);
+                    }
+                }
+            }
+        }
+        let mut ok = true;
+        let mut impls: BTreeSet<u32> = BTreeSet::new();
+        for &k in &sub {
+            let Some(kd) = classes.get(&k) else { ok = false; break };
+            if !kd.stable {
+                ok = false;
+                break;
+            }
+            let mut found: Option<u32> = None;
+            let mut cur = Some(k);
+            while let Some(id) = cur {
+                let Some(cd) = classes.get(&id) else { ok = false; break };
+                if mfs.iter().any(|mf| cd.own_fields.iter().any(|f| f.0 == *mf)) {
+                    ok = false;
+                    break;
+                }
+                if found.is_none() {
+                    if let Some(m) = cd.own_methods.iter().find(|m| m.name.0 == method && m.kind == MethodKind::Method) {
+                        found = Some(m.func.0);
+                    }
+                }
+                cur = cd.parent.map(|p| p.0);
+            }
+            if !ok {
+                break;
+            }
+            if let Some(f) = found {
+                impls.insert(f);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !impls.is_empty() {
+            out.insert((rc, method), impls.into_iter().collect());
+        }
+    }
+    out
+}
+
+fn callee_method_targets<'a>(
+    recv_class: u32,
+    method: u32,
+    recv_stable: bool,
+    by_name: &'a BTreeMap<u32, Vec<u32>>,
+    by_class: &'a BTreeMap<(u32, u32), Vec<u32>>,
+) -> Option<&'a [u32]> {
+    if recv_stable && closed_receivers() && recv_class != u32::MAX {
+        if let Some(ts) = by_class.get(&(recv_class, method)) {
+            return Some(ts.as_slice());
+        }
+    }
+    by_name.get(&method).map(|v| v.as_slice())
 }
 
 /// The functions something other than a call the program resolves can enter: a parameter's fact
@@ -10625,8 +16350,8 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
         .collect();
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     let by_name = methods_by_name(program);
-    // a method's functions by its string name, for a read through a field key
-    let mut by_prop: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    // a method's (class_id, func_id) pairs by its string name, for a read through a field key
+    let mut by_prop: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
     for c in &program.classes {
         for m in &c.own_methods {
             match m.kind {
@@ -10638,7 +16363,7 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
                         if runtime_called_method(name) {
                             indirect.insert(m.func.0);
                         }
-                        by_prop.entry(name).or_default().push(m.func.0);
+                        by_prop.entry(name).or_default().push((c.id.0, m.func.0));
                     }
                     // (a private method has no string name either: it is called by name in its class
                     // only, and stays out of the facts, which costs nothing that is measured)
@@ -10649,6 +16374,7 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
             }
         }
     }
+    let dfs = class_dfs();
     for f in &program.functions {
         let mut flat: Vec<&Inst> = Vec::new();
         flatten_inst(&f.body, &mut flat);
@@ -10664,14 +16390,34 @@ fn infer_indirect_funcs(program: &Program) -> BTreeSet<u32> {
                     }
                 }
                 Inst::LoadField { obj, field, cls, .. } => {
-                    let Some(fs) = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()).and_then(|n| by_prop.get(n)) else { continue };
+                    let Some(prop_name) = program.fields.get(field.0 as usize).and_then(|fi| fi.name.as_deref()) else { continue };
+                    let Some(fs) = by_prop.get(prop_name) else { continue };
                     // a field of the receiver's class is read from its struct: the name is the field's
                     let lc = local_class.get_or_insert_with(|| local_class_map(f));
                     let known = lc.get(&obj.0).copied().or(if *cls == 0 { None } else { Some(*cls - 1) });
                     if known.is_some_and(|c| struct_direct_offset(c, field.0, &classes).is_some()) {
                         continue;
                     }
-                    indirect.extend(fs.iter().copied());
+                    if closed_receivers() {
+                        if let Some(c) = known {
+                            if let (Some(&c_lo), Some(&c_span)) = (dfs.index.get(&c), dfs.span.get(&c)) {
+                                let c_hi = c_lo + c_span;
+                                // Only methods in `c`'s hierarchy (ancestors or descendants) can be loaded from `obj`.
+                                for &(mcid, fid) in fs {
+                                    if let (Some(&m_lo), Some(&m_span)) = (dfs.index.get(&mcid), dfs.span.get(&mcid)) {
+                                        let m_hi = m_lo + m_span;
+                                        if (c_lo >= m_lo && c_lo < m_hi) || (m_lo >= c_lo && m_lo < c_hi) {
+                                            indirect.insert(fid);
+                                        }
+                                    } else {
+                                        indirect.insert(fid);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    indirect.extend(fs.iter().map(|&(_, fid)| fid));
                 }
                 _ => {}
             }
@@ -10919,12 +16665,16 @@ fn infer_program_param_facts(
     // of the receiver's class, a known callee or the prototype lookup. A call with a spread gives no
     // fact. A function a value call can enter is in `indirect` and has none.
     let by_name = methods_by_name(program);
-    let no_targets: Vec<u32> = Vec::new();
+    let by_class = methods_by_class(program, &classes);
     let targets_of = |callee: &CalleeRef| -> Vec<u32> {
         match callee {
             CalleeRef::Direct { func } => vec![func.0],
             CalleeRef::Set { funcs } => funcs.iter().map(|f| f.0).collect(),
-            CalleeRef::Method { method, .. } => by_name.get(&method.0).unwrap_or(&no_targets).clone(),
+            CalleeRef::Method { recv_class, method, recv_stable, .. } => {
+                callee_method_targets(recv_class.0, method.0, *recv_stable, &by_name, &by_class)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
+            }
             _ => Vec::new(),
         }
     };
@@ -10960,96 +16710,148 @@ fn infer_program_param_facts(
     if std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1") {
         eprintln!("[param-facts] {} callers, indirect: {:?}", callers.len(), indirect);
     }
+    // Phase 1: optimistic greatest fixpoint on `i64_safe` alone so mutually recursive
+    // integer parameters (e.g. `Relater`'s `intersectionState`) converge instead of
+    // sticking at `unknown` across call cycles.
+    let mut opt_by_func: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+    for f in &program.functions {
+        let mut m = BTreeMap::new();
+        let init = if indirect.contains(&f.id.0) {
+            NumFact::unknown()
+        } else {
+            NumFact::i64_value()
+        };
+        for p in &f.params {
+            m.insert(p.0, init.clone());
+        }
+        opt_by_func.insert(f.id.0, m);
+    }
+    let analyze_caller = |f: &Function, cur_by_func: &BTreeMap<u32, BTreeMap<u32, NumFact>>| -> Vec<(u32, usize, NumFact)> {
+        let param_facts = cur_by_func.get(&f.id.0).cloned().unwrap_or_default();
+        let local_class = local_class_map(f);
+        let loads = int32_field_loads(&f.body, &local_class, &classes);
+        let cached = PF_CACHE.with(|c| {
+            c.borrow()
+                .get(&f.id.0)
+                .filter(|(pf, ld, _, relied)| {
+                    *pf == param_facts && *ld == loads && {
+                        let proven = INT_RETURNS.read().unwrap();
+                        relied.iter().all(|g| proven.contains(g))
+                    }
+                })
+                .map(|(_, _, contrib, _)| contrib.clone())
+        });
+        if let Some(c) = cached {
+            return c;
+        }
+        let unboxed = unboxed_candidates(f, &local_class);
+        let empty_return_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
+        let pf_eff = merge_to_int32_facts(f.id.0, &param_facts);
+        let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &empty_return_facts, &loads);
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let mut out: Vec<(u32, usize, NumFact)> = Vec::new();
+        let mut relied: Vec<u32> = Vec::new();
+        for inst in flat {
+            if let Inst::CallSpread { callee, .. } = inst {
+                for target in targets_of(callee) {
+                    if indirect.contains(&target) {
+                        continue;
+                    }
+                    if let Some(params) = fn_params.get(&target) {
+                        for idx in 0..params.len() {
+                            out.push((target, idx, NumFact::unknown()));
+                        }
+                    }
+                }
+            }
+            if let Inst::Call {
+                callee, recv, args, ..
+            } = inst
+            {
+                {
+                    let proven = INT_RETURNS.read().unwrap();
+                    match callee {
+                        CalleeRef::Direct { func } if proven.contains(&func.0) => relied.push(func.0),
+                        CalleeRef::Set { funcs } => relied.extend(funcs.iter().map(|g| g.0).filter(|g| proven.contains(g))),
+                        _ => {}
+                    }
+                }
+                let mut argv: Vec<u32> = Vec::new();
+                if let Some(r) = recv {
+                    argv.push(r.0);
+                }
+                argv.extend(args.iter().map(|a| a.0));
+                for target in targets_of(callee) {
+                    if indirect.contains(&target) {
+                        continue;
+                    }
+                    if let Some(params) = fn_params.get(&target) {
+                        for idx in 0..params.len() {
+                            let fact = argv
+                                .get(idx)
+                                .and_then(|a| analysis.facts.get(a))
+                                .cloned()
+                                .unwrap_or_else(NumFact::unknown);
+                            out.push((target, idx, fact));
+                        }
+                    }
+                }
+            }
+        }
+        if std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1") {
+            for (t, i, fact) in &out {
+                eprintln!("[param-facts] {} -> fn {} param {}: {:?}", cname(f), t, i, (fact.i64_safe, fact.const_i64));
+            }
+        }
+        PF_CACHE.with(|c| {
+            c.borrow_mut().insert(f.id.0, (param_facts.clone(), loads.clone(), out.clone(), relied));
+        });
+        out
+    };
+    let mut opt_converged = false;
+    for _ in 0..32 {
+        let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
+        let mut failed: BTreeSet<(u32, usize)> = BTreeSet::new();
+        for f in &callers {
+            for (target, idx, fact) in analyze_caller(f, &opt_by_func) {
+                seen.insert((target, idx));
+                if !fact.i64_safe {
+                    failed.insert((target, idx));
+                }
+            }
+        }
+        let mut opt_next: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+        for f in &program.functions {
+            let entry = opt_next.entry(f.id.0).or_default();
+            for (idx, p) in f.params.iter().enumerate() {
+                let prev_safe = opt_by_func
+                    .get(&f.id.0)
+                    .and_then(|m| m.get(&p.0))
+                    .is_some_and(|ft| ft.i64_safe);
+                if prev_safe && !indirect.contains(&f.id.0) && seen.contains(&(f.id.0, idx)) && !failed.contains(&(f.id.0, idx)) {
+                    entry.insert(p.0, NumFact::i64_value());
+                } else {
+                    entry.insert(p.0, NumFact::unknown());
+                }
+            }
+        }
+        if opt_next == opt_by_func {
+            opt_converged = true;
+            break;
+        }
+        opt_by_func = opt_next;
+    }
+    if opt_converged {
+        by_func = opt_by_func.clone();
+    }
+    // Phase 2: refine exact constants, signs, and ranges starting from the Phase-1 fixpoint.
+    let mut converged = false;
     for _ in 0..8 {
         let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
         let mut next: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
         for f in &callers {
-            let param_facts = by_func.get(&f.id.0).cloned().unwrap_or_default();
-            let local_class = local_class_map(f);
-            let loads = int32_field_loads(&f.body, &local_class, &classes);
-            let cached = PF_CACHE.with(|c| {
-                c.borrow()
-                    .get(&f.id.0)
-                    .filter(|(pf, ld, _, relied)| {
-                        *pf == param_facts && *ld == loads && {
-                            let proven = INT_RETURNS.read().unwrap();
-                            relied.iter().all(|g| proven.contains(g))
-                        }
-                    })
-                    .map(|(_, _, contrib, _)| contrib.clone())
-            });
-            let contrib: Vec<(u32, usize, NumFact)> = if let Some(c) = cached {
-                c
-            } else {
-                let unboxed = unboxed_candidates(f, &local_class);
-                let empty_return_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
-                let analysis = infer_numeric_analysis(&f.body, &unboxed, &param_facts, &empty_return_facts, &loads);
-                let mut flat = Vec::new();
-                flatten_inst(&f.body, &mut flat);
-                let mut out: Vec<(u32, usize, NumFact)> = Vec::new();
-                // the callees whose proven integer return the analysis may have read: the entry
-                // stands while they stay proven (the set only shrinks while it is being found;
-                // one that grew leaves the entry less exact, not wrong)
-                let mut relied: Vec<u32> = Vec::new();
-                for inst in flat {
-                    if let Inst::CallSpread { callee, .. } = inst {
-                        // the arguments of a spread are counted when the call runs
-                        for target in targets_of(callee) {
-                            if indirect.contains(&target) {
-                                continue;
-                            }
-                            if let Some(params) = fn_params.get(&target) {
-                                for idx in 0..params.len() {
-                                    out.push((target, idx, NumFact::unknown()));
-                                }
-                            }
-                        }
-                    }
-                    if let Inst::Call {
-                        callee, recv, args, ..
-                    } = inst
-                    {
-                        {
-                            let proven = INT_RETURNS.read().unwrap();
-                            match callee {
-                                CalleeRef::Direct { func } if proven.contains(&func.0) => relied.push(func.0),
-                                CalleeRef::Set { funcs } => relied.extend(funcs.iter().map(|g| g.0).filter(|g| proven.contains(g))),
-                                _ => {}
-                            }
-                        }
-                        let mut argv: Vec<u32> = Vec::new();
-                        if let Some(r) = recv {
-                            argv.push(r.0);
-                        }
-                        argv.extend(args.iter().map(|a| a.0));
-                        for target in targets_of(callee) {
-                            if indirect.contains(&target) {
-                                continue;
-                            }
-                            if let Some(params) = fn_params.get(&target) {
-                                for idx in 0..params.len() {
-                                    let fact = argv
-                                        .get(idx)
-                                        .and_then(|a| analysis.facts.get(a))
-                                        .cloned()
-                                        .unwrap_or_else(NumFact::unknown);
-                                    out.push((target, idx, fact));
-                                }
-                            }
-                        }
-                    }
-                }
-                if std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1") {
-                    for (t, i, fact) in &out {
-                        eprintln!("[param-facts] {} -> fn {} param {}: {:?}", cname(f), t, i, (fact.i64_safe, fact.const_i64));
-                    }
-                }
-                PF_CACHE.with(|c| {
-                    c.borrow_mut().insert(f.id.0, (param_facts.clone(), loads.clone(), out.clone(), relied));
-                });
-                out
-            };
-            for (target, idx, fact) in contrib {
+            for (target, idx, fact) in analyze_caller(f, &by_func) {
                 let p = fn_params[&target][idx];
                 seen.insert((target, idx));
                 let dst = next.entry(target).or_default();
@@ -11070,9 +16872,42 @@ fn infer_program_param_facts(
             }
         }
         if next == by_func {
+            converged = true;
             break;
         }
         by_func = next;
+    }
+    if !converged && opt_converged {
+        // Sound fallback for any parameter whose range did not stabilize within 8 rounds.
+        let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
+        let mut check: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+        for f in &callers {
+            for (target, idx, fact) in analyze_caller(f, &by_func) {
+                let p = fn_params[&target][idx];
+                seen.insert((target, idx));
+                let dst = check.entry(target).or_default();
+                let merged = if let Some(old) = dst.get(&p) { old.join(&fact) } else { fact };
+                dst.insert(p, merged);
+            }
+        }
+        for f in &program.functions {
+            for (idx, p) in f.params.iter().enumerate() {
+                let cur = by_func.get(&f.id.0).and_then(|m| m.get(&p.0));
+                let nxt = if indirect.contains(&f.id.0) || !seen.contains(&(f.id.0, idx)) {
+                    None
+                } else {
+                    check.get(&f.id.0).and_then(|m| m.get(&p.0))
+                };
+                if cur != nxt {
+                    let safe_fallback = opt_by_func
+                        .get(&f.id.0)
+                        .and_then(|m| m.get(&p.0))
+                        .cloned()
+                        .unwrap_or_else(NumFact::unknown);
+                    by_func.entry(f.id.0).or_default().insert(p.0, safe_fallback);
+                }
+            }
+        }
     }
     // A fact is an integer's: what a generic entry can hold an argument to (`ts_param_i64_fits`).
     for facts in by_func.values_mut() {
@@ -11601,7 +17436,8 @@ fn collect_i64_seed_param_facts(
         let unboxed = unboxed_candidates(caller, &local_class);
         let empty = BTreeMap::new();
         let param_facts = base_param_facts.get(&caller.id.0).unwrap_or(&empty);
-        let analysis = infer_numeric_analysis(&caller.body, &unboxed, param_facts, return_facts, &int32_field_loads(&caller.body, &local_class, &classes));
+        let pf_eff = merge_to_int32_facts(caller.id.0, param_facts);
+        let analysis = infer_numeric_analysis(&caller.body, &unboxed, &pf_eff, return_facts, &int32_field_loads(&caller.body, &local_class, &classes));
         let caller_numeric_params: Vec<u32> = caller
             .params
             .iter()
@@ -11985,11 +17821,15 @@ fn emit_i64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
+        use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+        bool_params: BTreeSet::new(),
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
         non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
         private_elide: private_check_elision_for(f),
+        narrowed_fields: instanceof_narrowing_for(f),
+        narrowed_obj_fields: BTreeSet::new(),
         lazy_frame,
         lazy_homes,
         lazy_spill: lazy_spill.clone(),
@@ -11999,6 +17839,7 @@ fn emit_i64_function(
         accums: accums.clone(),
         frame_nslots,
         int32_use: int32_use_locals(f, &unboxed, &int_local),
+        ta_int_cmp: BTreeSet::new(),
         narrow: narrow.clone(),
         numeric_facts,
         signed_int32_defs,
@@ -12050,9 +17891,13 @@ fn emit_i64_function(
         maybe_arrays: BTreeSet::new(),
         fresh_objects: fresh_object_locals(f),
         fact_arrays: BTreeMap::new(),
+        known_typedarrays: BTreeMap::new(),
+        maybe_typedarrays: BTreeMap::new(),
+        fact_tas: BTreeMap::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
+        switch_depth: std::cell::Cell::new(0),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
         layout_open: std::cell::RefCell::new(BTreeMap::new()),
         ta_prefix: std::cell::RefCell::new(None),
@@ -12067,8 +17912,9 @@ fn emit_i64_function(
         eh_depth: std::cell::Cell::new(0),
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
-    ctx.frozen_elide = frozen_elision_for(f, &ctx);
-    emit_proof_checks(s, f, &ctx);
+    ctx.frozen_elide = frozen_elision_for(f, &ctx, false);
+    ctx.narrowed_obj_fields = non_nullish_narrowing_for(f, &ctx, false);
+    emit_proof_checks(s, f, &ctx, false);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -12245,11 +18091,15 @@ fn emit_f64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
+        use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+        bool_params: BTreeSet::new(),
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
         non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
         private_elide: private_check_elision_for(f),
+        narrowed_fields: instanceof_narrowing_for(f),
+        narrowed_obj_fields: BTreeSet::new(),
         lazy_frame,
         lazy_homes,
         lazy_spill: lazy_spill.clone(),
@@ -12259,6 +18109,7 @@ fn emit_f64_function(
         accums: accums.clone(),
         frame_nslots,
         int32_use: int32_use_locals(f, &unboxed, &int_local),
+        ta_int_cmp: BTreeSet::new(),
         narrow: narrow.clone(),
         numeric_facts,
         signed_int32_defs,
@@ -12310,9 +18161,13 @@ fn emit_f64_function(
         maybe_arrays: BTreeSet::new(),
         fresh_objects: fresh_object_locals(f),
         fact_arrays: BTreeMap::new(),
+        known_typedarrays: BTreeMap::new(),
+        maybe_typedarrays: BTreeMap::new(),
+        fact_tas: BTreeMap::new(),
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
+        switch_depth: std::cell::Cell::new(0),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
         layout_open: std::cell::RefCell::new(BTreeMap::new()),
         ta_prefix: std::cell::RefCell::new(None),
@@ -12327,8 +18182,9 @@ fn emit_f64_function(
         eh_depth: std::cell::Cell::new(0),
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
-    ctx.frozen_elide = frozen_elision_for(f, &ctx);
-    emit_proof_checks(s, f, &ctx);
+    ctx.frozen_elide = frozen_elision_for(f, &ctx, false);
+    ctx.narrowed_obj_fields = non_nullish_narrowing_for(f, &ctx, false);
+    emit_proof_checks(s, f, &ctx, false);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -12346,7 +18202,7 @@ fn leaf_attribute(body: &[Inst], ctx: &Ctx) -> Option<&'static str> {
         || !ctx.int32_use.is_empty() || !ctx.switch_plan.heads.is_empty() {
         return None;
     }
-    let raw = |id: u32| ctx.unboxed.contains(&id) || ctx.int_local.contains(&id);
+    let raw = |id: u32| ctx.unboxed.contains(&id) || ctx.int_local.contains(&id) || ctx.bool_params.contains(&id);
     let mut reads = false;
     let mut flat = Vec::new();
     flatten_inst(body, &mut flat);
@@ -12420,7 +18276,8 @@ fn emit_function(
 
     let unboxed = unboxed_candidates(f, &local_class);
     let return_facts = i64_return_facts(i64_fast);
-    let numeric = infer_numeric_analysis(&f.body, &unboxed, param_facts, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
+    let pf_eff = merge_to_int32_facts(f.id.0, param_facts);
+    let numeric = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
     let int_local = numeric.int_local;
     let nonzero_int_const = numeric.nonzero_int_const;
     let nonzero_int = numeric.nonzero_int;
@@ -12445,11 +18302,15 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+            bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
             non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
             private_elide: BTreeSet::new(),
+            narrowed_fields: BTreeMap::new(),
+            narrowed_obj_fields: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
             lazy_spill: String::new(),
@@ -12459,6 +18320,7 @@ fn emit_function(
             accums: Default::default(),
             frame_nslots: 0,
             int32_use: int32_use_locals(f, &unboxed, &int_local),
+        ta_int_cmp: BTreeSet::new(),
             narrow: BTreeSet::new(),
             numeric_facts,
             signed_int32_defs,
@@ -12508,11 +18370,15 @@ fn emit_function(
             nonnegative_int,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
-        fresh_objects: fresh_object_locals(f),
+            fresh_objects: fresh_object_locals(f),
         fact_arrays: BTreeMap::new(),
+        known_typedarrays: BTreeMap::new(),
+        maybe_typedarrays: BTreeMap::new(),
+        fact_tas: BTreeMap::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
+        switch_depth: std::cell::Cell::new(0),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
         layout_open: std::cell::RefCell::new(BTreeMap::new()),
         ta_prefix: std::cell::RefCell::new(None),
@@ -12535,11 +18401,15 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+            bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
             non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
             private_elide: BTreeSet::new(),
+            narrowed_fields: BTreeMap::new(),
+            narrowed_obj_fields: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
             lazy_spill: String::new(),
@@ -12549,6 +18419,7 @@ fn emit_function(
             accums: Default::default(),
             frame_nslots: 0,
             int32_use: int32_use_locals(f, &unboxed, &int_local),
+        ta_int_cmp: BTreeSet::new(),
             narrow: BTreeSet::new(),
             numeric_facts,
             signed_int32_defs,
@@ -12598,11 +18469,15 @@ fn emit_function(
             nonnegative_int,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
-        fresh_objects: fresh_object_locals(f),
+            fresh_objects: fresh_object_locals(f),
         fact_arrays: BTreeMap::new(),
+        known_typedarrays: BTreeMap::new(),
+        maybe_typedarrays: BTreeMap::new(),
+        fact_tas: BTreeMap::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
+        switch_depth: std::cell::Cell::new(0),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
         layout_open: std::cell::RefCell::new(BTreeMap::new()),
         ta_prefix: std::cell::RefCell::new(None),
@@ -12625,11 +18500,15 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+            bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
             non_heap_locals: BTreeSet::new(),
             frozen_elide: BTreeSet::new(),
             private_elide: BTreeSet::new(),
+            narrowed_fields: BTreeMap::new(),
+            narrowed_obj_fields: BTreeSet::new(),
             lazy_frame: false,
             lazy_homes: false,
             lazy_spill: String::new(),
@@ -12639,6 +18518,7 @@ fn emit_function(
             accums: Default::default(),
             frame_nslots: 0,
             int32_use: int32_use_locals(f, &unboxed, &int_local),
+        ta_int_cmp: BTreeSet::new(),
             narrow: BTreeSet::new(),
             numeric_facts,
             signed_int32_defs,
@@ -12688,11 +18568,15 @@ fn emit_function(
             nonnegative_int,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
-        fresh_objects: fresh_object_locals(f),
+            fresh_objects: fresh_object_locals(f),
         fact_arrays: BTreeMap::new(),
+        known_typedarrays: BTreeMap::new(),
+        maybe_typedarrays: BTreeMap::new(),
+        fact_tas: BTreeMap::new(),
             entry_leave: None,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
+        switch_depth: std::cell::Cell::new(0),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
         layout_open: std::cell::RefCell::new(BTreeMap::new()),
         ta_prefix: std::cell::RefCell::new(None),
@@ -12711,12 +18595,24 @@ fn emit_function(
         return "";
     }
 
+    let dsig = direct_sigs.get(&f.id.0);
+    let bool_params: BTreeSet<u32> = if let Some(sig) = dsig {
+        f.params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| sig.kinds.get(*i) == Some(&ParamKind::Bool))
+            .map(|(_, p)| p.0)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut reflike: Vec<u32> = f
         .locals
         .iter()
         .filter(|l| {
             !matches!(l.ref_kind, RefKind::Primitive)
                 && !unboxed.contains(&l.id.0)
+                && !bool_params.contains(&l.id.0)
                 && !json_locals.contains(&l.id.0)
         })
         .map(|l| l.id.0)
@@ -12724,7 +18620,8 @@ fn emit_function(
     let typeof_fusion = typeof_fusion_plan(f);
     let switch_plan = switch_plan_for(f, &unboxed, &int_local, static_strings);
     let lazy_points = {
-        let numeric_all: BTreeSet<u32> = unboxed.union(&int_local).copied().collect();
+        let mut numeric_all: BTreeSet<u32> = unboxed.union(&int_local).copied().collect();
+        numeric_all.extend(bool_params.iter().copied());
         let lazy_shape = lazy_frames_enabled() && prop_pic_enabled() && f.rest_param.is_none() && json_roots.is_empty();
         let would_be_lazy = lazy_shape && body_is_gc_free(&f.body, &numeric_all);
         if frame_roots_enabled() && !would_be_lazy && json_locals.is_empty() && scalar_slices.is_empty() {
@@ -12756,7 +18653,6 @@ fn emit_function(
     } else {
         None
     };
-    let dsig = direct_sigs.get(&f.id.0);
     let definition_at = s.len();
     let ret_kind = dsig.map(|sg| sg.ret).unwrap_or(RetKind::Boxed);
     if let Some(sig) = dsig {
@@ -12764,7 +18660,7 @@ fn emit_function(
         // the representation the body uses. The table was built from the same
         // classification; a disagreement would be a type error in the C.
         for (i, p) in f.params.iter().enumerate() {
-            let kind = param_kind(p.0, &int_local, &unboxed);
+            let kind = param_kind(f.id.0, p.0, param_facts, &int_local, &unboxed);
             assert!(
                 sig.kinds.get(i) == Some(&kind),
                 "direct entry signature of fn {} disagrees with its body classification",
@@ -12787,6 +18683,42 @@ fn emit_function(
     } else {
         BTreeSet::new()
     };
+    let this_local = this_local_of(f, fclass);
+    let use_param_facts = dsig.is_some() && !WIDE_BODY.with(|w| w.get());
+    let fresh_objects = if use_param_facts {
+        proven_object_locals(f, &PARAM_OBJECTS.read().unwrap(), &local_class, classes, this_local)
+    } else {
+        fresh_object_locals(f)
+    };
+    let mut known_typedarrays: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut maybe_typedarrays: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut fact_tas: BTreeMap<u32, u8> = BTreeMap::new();
+    {
+        let facts = TA_FACTS.read().unwrap();
+        for (x, l) in ta_locals(f, &facts, &local_class, classes, this_local, &fresh_objects, use_param_facts) {
+            let cf = l.c_fact();
+            if cf != 0 && proof_check_enabled() {
+                fact_tas.insert(x, cf);
+            }
+            match l {
+                TaLevel::Always(e) => {
+                    known_typedarrays.insert(x, e);
+                }
+                TaLevel::Maybe(e) => {
+                    maybe_typedarrays.insert(x, e);
+                }
+                _ => {}
+            }
+        }
+    }
+    let ta_int_cmp = ta_int_cmp_locals(
+        f,
+        &unboxed,
+        &int_local,
+        &int32_use_decl,
+        &known_typedarrays,
+        &maybe_typedarrays,
+    );
     let narrow = if int32_codegen_enabled() && !f.is_async && !f.is_generator {
         int32_narrow_locals(f, &numeric_facts, &int_local, &int32_use_decl, &signed_int32_defs)
     } else {
@@ -12795,9 +18727,11 @@ fn emit_function(
     let try_volatile = try_volatile_locals(&f.body);
     let vol = |id: u32| if try_volatile.contains(&id) { "volatile " } else { "" };
     for l in &f.locals {
-        if narrow.contains(&l.id.0) {
+        if bool_params.contains(&l.id.0) {
+            let _ = writeln!(s, "  {}int b{} = 0;", vol(l.id.0), l.id.0);
+        } else if narrow.contains(&l.id.0) {
             let _ = writeln!(s, "  {}int32_t d{} = 0;", vol(l.id.0), l.id.0);
-        } else if int_local.contains(&l.id.0) || int32_use_decl.contains(&l.id.0) {
+        } else if int_local.contains(&l.id.0) || int32_use_decl.contains(&l.id.0) || ta_int_cmp.contains(&l.id.0) {
             let _ = writeln!(s, "  {}long long d{} = 0;", vol(l.id.0), l.id.0);
         } else if json_locals.contains(&l.id.0) {
             let _ = writeln!(s, "  tjson_value* {}j{} = NULL;", vol(l.id.0), l.id.0);
@@ -12868,7 +18802,9 @@ fn emit_function(
         } // gathered separately below
         if let Some(sig) = dsig {
             if sig.is_dead_cap(i) { continue; }
-            if int_local.contains(&p.0) || unboxed.contains(&p.0) {
+            if bool_params.contains(&p.0) {
+                let _ = writeln!(s, "  b{} = _p{};", p.0, i);
+            } else if int_local.contains(&p.0) || unboxed.contains(&p.0) {
                 let _ = writeln!(s, "  d{} = _p{};", p.0, i);
             } else {
                 let name = frame_local_name(p.0, &frame_locals, frame_layout.as_ref(), lazy_homes);
@@ -12945,6 +18881,8 @@ fn emit_function(
     }
 
     let mut ctx = Ctx {
+        use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+        bool_params,
 
         switch_plan,
 
@@ -12953,6 +18891,8 @@ fn emit_function(
         non_heap_locals: BTreeSet::new(),
         frozen_elide: BTreeSet::new(),
         private_elide: private_check_elision_for(f),
+        narrowed_fields: instanceof_narrowing_for(f),
+        narrowed_obj_fields: BTreeSet::new(),
 
         lazy_frame,
         lazy_homes,
@@ -12964,6 +18904,7 @@ fn emit_function(
 
         frame_nslots,
         int32_use: int32_use_locals(f, &unboxed, &int_local),
+        ta_int_cmp,
         narrow: narrow.clone(),
         numeric_facts,
         signed_int32_defs,
@@ -12976,7 +18917,7 @@ fn emit_function(
         wksym,
         functions_by_id,
         cur_capture_count: own_capture_count(f),
-        this_local: this_local_of(f, fclass),
+        this_local,
         i64_fast,
         f64_fast,
         direct_sigs,
@@ -13013,11 +18954,15 @@ fn emit_function(
         nonnegative_int,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
-        fresh_objects: fresh_object_locals(f),
+        fresh_objects,
         fact_arrays: BTreeMap::new(),
+        known_typedarrays,
+        maybe_typedarrays,
+        fact_tas,
         entry_leave: None,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
+        switch_depth: std::cell::Cell::new(0),
         ta_hoisted: std::cell::RefCell::new(BTreeMap::new()),
         layout_open: std::cell::RefCell::new(BTreeMap::new()),
         ta_prefix: std::cell::RefCell::new(None),
@@ -13032,13 +18977,12 @@ fn emit_function(
         eh_depth: std::cell::Cell::new(0),
     };
     ctx.non_heap_locals = non_heap_locals(f, &ctx);
-    ctx.frozen_elide = frozen_elision_for(f, &ctx);
     ctx.known_arrays = known_array_locals(f);
     {
-        // the locals the program's array fields and returns make arrays (`array_locals`)
+        // the locals the program's array fields, returns, and params make arrays (`array_locals`)
         let facts = ARRAY_FACTS.read().unwrap();
-        if !facts.fields.is_empty() {
-            for (x, l) in array_locals(f, &facts, &ctx.local_class, classes, ctx.this_local, &ctx.fresh_objects) {
+        if !facts.fields.is_empty() || !facts.params.is_empty() || !facts.returns.is_empty() {
+            for (x, l) in array_locals(f, &facts, &ctx.local_class, classes, ctx.this_local, &ctx.fresh_objects, use_param_facts) {
                 if proof_check_enabled() {
                     ctx.fact_arrays.insert(x, l);
                 }
@@ -13050,6 +18994,8 @@ fn emit_function(
             }
         }
     }
+    ctx.frozen_elide = frozen_elision_for(f, &ctx, use_param_facts);
+    ctx.narrowed_obj_fields = non_nullish_narrowing_for(f, &ctx, use_param_facts);
     let attr = if leaf_attributes && dsig.is_some() && direct_entry_storage(f) == "static"
         && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() {
         leaf_attribute(&f.body, &ctx).unwrap_or("")
@@ -13072,6 +19018,7 @@ fn emit_function(
             else if use_frame_roots { "a root frame" }
             else if nroot != 0 || !ctx.root_cleanup().is_empty() { "roots" }
             else if !method_this_check(f, "").is_empty() { "a check of this" }
+            else if proof_check_enabled() { "proof check" }
             else if ENTRY_WHOLE.with(|w| w.borrow().contains(&f.id.0)) { "a recursion kept whole" }
             else if entry_split_min() > 0 && { let mut flat = Vec::new(); flatten_inst(&f.body, &mut flat); flat.len() < entry_split_min() } { "small" }
             else { "" };
@@ -13088,7 +19035,7 @@ fn emit_function(
             eprintln!("[entry] fn {}: none ({})", cname(f), why);
         }
     }
-    emit_proof_checks(s, f, &ctx);
+    emit_proof_checks(s, f, &ctx, use_param_facts);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
@@ -13610,13 +19557,23 @@ fn is_array_index_units(u: &[u16]) -> bool {
 fn emit_const_key_open(s: &mut String, units: &[u16], ctx: &Ctx) -> String {
     let n = ctx.fresh_label();
     let bytes = field_key_bytes_from_units(units);
-    let _ = writeln!(
-        s,
-        "  {{ static uint32_t _ts_key_{n} = 0u; if (TS_RT_UNLIKELY(_ts_key_{n} == 0u)) _ts_key_{n} = ts_intern_field({lit}, {len}u) + 1u;",
-        n = n,
-        lit = c_bytes_lit(&bytes),
-        len = bytes.len()
-    );
+    if iso_mode() {
+        let _ = writeln!(
+            s,
+            "  {{ static uint32_t _ts_key_{n}_s = 0u; uint32_t _ts_key_{n} = __atomic_load_n(&_ts_key_{n}_s, __ATOMIC_RELAXED); if (TS_RT_UNLIKELY(_ts_key_{n} == 0u)) {{ _ts_key_{n} = ts_intern_field({lit}, {len}u) + 1u; __atomic_store_n(&_ts_key_{n}_s, _ts_key_{n}, __ATOMIC_RELAXED); }}",
+            n = n,
+            lit = c_bytes_lit(&bytes),
+            len = bytes.len()
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "  {{ static uint32_t _ts_key_{n} = 0u; if (TS_RT_UNLIKELY(_ts_key_{n} == 0u)) _ts_key_{n} = ts_intern_field({lit}, {len}u) + 1u;",
+            n = n,
+            lit = c_bytes_lit(&bytes),
+            len = bytes.len()
+        );
+    }
     format!("(_ts_key_{} - 1u)", n)
 }
 
@@ -13832,11 +19789,20 @@ fn emit_known_callee_guards(
                             format!("(long long)({})", ctx.num(*a))
                         }
                     }
+                    ParamKind::I32 => {
+                        if ctx.int_local.contains(a) {
+                            format!("(long long)(int32_t)(uint32_t)d{}", a)
+                        } else {
+                            format!("(long long)ts_to_int32({})", ctx.num(*a))
+                        }
+                    }
+                    ParamKind::Bool => ctx.truthy_arg(*a),
                 },
                 None => match kind {
                     ParamKind::Boxed => "TS_UNDEFINED".to_string(),
                     ParamKind::F64 => "0.0".to_string(),
-                    ParamKind::I64 => "0".to_string(),
+                    ParamKind::I64 | ParamKind::I32 => "0LL".to_string(),
+                    ParamKind::Bool => "0".to_string(),
                 },
             });
         }
@@ -13983,6 +19949,20 @@ fn bool_return_locals(f: &Function) -> BTreeSet<u32> {
                 callee: CalleeRef::Direct { func },
                 ..
             } if is_bool_callee(func.0) => {
+                defs.entry(dst.0).or_default().push(None);
+            }
+            Inst::CallBuiltin {
+                dst: Some(dst),
+                builtin,
+                ..
+            } if is_raw_bool_builtin(builtin) => {
+                defs.entry(dst.0).or_default().push(None);
+            }
+            Inst::CallBuiltinStatic {
+                dst: Some(dst),
+                builtin,
+                ..
+            } if is_raw_bool_static_builtin(builtin) => {
                 defs.entry(dst.0).or_default().push(None);
             }
             Inst::Copy { dst, src } => {
@@ -14331,7 +20311,7 @@ fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32, classes: &BTreeMa
         None => typed_slow_guard_for(obj, c),
         Some(HintGuard::Root | HintGuard::Object) => format!("!ts_is_obj({}) || ({})", obj, typed_slow_guard_for(obj, c)),
         Some(HintGuard::Leaf(d)) => format!(
-            "!ts_is_obj({o}) || ((ts_object*)ts_obj_ptr({o}))->proto != CLASS_PROTO[{d}] || ({g})",
+            "!ts_is_obj({o}) || ts_obj_proto((const ts_object*)ts_obj_ptr({o})) != CLASS_PROTO[{d}] || ({g})",
             o = obj,
             d = d,
             g = typed_slow_guard(obj)
@@ -14385,6 +20365,45 @@ fn typed_slow_enabled() -> bool {
 
 thread_local! {
     static CLOSED_RECEIVERS: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static CLOSED_NO_PROTO_ESCAPE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+fn set_closed_no_proto_escape(v: bool) {
+    CLOSED_NO_PROTO_ESCAPE.with(|c| c.set(v));
+}
+
+fn closed_no_proto_escape() -> bool {
+    CLOSED_NO_PROTO_ESCAPE.with(|c| c.get())
+}
+
+fn program_uses_get_proto_of(program: &Program) -> bool {
+    let gp_fields: BTreeSet<u32> = program
+        .fields
+        .iter()
+        .filter(|f| f.name.as_deref() == Some("getPrototypeOf"))
+        .map(|f| f.id.0)
+        .collect();
+    for f in &program.functions {
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            match inst {
+                Inst::CallBuiltinStatic { builtin, .. } | Inst::CallBuiltin { builtin, .. }
+                    if matches!(builtin.as_str(), "reflect.getPrototypeOf" | "object.getPrototypeOf") =>
+                {
+                    return true;
+                }
+                Inst::LoadField { field, .. } if gp_fields.contains(&field.0) => return true,
+                Inst::Call { callee: CalleeRef::Method { method, .. }, .. }
+                    if gp_fields.contains(&method.0) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// docs/closed_receivers_design.md: a program the exporter found closed never
@@ -14699,6 +20718,20 @@ fn truthy_only_unbox(
             } if is_bool_callee(func.0) => {
                 defs.entry(dst.0).or_default().push(None);
             }
+            Inst::CallBuiltin {
+                dst: Some(dst),
+                builtin,
+                ..
+            } if is_raw_bool_builtin(builtin) => {
+                defs.entry(dst.0).or_default().push(None);
+            }
+            Inst::CallBuiltinStatic {
+                dst: Some(dst),
+                builtin,
+                ..
+            } if is_raw_bool_static_builtin(builtin) => {
+                defs.entry(dst.0).or_default().push(None);
+            }
             Inst::Copy { dst, src } => {
                 defs.entry(dst.0).or_default().push(Some(src.0));
                 copies.entry(src.0).or_default().push(dst.0);
@@ -14794,66 +20827,157 @@ fn collect_local_class(body: &[Inst], out: &mut BTreeMap<u32, u32>) {
     }
 }
 
+/// Returns the instruction addresses of `Inst::Const { dst, value: ConstVal::Undef }` that are
+/// provably dead (overwritten on every path before any read, or function exit). Uninitialized
+/// numeric `let x: number;` declarations lower to a dead `Const Undef` followed by assignments in
+/// all branches; ignoring those lets `x` stay unboxed (`long long`/`double`).
+fn dead_undef_consts(body: &[Inst]) -> BTreeSet<usize> {
+    fn definitely_dead_tail(tail: &[Inst], x: u32, at_fn_exit: bool) -> bool {
+        let one: BTreeSet<u32> = std::iter::once(x).collect();
+        for inst in tail {
+            match inst {
+                Inst::If { cond, then_body, else_body } => {
+                    if cond.0 == x {
+                        return false;
+                    }
+                    if definitely_dead_tail(then_body, x, false)
+                        && definitely_dead_tail(else_body, x, false)
+                    {
+                        return true;
+                    }
+                    if inst_uses_any(inst, &one) {
+                        return false;
+                    }
+                    // If either branch may exit a surrounding loop via break/continue, stop.
+                    let mut sub = Vec::new();
+                    flatten_inst(then_body, &mut sub);
+                    flatten_inst(else_body, &mut sub);
+                    if sub.iter().any(|j| matches!(j, Inst::Break { .. } | Inst::Continue { .. })) {
+                        return false;
+                    }
+                }
+                Inst::Loop { .. } | Inst::TryCatch { .. } | Inst::Break { .. } | Inst::Continue { .. } => {
+                    return false;
+                }
+                Inst::Return { src } => {
+                    return src.map_or(true, |s| s.0 != x);
+                }
+                Inst::Throw { src } => {
+                    return src.0 != x;
+                }
+                other => {
+                    if inst_uses_any(other, &one) {
+                        return false;
+                    }
+                    if inst_def_local(other) == Some(x) {
+                        return true;
+                    }
+                }
+            }
+        }
+        at_fn_exit
+    }
+    fn scan(block: &[Inst], at_fn_exit: bool, out: &mut BTreeSet<usize>) {
+        for (i, inst) in block.iter().enumerate() {
+            match inst {
+                Inst::Const { dst, value: ConstVal::Undef } => {
+                    if definitely_dead_tail(&block[i + 1..], dst.0, at_fn_exit) {
+                        out.insert(inst as *const Inst as usize);
+                    }
+                }
+                Inst::If { then_body, else_body, .. } => {
+                    // Only treat sub-blocks conservatively (`at_fn_exit = false`).
+                    scan(then_body, false, out);
+                    scan(else_body, false, out);
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    scan(cond_body, false, out);
+                    scan(body, false, out);
+                }
+                Inst::TryCatch { catch_body, finally_body, .. } => {
+                    // Never mark `Const Undef` inside `try_body` as dead: an exception before the
+                    // overwrite could jump to `catch_body`/`finally_body` and observe it.
+                    scan(catch_body, false, out);
+                    scan(finally_body, false, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    scan(body, true, &mut out);
+    out
+}
+
 /// Locals that ever hold a non-numeric value (undef/null/bool/string const, or a
 /// typeof result) cannot use the unboxed `double` representation; keep them boxed
 /// `tsv`. Propagates through copies.
 fn collect_non_numeric_consts(body: &[Inst], out: &mut BTreeSet<u32>) {
-    for inst in body {
-        match inst {
-            Inst::Const { dst, value } => {
-                // NaN / ±Infinity are numeric (unboxable doubles) like Num.
-                let numeric = matches!(
-                    value,
-                    ConstVal::Num { .. }
-                        | ConstVal::NaN
-                        | ConstVal::PosInf
-                        | ConstVal::NegInf
-                        | ConstVal::NegZero
-                );
-                if !numeric {
+    let dead_undef = dead_undef_consts(body);
+    fn walk(body: &[Inst], dead_undef: &BTreeSet<usize>, out: &mut BTreeSet<u32>) {
+        for inst in body {
+            match inst {
+                Inst::Const { dst, value } => {
+                    if matches!(value, ConstVal::Undef)
+                        && dead_undef.contains(&(inst as *const Inst as usize))
+                    {
+                        continue;
+                    }
+                    // NaN / ±Infinity are numeric (unboxable doubles) like Num.
+                    let numeric = matches!(
+                        value,
+                        ConstVal::Num { .. }
+                            | ConstVal::NaN
+                            | ConstVal::PosInf
+                            | ConstVal::NegInf
+                            | ConstVal::NegZero
+                    );
+                    if !numeric {
+                        out.insert(dst.0);
+                    }
+                }
+                Inst::UnOp { dst, op, .. } if op == "typeof" => {
                     out.insert(dst.0);
                 }
-            }
-            Inst::UnOp { dst, op, .. } if op == "typeof" => {
-                out.insert(dst.0);
-            }
-            // operand of a nullish/default-param undefined test must stay boxed
-            // to observe undefined/null instead of a raw numeric payload.
-            Inst::UnOp { operand, op, .. } if op == "nullish" || op == "isundef" => {
-                out.insert(operand.0);
-            }
-            Inst::Copy { dst, src } => {
-                if out.contains(&src.0) {
-                    out.insert(dst.0);
+                // operand of a nullish/default-param undefined test must stay boxed
+                // to observe undefined/null instead of a raw numeric payload.
+                Inst::UnOp { operand, op, .. } if op == "nullish" || op == "isundef" => {
+                    out.insert(operand.0);
                 }
+                Inst::Copy { dst, src } => {
+                    if out.contains(&src.0) {
+                        out.insert(dst.0);
+                    }
+                }
+                Inst::Loop {
+                    cond_body, body, ..
+                } => {
+                    walk(cond_body, dead_undef, out);
+                    walk(body, dead_undef, out);
+                }
+                Inst::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, dead_undef, out);
+                    walk(else_body, dead_undef, out);
+                }
+                Inst::TryCatch {
+                    try_body,
+                    catch_body,
+                    finally_body,
+                    ..
+                } => {
+                    walk(try_body, dead_undef, out);
+                    walk(catch_body, dead_undef, out);
+                    walk(finally_body, dead_undef, out);
+                }
+                _ => {}
             }
-            Inst::Loop {
-                cond_body, body, ..
-            } => {
-                collect_non_numeric_consts(cond_body, out);
-                collect_non_numeric_consts(body, out);
-            }
-            Inst::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_non_numeric_consts(then_body, out);
-                collect_non_numeric_consts(else_body, out);
-            }
-            Inst::TryCatch {
-                try_body,
-                catch_body,
-                finally_body,
-                ..
-            } => {
-                collect_non_numeric_consts(try_body, out);
-                collect_non_numeric_consts(catch_body, out);
-                collect_non_numeric_consts(finally_body, out);
-            }
-            _ => {}
         }
     }
+    walk(body, &dead_undef, out);
 }
 
 /// Is (class `c`, field `field`) a monomorphized numeric (unboxed double) field?
@@ -14880,6 +21004,8 @@ fn int_fields_enabled() -> bool {
 /// `infer_int_store_fields` before emission; TSAOT_INT_STORE_FIELDS=0 leaves
 /// it empty.
 static INT_STORE_FIELDS: std::sync::RwLock<BTreeSet<(u32, u32)>> = std::sync::RwLock::new(BTreeSet::new());
+static INT32_STORE_FIELDS: std::sync::RwLock<BTreeSet<(u32, u32)>> = std::sync::RwLock::new(BTreeSet::new());
+static INT32_RETURNS: std::sync::RwLock<BTreeSet<u32>> = std::sync::RwLock::new(BTreeSet::new());
 fn int_store_fields_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -14889,8 +21015,23 @@ fn int_store_fields_enabled() -> bool {
         )
     }) && int_fields_enabled()
 }
+fn int32_store_fields_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_INT32_STORE_FIELDS").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    }) && int_store_fields_enabled()
+}
 fn set_int_store_fields(set: BTreeSet<(u32, u32)>) {
     *INT_STORE_FIELDS.write().unwrap() = set;
+}
+fn set_int32_store_fields(set: BTreeSet<(u32, u32)>) {
+    *INT32_STORE_FIELDS.write().unwrap() = set;
+}
+fn set_int32_returns(set: BTreeSet<u32>) {
+    *INT32_RETURNS.write().unwrap() = set;
 }
 /// The functions every one of whose returns is an integer value, whatever calls them
 /// (docs/int32_fields_design.md, "Integer returns"): a resolved call of one has an integer
@@ -14914,13 +21055,28 @@ fn set_int_returns(set: BTreeSet<u32>) {
 /// with an argument no integer takes the double entry, and `f(-2.5)` of a function that
 /// returns its parameter is no integer). A function proven to return an integer whatever
 /// calls it does so at every call.
-fn call_return_fact(func: u32, args_int: bool, return_facts: &BTreeMap<u32, NumFact>, proven: &BTreeSet<u32>) -> NumFact {
+fn call_return_fact(
+    func: u32,
+    args_int: bool,
+    return_facts: &BTreeMap<u32, NumFact>,
+    proven: &BTreeSet<u32>,
+    proven_int32: &BTreeSet<u32>,
+) -> NumFact {
     if args_int {
         if let Some(f) = return_facts.get(&func) {
+            if proven_int32.contains(&func) && range_of(f).is_none() {
+                return NumFact {
+                    min_i64: Some(i32::MIN as i64),
+                    max_i64: Some(i32::MAX as i64),
+                    ..f.clone()
+                };
+            }
             return f.clone();
         }
     }
-    if proven.contains(&func) {
+    if proven_int32.contains(&func) {
+        NumFact::int32_value()
+    } else if proven.contains(&func) {
         NumFact::integer_value()
     } else {
         NumFact::unknown()
@@ -14928,6 +21084,9 @@ fn call_return_fact(func: u32, args_int: bool, return_facts: &BTreeMap<u32, NumF
 }
 fn int_store_field(declaring: u32, field: u32) -> bool {
     INT_STORE_FIELDS.read().unwrap().contains(&(declaring, field))
+}
+fn int32_store_field(declaring: u32, field: u32) -> bool {
+    INT32_STORE_FIELDS.read().unwrap().contains(&(declaring, field))
 }
 /// The class declaring `field` for an instance of `c`: the topmost ancestor
 /// whose own fields list it (its struct slot is the one every subclass uses:
@@ -14985,6 +21144,9 @@ fn declared_field_kind(c: &ClassDef, field: u32) -> FieldKind {
         Some("int32") if int_fields_enabled() => {
             if pack_structs_enabled() { FieldKind::Int32 } else { FieldKind::WideInt32 }
         }
+        Some("number") if int_fields_enabled() && int32_store_field(c.id.0, field) => {
+            if pack_structs_enabled() { FieldKind::Int32 } else { FieldKind::WideInt32 }
+        }
         Some("number") if int_fields_enabled() && int_store_field(c.id.0, field) => FieldKind::Integer,
         Some("number" | "int32") => FieldKind::Double,
         _ => FieldKind::Boxed,
@@ -15010,6 +21172,8 @@ fn field_kind(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> FieldKi
 /// TSAOT_INT_STORE_FIELDS_LOG=1 prints the result, the refutations and the
 /// rounds' times.
 fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeSet<(u32, u32)> {
+    set_int32_store_fields(BTreeSet::new());
+    set_int32_returns(BTreeSet::new());
     let mut cands: BTreeSet<(u32, u32)> = BTreeSet::new();
     if !int_store_fields_enabled() {
         return cands;
@@ -15210,7 +21374,8 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
             }
             let unboxed = unboxed_candidates(f, &local_class);
             let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty);
-            let analysis = infer_numeric_analysis(&f.body, &unboxed, pf, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
+            let pf_eff = merge_to_int32_facts(f.id.0, pf);
+            let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
             if verbose {
                 let pfs: Vec<String> = f.params.iter().map(|p| format!("{}:{:?}", p.0, pf.get(&p.0).map(|nf| (nf.i64_safe, nf.const_i64)))).collect();
                 eprintln!("[int-store-fields]   {} params {}", cname(f), pfs.join(" "));
@@ -15314,7 +21479,157 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
         }
     }
     // what the rounds left is proven; with nothing left the last round's assumptions go too
+    set_int_store_fields(cands.clone());
     set_int_returns(ret_cands.clone());
+    // Secondary narrowing fixpoint (Slice 3A): upgrade store-proven integer fields whose every
+    // static store fits in signed int32 (`[-2^31, 2^31-1]`) from 8-byte `long long` to 4-byte `int32_t`.
+    if int32_store_fields_enabled() && (!cands.is_empty() || !ret_cands.is_empty()) {
+        let mut i32_cands: BTreeSet<(u32, u32)> = cands.clone();
+        let mut i32_ret_cands: BTreeSet<u32> = ret_cands.clone();
+        let i32_cand_fields: BTreeSet<u32> = i32_cands.iter().map(|(_, f)| *f).collect();
+        let i32_relevant: Vec<&Function> = relevant
+            .iter()
+            .copied()
+            .filter(|f| {
+                if i32_ret_cands.contains(&f.id.0) {
+                    return true;
+                }
+                let mut flat = Vec::new();
+                flatten_inst(&f.body, &mut flat);
+                flat.iter().any(|i| matches!(i, Inst::StoreField { field, .. } if i32_cand_fields.contains(&field.0)))
+            })
+            .collect();
+        let mut i32_found: BTreeMap<u32, (Vec<(u32, u32)>, bool)> = BTreeMap::new();
+        let mut i32_prev_pf: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+        let mut i32_prev_rf: BTreeMap<u32, NumFact> = BTreeMap::new();
+        let mut i32_ch_funcs: BTreeSet<u32> = BTreeSet::new();
+        let mut i32_ch_fields: BTreeSet<u32> = BTreeSet::new();
+        let mut i32_pf_by_func: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+        let mut i32_rf: BTreeMap<u32, NumFact> = BTreeMap::new();
+        let mut i32_verify = false;
+        let mut i32_rounds = 0u32;
+        let i32_log = std::env::var("TSAOT_INT32_STORE_FIELDS_LOG").as_deref() == Ok("1");
+        while !i32_cands.is_empty() || !i32_ret_cands.is_empty() {
+            i32_rounds += 1;
+            set_int32_store_fields(i32_cands.clone());
+            set_int32_returns(i32_ret_cands.clone());
+            let mut ret_refuted: BTreeSet<u32> = BTreeSet::new();
+            let mut refuted: BTreeSet<(u32, u32)> = BTreeSet::new();
+            let facts_fresh = i32_rounds <= 2 || i32_verify;
+            if facts_fresh {
+                i32_pf_by_func = infer_program_param_facts(program, indirect);
+                let i64_fast = infer_i64_fast_funcs(program, indirect, &i32_pf_by_func);
+                i32_rf = i64_return_facts(&i64_fast);
+            }
+            for (id, fact) in &i32_rf {
+                if i32_prev_rf.get(id) != Some(fact) {
+                    i32_ch_funcs.insert(*id);
+                }
+            }
+            for id in i32_prev_rf.keys() {
+                if !i32_rf.contains_key(id) {
+                    i32_ch_funcs.insert(*id);
+                }
+            }
+            let empty: BTreeMap<u32, NumFact> = BTreeMap::new();
+            for f in &i32_relevant {
+                let pf_now = i32_pf_by_func.get(&f.id.0).unwrap_or(&empty);
+                let (callees, loaded) = &reads[&f.id.0];
+                let again = !i32_found.contains_key(&f.id.0)
+                    || i32_prev_pf.get(&f.id.0).unwrap_or(&empty) != pf_now
+                    || callees.iter().any(|g| i32_ch_funcs.contains(g))
+                    || loaded.iter().any(|x| i32_ch_fields.contains(x));
+                if !again {
+                    continue;
+                }
+                let mut bad_stores: Vec<(u32, u32)> = Vec::new();
+                let mut flat = Vec::new();
+                flatten_inst(&f.body, &mut flat);
+                let mut local_class = local_class_map(f);
+                if let Some(&c) = fclass.get(&f.id.0) {
+                    if let Some(p0) = this_param(f) {
+                        local_class.insert(p0.0, c);
+                    }
+                }
+                let unboxed = unboxed_candidates(f, &local_class);
+                let pf_eff = merge_to_int32_facts(f.id.0, pf_now);
+                let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &i32_rf, &int32_field_loads(&f.body, &local_class, &classes));
+                let signed_defs = signed_int32_definitions(f, &analysis.int_local, analysis.int32_by_definition.clone());
+                let is_i32 = |v: u32| -> bool {
+                    signed_defs.contains(&v)
+                        || analysis.facts.get(&v).and_then(range_of).is_some_and(|(lo, hi)| lo >= i32::MIN as i64 && hi <= i32::MAX as i64)
+                };
+                let mut returns = 0;
+                let mut returns_i32 = true;
+                for inst in &flat {
+                    let Inst::Return { src } = inst else { continue };
+                    returns += 1;
+                    returns_i32 = returns_i32 && src.map_or(false, |v| is_i32(v.0));
+                }
+                let ret_ok = returns > 0 && returns_i32;
+                for inst in &flat {
+                    let Inst::StoreField { obj, field, src, cls, .. } = inst else { continue };
+                    if !i32_cand_fields.contains(&field.0) {
+                        continue;
+                    }
+                    let mut targets: Vec<u32> = Vec::new();
+                    if let Some(&c) = local_class.get(&obj.0) {
+                        targets.push(c);
+                    }
+                    if *cls != 0 && !targets.contains(&(*cls - 1)) {
+                        targets.push(*cls - 1);
+                    }
+                    for class in targets {
+                        let Some(d) = declaring_class(class, field.0, &classes) else { continue };
+                        let t = (d, field.0);
+                        if !is_i32(src.0) {
+                            bad_stores.push(t);
+                        }
+                    }
+                }
+                i32_found.insert(f.id.0, (bad_stores, ret_ok));
+            }
+            for f in &i32_relevant {
+                let Some((bad_stores, ret_ok)) = i32_found.get(&f.id.0) else { continue };
+                if !*ret_ok && i32_ret_cands.contains(&f.id.0) {
+                    ret_refuted.insert(f.id.0);
+                }
+                for t in bad_stores {
+                    if i32_cands.contains(t) {
+                        refuted.insert(*t);
+                    }
+                }
+            }
+            if facts_fresh {
+                i32_prev_pf = i32_pf_by_func.clone();
+                i32_prev_rf = i32_rf.clone();
+            }
+            i32_ch_funcs = ret_refuted.clone();
+            i32_ch_fields = refuted.iter().map(|(_, x)| *x).collect();
+            if refuted.is_empty() && ret_refuted.is_empty() {
+                if facts_fresh {
+                    break;
+                }
+                i32_verify = true;
+                continue;
+            }
+            i32_verify = false;
+            for r in &refuted {
+                i32_cands.remove(r);
+            }
+            for r in &ret_refuted {
+                i32_ret_cands.remove(r);
+            }
+        }
+        set_int32_store_fields(i32_cands.clone());
+        set_int32_returns(i32_ret_cands.clone());
+        if i32_log {
+            eprintln!(
+                "[int32-store-fields] {} rounds: {}/{} fields narrowed to int32_t, {}/{} int32 returns",
+                i32_rounds, i32_cands.len(), cands.len(), i32_ret_cands.len(), ret_cands.len()
+            );
+        }
+    }
     if log {
         eprintln!("[int-store-fields] {} functions return integers ({} analyses of {} functions)", ret_cands.len(), analyzed, relevant.len());
         eprintln!("[int-store-fields] {} rounds, {} proven:", rounds, cands.len());
@@ -15603,13 +21918,31 @@ fn field_key_bytes_from_units(units: &[u16]) -> Vec<u8> {
 }
 
 fn c_strhash_units(units: &[u16]) -> u32 {
-    let mut h: u32 = 2_166_136_261;
-    for &cu in units {
-        h ^= (cu & 0xff) as u32;
-        h = h.wrapping_mul(16_777_619);
-        h ^= (cu >> 8) as u32;
-        h = h.wrapping_mul(16_777_619);
+    // 2-lane 4-code-unit hash over UTF-16 code units: exact match with
+    // strhash_view (ts_rt.c) and ts_str_hash_short_inline (ts_rt.h).
+    let mut h0: u32 = 0x811c_9dc5;
+    let mut h1: u32 = 0x9e37_79b9;
+    let len = units.len();
+    let mut i = 0;
+    while i + 4 <= len {
+        let w0 = (units[i] as u32) | ((units[i + 1] as u32) << 16);
+        let w1 = (units[i + 2] as u32) | ((units[i + 3] as u32) << 16);
+        h0 = (h0 ^ w0).wrapping_mul(0x85eb_ca6b);
+        h1 = (h1 ^ w1).wrapping_mul(0xc2b2_ae35);
+        i += 4;
     }
+    if i + 2 <= len {
+        let w0 = (units[i] as u32) | ((units[i + 1] as u32) << 16);
+        h0 = (h0 ^ w0).wrapping_mul(0x85eb_ca6b);
+        i += 2;
+    }
+    if i < len {
+        h1 = (h1 ^ (units[i] as u32)).wrapping_mul(0xc2b2_ae35);
+    }
+    let mut h = (h0 ^ h1.rotate_left(13)) ^ (len as u32);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
     h
 }
 
@@ -15757,6 +22090,7 @@ fn emit_method_value_lookup(
     method_id: u32,
     method_field: Option<u32>,
     wksym: &BTreeMap<u32, u32>,
+    use_pic: bool,
 ) {
     // Reading `recv.method` off null/undefined is a property-read TypeError
     // ("Cannot read properties of null (reading 'name')"), thrown before any
@@ -15766,7 +22100,7 @@ fn emit_method_value_lookup(
     let _ = writeln!(s, "    ts_check_method_recv({}, {}u);", recv_expr, name_field);
     match method_field {
         Some(fid) => {
-            if prop_pic_enabled() {
+            if use_pic {
                 s.push_str("    static ts_prop_ic _ts_method_field_ic = TS_PROP_IC_INIT;\n");
                 s.push_str("    static ts_prop_ic _ts_method_proto_ic = TS_PROP_IC_INIT;\n");
                 let _ = writeln!(s, "    tsv _mv = ts_get_pic_checked_inline({}, {}u, &_ts_method_field_ic);", recv_expr, fid);
@@ -15782,7 +22116,7 @@ fn emit_method_value_lookup(
             }
         }
         None => {
-            if prop_pic_enabled() {
+            if use_pic {
                 s.push_str("    static ts_prop_ic _ts_method_proto_ic = TS_PROP_IC_INIT;\n");
                 let _ = writeln!(s, "    tsv _mv = ts_get_pic_checked_inline({}, {}, &_ts_method_proto_ic);", recv_expr, method_key_str(method_id, wksym));
             } else {
@@ -17407,7 +23741,7 @@ fn emit_guarded(s: &mut String, body: &[Inst], ctx: &Ctx, fc: &FinCtx, loop_dept
                 } else {
                     let labels = ctx.loop_labels.borrow();
                     let index = labels.len() - 1 - *up as usize;
-                    let (top, end, eh_depth) = labels[index];
+                    let (top, end, eh_depth, _) = labels[index];
                     let label = if matches!(inst, Inst::Break { .. }) {
                         end
                     } else {
@@ -17444,7 +23778,7 @@ fn emit_guarded(s: &mut String, body: &[Inst], ctx: &Ctx, fc: &FinCtx, loop_dept
                 let end = ctx.fresh_label();
                 ctx.loop_labels
                     .borrow_mut()
-                    .push((top, end, ctx.eh_depth.get()));
+                    .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
                 let _ = writeln!(s, "  L{}: ;", top);
                 s.push_str("  for (;;) {\n");
                 emit_guarded(s, cond_body, ctx, fc, loop_depth + 1);
@@ -18682,7 +25016,9 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
                     // inside the versioned prefix loop: the index is below every
                     // accessed view's length, the data pointer a local
                     let tad = format!("_tad{}_{}", arr, top);
-                    if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
+                    if int32_codegen_enabled() && elem <= 6 && ctx.ta_int_cmp.contains(&dst) {
+                        let _ = writeln!(s, "  d{} = ts_ta_elem_load_i64_v({}, {}, {});", dst, tad, ix, elem);
+                    } else if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
                         let _ = writeln!(s, "  d{} = ts_ta_elem_load_i32_v({}, {}, {});", dst, tad, ix, elem);
                     } else if ctx.int_local.contains(&dst) {
                         let _ = writeln!(s, "  d{} = (long long)ts_ta_elem_load_v({}, {}, {});", dst, tad, ix, elem);
@@ -18696,43 +25032,145 @@ fn emit_view_load(s: &mut String, ctx: &Ctx, dst: u32, arr: u32, index: u32, ele
             }
         }
     }
+    let known_ta = ctx.known_typedarrays.get(&arr) == Some(&elem);
+    let maybe_ta = !known_ta && ctx.maybe_typedarrays.get(&arr) == Some(&elem);
     if int_key {
         let hoisted = ctx.ta_hoisted.borrow().get(&arr).copied();
         if let Some((helem, top)) = hoisted {
             if helem == elem {
-                // the receiver's test and length were read before the loop
+                // the receiver's test, length and data pointer were read before the loop
+                let tad = format!("_tad{}_{}", arr, top);
                 let tah = format!("_tah{}_{}", arr, top);
                 if ctx.ta_range_proven.borrow().contains(&(arr, index)) {
                     // within the length for the whole enclosing loop (its proven copy)
-                    if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
-                        let _ = writeln!(s, "  d{} = ts_ta_elem_load_i32({}->data, (uint32_t)d{}, {});", dst, tah, index, elem);
+                    if int32_codegen_enabled() && elem <= 6 && ctx.ta_int_cmp.contains(&dst) {
+                        let _ = writeln!(s, "  d{} = ts_ta_elem_load_i64({}, (uint32_t)d{}, {});", dst, tad, index, elem);
+                    } else if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
+                        let _ = writeln!(s, "  d{} = ts_ta_elem_load_i32({}, (uint32_t)d{}, {});", dst, tad, index, elem);
                     } else if ctx.unboxed.contains(&dst) && !ctx.int_local.contains(&dst) {
-                        s.push_str(&ctx.set_num(dst, &format!("ts_ta_elem_load({}->data, (uint32_t)d{}, {})", tah, index, elem)));
+                        s.push_str(&ctx.set_num(dst, &format!("ts_ta_elem_load({}, (uint32_t)d{}, {})", tad, index, elem)));
                     } else {
-                        s.push_str(&ctx.set_val(dst, &format!("{boxer}(ts_ta_elem_load({}->data, (uint32_t)d{}, {}))", tah, index, elem)));
+                        s.push_str(&ctx.set_val(dst, &format!("{boxer}(ts_ta_elem_load({}, (uint32_t)d{}, {}))", tad, index, elem)));
                     }
                     return;
                 }
                 let inb = format!("((uint64_t)d{} < _tal{}_{})", index, arr, top);
-                if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
-                    let _ = writeln!(
-                        s,
-                        "  d{} = {} ? ts_ta_elem_load_i32({}->data, (uint32_t)d{}, {}) : ts_to_int32(ts_number_coerce({}));",
-                        dst, inb, tah, index, elem, slow
-                    );
+                if int32_codegen_enabled() && elem <= 6 && ctx.ta_int_cmp.contains(&dst) {
+                    if known_ta {
+                        let _ = writeln!(
+                            s,
+                            "  d{} = {} ? ts_ta_elem_load_i64({}, (uint32_t)d{}, {}) : (-9223372036854775807LL - 1LL);",
+                            dst, inb, tad, index, elem
+                        );
+                    } else {
+                        // `maybe_ta`: `_tah == NULL` iff `arr` is `undefined`/`null` (throws on index read).
+                        let _ = writeln!(
+                            s,
+                            "  d{} = {} ? ts_ta_elem_load_i64({}, (uint32_t)d{}, {}) : (TS_RT_LIKELY({} != NULL) ? (-9223372036854775807LL - 1LL) : (ts_get_no_object({}, 0), (-9223372036854775807LL - 1LL)));",
+                            dst, inb, tad, index, elem, tah, a
+                        );
+                    }
+                } else if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
+                    if known_ta {
+                        let _ = writeln!(
+                            s,
+                            "  d{} = {} ? ts_ta_elem_load_i32({}, (uint32_t)d{}, {}) : 0;",
+                            dst, inb, tad, index, elem
+                        );
+                    } else if maybe_ta {
+                        let _ = writeln!(
+                            s,
+                            "  d{} = {} ? ts_ta_elem_load_i32({}, (uint32_t)d{}, {}) : (TS_RT_LIKELY({} != NULL) ? 0 : (ts_get_no_object({}, 0), 0));",
+                            dst, inb, tad, index, elem, tah, a
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "  d{} = {} ? ts_ta_elem_load_i32({}, (uint32_t)d{}, {}) : ts_to_int32(ts_number_coerce({}));",
+                            dst, inb, tad, index, elem, slow
+                        );
+                    }
                 } else if ctx.unboxed.contains(&dst) && !ctx.int_local.contains(&dst) {
+                    let oob = if known_ta {
+                        "NAN".to_string()
+                    } else if maybe_ta {
+                        format!("(TS_RT_LIKELY({tah} != NULL) ? NAN : (ts_get_no_object({a}, 0), NAN))")
+                    } else {
+                        format!("ts_number_coerce({})", slow)
+                    };
                     let e = format!(
-                        "({} ? ts_ta_elem_load({}->data, (uint32_t)d{}, {}) : ts_number_coerce({}))",
-                        inb, tah, index, elem, slow
+                        "({} ? ts_ta_elem_load({}, (uint32_t)d{}, {}) : {})",
+                        inb, tad, index, elem, oob
                     );
                     s.push_str(&ctx.set_num(dst, &e));
                 } else {
+                    let oob = if known_ta {
+                        "TS_UNDEFINED".to_string()
+                    } else if maybe_ta {
+                        format!("(TS_RT_LIKELY({tah} != NULL) ? TS_UNDEFINED : ts_get_no_object({a}, 0))")
+                    } else {
+                        slow.clone()
+                    };
                     let e = format!(
-                        "({} ? {boxer}(ts_ta_elem_load({}->data, (uint32_t)d{}, {})) : {})",
-                        inb, tah, index, elem, slow
+                        "({} ? {boxer}(ts_ta_elem_load({}, (uint32_t)d{}, {})) : {})",
+                        inb, tad, index, elem, oob
                     );
                     s.push_str(&ctx.set_val(dst, &e));
                 }
+                return;
+            }
+        }
+        if known_ta {
+            if int32_codegen_enabled() && elem <= 6 && ctx.ta_int_cmp.contains(&dst) {
+                let _ = writeln!(
+                    s,
+                    "  {{ ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); d{dst} = ((uint64_t)d{index} < _ta->length) ? ts_ta_elem_load_i64(_ta->data, (uint32_t)d{index}, {elem}) : (-9223372036854775807LL - 1LL); }}"
+                );
+                return;
+            } else if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
+                let _ = writeln!(
+                    s,
+                    "  {{ ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); d{dst} = ((uint64_t)d{index} < _ta->length) ? ts_ta_elem_load_i32(_ta->data, (uint32_t)d{index}, {elem}) : 0; }}"
+                );
+                return;
+            } else if ctx.unboxed.contains(&dst) && !ctx.int_local.contains(&dst) {
+                let e = format!(
+                    "({{ ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); ((uint64_t)d{index} < _ta->length) ? ts_ta_elem_load(_ta->data, (uint32_t)d{index}, {elem}) : NAN; }})"
+                );
+                s.push_str(&ctx.set_num(dst, &e));
+                return;
+            } else {
+                let e = format!(
+                    "({{ ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); ((uint64_t)d{index} < _ta->length) ? {boxer}(ts_ta_elem_load(_ta->data, (uint32_t)d{index}, {elem})) : TS_UNDEFINED; }})"
+                );
+                s.push_str(&ctx.set_val(dst, &e));
+                return;
+            }
+        }
+        if maybe_ta {
+            if int32_codegen_enabled() && elem <= 6 && ctx.ta_int_cmp.contains(&dst) {
+                let _ = writeln!(
+                    s,
+                    "  {{ if (TS_RT_UNLIKELY(!ts_is_obj({a}))) ts_get_no_object({a}, 0); ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); d{dst} = ((uint64_t)d{index} < _ta->length) ? ts_ta_elem_load_i64(_ta->data, (uint32_t)d{index}, {elem}) : (-9223372036854775807LL - 1LL); }}"
+                );
+                return;
+            } else if int32_codegen_enabled() && elem <= 6 && ctx.int32_use.contains(&dst) {
+                let _ = writeln!(
+                    s,
+                    "  {{ if (TS_RT_UNLIKELY(!ts_is_obj({a}))) ts_get_no_object({a}, 0); ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); d{dst} = ((uint64_t)d{index} < _ta->length) ? ts_ta_elem_load_i32(_ta->data, (uint32_t)d{index}, {elem}) : 0; }}"
+                );
+                return;
+            } else if ctx.unboxed.contains(&dst) && !ctx.int_local.contains(&dst) {
+                let e = format!(
+                    "({{ if (TS_RT_UNLIKELY(!ts_is_obj({a}))) ts_get_no_object({a}, 0); ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); ((uint64_t)d{index} < _ta->length) ? ts_ta_elem_load(_ta->data, (uint32_t)d{index}, {elem}) : NAN; }})"
+                );
+                s.push_str(&ctx.set_num(dst, &e));
+                return;
+            } else {
+                let e = format!(
+                    "({{ if (TS_RT_UNLIKELY(!ts_is_obj({a}))) ts_get_no_object({a}, 0); ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); ((uint64_t)d{index} < _ta->length) ? {boxer}(ts_ta_elem_load(_ta->data, (uint32_t)d{index}, {elem})) : TS_UNDEFINED; }})"
+                );
+                s.push_str(&ctx.set_val(dst, &e));
                 return;
             }
         }
@@ -18794,17 +25232,55 @@ fn emit_view_store(s: &mut String, ctx: &Ctx, arr: u32, index: u32, src: u32, el
             }
         }
     }
+    let known_ta = ctx.known_typedarrays.get(&arr) == Some(&elem);
+    let maybe_ta = !known_ta && ctx.maybe_typedarrays.get(&arr) == Some(&elem);
     if int_key {
         let hoisted = ctx.ta_hoisted.borrow().get(&arr).copied();
         if let Some((helem, top)) = hoisted {
             if helem == elem {
                 if ctx.ta_range_proven.borrow().contains(&(arr, index)) {
-                    let _ = writeln!(s, "  ts_ta_elem_store(_tah{a}_{t}->data, (uint32_t)d{}, {}, {});", index, ctx.num(src), elem, a = arr, t = top);
+                    if ctx.int_local.contains(&src) {
+                        let _ = writeln!(s, "  ts_ta_elem_store_i64(_tad{a}_{t}, (uint32_t)d{}, d{}, {});", index, src, elem, a = arr, t = top);
+                    } else {
+                        let _ = writeln!(s, "  ts_ta_elem_store(_tad{a}_{t}, (uint32_t)d{}, {}, {});", index, ctx.num(src), elem, a = arr, t = top);
+                    }
+                    return;
+                }
+                if known_ta {
+                    if ctx.int_local.contains(&src) {
+                        let _ = writeln!(
+                            s,
+                            "  if ((uint64_t)d{index} < _tal{a}_{t}) ts_ta_elem_store_i64(_tad{a}_{t}, (uint32_t)d{index}, d{src}, {elem});",
+                            a = arr, t = top
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "  {{ double _tx = {}; if ((uint64_t)d{index} < _tal{a}_{t}) ts_ta_elem_store(_tad{a}_{t}, (uint32_t)d{index}, _tx, {elem}); }}",
+                            ctx.num(src), a = arr, t = top
+                        );
+                    }
+                    return;
+                }
+                if maybe_ta {
+                    if ctx.int_local.contains(&src) {
+                        let _ = writeln!(
+                            s,
+                            "  if ((uint64_t)d{index} < _tal{a}_{t}) ts_ta_elem_store_i64(_tad{a}_{t}, (uint32_t)d{index}, d{src}, {elem}); else if (TS_RT_UNLIKELY(_tah{a}_{t} == NULL)) ts_set_no_object({a_val}, 0, TS_UNDEFINED);",
+                            a = arr, t = top, a_val = a
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "  {{ double _tx = {}; if ((uint64_t)d{index} < _tal{a}_{t}) ts_ta_elem_store(_tad{a}_{t}, (uint32_t)d{index}, _tx, {elem}); else if (TS_RT_UNLIKELY(_tah{a}_{t} == NULL)) ts_set_no_object({a_val}, 0, TS_UNDEFINED); }}",
+                            ctx.num(src), a = arr, t = top, a_val = a
+                        );
+                    }
                     return;
                 }
                 let _ = writeln!(
                     s,
-                    "  {{ double _tx = {}; if ((uint64_t)d{} < _tal{a}_{t}) ts_ta_elem_store(_tah{a}_{t}->data, (uint32_t)d{}, _tx, {}); else {} }}",
+                    "  {{ double _tx = {}; if ((uint64_t)d{} < _tal{a}_{t}) ts_ta_elem_store(_tad{a}_{t}, (uint32_t)d{}, _tx, {}); else {} }}",
                     ctx.num(src),
                     index,
                     index,
@@ -18815,6 +25291,36 @@ fn emit_view_store(s: &mut String, ctx: &Ctx, arr: u32, index: u32, src: u32, el
                 );
                 return;
             }
+        }
+        if known_ta {
+            if ctx.int_local.contains(&src) {
+                let _ = writeln!(
+                    s,
+                    "  {{ ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); if ((uint64_t)d{index} < _ta->length) ts_ta_elem_store_i64(_ta->data, (uint32_t)d{index}, d{src}, {elem}); }}"
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "  {{ double _tx = {}; ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); if ((uint64_t)d{index} < _ta->length) ts_ta_elem_store(_ta->data, (uint32_t)d{index}, _tx, {elem}); }}",
+                    ctx.num(src)
+                );
+            }
+            return;
+        }
+        if maybe_ta {
+            if ctx.int_local.contains(&src) {
+                let _ = writeln!(
+                    s,
+                    "  {{ if (TS_RT_UNLIKELY(!ts_is_obj({a}))) ts_set_no_object({a}, 0, TS_UNDEFINED); ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); if ((uint64_t)d{index} < _ta->length) ts_ta_elem_store_i64(_ta->data, (uint32_t)d{index}, d{src}, {elem}); }}"
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "  {{ double _tx = {}; if (TS_RT_UNLIKELY(!ts_is_obj({a}))) ts_set_no_object({a}, 0, TS_UNDEFINED); ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); if ((uint64_t)d{index} < _ta->length) ts_ta_elem_store(_ta->data, (uint32_t)d{index}, _tx, {elem}); }}",
+                    ctx.num(src)
+                );
+            }
+            return;
         }
     }
     let _ = writeln!(
@@ -22476,7 +28982,7 @@ fn try_emit_fused_dynamic_search_select_loop(
     s.push_str("  }\n");
     ctx.loop_labels
         .borrow_mut()
-        .push((top, end, ctx.eh_depth.get()));
+        .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
     let _ = writeln!(s, "  L{}: ;", top);
     emit_checked_loop(s, cond, cond_body, ctx, |s| {
         emit_select4_clamped(s, &sel_var, &ctx.num(shape.select.pick));
@@ -22735,7 +29241,7 @@ fn emit_dynamic_replace_escape_select_loop(
     s.push_str("  }\n");
     ctx.loop_labels
         .borrow_mut()
-        .push((top, end, ctx.eh_depth.get()));
+        .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
     let _ = writeln!(s, "  L{}: ;", top);
     emit_checked_loop(s, cond, cond_body, ctx, |s| {
         emit_select4_clamped(s, &sel_var, &ctx.num(shape.select.pick));
@@ -23004,7 +29510,7 @@ fn emit_dynamic_split_join_escape_select_loop(
     s.push_str("  }\n");
     ctx.loop_labels
         .borrow_mut()
-        .push((top, end, ctx.eh_depth.get()));
+        .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
     let _ = writeln!(s, "  L{}: ;", top);
     emit_checked_loop(s, cond, cond_body, ctx, |s| {
         emit_select4_clamped(s, &sel_var, &ctx.num(shape.select.pick));
@@ -23154,7 +29660,7 @@ fn try_emit_fused_polymorphic_pattern_search_loop(
     s.push_str("  }\n");
     ctx.loop_labels
         .borrow_mut()
-        .push((top, end, ctx.eh_depth.get()));
+        .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
     let _ = writeln!(s, "  L{}: ;", top);
     emit_checked_loop(s, cond, cond_body, ctx, |s| {
         emit_select4_clamped(s, &sel_var, &ctx.num(shape.select.pick));
@@ -23639,6 +30145,12 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
                         return false;
                     }
                 }
+                Inst::Break { up: 0 } => {}
+                Inst::CallBuiltinStatic { dst: Some(d), builtin, args } if builtin == "math.imul" => {
+                    if !ctx.unboxed.contains(&d.0) || args.iter().any(|a| !ctx.unboxed.contains(&a.0)) {
+                        return false;
+                    }
+                }
                 _ => return false,
             }
         }
@@ -23680,7 +30192,7 @@ fn emit_ta_prefix_loop(s: &mut String, plan: &TaLoopPlan, body: &[Inst], ctx: &C
             if !plan.views.iter().any(|(v, _)| *v == a) {
                 guard.push(format!("_tah{}_{}", a, vt(a)));
             }
-            guard.push(format!("obj_map_plain(&_tah{a}_{t}->o)->len == 0", a = a, t = vt(a)));
+            guard.push(format!("ts_ta_no_own_props(_tah{a}_{t})", a = a, t = vt(a)));
             format!("_tal{}_{}", a, vt(a))
         }
         TaBound::IntLocal(b) => format!("(d{b} < 0 ? 0u : (d{b} > 4294967295LL ? 4294967295u : (uint32_t)d{b}))", b = b),
@@ -25463,7 +31975,7 @@ fn length_store_enabled() -> bool {
 /// The same with the key as a C expression (a constant key interned at the site, `emit_const_key_open`);
 /// `sized` selects the inline write that probes the sized-receiver entries too (LoadField's `sized`).
 fn emit_store_field_generic_key(s: &mut String, obj: u32, field: &str, src: u32, ctx: &Ctx, sized: bool) {
-    if prop_pic_enabled() {
+    if ctx.use_pic {
         let pic = ctx.fresh_label();
         let sz = if sized { "_sized" } else { "" };
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
@@ -25650,7 +32162,7 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
     // Static-slot hint (docs/static_slots_design.md): the probe checks the
     // predicted in-object slot against the receiver's shape and falls to
     // the out-of-line cached read otherwise.
-    if *slots != 0 && prop_pic_enabled() && static_slots_enabled() {
+    if *slots != 0 && ctx.use_pic && static_slots_enabled() {
         let pic = ctx.fresh_label();
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
         let s1 = (slots & 0xFF) - 1;
@@ -25704,7 +32216,7 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
     // Dynamic/`any` receiver: ts_get_checked throws a catchable TypeError
     // when the receiver is null/undefined (typed struct reads took the
     // direct-offset path above; optional chaining guards the read out).
-    if prop_pic_enabled() {
+    if ctx.use_pic {
         let pic = ctx.fresh_label();
         let _ = writeln!(
             s,
@@ -25745,6 +32257,9 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
         };
         // A receiver typed as a view: its length in line (TA2); from the
         // enclosing loop's hoisted test and length when it has them.
+        let known_ta_len = *elem != 0
+            && is_length_field(field.0)
+            && ctx.known_typedarrays.get(&obj.0) == Some(&(*elem - 1));
         let hoisted_len = if *elem != 0 && is_length_field(field.0) {
             ctx.ta_hoisted
                 .borrow()
@@ -25755,12 +32270,60 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
         } else {
             None
         };
+        if *elem != 0 && is_length_field(field.0)
+            && !ctx.json_locals.contains(&dst.0)
+            && (ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0) || ctx.unboxed.contains(&dst.0))
+        {
+            let fast_body = |val_expr: &str, slow_val: &str| -> String {
+                if ctx.int_local.contains(&dst.0) {
+                    format!("  d{} = {} ? (long long)({}) : (long long)ts_to_num({});\n", dst.0, val_expr.split_once('|').unwrap().0, val_expr.split_once('|').unwrap().1, slow_val)
+                } else if ctx.int32_use.contains(&dst.0) {
+                    if int32_codegen_enabled() {
+                        format!("  d{} = {} ? (int32_t)({}) : ts_to_int32(ts_to_num({}));\n", dst.0, val_expr.split_once('|').unwrap().0, val_expr.split_once('|').unwrap().1, slow_val)
+                    } else {
+                        format!("  d{} = {} ? (double)(int32_t)({}) : (double)ts_to_int32(ts_to_num({}));\n", dst.0, val_expr.split_once('|').unwrap().0, val_expr.split_once('|').unwrap().1, slow_val)
+                    }
+                } else {
+                    format!("  d{} = {} ? (double)({}) : ts_to_num({});\n", dst.0, val_expr.split_once('|').unwrap().0, val_expr.split_once('|').unwrap().1, slow_val)
+                }
+            };
+            if let Some(top) = hoisted_len {
+                let cond = if known_ta_len {
+                    format!("TS_RT_LIKELY(ts_ta_no_own_props(_tah{a}_{t}))", a = obj.0, t = top)
+                } else {
+                    format!("TS_RT_LIKELY(_tah{a}_{t} && ts_ta_no_own_props(_tah{a}_{t}))", a = obj.0, t = top)
+                };
+                let pair = format!("{cond}|_tal{a}_{t}", a = obj.0, t = top);
+                s.push_str(&fast_body(&pair, &get_expr));
+            } else if known_ta_len {
+                let _ = writeln!(s, "  ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({});", ctx.val(obj.0));
+                s.push_str(&fast_body("TS_RT_LIKELY(ts_ta_no_own_props(_ta))|_ta->length", &get_expr));
+            } else {
+                s.push_str("  uint32_t _tl;\n");
+                let pair = format!("TS_RT_LIKELY(ts_ta_try_length_u32({}, &_tl))|_tl", ctx.val(obj.0));
+                s.push_str(&fast_body(&pair, &get_expr));
+            }
+            let _ = writeln!(s, "  }}");
+            return;
+        }
         let get_expr = if let Some(top) = hoisted_len {
+            let cond = if known_ta_len {
+                format!("TS_RT_LIKELY(ts_ta_no_own_props(_tah{a}_{t}))", a = obj.0, t = top)
+            } else {
+                format!("(_tah{a}_{t} && ts_ta_no_own_props(_tah{a}_{t}))", a = obj.0, t = top)
+            };
             format!(
-                "((_tah{a}_{t} && obj_map_plain(&_tah{a}_{t}->o)->len == 0) ? {boxer}((double)_tal{a}_{t}) : {g})",
+                "({cond} ? {boxer}((double)_tal{a}_{t}) : {g})",
                 boxer = nonnan_boxer(),
                 a = obj.0,
                 t = top,
+                g = get_expr
+            )
+        } else if known_ta_len {
+            format!(
+                "({{ ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({v}); TS_RT_LIKELY(ts_ta_no_own_props(_ta)) ? {boxer}((double)_ta->length) : {g}; }})",
+                v = ctx.val(obj.0),
+                boxer = nonnan_boxer(),
                 g = get_expr
             )
         } else if *elem != 0 && is_length_field(field.0) {
@@ -25787,7 +32350,7 @@ fn emit_store_field_cached(s: &mut String, ctx: &Ctx, obj: &LocalId, field: &Fie
     // Static-slot hint (docs/static_slots_design.md): the probe checks the
     // predicted in-object slot (plain writable data, the object not
     // frozen) and falls to the out-of-line cached store otherwise.
-    if *slots != 0 && prop_pic_enabled() && static_slots_enabled() {
+    if *slots != 0 && ctx.use_pic && static_slots_enabled() {
         let pic = ctx.fresh_label();
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
         let s1 = (slots & 0xFF) - 1;
@@ -25867,11 +32430,16 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     } else {
                         format!("CLASS_PROTO[{}]", c.0)
                     };
+                    let compact = compact_head_enabled();
+                    let cls_word = if class_index_enabled() { class_index_word(c.0) } else { 0 };
+                    let has_default_proto = proto.is_none()
+                        && cls_word != 0
+                        && ctx.classes.get(&c.0).is_some_and(|cd| cd.instantiated);
                     if st == AllocStrategy::Stack {
                         // A sized instance is never shaped: its header bytes
                         // hold its struct extent (ts_hdr_init_sized), not
                         // in-object slots (docs/cell_header_design.md).
-                        let shape = "0";
+                        let shape = if compact { "TS_SHAPE_COMPACT_BIT" } else { "0" };
                         // the struct is declared at function scope by
                         // emit_stack_cell_decls (a block-local would dangle
                         // when the value is read after the block)
@@ -25879,9 +32447,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             // the quarantine copy of the same initialization
                             let o = format!("_sco{}", dst.0);
                             let _ = writeln!(s, "  {{ {0}* {1} = ({0}*)ts_sc_alloc(sizeof({0}), {2}u, __func__);", cn, o, site.0);
-                            let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; {0}->header.h.gen=2; ts_hdr_init_sized(&{0}->header.h, sizeof({1})); {0}->header.proto={2}; {0}->header.shape={3};", o, cn, proto_expr, shape);
-                            if class_index_enabled() {
-                                let _ = writeln!(s, "  {}->header.cls={}u;", o, class_index_word(c.0));
+                            if compact {
+                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; {0}->header.h.gen=2; ts_hdr_init_compact(&{0}->header.h, sizeof({1})); {0}->header.cls={2}u; {0}->header.shape={3};", o, cn, cls_word, shape);
+                            } else {
+                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; {0}->header.h.gen=2; ts_hdr_init_sized(&{0}->header.h, sizeof({1})); {0}->header.proto={2}; {0}->header.shape={3};", o, cn, proto_expr, shape);
+                                if class_index_enabled() {
+                                    let _ = writeln!(s, "  {}->header.cls={}u;", o, cls_word);
+                                }
                             }
                             if !boxed.is_empty() {
                                 let inits: Vec<String> =
@@ -25889,6 +32461,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                 let _ = writeln!(s, "  {}", inits.join(" "));
                             }
                             let _ = writeln!(s, "  {} = ts_obj({}); }}", dst_name, o);
+                            if compact && !has_default_proto {
+                                let _ = writeln!(s, "  ts_compact_set_proto_init({}, {});", dst_name, proto_expr);
+                            }
                             if proto.is_some() && class_index_enabled() {
                                 let _ = writeln!(s, "  ts_instance_of_evaluation({});", dst_name);
                             }
@@ -25899,9 +32474,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         } else {
                             format!("  {1} sobj{0} = {{0}};", dst.0, cn)
                         };
-                        let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; sobj{1}.header.h.mark=0; sobj{1}.header.h.gen=2; ts_hdr_init_sized(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.proto={3}; sobj{1}.header.shape={4};", decl, dst.0, cn, proto_expr, shape);
-                        if class_index_enabled() {
-                            let _ = writeln!(s, "  sobj{}.header.cls={}u;", dst.0, class_index_word(c.0));
+                        if compact {
+                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; sobj{1}.header.h.mark=0; sobj{1}.header.h.gen=2; ts_hdr_init_compact(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.cls={3}u; sobj{1}.header.shape={4};", decl, dst.0, cn, cls_word, shape);
+                        } else {
+                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; sobj{1}.header.h.mark=0; sobj{1}.header.h.gen=2; ts_hdr_init_sized(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.proto={3}; sobj{1}.header.shape={4};", decl, dst.0, cn, proto_expr, shape);
+                            if class_index_enabled() {
+                                let _ = writeln!(s, "  sobj{}.header.cls={}u;", dst.0, cls_word);
+                            }
                         }
                         if !boxed.is_empty() {
                             let inits: Vec<String> = boxed
@@ -25911,35 +32490,55 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             let _ = writeln!(s, "  {}", inits.join(" "));
                         }
                         let _ = writeln!(s, "  {} = ts_obj(&sobj{});", dst_name, dst.0);
+                        if compact && !has_default_proto {
+                            let _ = writeln!(s, "  ts_compact_set_proto_init({}, {});", dst_name, proto_expr);
+                        }
                         if proto.is_some() && class_index_enabled() {
                             let _ = writeln!(s, "  ts_instance_of_evaluation({});", dst_name);
                         }
                     } else {
-                        if let Some(id) = alloc_site_id(site.0, st) {
-                            // the site's survival decides young or old at run
-                            // time (docs/site_pretenuring_design.md); the
-                            // runtime stores the prototype with the barrier an
-                            // old cell needs
-                            let f = if inline_alloc_enabled() { "ts_new_sized_site_in" } else { "ts_new_sized_site" };
-                            let _ = writeln!(s, "  {} = {}(sizeof({}), {}u, {});", dst_name, f, cn, id, proto_expr);
-                            // the typed pointer lives in a block of its own: a local allocated at two
-                            // sites of one function (hono's ssg, an async body resumed) would declare
-                            // it twice in one C scope
-                            let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
-                        } else {
-                            let alloc = if st == AllocStrategy::PretenuredHeap {
-                                "ts_new_sized_pretenured"
+                        if compact {
+                            if let Some(id) = alloc_site_id(site.0, st) {
+                                if has_default_proto {
+                                    let f = if inline_alloc_enabled() { "ts_new_compact_site_in" } else { "ts_new_compact_site" };
+                                    let _ = writeln!(s, "  {} = {}(sizeof({}), {}u, {}u);", dst_name, f, cn, id, cls_word);
+                                } else {
+                                    let _ = writeln!(s, "  {} = ts_new_compact_proto_site(sizeof({}), {}u, {}u, {});", dst_name, cn, id, cls_word, proto_expr);
+                                }
+                                let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
                             } else {
-                                "ts_new_sized"
-                            };
-                            let _ = writeln!(s, "  {} = {}(sizeof({}));", dst_name, alloc, cn);
-                            let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
-                            let _ = writeln!(s, "  hobj{}->header.proto={};", dst.0, proto_expr);
-                        }
-                        if class_index_enabled() {
-                            let _ = writeln!(s, "  hobj{}->header.cls={}u;", dst.0, class_index_word(c.0));
-                            if proto.is_some() {
+                                let alloc = if st == AllocStrategy::PretenuredHeap {
+                                    "ts_new_compact_pretenured"
+                                } else {
+                                    "ts_new_compact"
+                                };
+                                let p_arg = if has_default_proto { "TS_UNDEFINED" } else { &proto_expr };
+                                let _ = writeln!(s, "  {} = {}(sizeof({}), {}u, {});", dst_name, alloc, cn, cls_word, p_arg);
+                                let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
+                            }
+                            if proto.is_some() && class_index_enabled() {
                                 let _ = writeln!(s, "  ts_instance_of_evaluation({});", dst_name);
+                            }
+                        } else {
+                            if let Some(id) = alloc_site_id(site.0, st) {
+                                let f = if inline_alloc_enabled() { "ts_new_sized_site_in" } else { "ts_new_sized_site" };
+                                let _ = writeln!(s, "  {} = {}(sizeof({}), {}u, {});", dst_name, f, cn, id, proto_expr);
+                                let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
+                            } else {
+                                let alloc = if st == AllocStrategy::PretenuredHeap {
+                                    "ts_new_sized_pretenured"
+                                } else {
+                                    "ts_new_sized"
+                                };
+                                let _ = writeln!(s, "  {} = {}(sizeof({}));", dst_name, alloc, cn);
+                                let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
+                                let _ = writeln!(s, "  hobj{}->header.proto={};", dst.0, proto_expr);
+                            }
+                            if class_index_enabled() {
+                                let _ = writeln!(s, "  hobj{}->header.cls={}u;", dst.0, cls_word);
+                                if proto.is_some() {
+                                    let _ = writeln!(s, "  ts_instance_of_evaluation({});", dst_name);
+                                }
                             }
                         }
                         if !boxed.is_empty() {
@@ -25962,7 +32561,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             let _ = writeln!(s, "  {}", inits.join(" "));
                         }
                         let _ = writeln!(s, "  }}");
-                        if st == AllocStrategy::PretenuredHeap {
+                        if st == AllocStrategy::PretenuredHeap && !compact {
                             let _ = writeln!(s, "  ts_write_barrier({}, {});", dst_name, proto_expr);
                         }
                     }
@@ -27118,14 +33717,22 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 // ToInt32 of each operand, the 32-bit product as an int32: in line
                 // (the scanner's hashes call it once per character); TSAOT_IMUL_INLINE=0
                 // keeps the runtime call (the parity oracle)
-                "math.imul" if imul_inline_enabled() => (
-                    format!(
-                        "((double)(int32_t)((uint32_t){} * (uint32_t){}))",
-                        bi(0),
-                        bi(1)
-                    ),
-                    true,
-                ),
+                "math.imul" if imul_inline_enabled() => {
+                    let cast = if dst.is_some_and(|d| ctx.int_local.contains(&d.0)) {
+                        "(long long)"
+                    } else {
+                        "(double)"
+                    };
+                    (
+                        format!(
+                            "({}(int32_t)((uint32_t){} * (uint32_t){}))",
+                            cast,
+                            bi(0),
+                            bi(1)
+                        ),
+                        true,
+                    )
+                }
                 "math.imul" => (format!("ts_math_imul({}, {})", nc(0), nc(1)), true),
                 "math.maxArr" => (format!("ts_math_max_arr({})", v(0)), true),
                 "math.minArr" => (format!("ts_math_min_arr({})", v(0)), true),
@@ -27624,39 +34231,50 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     let o = v(0);
                     let cid: u32 = c.parse().unwrap_or(u32::MAX);
                     let dfs = class_dfs();
-                    if class_index_enabled() && dfs.ranged.contains(&cid) {
+                    let raw_bool = dst.is_some_and(|d| ctx.unboxed.contains(&d.0));
+                    let raw = if class_index_enabled() && dfs.ranged.contains(&cid) {
                         // a sized instance answers by its class's interval
                         // (docs/class_index_dispatch_design.md); anything else
                         // (no index, a class prototype's mark), or after a class
                         // prototype was relinked, walks its chain
                         let lo = dfs.index[&cid] + 1;
                         let span = dfs.span[&cid];
-                        // (the chain walk may run a Proxy's trap: a lazy frame
-                        // links around it)
-                        let check = if cold_paths_enabled() { "ts_instanceof_cold" } else { "ts_instanceof" };
-                        let walk = ctx.lazy_linked_int(&format!("{check}({o}, CLASS_PROTO[{c}])"));
-                        (
+                        if closed_no_proto_escape() {
+                            // Closed receivers + no getPrototypeOf: only sized instances of cid
+                            // or its subclasses have cls in [lo, lo+span), and cls==0 wraps above span.
                             format!(
-                                "ts_bool(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; {in_range} ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
+                                "(ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u)",
+                                o = o,
+                                lo = lo,
+                                span = span,
+                            )
+                        } else {
+                            // (the chain walk may run a Proxy's trap: a lazy frame
+                            // links around it)
+                            let check = if cold_paths_enabled() { "ts_instanceof_cold" } else { "ts_instanceof" };
+                            let walk = ctx.lazy_linked_int(&format!("{check}({o}, CLASS_PROTO[{c}])"));
+                            format!(
+                                "(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; {in_range} ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
                                 o = o,
                                 lo = lo,
                                 span = span,
                                 in_range = branch_hint("TS_RT_LIKELY", format!("((uint32_t)(_ci - 1u) < 0x7FFFFFFFu{})", relink_guard())),
                                 walk = walk
-                            ),
-                            false,
-                        )
+                            )
+                        }
                     } else {
                         let walk = ctx.lazy_linked_int(&format!("ts_instanceof({}, CLASS_PROTO[{}])", o, c));
-                        (
-                            format!(
-                                "ts_bool((ts_is_obj({o}) && ((ts_object*)ts_obj_ptr({o}))->proto == CLASS_PROTO[{c}]) || {walk})",
-                                o = o,
-                                c = c,
-                                walk = walk
-                            ),
-                            false,
+                        format!(
+                            "((ts_is_obj({o}) && ts_obj_proto((const ts_object*)ts_obj_ptr({o})) == CLASS_PROTO[{c}]) || {walk})",
+                            o = o,
+                            c = c,
+                            walk = walk
                         )
+                    };
+                    if raw_bool {
+                        (raw, true)
+                    } else {
+                        (format!("ts_bool({})", raw), false)
                     }
                 }
                 // x instanceof C with a Symbol.hasInstance hook: C[Symbol.hasInstance](x).
@@ -27665,7 +34283,14 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 // x instanceof <runtime constructor value>: Symbol.hasInstance then a
                 // prototype-chain walk against the class value's prototype (returns tsv bool).
                 "instanceof.dyn" => (format!("ts_instanceof_dyn({}, {})", v(0), v(1)), false),
-                "array.isArray" => (format!("ts_bool(ts_array_is_array({}))", v(0)), false),
+                "array.isArray" => {
+                    let raw = format!("ts_array_is_array({})", v(0));
+                    if dst.is_some_and(|d| ctx.unboxed.contains(&d.0)) {
+                        (raw, true)
+                    } else {
+                        (format!("ts_bool({})", raw), false)
+                    }
+                }
                 "array.pushHole" => (
                     format!("(ts_array_push_hole({}), TS_UNDEFINED)", v(0)),
                     false,
@@ -27790,6 +34415,31 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             };
             // (expr, is_numeric_result)
             let optional_end = has_defined(1);
+            let raw_bool = dst.is_some_and(|d| ctx.unboxed.contains(&d.0));
+            let wrap_bool = |raw: String| -> (String, bool) {
+                if raw_bool { (raw, true) } else { (format!("ts_bool({})", raw), false) }
+            };
+            if let Some(leave) = &ctx.entry_leave {
+                match builtin.as_str() {
+                    "map.get" | "map.has" | "map.size" => {
+                        let _ = writeln!(
+                            s,
+                            "  if (TS_RT_UNLIKELY(!ts_is_obj({r}) || ((ts_gc_header*)ts_obj_ptr({r}))->kind != TS_KIND_MAP || ((ts_map*)ts_obj_ptr({r}))->weak)) {{ {leave} }}",
+                            r = r,
+                            leave = leave
+                        );
+                    }
+                    "set.has" | "set.size" => {
+                        let _ = writeln!(
+                            s,
+                            "  if (TS_RT_UNLIKELY(!ts_is_obj({r}) || ((ts_gc_header*)ts_obj_ptr({r}))->kind != TS_KIND_SET || ((ts_set_t*)ts_obj_ptr({r}))->weak)) {{ {leave} }}",
+                            r = r,
+                            leave = leave
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let (expr, numeric): (String, bool) = match builtin.as_str() {
                 "string.toUpperCase" => (format!("ts_unicode_toupper_tsv({})", r), false),
                 "string.toLowerCase" => (format!("ts_unicode_tolower_tsv({})", r), false),
@@ -27817,16 +34467,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     format!("ts_str_indexof_fast({}, {}, {}, {})", r, v(0), n(1), has(1)),
                     true,
                 ),
-                "string.includes" => (
-                    format!(
-                        "ts_bool(ts_str_includes({}, {}, {}, {}))",
-                        r,
-                        v(0),
-                        n(1),
-                        has(1)
-                    ),
-                    false,
-                ),
+                "string.includes" => wrap_bool(format!(
+                    "ts_str_includes({}, {}, {}, {})",
+                    r,
+                    v(0),
+                    n(1),
+                    has(1)
+                )),
                 "string.charAt" => (format!("ts_str_charat({}, {})", r, n(0)), false),
                 "string.charCodeAt" => {
                     let index = args.first().map(|a| ctx.numc(a.0)).unwrap_or_else(|| "0".into());
@@ -27903,17 +34550,14 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     format!("{}ts_array_indexof({}, {}, {}, {})", boxed_from("-1.0 : "), r, v(0), n(1), has(1)),
                     true,
                 ),
-                "array.includes" => (
-                    format!(
-                        "ts_bool({}ts_array_includes({}, {}, {}, {}))",
-                        boxed_from("0 : "),
-                        r,
-                        v(0),
-                        n(1),
-                        has(1)
-                    ),
-                    false,
-                ),
+                "array.includes" => wrap_bool(format!(
+                    "{}ts_array_includes({}, {}, {}, {})",
+                    boxed_from("0 : "),
+                    r,
+                    v(0),
+                    n(1),
+                    has(1)
+                )),
                 "array.slice" => (
                     format!("ts_array_slice_method({}, {}, {}, {})", r, n(0), n(1), optional_end),
                     false,
@@ -28056,26 +34700,23 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     format!("ts_array_tospliced({}, {}, 0, 0, {})", r, n(0), v(1)),
                     false,
                 ),
-                "string.startsWith" => (
-                    format!(
-                        "ts_bool(ts_str_startswith({}, {}, {}, {}))",
-                        r,
-                        v(0),
-                        n(1),
-                        has(1)
-                    ),
-                    false,
-                ),
-                "string.endsWith" => (
-                    format!(
-                        "ts_bool(ts_str_endswith({}, {}, {}, {}))",
-                        r,
-                        v(0),
-                        n(1),
-                        has_defined(1)
-                    ),
-                    false,
-                ),
+                "string.startsWith" => {
+                    let raw = if args.len() < 2 {
+                        format!("ts_str_startswith_i64({}, {}, 0LL)", r, v(0))
+                    } else if ctx.int_local.contains(&args[1].0) {
+                        format!("ts_str_startswith_i64({}, {}, (long long)d{})", r, v(0), args[1].0)
+                    } else {
+                        format!("ts_str_startswith({}, {}, {}, {})", r, v(0), n(1), has(1))
+                    };
+                    wrap_bool(raw)
+                }
+                "string.endsWith" => wrap_bool(format!(
+                    "ts_str_endswith({}, {}, {}, {})",
+                    r,
+                    v(0),
+                    n(1),
+                    has_defined(1)
+                )),
                 "string.padStart" => (
                     format!(
                         "ts_str_padstart({}, {}, {})",
@@ -28437,9 +35078,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     format!("ts_map_get_num({}, {})", r, ctx.numc_double(args[0].0)),
                     false,
                 ),
-                "map.has" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => (
-                    format!("ts_bool(ts_map_has_num({}, {}))", r, ctx.numc_double(args[0].0)),
-                    false,
+                "map.has" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => wrap_bool(
+                    format!("ts_map_has_num({}, {})", r, ctx.numc_double(args[0].0)),
                 ),
                 // a key the program types as a string or as a reference: the
                 // indexed collection's probe in line (ts_rt.h ts_map_get_str ...;
@@ -28452,16 +35092,14 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     format!("ts_map_get_ref({}, {})", r, v(0)),
                     false,
                 ),
-                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
-                    format!("ts_bool(ts_map_has_str({}, {}))", r, v(0)),
-                    false,
+                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => wrap_bool(
+                    format!("ts_map_has_str({}, {})", r, v(0)),
                 ),
-                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
-                    format!("ts_bool(ts_map_has_ref({}, {}))", r, v(0)),
-                    false,
+                "map.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => wrap_bool(
+                    format!("ts_map_has_ref({}, {})", r, v(0)),
                 ),
                 "map.get" => (format!("ts_map_get({}, {})", r, v(0)), false),
-                "map.has" => (format!("ts_bool(ts_map_has({}, {}))", r, v(0)), false),
+                "map.has" => wrap_bool(format!("ts_map_has({}, {})", r, v(0))),
                 "map.delete" => (format!("ts_bool(ts_map_delete({}, {}))", r, v(0)), false),
                 "map.clear" => (format!("({{ ts_map_clear({}); TS_UNDEFINED; }})", r), false),
                 "map.keys" => (format!("ts_map_keys({})", r), false),
@@ -28477,9 +35115,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 // the indexed weak map's identity probe in line (ts_rt.h ts_weakmap_get_ref; a key that
                 // is not an object or function, or a map still linear, takes the general entry)
                 "weakmap.get" if map_key_inline_enabled() => (format!("ts_weakmap_get_ref({}, {})", r, v(0)), false),
-                "weakmap.has" if map_key_inline_enabled() => (format!("ts_bool(ts_weakmap_has_ref({}, {}))", r, v(0)), false),
+                "weakmap.has" if map_key_inline_enabled() => wrap_bool(format!("ts_weakmap_has_ref({}, {})", r, v(0))),
                 "weakmap.get" => (format!("ts_weakmap_get({}, {})", r, v(0)), false),
-                "weakmap.has" => (format!("ts_bool(ts_weakmap_has({}, {}))", r, v(0)), false),
+                "weakmap.has" => wrap_bool(format!("ts_weakmap_has({}, {})", r, v(0))),
                 "weakmap.delete" => (format!("ts_bool(ts_weakmap_delete({}, {}))", r, v(0)), false),
                 // ---- Set ----
                 "set.add" if map_num_inline_enabled() && args.first().map_or(false, |a| ctx.unboxed.contains(&a.0)) => (
@@ -28495,15 +35133,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     false,
                 ),
                 "set.add" => (format!("ts_set_add({}, {})", r, v(0)), false),
-                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => (
-                    format!("ts_bool(ts_set_has_str({}, {}))", r, v(0)),
-                    false,
+                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.str_keys.contains(&a.0)) => wrap_bool(
+                    format!("ts_set_has_str({}, {})", r, v(0)),
                 ),
-                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => (
-                    format!("ts_bool(ts_set_has_ref({}, {}))", r, v(0)),
-                    false,
+                "set.has" if map_key_inline_enabled() && args.first().map_or(false, |a| ctx.typed_locals.ref_keys.contains(&a.0)) => wrap_bool(
+                    format!("ts_set_has_ref({}, {})", r, v(0)),
                 ),
-                "set.has" => (format!("ts_bool(ts_set_has({}, {}))", r, v(0)), false),
+                "set.has" => wrap_bool(format!("ts_set_has({}, {})", r, v(0))),
                 "set.delete" => (format!("ts_bool(ts_set_delete({}, {}))", r, v(0)), false),
                 "set.clear" => (format!("({{ ts_set_clear({}); TS_UNDEFINED; }})", r), false),
                 "set.keys" => (format!("ts_set_keys({})", r), false),
@@ -28522,7 +35158,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 ),
                 // ---- WeakSet ----
                 "weakset.add" => (format!("ts_weakset_add({}, {})", r, v(0)), false),
-                "weakset.has" => (format!("ts_bool(ts_weakset_has({}, {}))", r, v(0)), false),
+                "weakset.has" => wrap_bool(format!("ts_weakset_has({}, {})", r, v(0))),
                 "weakset.delete" => (format!("ts_bool(ts_weakset_delete({}, {}))", r, v(0)), false),
                 other => {
                     let _ = writeln!(s, "  ts_unsupported_builtin(\"{}\");", other);
@@ -28607,7 +35243,13 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 }
                 return;
             }
-            let (class, hinted) = receiver_class(ctx, obj.0, *cls, field.0);
+            let load_addr = inst as *const Inst as usize;
+            let eff_cls = if *cls == 0 {
+                ctx.narrowed_fields.get(&load_addr).map(|&nc| nc + 1).unwrap_or(0)
+            } else {
+                *cls
+            };
+            let (class, hinted) = receiver_class(ctx, obj.0, eff_cls, field.0);
             if let Some(c) = class {
                 if let Some(off) = struct_offset_for(ctx, obj.0, c, field.0, &hinted) {
                     let cn = field_struct(c, field.0, ctx.classes);
@@ -28618,7 +35260,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // method's this) routes `this.field` through ts_get. The
                     // g_typed_slow gate keeps the direct struct path for every
                     // program that never creates one.
-                    let guard = if field_guard_proven || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
+                    let narrowed_ok = narrowed_class_covers(ctx, load_addr, c)
+                        || (ctx.narrowed_obj_fields.contains(&load_addr) && guard_noreturn(&hinted, &obj_name, c));
+                    let guard = if field_guard_proven || narrowed_ok || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
                     // a hinted receiver may be null or undefined, and so may a
                     // method's `this` once it can be called bare: the read throws
                     // (the frozen emitter's ts_get under TSAOT_TYPED_SLOW=0)
@@ -28659,7 +35303,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 // a class the program dispatches dynamically: the receiver is a
                 // sized instance, never a shaped object, so its site probes the
                 // sized entry in line (docs/pic_sized_inline_design.md)
-                if sized_pic_inline_enabled() && prop_pic_enabled() && !ctx.lazy_homes {
+                if sized_pic_inline_enabled() && ctx.use_pic && !ctx.lazy_homes {
                     let pic = ctx.fresh_label();
                     let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
                     let e = if ctx.lazy_frame {
@@ -28823,7 +35467,12 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 }
                 return;
             }
-            let (class, hinted) = receiver_class(ctx, obj.0, *cls, field.0);
+            let eff_cls = if *cls == 0 {
+                ctx.narrowed_fields.get(&addr).map(|&nc| nc + 1).unwrap_or(0)
+            } else {
+                *cls
+            };
+            let (class, hinted) = receiver_class(ctx, obj.0, eff_cls, field.0);
             if let Some(c) = class {
                 if let Some(off) = struct_offset_for(ctx, obj.0, c, field.0, &hinted) {
                     let cn = field_struct(c, field.0, ctx.classes);
@@ -28834,7 +35483,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // frozen instance throws as strict JS does (the dynamic
                     // paths test the same bit before they store).
                     let obj_name = ctx.val(obj.0);   // boxed: a lie can leave a number behind a class type
-                    let guard = if field_guard_proven || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
+                    let narrowed_ok = narrowed_class_covers(ctx, addr, c)
+                        || (ctx.narrowed_obj_fields.contains(&addr) && guard_noreturn(&hinted, &obj_name, c));
+                    let guard = if field_guard_proven || narrowed_ok || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
                     // Two tests, in this order: a receiver that is not the struct takes the generic store
                     // (which answers for whatever it is, a frozen object and undefined among them: the frozen
                     // bit is read off a struct only, never off a value that may be no object), then a frozen
@@ -28847,11 +35498,15 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         let _ = writeln!(s, "  if (TS_RT_UNLIKELY({})) {{ {} }} else", guard, slow);
                     }
                     let internal = ctx.classes.get(&c).is_some_and(|cd| fast_internal_ctx(cd));
-                    if frozen_tests_on() && (!internal || may_freeze_ctx()) && !ctx.frozen_elide.contains(&addr) {
+                    let elided_frozen = ctx.frozen_elide.contains(&addr);
+                    if frozen_tests_on() && (!internal || may_freeze_ctx()) && !elided_frozen {
                         let slow = ctx.lazy_linked_stmt(&format!("ts_throw_frozen_field({}, {})", obj_name, field.0));
                         let _ = writeln!(s, "  if (TS_RT_UNLIKELY(ts_store_frozen({}))) {{ {} }} else", obj_name, slow);
                     }
                     let _ = writeln!(s, "  {{");
+                    if elided_frozen && proof_check_enabled() && (!internal || may_freeze_ctx()) {
+                        let _ = writeln!(s, "    ts_proof_check_unfrozen({}, \"store_f{}\", {});", obj_name, field.0, obj.0);
+                    }
                     let _ = writeln!(s, "    (({}*)ts_obj_ptr({}))->{} = {};", cn, obj_name, off, rhs);
                     if kind == FieldKind::Boxed {
                         emit_field_store_barrier(s, &obj_name, &rhs, ctx.non_heap_locals.contains(&src.0));
@@ -28860,7 +35515,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     return;
                 }
                 // a class the program dispatches dynamically: the sized entry in line
-                if sized_pic_inline_enabled() && prop_pic_enabled() && !ctx.lazy_homes {
+                if sized_pic_inline_enabled() && ctx.use_pic && !ctx.lazy_homes {
                     let pic = ctx.fresh_label();
                     let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
                     if ctx.lazy_frame {
@@ -28886,6 +35541,39 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             let _ = writeln!(s, "  ts_set({}, 0, {});", ctx.val(arr.0), ctx.val(src.0));
         }
         Inst::LoadIndex { dst, arr, index, elem } => {
+            if let Some(leave) = &ctx.entry_leave {
+                if !ctx.json_locals.contains(&arr.0) && ctx.unboxed.contains(&index.0) && ctx.int_local.contains(&index.0) {
+                    let a = ctx.val(arr.0);
+                    let i = format!("d{}", index.0);
+                    if *elem != 0 {
+                        let _ = writeln!(
+                            s,
+                            "  {{ double _tv; if (TS_RT_UNLIKELY(!ts_ta_try_load_i({a}, {i}, {e}, &_tv))) {{ {leave} }} {set} }}",
+                            a = a,
+                            i = i,
+                            e = *elem - 1,
+                            leave = leave,
+                            set = if ctx.unboxed.contains(&dst.0) {
+                                ctx.set_num(dst.0, "_tv").trim().to_string()
+                            } else {
+                                let boxer = if *elem - 1 <= 6 { nonnan_boxer() } else { "ts_num" };
+                                ctx.set_val(dst.0, &format!("{}(_tv)", boxer)).trim().to_string()
+                            }
+                        );
+                        return;
+                    } else if index_keys_enabled() {
+                        let _ = writeln!(
+                            s,
+                            "  {{ tsv _el; if (TS_RT_UNLIKELY(!ts_array_get_pure_try({a}, {i}, &_el))) {{ {leave} }} {set} }}",
+                            a = a,
+                            i = i,
+                            leave = leave,
+                            set = ctx.set_val(dst.0, "_el").trim()
+                        );
+                        return;
+                    }
+                }
+            }
             if *elem != 0 && !ctx.json_locals.contains(&arr.0) {
                 emit_view_load(s, ctx, dst.0, arr.0, index.0, *elem - 1);
                 return;
@@ -28933,7 +35621,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         if inline { "ts_array_get_inline_lazy" } else { "ts_array_get_lazy" },
                         sfx, a, i, ctx.frame_nslots
                     )
-                } else if inline && int_key && ctx.known_arrays.contains(&arr.0) {
+                } else if inline && int_key && (ctx.known_arrays.contains(&arr.0) || (ctx.maybe_arrays.contains(&arr.0) && ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize)))) {
                     format!("ts_array_get_known({}, {})", a, i)
                 } else if inline && int_key && ctx.maybe_arrays.contains(&arr.0) {
                     format!("ts_array_get_maybe({}, {})", a, i)
@@ -28988,8 +35676,10 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             if index_keys_enabled() {
                 let int_key = ctx.unboxed.contains(&index.0) && ctx.int_local.contains(&index.0);
                 let i = if int_key { format!("d{}", index.0) } else { ctx.num(index.0) };
+                let arr_known = ctx.known_arrays.contains(&arr.0)
+                    || (ctx.maybe_arrays.contains(&arr.0) && ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize)));
                 let f = match (inline_index_enabled(), int_key) {
-                    (true, true) if ctx.known_arrays.contains(&arr.0) => "ts_array_set_known",
+                    (true, true) if arr_known => "ts_array_set_known",
                     (true, true) if ctx.maybe_arrays.contains(&arr.0) => "ts_array_set_maybe",
                     (true, true) => "ts_array_set_inline",
                     (true, false) => "ts_array_set_inline_f64",
@@ -29015,7 +35705,21 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 );
                 return;
             }
-            let len = if ctx.known_arrays.contains(&arr.0) {
+            let arr_known = ctx.known_arrays.contains(&arr.0)
+                || (ctx.maybe_arrays.contains(&arr.0) && ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize)));
+            if let Some(leave) = &ctx.entry_leave {
+                let arr_val = ctx.val(arr.0);
+                let expr = if arr_known {
+                    format!("ts_array_len_known({arr_val})")
+                } else if ctx.maybe_arrays.contains(&arr.0) {
+                    format!("((TS_RT_UNLIKELY(!ts_is_obj({arr_val}))) ? ({{ {leave} 0u; }}) : ts_array_len_known({arr_val}))")
+                } else {
+                    format!("((TS_RT_UNLIKELY(!ts_is_indexed_array_fast({arr_val}))) ? ({{ {leave} 0u; }}) : ts_array_len_known({arr_val}))")
+                };
+                s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
+                return;
+            }
+            let len = if arr_known {
                 "ts_array_len_known"
             } else if ctx.maybe_arrays.contains(&arr.0) {
                 "ts_array_len_maybe"
@@ -29040,6 +35744,14 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     .exact_len
                     .map(|n| format!("(ss_fast{} ? {} : ss_len{})", spec.root, n, spec.root))
                     .unwrap_or_else(|| format!("ss_len{}", spec.root));
+                s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
+                return;
+            }
+            if let Some(leave) = &ctx.entry_leave {
+                let src_val = ctx.val(src.0);
+                let expr = format!(
+                    "((TS_RT_UNLIKELY(!ts_is_str({src_val}))) ? ({{ {leave} 0u; }}) : ts_str_len_fast({src_val}))"
+                );
                 s.push_str(&ctx.set_num_nonnan(dst.0, &expr));
                 return;
             }
@@ -29085,7 +35797,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 }
                 return;
             }
-            if prop_pic_enabled() {
+            if ctx.use_pic {
                 if let Some(units) = ctx.const_keys.get(&key.0) {
                     // a constant key: the named cache, as `obj.name` on an untyped receiver takes it
                     let k = emit_const_key_open(s, units, ctx);
@@ -29130,7 +35842,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             }
         }
         Inst::StoreFieldDynamic { obj, key, src } => {
-            if prop_pic_enabled() {
+            if ctx.use_pic {
                 if let Some(units) = ctx.const_keys.get(&key.0) {
                     let k = emit_const_key_open(s, units, ctx);
                     emit_store_field_generic_key(s, obj.0, &k, src.0, ctx, false);
@@ -29253,9 +35965,11 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             ));
         }
         Inst::ArrayPush { arr, src } => {
+            let arr_known = ctx.known_arrays.contains(&arr.0)
+                || (ctx.maybe_arrays.contains(&arr.0) && ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize)));
             let push_fn = if !push_inline_enabled() {
                 "ts_array_push"
-            } else if ctx.known_arrays.contains(&arr.0) {
+            } else if arr_known {
                 "ts_array_push_known"
             } else if ctx.maybe_arrays.contains(&arr.0) {
                 "ts_array_push_maybe"
@@ -29270,10 +35984,12 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
         // the target is loop_labels[len-1-up].
         Inst::Break { up } | Inst::Continue { up } => {
             let ll = ctx.loop_labels.borrow();
-            let (top, end, eh_depth) = ll[ll.len() - 1 - *up as usize];
+            let (top, end, eh_depth, sw_depth) = ll[ll.len() - 1 - *up as usize];
             let pop_str =
                 "ts_eh_pop(); ".repeat(ctx.eh_depth.get().saturating_sub(eh_depth) as usize);
-            if *up == 0 {
+            let in_inner_switch = matches!(inst, Inst::Break { .. })
+                && (ctx.switch_depth.get() > sw_depth || ctx.ta_prefix.borrow().is_some());
+            if *up == 0 && !in_inner_switch {
                 let keyword = if matches!(inst, Inst::Break { .. }) {
                     "break"
                 } else {
@@ -29378,6 +36094,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         method.0,
                         method_field.map(|f| f.0),
                         ctx.wksym,
+                        ctx.use_pic,
                     );
                     format!("ts_call_method(_mv, _a, _argc)")
                 }
@@ -29436,6 +36153,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     if nullish_receivers_mode() & 2 != 0
                         && ctx.this_local != Some(r.0)
                         && !ctx.fresh_objects.contains(&r.0)
+                        && !ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize))
                         && !ctx.json_locals.contains(&r.0)
                         && !ctx.unboxed.contains(&r.0)
                     {
@@ -29530,17 +36248,57 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                         format!("(long long)({})", ctx.num(*a))
                                     }
                                 }
+                                ParamKind::I32 => {
+                                    if ctx.int_local.contains(a) {
+                                        format!("(long long)(int32_t)(uint32_t)d{}", a)
+                                    } else {
+                                        format!("(long long)ts_to_int32({})", ctx.num(*a))
+                                    }
+                                }
+                                ParamKind::Bool => ctx.truthy_arg(*a),
                             },
                             None => match kind {
                                 ParamKind::Boxed => "TS_UNDEFINED".to_string(),
                                 ParamKind::F64 => "0.0".to_string(),
-                                ParamKind::I64 => "0".to_string(),
+                                ParamKind::I64 | ParamKind::I32 => "0LL".to_string(),
+                                ParamKind::Bool => "0".to_string(),
                             },
                         })
                         .collect();
                     let call = format!("{}_d({})", ctx.fn_name_of(func.0), parts.join(", "));
                     s.push_str(&ctx.set_call_result(dst, &call, sig.ret));
                     return;
+                }
+            }
+            if let CalleeRef::Method { recv_class, method, method_field, .. } = callee {
+                if recv.is_some() && !wide_body() {
+                    let plan = VT_PLANS.with(|p| p.borrow().get(&(recv_class.0, method.0)).cloned());
+                    if let Some(plan) = plan {
+                        if plan.single_fn.is_some() && plan.sig.is_some() {
+                            emit_vtable_call(s, ctx, &plan, &argv, dst);
+                            let _ = writeln!(s, "      tsv _a[{}];", argv.len().max(1));
+                            for (i, a) in argv.iter().enumerate() {
+                                let _ = writeln!(s, "      _a[{}] = {};", i, ctx.val(*a));
+                            }
+                            let fk = method_field.map_or("UINT32_MAX".to_string(), |f| format!("{}u", f.0));
+                            let nf = method_field.map_or(0u32, |f| f.0);
+                            let call = format!(
+                                "ts_vtable_fallback_call(_a, {}, {}, {}, {}u)",
+                                argv.len(),
+                                fk,
+                                method_key_str(method.0, ctx.wksym),
+                                nf
+                            );
+                            match dst {
+                                Some(d) => s.push_str(&ctx.set_val(d.0, &call)),
+                                None => {
+                                    let _ = writeln!(s, "      {};", call);
+                                }
+                            }
+                            s.push_str("    }\n    }\n");
+                            return;
+                        }
+                    }
                 }
             }
             let callee_ncap = match callee {
@@ -29565,14 +36323,21 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             if ncap > 0 {
                 s.push_str("    g_ts_cur_env = _e;\n");
             }
-            if let CalleeRef::Method { recv_class, method, recv_stable: true, method_field } = callee {
+            if let CalleeRef::Method { recv_class, method, method_field, .. } = callee {
                 // (a wide body's arguments are in no parameter's fact: the lookup, whose callee tests them)
                 if recv.is_some() && !wide_body() {
                     let plan = VT_PLANS.with(|p| p.borrow().get(&(recv_class.0, method.0)).cloned());
                     if let Some(plan) = plan {
                         emit_vtable_call(s, ctx, &plan, argv, dst);
-                        emit_method_value_lookup(s, "_a[0]", method.0, method_field.map(|f| f.0), ctx.wksym);
-                        let call = format!("{}(_mv, _a, {})", call_method_fn(), argv.len());
+                        let fk = method_field.map_or("UINT32_MAX".to_string(), |f| format!("{}u", f.0));
+                        let nf = method_field.map_or(0u32, |f| f.0);
+                        let call = format!(
+                            "ts_vtable_fallback_call(_a, {}, {}, {}, {}u)",
+                            argv.len(),
+                            fk,
+                            method_key_str(method.0, ctx.wksym),
+                            nf
+                        );
                         match dst {
                             Some(d) => s.push_str(&ctx.set_val(d.0, &call)),
                             None => {
@@ -29640,7 +36405,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // "The method of a dynamic call"); other receivers take the two
                     // cached reads inside it.
                     let sized_cache = method_sized_cache_enabled()
-                        && prop_pic_enabled()
+                        && ctx.use_pic
                         && recv.is_some()
                         && recv_class.0 != u32::MAX
                         && ctx.classes.contains_key(&recv_class.0);
@@ -29672,7 +36437,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         (false, Some(mf))
                             if method_site_ic_enabled()
                                 && method_sized_cache_enabled()
-                                && prop_pic_enabled()
+                                && ctx.use_pic
                                 && recv.is_some() =>
                         {
                             // a receiver the program does not type as a class (an interface,
@@ -29697,6 +36462,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             method.0,
                             method_field.map(|f| f.0),
                             ctx.wksym,
+                            ctx.use_pic,
                         ),
                     }
                     // the site's known callees: the guards and the direct entries, the
@@ -29939,7 +36705,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     s.push_str(&ctx.set_val(dst.0, &strlit_expr(units, id)));
                 }
                 ConstVal::Undef => {
-                    s.push_str(&ctx.set_val(dst.0, "TS_UNDEFINED"));
+                    if !ctx.unboxed.contains(&dst.0) {
+                        s.push_str(&ctx.set_val(dst.0, "TS_UNDEFINED"));
+                    }
                 }
                 ConstVal::Null => {
                     s.push_str(&ctx.set_val(dst.0, "TS_NULL"));
@@ -29976,15 +36744,19 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 s.push_str(&ctx.set_val(dst.0, &call));
                 return;
             }
-            // integer fast path: both operands int-typed and op int-closed
+            // integer fast path: both operands int-typed and op int-closed (or a TypedArray
+            // integer load with INT64_MIN OOB sentinel compared for equality against an int_local)
             let both_int = ctx.int_local.contains(&lhs.0) && ctx.int_local.contains(&rhs.0);
+            let ta_eq_fast = matches!(op.as_str(), "==" | "!=" | "===" | "!==")
+                && ((ctx.ta_int_cmp.contains(&lhs.0) && ctx.int_local.contains(&rhs.0))
+                    || (ctx.int_local.contains(&lhs.0) && ctx.ta_int_cmp.contains(&rhs.0)));
             let dst_int = ctx.int_local.contains(&dst.0);
             let is_cmp_fast = matches!(
                 op.as_str(),
                 "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!=="
             );
             let is_i64_arith_fast = dst_int && matches!(op.as_str(), "+" | "-" | "*");
-            if both_int && (is_cmp_fast || is_i64_arith_fast) {
+            if (both_int && (is_cmp_fast || is_i64_arith_fast)) || ta_eq_fast {
                 let (l, r) = (format!("d{}", lhs.0), format!("d{}", rhs.0));
                 let cop = match op.as_str() {
                     "===" => "==",
@@ -30331,6 +37103,30 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 "**" => format!("{}({}, {})", if ieee754_math_enabled() { "ts_m_pow" } else { "pow" }, l, r),
                 _ => "0".to_string(),
             };
+            // JS bitwise ops into an integer destination (`int_local` or `int32_use`):
+            // compute directly as int32/uint32 without a `(double)` roundtrip.
+            if matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>" | ">>>")
+                && (ctx.int_local.contains(&dst.0) || (int32_codegen_enabled() && ctx.int32_use.contains(&dst.0)))
+            {
+                let iexpr = match op.as_str() {
+                    "&" => format!("((int32_t){} & (int32_t){})", ctx.bitwise_operand(lhs.0), ctx.bitwise_operand(rhs.0)),
+                    "|" => format!("((int32_t){} | (int32_t){})", ctx.bitwise_operand(lhs.0), ctx.bitwise_operand(rhs.0)),
+                    "^" => format!("((int32_t){} ^ (int32_t){})", ctx.bitwise_operand(lhs.0), ctx.bitwise_operand(rhs.0)),
+                    "<<" => format!("((int32_t)((uint32_t){} << {}))", ctx.bitwise_operand(lhs.0), ctx.shift_count(rhs.0)),
+                    ">>" => format!("((int32_t){} >> {})", ctx.bitwise_operand(lhs.0), ctx.shift_count(rhs.0)),
+                    ">>>" => {
+                        let u = format!("((uint32_t){} >> {})", ctx.bitwise_operand(lhs.0), ctx.shift_count(rhs.0));
+                        if ctx.int_local.contains(&dst.0) {
+                            format!("(long long){u}")
+                        } else {
+                            format!("(int32_t){u}")
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let _ = writeln!(s, "  d{} = {};", dst.0, iexpr);
+                return;
+            }
             // comparison/equality results are booleans: when stored boxed, box as
             // a JS boolean (ts_bool) so `console.log(a < b)` prints true/false, not
             // 1/0. Unboxed int destinations keep the raw 0/1.
@@ -30383,8 +37179,18 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             // ToInt32(NaN)=0). Matches the binary bitwise ops. Unboxed
                             // operands render `d{id}` for both, so hot paths are unchanged.
                             "~" => {
-                                if ctx.int32_use.contains(&operand.0) {
+                                if ctx.int_local.contains(&dst.0) {
+                                    if ctx.int32_use.contains(&operand.0) {
+                                        format!("((long long)(~(int32_t)d{}))", operand.0)
+                                    } else if ctx.int_local.contains(&operand.0) {
+                                        format!("((long long)(~(int32_t)(uint32_t)d{}))", operand.0)
+                                    } else {
+                                        format!("((long long)(~ts_to_int32({})))", ctx.numc(operand.0))
+                                    }
+                                } else if ctx.int32_use.contains(&operand.0) {
                                     format!("((double)(~(int32_t)d{}))", operand.0)
+                                } else if ctx.int_local.contains(&operand.0) {
+                                    format!("((double)(~(int32_t)(uint32_t)d{}))", operand.0)
                                 } else {
                                     format!("((double)(~ts_to_int32({})))", ctx.numc(operand.0))
                                 }
@@ -30669,14 +37475,32 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 if reused {
                     continue;
                 }
-                let _ = writeln!(
-                    s,
-                    "  ts_typedarray* _tah{a}_{t} = ts_ta_as({v}, {e}); uint32_t _tal{a}_{t} = _tah{a}_{t} ? _tah{a}_{t}->length : 0u; (void)_tal{a}_{t}; uint8_t* _tad{a}_{t} = _tah{a}_{t} ? _tah{a}_{t}->data : NULL; (void)_tad{a}_{t};",
-                    a = arr,
-                    t = top,
-                    v = ctx.val(*arr),
-                    e = elem
-                );
+                if ctx.known_typedarrays.get(arr) == Some(elem) {
+                    let _ = writeln!(
+                        s,
+                        "  ts_typedarray* _tah{a}_{t} = (ts_typedarray*)ts_obj_ptr({v}); uint32_t _tal{a}_{t} = _tah{a}_{t}->length; (void)_tal{a}_{t}; uint8_t* _tad{a}_{t} = _tah{a}_{t}->data; (void)_tad{a}_{t};",
+                        a = arr,
+                        t = top,
+                        v = ctx.val(*arr)
+                    );
+                } else if ctx.maybe_typedarrays.get(arr) == Some(elem) {
+                    let _ = writeln!(
+                        s,
+                        "  ts_typedarray* _tah{a}_{t} = ts_is_obj({v}) ? (ts_typedarray*)ts_obj_ptr({v}) : NULL; uint32_t _tal{a}_{t} = _tah{a}_{t} ? _tah{a}_{t}->length : 0u; (void)_tal{a}_{t}; uint8_t* _tad{a}_{t} = _tah{a}_{t} ? _tah{a}_{t}->data : NULL; (void)_tad{a}_{t};",
+                        a = arr,
+                        t = top,
+                        v = ctx.val(*arr)
+                    );
+                } else {
+                    let _ = writeln!(
+                        s,
+                        "  ts_typedarray* _tah{a}_{t} = ts_ta_as({v}, {e}); uint32_t _tal{a}_{t} = _tah{a}_{t} ? _tah{a}_{t}->length : 0u; (void)_tal{a}_{t}; uint8_t* _tad{a}_{t} = _tah{a}_{t} ? _tah{a}_{t}->data : NULL; (void)_tad{a}_{t};",
+                        a = arr,
+                        t = top,
+                        v = ctx.val(*arr),
+                        e = elem
+                    );
+                }
                 hoist_saved.push((*arr, ctx.ta_hoisted.borrow_mut().insert(*arr, (*elem, top))));
             }
             // the proven ranges of the inner prefix loops and of the direct accesses
@@ -30693,7 +37517,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             }
             ctx.loop_labels
                 .borrow_mut()
-                .push((top, end, ctx.eh_depth.get()));
+                .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
             ctx.loop_mod_residues.borrow_mut().push(residue_map);
             if residues.is_empty() {
                 if let Some(plan) = ta_loop_plan(cond.0, cond_body, body, ctx, &hoisted) {
@@ -30770,7 +37594,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             else_body,
         } => {
             if let Some(chain) = ctx.switch_plan.heads.get(&(inst as *const Inst as usize)) {
-                emit_switch_chain(s, chain, ctx);
+                emit_switch_chain(s, chain, inst, ctx);
                 return;
             }
             let _ = writeln!(s, "  if ({}) {{", ctx.truthy(cond.0));

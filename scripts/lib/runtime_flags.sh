@@ -33,3 +33,20 @@ if [[ "${TSAOT_COMPACT_ARRAYS:-1}" == 0 ]]; then
   CC="$CC -DTSAOT_COMPACT_ARRAYS=0"
   if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTSAOT_COMPACT_ARRAYS=0"; fi
 fi
+# OS-thread isolate workers (docs/threads_design.md): TSAOT_THREADS=1 selects
+# TS_ISO_MODE (3 on Darwin arm64, 1 elsewhere) and enables per-isolate C emission.
+if [[ "${TSAOT_THREADS:-0}" == "1" ]]; then
+  export TSAOT_ISOLATE=1
+  if [[ -z "${TSAOT_ISO_MODE:-}" ]]; then
+    if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+      TSAOT_ISO_MODE=3
+    else
+      TSAOT_ISO_MODE=1
+    fi
+  fi
+  CC="$CC -DTS_ISO_MODE=$TSAOT_ISO_MODE"
+  if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTS_ISO_MODE=$TSAOT_ISO_MODE"; fi
+elif [[ -n "${TSAOT_ISO_MODE:-}" && "${TSAOT_ISO_MODE}" != "0" ]]; then
+  CC="$CC -DTS_ISO_MODE=$TSAOT_ISO_MODE"
+  if [[ -n "${GEN_CC:-}" ]]; then GEN_CC="$GEN_CC -DTS_ISO_MODE=$TSAOT_ISO_MODE"; fi
+fi

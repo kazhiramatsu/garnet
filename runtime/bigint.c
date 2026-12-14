@@ -461,7 +461,11 @@ tsv ts_bigint_to_string(tsv v, int radix){
 /* A literal's text, decimal: one cell per text, kept for the program's run. */
 tsv ts_bigint_literal(const char* text){
   typedef struct lit { struct lit* next; const char* text; tsv v; int rooted; } lit;
+#if TS_ISO_MODE
+  lit** table = (lit**)ISO()->bigint_lit_table;
+#else
   static lit* table[64];
+#endif
   size_t h = ((size_t)text >> 4) % 64;
   for (lit* e = table[h]; e; e = e->next) if (e->text == text) return e->v;
   uint64_t* d = NULL; uint32_t n = 0;
@@ -663,7 +667,9 @@ uint32_t ts_bigint_hash(tsv v){
 }
 
 /* ---- BigInt.prototype ---- */
+#if !TS_ISO_MODE
 static tsv g_bigint_proto_v = TS_NULL;
+#endif
 static tsv this_bigint(tsv* a, int n, const char* method){
   tsv v = n > 0 ? a[0] : TS_UNDEFINED;
   if (ts_is_bigint(v)) return v;

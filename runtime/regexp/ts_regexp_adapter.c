@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#if TS_ISO_MODE
+#include <pthread.h>
+#endif
 
 /* ---- keys ---- */
 static ts_key k_lastIndex, k_index, k_input, k_groups, k_indices, k_next;
@@ -21,6 +24,21 @@ static ts_key k_iter_re, k_iter_input, k_iter_done;
 static ts_key g_result_keys[4];
 static ts_lit_layout g_result_layout = { 0, 3, g_result_keys, NULL };
 static ts_lit_layout g_result_layout_d = { 0, 4, g_result_keys, NULL };
+static ts_key g_iter_keys[3];
+static ts_lit_layout g_iter_layout = { 0, 3, g_iter_keys, NULL };
+#if TS_ISO_MODE
+static pthread_once_t g_rx_keys_once = PTHREAD_ONCE_INIT;
+static void keys_init_once(void){
+  k_lastIndex = ts_intern_field("lastIndex", 9); k_index = ts_intern_field("index", 5);
+  k_input = ts_intern_field("input", 5); k_groups = ts_intern_field("groups", 6);
+  k_indices = ts_intern_field("indices", 7); k_next = ts_intern_field("next", 4);
+  g_result_keys[0] = k_index; g_result_keys[1] = k_input; g_result_keys[2] = k_groups; g_result_keys[3] = k_indices;
+  k_iter_re = ts_intern_field("__tsaot_rx_iter_re", 18); k_iter_input = ts_intern_field("__tsaot_rx_iter_input", 21);
+  k_iter_done = ts_intern_field("__tsaot_rx_iter_done", 20);
+  g_iter_keys[0] = k_iter_re; g_iter_keys[1] = k_iter_input; g_iter_keys[2] = k_iter_done;
+}
+static void keys_init(void){ pthread_once(&g_rx_keys_once, keys_init_once); }
+#else
 static int g_keys_ready;
 static void keys_init(void){
   if (g_keys_ready) return;
@@ -30,8 +48,10 @@ static void keys_init(void){
   g_result_keys[0] = k_index; g_result_keys[1] = k_input; g_result_keys[2] = k_groups; g_result_keys[3] = k_indices;
   k_iter_re = ts_intern_field("__tsaot_rx_iter_re", 18); k_iter_input = ts_intern_field("__tsaot_rx_iter_input", 21);
   k_iter_done = ts_intern_field("__tsaot_rx_iter_done", 20);
+  g_iter_keys[0] = k_iter_re; g_iter_keys[1] = k_iter_input; g_iter_keys[2] = k_iter_done;
   g_keys_ready = 1;
 }
+#endif
 
 /* ---- the pattern's code units ---- */
 typedef struct units { const uint16_t* u; uint32_t n; uint16_t* owned; uint16_t small[256]; } units;
@@ -55,10 +75,54 @@ static void units_free(units* u){ free(u->owned); }
 /* ---- the compile cache ---- */
 typedef struct cache_entry { uint16_t* src; uint32_t len; uint32_t flags; rx_program* prog; } cache_entry;
 #define CACHE_SLOTS 1024u
-static cache_entry g_cache[CACHE_SLOTS];
 typedef struct id_entry { tsv pattern; uint32_t flags; rx_program* prog; } id_entry;
 #define ID_SLOTS 256u
+#if TS_ISO_MODE
+typedef struct rx_iso_state {
+  cache_entry cache[CACHE_SLOTS];
+  id_entry id_cache[ID_SLOTS];
+  ts_rt_ic ic_last;
+  ts_prop_ic ic_index, ic_input, ic_groups, ic_indices, ic_ind_groups;
+  tsv iter_proto;
+  int iter_proto_rooted;
+  int adapter_inited;
+} rx_iso_state;
+static rx_iso_state* rx_iso_get_slow(void){
+  rx_iso_state* s = (rx_iso_state*)calloc(1, sizeof(rx_iso_state));
+  if (!s) abort();
+  TS_ISO()->rx_state = s;
+  return s;
+}
+static inline rx_iso_state* rx_iso(void){
+  rx_iso_state* s = (rx_iso_state*)TS_ISO()->rx_state;
+  return TS_RT_LIKELY(s != NULL) ? s : rx_iso_get_slow();
+}
+static void rx_iso_cleanup(void* p){
+  rx_iso_state* s = (rx_iso_state*)p;
+  if (!s) return;
+  for (uint32_t i = 0; i < CACHE_SLOTS; i++){
+    if (s->cache[i].prog) rx_release(s->cache[i].prog);
+    free(s->cache[i].src);
+  }
+  for (uint32_t i = 0; i < ID_SLOTS; i++){
+    if (s->id_cache[i].prog) rx_release(s->id_cache[i].prog);
+  }
+  free(s);
+}
+#define g_cache (rx_iso()->cache)
+#define g_id_cache (rx_iso()->id_cache)
+#define g_ic_last (rx_iso()->ic_last)
+#define g_ic_index (rx_iso()->ic_index)
+#define g_ic_input (rx_iso()->ic_input)
+#define g_ic_groups (rx_iso()->ic_groups)
+#define g_ic_indices (rx_iso()->ic_indices)
+#define g_ic_ind_groups (rx_iso()->ic_ind_groups)
+#define g_iter_proto (rx_iso()->iter_proto)
+#define g_iter_proto_rooted (rx_iso()->iter_proto_rooted)
+#else
+static cache_entry g_cache[CACHE_SLOTS];
 static id_entry g_id_cache[ID_SLOTS];
+#endif
 
 static uint32_t hash_units(const uint16_t* u, uint32_t n, uint32_t flags){
   uint32_t h = 2166136261u ^ (flags * 16777619u);
@@ -88,7 +152,7 @@ static void flags_text(uint32_t flags, char out[9]){
   out[k] = 0;
 }
 static void throw_syntax(const uint16_t* u, uint32_t n, uint32_t flags, const char* reason){
-  static char msg[2048];
+  char msg[2048];
   size_t ulen; char* src = utf16_to_utf8(u, n, &ulen);
   char fl[9]; flags_text(flags, fl);
   snprintf(msg, sizeof msg, "Invalid regular expression: /%s/%s: %s", src, fl, reason);
@@ -199,7 +263,9 @@ static void release_program(rx_program* p){ if (p) rx_release(p); }
 
 /* lastIndex: ToLength of the property, read and written through the cell's slot (the generic
    paths when an accessor was defined over it or it was made read-only) */
+#if !TS_ISO_MODE
 static ts_rt_ic g_ic_last;
+#endif
 static inline double last_index_raw(tsv re){
   tsv* slot = ts_regexp_last_index_slot(re, 0);
   tsv v = slot ? *slot : ts_get_ic(re, k_lastIndex, &g_ic_last);
@@ -349,7 +415,9 @@ static tsv build_groups(tsv values, const int32_t* caps, rx_program* p){
    array shape would give. The inline caches are the fallback when the array cannot adopt the
    layout (the shape table exhausted): the addition cache answers each store without the probe of
    the receiver and its prototype chain that a generic set does. */
+#if !TS_ISO_MODE
 static ts_prop_ic g_ic_index, g_ic_input, g_ic_groups, g_ic_indices, g_ic_ind_groups;
+#endif
 static tsv build_indices(tsv s, const int32_t* caps, rx_program* p){
   uint32_t ng = rx_group_count(p);
   ts_gc_root(&s);
@@ -368,7 +436,11 @@ static tsv build_indices(tsv s, const int32_t* caps, rx_program* p){
   return arr;
 }
 static tsv build_result(tsv s, const int32_t* caps, rx_program* p){
+#if TS_ISO_MODE
+  keys_init();
+#else
   if (!g_keys_ready) keys_init();
+#endif
   uint32_t ng = rx_group_count(p);
   int with_indices = (rx_flags(p) & TSAOT_REGEXP_FLAG_INDICES) != 0;
   ts_gc_root(&s);
@@ -592,13 +664,12 @@ static tsv match_all_next(tsv* args, int nargs){
 static tsv match_all_self(tsv* args, int nargs){ return nargs > 0 ? args[0] : TS_UNDEFINED; }
 /* %RegExpStringIteratorPrototype%: `next` and [Symbol.iterator] once, on a shared prototype;
    an iterator is one layout allocation holding the clone, the input and the done flag */
+#if !TS_ISO_MODE
 static tsv g_iter_proto = 0; static int g_iter_proto_rooted;
-static ts_key g_iter_keys[3];
-static ts_lit_layout g_iter_layout = { 0, 3, g_iter_keys, NULL };
+#endif
 static void iter_proto_init(void){
   if (g_iter_proto) return;
   keys_init();
-  g_iter_keys[0] = k_iter_re; g_iter_keys[1] = k_iter_input; g_iter_keys[2] = k_iter_done;
   tsv proto = ts_new_object(); ts_gc_root(&proto);
   tsv next_fn = ts_make_fn_t(match_all_next, NULL, 0, 1); ts_gc_root(&next_fn);
   ts_set_fn_meta(next_fn, 0, "next");
@@ -1005,8 +1076,33 @@ static const ts_regexp_hooks g_hooks = {
   construct_from_string,
   release_program,
   ts_regexp_escape_tsv,
+#if TS_ISO_MODE
+  rx_iso_cleanup,
+#else
+  NULL,
+#endif
 };
+#if TS_ISO_MODE
+extern void rx_unicode_init(void);
+static pthread_once_t g_rx_env_once = PTHREAD_ONCE_INIT;
+static void rx_env_init_once(void){
+  const char* nat = getenv("TSAOT_REGEXP_NATIVE");
+  g_native_off = nat && (strcmp(nat, "0") == 0 || strcmp(nat, "false") == 0 || strcmp(nat, "no") == 0 || strcmp(nat, "off") == 0);
+  const char* rec = getenv("TSAOT_REGEXP_RECORD");
+  if (rec && *rec) g_record = fopen(rec, "a");
+  g_trace = getenv("TSAOT_REGEXP_TRACE") != NULL;
+  rx_unicode_init();
+  ts_regexp_hooks_install(&g_hooks);
+}
+#endif
 void ts_regexp_adapter_init(void){
+#if TS_ISO_MODE
+  rx_iso_state* s = rx_iso();
+  if (s->adapter_inited) return;
+  s->adapter_inited = 1;
+  pthread_once(&g_rx_env_once, rx_env_init_once);
+  keys_init();
+#else
   static int done = 0;
   if (done) return;
   done = 1;
@@ -1016,6 +1112,8 @@ void ts_regexp_adapter_init(void){
   if (rec && *rec) g_record = fopen(rec, "a");
   g_trace = getenv("TSAOT_REGEXP_TRACE") != NULL;
   keys_init();
+  ts_regexp_hooks_install(&g_hooks);
+#endif
   ts_regexp_proto_init();
   tsv proto = ts_regexp_proto();
   define_getter(proto, "source", get_source);
@@ -1028,5 +1126,4 @@ void ts_regexp_adapter_init(void){
   define_getter(proto, "unicodeSets", get_unicodeSets);
   define_getter(proto, "sticky", get_sticky);
   define_getter(proto, "hasIndices", get_hasIndices);
-  ts_regexp_hooks_install(&g_hooks);
 }
