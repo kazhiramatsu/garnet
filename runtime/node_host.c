@@ -1418,17 +1418,97 @@ static tsv nh_env(tsv* a, int n){
   ts_gc_unroot(1);
   return env;
 }
-static tsv nh_cwd(tsv* a, int n){ (void)a; (void)n; char out[PATH_MAX]; return getcwd(out, sizeof out) ? nh_string(out) : nh_fail(TS_UNDEFINED); }
-static tsv nh_chdir(tsv* a, int n){ char* p = nh_path_of(nh_arg(a, n, 0)); int rc = chdir(p); free(p); return rc ? nh_fail(ts_bool(0)) : ts_bool(1); }
+#if TS_ISO_MODE
+static pthread_mutex_t g_cwd_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static char g_cwd_cache[PATH_MAX];
+static uint32_t g_cwd_cache_len = 0;
+static char g_exec_path_cache[PATH_MAX];
+static uint32_t g_exec_path_cache_len = 0;
+
+static tsv nh_cwd(tsv* a, int n){
+  (void)a; (void)n;
+  char out[PATH_MAX];
+  uint32_t len = 0;
+#if TS_ISO_MODE
+  pthread_mutex_lock(&g_cwd_lock);
+#endif
+  if (g_cwd_cache_len != 0){
+    len = g_cwd_cache_len;
+    memcpy(out, g_cwd_cache, len);
+#if TS_ISO_MODE
+    pthread_mutex_unlock(&g_cwd_lock);
+#endif
+    return ts_new_string(out, len);
+  }
+  if (getcwd(out, sizeof out)){
+    len = (uint32_t)strlen(out);
+    if (len < sizeof g_cwd_cache){
+      memcpy(g_cwd_cache, out, len + 1u);
+      g_cwd_cache_len = len;
+    }
+#if TS_ISO_MODE
+    pthread_mutex_unlock(&g_cwd_lock);
+#endif
+    return ts_new_string(out, len);
+  }
+#if TS_ISO_MODE
+  pthread_mutex_unlock(&g_cwd_lock);
+#endif
+  return nh_fail(TS_UNDEFINED);
+}
+static tsv nh_chdir(tsv* a, int n){
+  char* p = nh_path_of(nh_arg(a, n, 0));
+#if TS_ISO_MODE
+  pthread_mutex_lock(&g_cwd_lock);
+#endif
+  int rc = chdir(p);
+  if (rc == 0) g_cwd_cache_len = 0;
+#if TS_ISO_MODE
+  pthread_mutex_unlock(&g_cwd_lock);
+#endif
+  free(p);
+  return rc ? nh_fail(ts_bool(0)) : ts_bool(1);
+}
 static tsv nh_exec_path(tsv* a, int n){
   (void)a; (void)n;
   char out[PATH_MAX];
+  uint32_t len = 0;
+#if TS_ISO_MODE
+  pthread_mutex_lock(&g_cwd_lock);
+#endif
+  if (g_exec_path_cache_len != 0){
+    len = g_exec_path_cache_len;
+    memcpy(out, g_exec_path_cache, len);
+#if TS_ISO_MODE
+    pthread_mutex_unlock(&g_cwd_lock);
+#endif
+    return ts_new_string(out, len);
+  }
 #ifdef __APPLE__
   uint32_t size = sizeof out; char raw[PATH_MAX];
-  if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, out)) return nh_string(out);
+  if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, out)){
+    len = (uint32_t)strlen(out);
+    if (len < sizeof g_exec_path_cache){ memcpy(g_exec_path_cache, out, len + 1u); g_exec_path_cache_len = len; }
+#if TS_ISO_MODE
+    pthread_mutex_unlock(&g_cwd_lock);
+#endif
+    return ts_new_string(out, len);
+  }
 #else
-  ssize_t len = readlink("/proc/self/exe", out, sizeof out - 1);
-  if (len > 0){ out[len] = 0; return nh_string(out); }
+  ssize_t rlen = readlink("/proc/self/exe", out, sizeof out - 1);
+  if (rlen > 0){
+    out[rlen] = 0;
+    len = (uint32_t)rlen;
+    if (len < sizeof g_exec_path_cache){ memcpy(g_exec_path_cache, out, len + 1u); g_exec_path_cache_len = len; }
+#if TS_ISO_MODE
+    pthread_mutex_unlock(&g_cwd_lock);
+#endif
+    return ts_new_string(out, len);
+  }
+#endif
+#if TS_ISO_MODE
+  pthread_mutex_unlock(&g_cwd_lock);
 #endif
   return nh_string(nh_argc > 0 ? nh_argv[0] : "");
 }

@@ -3110,7 +3110,7 @@ static void typed_this_raise(const char* what){
 void ts_foreign_this_seen(void){ typed_slow_raise("a class method ran with a foreign this"); }
 static void typed_slow_check_relink(tsv obj, tsv proto);
 static void typed_slow_check_borrow(tsv fn, tsv thisArg);
-static void struct_methods_collect(tsv proto);
+static void struct_methods_collect_ex(tsv proto, int known_struct);
 struct ts_class_reg;
 static struct ts_class_reg* class_reg_for_proto(tsv proto);
 /* Property-addition cache epoch (see prop_add_* near ts_set_pic). Bumped by
@@ -6551,10 +6551,10 @@ void ts_define_accessor_attr(tsv obj, ts_key key, tsv getter, tsv setter, int g_
 static int props_define_fresh_batch(ts_object* o, ts_key constructor,
                                     const ts_proto_method_desc* methods, uint32_t count){
 #if TS_ISO_MODE
-  if (count < 2 || ts_obj_shape_id(o) != TS_SHAPE_EMPTY ||
+  if (count < 1 || ts_obj_shape_id(o) != TS_SHAPE_EMPTY ||
       obj_map_plain(o)->len || o->h.inline_cap || count > (1u << 27)) return 0;
 #else
-  if (count < 2 || g_shape_limit || g_region_mode || ts_obj_shape_id(o) != TS_SHAPE_EMPTY ||
+  if (count < 1 || g_shape_limit || g_region_mode || ts_obj_shape_id(o) != TS_SHAPE_EMPTY ||
       obj_map_plain(o)->len || o->h.inline_cap || count > (1u << 27)) return 0;
 #endif
   uint32_t n = 1;
@@ -17974,6 +17974,7 @@ static void class_reg_index_reserve(uint32_t need){
       g_init_class_reg_index_cap > cap)
     cap = g_init_class_reg_index_cap;
 #endif
+  if (!g_class_reg_index_cap && g_class_index_n > need) need = g_class_index_n;
   while (need * 4u >= cap * 3u) cap *= 2u;
   free(g_class_reg_index);
   g_class_reg_index = (uint32_t*)calloc(cap, sizeof(uint32_t));
@@ -17995,6 +17996,7 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
         g_init_class_reg_len > next_cap)
       next_cap = g_init_class_reg_len;
 #endif
+    if (!g_class_reg_cap && (int)g_class_index_n > next_cap) next_cap = (int)g_class_index_n;
     g_class_reg_cap = next_cap;
     g_class_regs = realloc(g_class_regs, sizeof(ts_class_reg)*g_class_reg_cap);
   }
@@ -18033,7 +18035,7 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
   g_class_reg_len++;
   g_has_class_regs = 1;
   class_reg_by_word_reset();
-  struct_methods_collect(proto);
+  struct_methods_collect_ex(proto, nfields > 0);
 }
 
 /* Class VALUE support: per-class-id instance size + prototype, so a runtime
@@ -18053,6 +18055,7 @@ static void register_class_meta_impl(uint32_t class_id, size_t size, tsv proto, 
 #if TS_ISO_MODE
   if (!g_is_worker && class_id >= g_class_meta_cap){
     uint32_t nc = (class_id + 1 > g_class_meta_cap * 2) ? class_id + 1 : g_class_meta_cap * 2;
+    if (!g_class_meta_cap && g_class_index_n > nc) nc = g_class_index_n;
     if (nc < 8) nc = 8;
     g_class_size = realloc(g_class_size, sizeof(size_t) * nc);
     g_class_fields = realloc(g_class_fields, sizeof(ts_class_field*) * nc);
@@ -18068,6 +18071,7 @@ static void register_class_meta_impl(uint32_t class_id, size_t size, tsv proto, 
   }
   if (class_id >= ISO()->class_proto_tab_cap){
     uint32_t nc = (class_id + 1 > ISO()->class_proto_tab_cap * 2) ? class_id + 1 : ISO()->class_proto_tab_cap * 2;
+    if (!ISO()->class_proto_tab_cap && g_class_index_n > nc) nc = g_class_index_n;
     if (nc < 8) nc = 8;
     g_class_proto_tab = realloc(g_class_proto_tab, sizeof(tsv) * nc);
     for (uint32_t i = ISO()->class_proto_tab_cap; i < nc; i++) g_class_proto_tab[i] = TS_UNDEFINED;
@@ -18083,6 +18087,7 @@ static void register_class_meta_impl(uint32_t class_id, size_t size, tsv proto, 
 #else
   if (class_id >= g_class_meta_cap){
     uint32_t nc = (class_id + 1 > g_class_meta_cap * 2) ? class_id + 1 : g_class_meta_cap * 2;
+    if (!g_class_meta_cap && g_class_index_n > nc) nc = g_class_index_n;
     if (nc < 8) nc = 8;
     g_class_size = realloc(g_class_size, sizeof(size_t) * nc);
     g_class_proto_tab = realloc(g_class_proto_tab, sizeof(tsv) * nc);
@@ -18475,29 +18480,41 @@ static tsv struct_method_home(void* code){
     if (g_struct_methods[i] == code) return g_struct_method_home[i];
   return TS_UNDEFINED;
 }
-static int struct_method_has(void* code){ return !ts_is_undef(struct_method_home(code)); }
 static void struct_method_add(void* code, tsv home){
-  if (!code || struct_method_has(code)) return;
-  if ((g_struct_methods_len + 1u) * 4u >= g_struct_methods_cap * 3u){
-    uint32_t cap = g_struct_methods_cap ? g_struct_methods_cap * 2u : 64u;
-#if TS_ISO_MODE
-    if (!g_struct_methods_cap && g_is_worker &&
-        __atomic_load_n(&g_init_class_snap_ready, __ATOMIC_ACQUIRE) &&
-        g_init_struct_methods_cap > cap)
-      cap = g_init_struct_methods_cap;
-#endif
-    void** old = g_struct_methods; tsv* old_home = g_struct_method_home; uint32_t oldcap = g_struct_methods_cap;
-    g_struct_methods = (void**)calloc(cap, sizeof(void*));
-    g_struct_method_home = (tsv*)calloc(cap, sizeof(tsv));
-    g_struct_methods_cap = cap;
-    for (uint32_t i = 0; i < oldcap; i++) if (old[i]){
-      uint32_t j = struct_method_hash(old[i]) & (cap - 1u);
-      while (g_struct_methods[j]) j = (j + 1u) & (cap - 1u);
-      g_struct_methods[j] = old[i];
-      g_struct_method_home[j] = old_home[i];
+  if (!code) return;
+  if (g_struct_methods_cap){
+    uint32_t mask = g_struct_methods_cap - 1u;
+    uint32_t i = struct_method_hash(code) & mask;
+    for (; g_struct_methods[i]; i = (i + 1u) & mask)
+      if (g_struct_methods[i] == code) return;
+    if ((g_struct_methods_len + 1u) * 4u < g_struct_methods_cap * 3u){
+      g_struct_methods[i] = code;
+      g_struct_method_home[i] = home;
+      g_struct_methods_len++;
+      return;
     }
-    free(old); free(old_home);
   }
+  uint32_t cap = g_struct_methods_cap ? g_struct_methods_cap * 2u : 64u;
+#if TS_ISO_MODE
+  if (!g_struct_methods_cap && g_is_worker &&
+      __atomic_load_n(&g_init_class_snap_ready, __ATOMIC_ACQUIRE) &&
+      g_init_struct_methods_cap > cap)
+    cap = g_init_struct_methods_cap;
+#endif
+  if (!g_struct_methods_cap && g_class_index_n * 4u > cap){
+    while (cap < g_class_index_n * 4u) cap *= 2u;
+  }
+  void** old = g_struct_methods; tsv* old_home = g_struct_method_home; uint32_t oldcap = g_struct_methods_cap;
+  g_struct_methods = (void**)calloc(cap, sizeof(void*));
+  g_struct_method_home = (tsv*)calloc(cap, sizeof(tsv));
+  g_struct_methods_cap = cap;
+  for (uint32_t i = 0; i < oldcap; i++) if (old[i]){
+    uint32_t j = struct_method_hash(old[i]) & (cap - 1u);
+    while (g_struct_methods[j]) j = (j + 1u) & (cap - 1u);
+    g_struct_methods[j] = old[i];
+    g_struct_method_home[j] = old_home[i];
+  }
+  free(old); free(old_home);
   uint32_t mask = g_struct_methods_cap - 1u, i = struct_method_hash(code) & mask;
   while (g_struct_methods[i]) i = (i + 1u) & mask;
   g_struct_methods[i] = code;
@@ -18506,8 +18523,8 @@ static void struct_method_add(void* code, tsv home){
 }
 static uint32_t propbag_len(tsv owner);
 static ts_pref propbag_prop(tsv owner, uint32_t i);
-static void struct_methods_collect(tsv proto){
-  if (!proto_chain_has_struct_class(proto)) return;
+static void struct_methods_collect_ex(tsv proto, int known_struct){
+  if (!known_struct && !proto_chain_has_struct_class(proto)) return;
   if (ts_is_obj(proto)){
     ts_object* po = (ts_object*)ts_ptr(proto);
     if (obj_shaped(po) && !po->h.inline_cap){

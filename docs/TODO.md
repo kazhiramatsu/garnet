@@ -15989,3 +15989,33 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
   - Next (Wave 13+): attack the two dominant remaining gaps vs `tsrs --fast`:
     (1) Parse + module resolution (`+10–27.5ms`, `120.4ms` worker `other` / `333k` path strings on `zod`),
     (2) MT RSS (`1512MB` vs `515MB`, `3.1M` checker arrays + `454MB` pub) and top per-file checker CPU hotspots.
+
+### Session 373 (Checkpoint 6: Waves 13–14 — Runtime startup caching, SymbolLinks/NodeLinks packing, frameless checker fast paths) — DONE
+- **Runtime (`runtime/node_host.c`, `runtime/ts_rt.c`)**:
+  - Added mutex-guarded (`#if TS_ISO_MODE`) process-wide caching for `nh_cwd` (`g_cwd_cache`, invalidated on successful `nh_chdir`) and `nh_exec_path` (`g_exec_path_cache`) in `runtime/node_host.c`, eliminating the 19-thread `getcwd()` syscall storm.
+  - Lowered `props_define_fresh_batch` threshold (`count < 2` -> `count < 1`) so 1-method classes share batch shapes & lock-free `g_proto_batch_shapes[i]` on workers.
+  - Pre-sized `g_class_regs`, `g_class_reg_index`, `g_class_size`/`fields`/`nfields`/`compact`, `g_class_proto_tab`, and `g_struct_methods` from `g_class_index_n`, merged `struct_method_add`'s double hash probe into a single loop, and skipped `proto_chain_has_struct_class` when `nfields > 0` (`-540K` insns/isolate on `--version`).
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0029-wave-13-14-links-packing-and-frameless-fastpaths.patch`)**:
+  - Packed all 10 `SymbolLinks`/`RareSymbolLinks` boolean flags + 3-bit `thisAssignmentKind` into a single `int32` `flags` field and moved `int32` `lastAssignmentPos` into `SymbolLinks`'s existing 96B cell padding (`RareSymbolLinks` 208B -> 128B, zero rare allocations for flags/assignments); packed all 7 `RareNodeLinks` booleans/tristates into `NodeLinks.rareFlags` inside its existing 64B cell (`RareNodeLinks` 144B -> 80B).
+  - Eliminated single-element array allocations in `Binder` single-antecedent `FlowNode.antecedent`, `addCrossProductIntersections`, `getTypeAtFlowBranchLabel`, `TypeListTable.intern` (`len === 0`), and hot `getDeclarations` loops (`checker-symbols.ts`, `binder-utilities.ts`, `checker-grammar.ts`).
+  - Added frameless/inlineable fast paths for `Binder.declareSymbol`, `getTypeOfSymbol`, `getEffectsSignature`, `isMatchingReference`, `getNamedMembers`, `getObjectTypeInstantiation`, `getPropertyOfTypeEx` (primitives + 2-bitmask augmentation filter), `NameResolver` single-probe module export lookup, `getCostliestConstituent` (`--fast` skip of unresolved mapped types without `nameType`), `Parser.trySkipObjectTypeMembers` identifier skipping, configurable `Relation(initialCap)`, and cost-aware `planLocalityStaticSchedule`.
+  - Verified full replay of `0001`–`0029` via `patch --no-backup-if-mismatch -p3 -s -N -f` onto upstream `8c3ea91` yields 0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s27/tsc-ts`: 25/25 0-diff (including counts).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s27/tsc-ts`: 30/30 0-diff.
+  - `--fast` diagnostic parity vs `up-af` default: 5/5 SAME.
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check), `scripts/gate.sh bundler` (66/66), all policy gates (`runtime_inline_policy_gate`, `header_bytes_gate`, `propmap_access_gate`, `value_rep_gate`, `cell_header_gate`, `packed_field_store_gate`, `array_fields_gate`, `literal_projection_gate`, `mimalloc_static_link_gate`), `TSAOT_THREADS=1 tests/worker_start_gate.sh` (12/12), `TSAOT_ARENA_CHECK=1` (`compiler`, `zod --fast`), and real TSan-instrumented 8-thread stress test (`libclang_rt.tsan_osx_dynamic.dylib`, 0 warnings): ALL PASS.
+- **Benchmarks (`up-s23` -> `up-s27` vs `tsrs-7.1.0-beta.tsrs3-nopgo`, plain-vs-plain, `TSC_TS_CACHE=0`, aligned lib dir)**:
+  - **MT `--fast` instructions & RSS (5/5 improved)**:
+    `compiler` 8.892G/661M -> 8.813G (-0.89%)/644M (-17MB),
+    `vue` 13.299G/880M -> 13.291G (-0.06%)/880M,
+    `hono` 3.620G/381M -> 3.431G (-5.21%)/368M (-13MB),
+    `zod` 20.391G/1696M -> 20.227G (-0.80%)/1672M (-24MB),
+    `playwright` 13.658G/1086M -> 13.454G (-1.49%)/1064M (-22MB).
+  - **7-trial wall median**:
+    - Default vs `tsrs` def: `compiler` 126.9ms (**0.891x WIN**), `vue` 193.0ms (1.031x), `hono` 58.3ms (1.003x), `zod` 298.1ms (**0.974x WIN**), `playwright` 189.2ms (**0.943x WIN**, -5.7ms vs `s23`); geomean **0.967x vs `tsrs` default**.
+    - `--fast` vs `tsrs --fast`: `compiler` 127.0ms (-2.5ms vs `s23`, 1.057x), `vue` 161.1ms (-0.8ms, 1.359x), `hono` 56.0ms (-0.7ms, 1.222x), `zod` 280.5ms (1.454x), `playwright` 192.6ms (1.393x); geomean **1.289x vs `tsrs --fast`** (down from 1.314x).
+  - **Next (Wave 15)**:
+    (1) Fix the `ts_arena_end` pre-arena `OLD + pub` promotion leak (`zod --noCheck` 449MB `pub` from module-resolution scratch promoted on every file's `arena()`),
+    (2) Slash pre-check critical path (`checker.ts` parse+bind 31.1ms -> beat `tsrs --fast` on `compiler`, `config read`, `parse done -> planned` ST merge, parallel `lib.dom.d.ts` force-once),
+    (3) Eliminate top checker array allocation bombs (`instantiation.ts`, `checker-types.ts`, `checker-inference.ts`) and hot checker CPU functions.
