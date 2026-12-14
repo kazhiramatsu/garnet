@@ -1834,6 +1834,15 @@ static void gc_config_init_once(void){
   prof_pc_init();
   ts_mem_stats_init();
   size_t yt = 262144u, yc = (size_t)16u * 1024u * 1024u, pb = 0, ft = (size_t)512u * 1024u * 1024u;
+  {
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    g_ram_bytes = (pages > 0 && page > 0) ? (size_t)pages * (size_t)page : 0;
+  }
+  if (g_ram_bytes >= ((size_t)8u << 30)){
+    size_t ram_ft = g_ram_bytes / 32u;
+    if (ram_ft > ((size_t)1024u << 20)) ram_ft = (size_t)1024u << 20;
+    if (ram_ft > ft) ft = ram_ft;
+  }
   int ftf = 0, pc = 1;
   const char* young = getenv("TSAOT_GC_YOUNG_THRESHOLD");
   if (young && young[0]){
@@ -1875,10 +1884,6 @@ static void gc_config_init_once(void){
   if (slog && slog[0] && strcmp(slog, "0") != 0) g_site_log = 1;
   const char* ffac = getenv("TSAOT_GC_FULL_FACTOR_MAX");
   if (ffac && ffac[0]){ long v = strtol(ffac, NULL, 10); if (v >= 2 && v <= 64) g_full_factor_max = (size_t)v; }
-  {
-    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    g_ram_bytes = (pages > 0 && page > 0) ? (size_t)pages * (size_t)page : 0;
-  }
   const char* fbytes = getenv("TSAOT_GC_FULL_THRESHOLD_BYTES");
   if (fbytes && fbytes[0]){
     char* end = NULL;

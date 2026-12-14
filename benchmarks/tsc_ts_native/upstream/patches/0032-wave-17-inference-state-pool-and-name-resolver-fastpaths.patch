@@ -1,0 +1,624 @@
+--- a/packages/tsc-ts/src/compiler/checker-inference.ts
++++ b/packages/tsc-ts/src/compiler/checker-inference.ts
+@@ -265,6 +265,7 @@
+ // Shared empty candidate lists: an InferenceInfo gets its own on its first candidate, as tsgo's nil
+ // slices do. Never changed.
+ const noCandidates: Type[] = [];
++const emptyInferences: InferenceInfo[] = [];
+ 
+ /** Inferences for one type parameter. */
+ export class InferenceInfo {
+@@ -623,6 +624,29 @@
+ }
+ 
+ /** Infers from `source` to `target` for the type parameters of `inferences`. */
++function acquireInferenceState(
++  c: Checker,
++  inferences: InferenceInfo[],
++  originalTarget: Type,
++  priority: InferencePriority,
++  contravariant: boolean,
++): InferenceState {
++  const pool = c.inferenceCaches.freeStates;
++  if (pool.length !== 0) {
++    const state = pool.pop()!;
++    state.reset(inferences, originalTarget, priority, contravariant);
++    return state;
++  }
++  return new InferenceState(c, inferences, originalTarget, priority, contravariant);
++}
++
++function releaseInferenceState(caches: InferenceCaches, state: InferenceState): void {
++  if (caches.freeStates.length < 16) {
++    state.clearForPool();
++    caches.freeStates.push(state);
++  }
++}
++
+ export function inferTypes(
+   c: Checker,
+   inferences: InferenceInfo[],
+@@ -631,6 +655,7 @@
+   priority: InferencePriority,
+   contravariant: boolean,
+ ): void {
++  const caches = c.inferenceCaches;
+   const n = inferences.length | 0;
+   if (
+     !c.fastMode ||
+@@ -639,15 +664,16 @@
+     n === 0 ||
+     n > FastInferMaxInfos
+   ) {
+-    const state = new InferenceState(c, inferences, target, priority, contravariant);
++    const state = acquireInferenceState(c, inferences, target, priority, contravariant);
+     state.inferFromTypes(source, target);
++    releaseInferenceState(caches, state);
+     return;
+   }
+-  const caches = c.inferenceCaches;
+   if (!caches.longInferTargets.has(target)) {
+     const steps0 = caches.inferSteps;
+-    const state = new InferenceState(c, inferences, target, priority, contravariant);
++    const state = acquireInferenceState(c, inferences, target, priority, contravariant);
+     state.inferFromTypes(source, target);
++    releaseInferenceState(caches, state);
+     if (caches.inferSteps - steps0 >= 16) caches.longInferTargets.add(target);
+     return;
+   }
+@@ -671,8 +697,9 @@
+     const cclen = ccands.length | 0;
+     if (pos + 6 + clen + cclen > FastInferMaxKeyWords) {
+       if (memo !== undefined) memo.keyPool.push(key);
+-      const state = new InferenceState(c, inferences, target, priority, contravariant);
++      const state = acquireInferenceState(c, inferences, target, priority, contravariant);
+       state.inferFromTypes(source, target);
++      releaseInferenceState(caches, state);
+       return;
+     }
+     const tp = info.typeParameter.id | 0;
+@@ -747,8 +774,10 @@
+   const searches: Type[] = [];
+   c.unresolvedPropertySearches = searches;
+   c.reliabilityFlags = 0;
+-  const state = new InferenceState(c, inferences, target, priority, contravariant);
++  const state = acquireInferenceState(c, inferences, target, priority, contravariant);
+   state.inferFromTypes(source, target);
++  const cleared = state.clearedInferences;
++  releaseInferenceState(caches, state);
+   const walkFlags = c.reliabilityFlags;
+   c.reliabilityFlags = saveRel | walkFlags;
+   c.unresolvedPropertySearches = outerSearches;
+@@ -780,7 +809,7 @@
+     const snapshot: InferenceInfo[] = [];
+     for (let k = 0; k < n; k = (k + 1) | 0) snapshot.push(inferences[k]!.clone());
+     const uniqSearched = searches.length <= 1 ? searches : [...new Set(searches)];
+-    memo.set(h, key, pos, new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched));
++    memo.set(h, key, pos, new FastInferEntry(snapshot, cleared, walkFlags, uniqSearched));
+   }
+   if (memo !== undefined) memo.keyPool.push(key);
+ }
+@@ -1087,8 +1116,8 @@
+ 
+ class InferenceState {
+   readonly c: Checker;
+-  readonly inferences: InferenceInfo[];
+-  readonly originalTarget: Type;
++  inferences: InferenceInfo[];
++  originalTarget: Type;
+   priority: InferencePriority;
+   inferencePriority: InferencePriority = InferencePriority.MaxValue;
+   private stateFlags: InferenceStateFlags;
+@@ -1112,7 +1141,7 @@
+    * Where this walk's entries start on the checker's invokeOnce stacks (`InferenceCaches.invokeSourceStack`). The
+    * `stackDepth` entries from there are live: the pairs being visited.
+    */
+-  readonly stackBase: InferencePriority;
++  stackBase: InferencePriority;
+   stackDepth: InferencePriority = 0 as InferencePriority;
+ 
+   constructor(
+@@ -1130,6 +1159,36 @@
+     this.stackBase = (c.inferenceCaches.invokeStackDepth | 0) as InferencePriority;
+   }
+ 
++  reset(
++    inferences: InferenceInfo[],
++    originalTarget: Type,
++    priority: InferencePriority,
++    contravariant: boolean,
++  ): void {
++    this.inferences = inferences;
++    this.originalTarget = originalTarget;
++    this.priority = priority;
++    this.inferencePriority = InferencePriority.MaxValue;
++    this.stateFlags = contravariant ? InferenceStateFlags.Contravariant : InferenceStateFlags.None;
++    this.propagationType = undefined;
++    this.visitedMode = -1 as InferencePriority;
++    this.visitedPairs = undefined;
++    this.firstVisitKey = -1;
++    this.firstVisitMode = 0 as InferencePriority;
++    this.firstVisitStatus = InferencePriority.MaxValue;
++    this.stackBase = (this.c.inferenceCaches.invokeStackDepth | 0) as InferencePriority;
++    this.stackDepth = 0 as InferencePriority;
++  }
++
++  clearForPool(): void {
++    this.inferences = emptyInferences;
++    this.originalTarget = this.c.anyType;
++    this.propagationType = undefined;
++    this.visited = undefined;
++    this.visitedSpelled = undefined;
++    this.visitedPairs = undefined;
++  }
++
+   get contravariant(): boolean {
+     return (this.stateFlags & InferenceStateFlags.Contravariant) !== 0;
+   }
+@@ -3425,6 +3484,8 @@
+   inferSteps = 0;
+   readonly longInferTargets = new Set<Type>();
+   fastInferMemo: FastInferMemo | undefined = undefined;
++  /** Reusable `InferenceState` pool to avoid per-call 144B allocations in `inferTypes`. */
++  readonly freeStates: InferenceState[] = [];
+ }
+ 
+ // ---- Constraints of `infer` type parameters
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts
+@@ -232,7 +232,9 @@
+       location !== undefined &&
+       ((meaning & SymbolFlags.BlockScopedVariable) !== 0 ||
+         ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
+-          (meaning & SymbolFlags.Value) === SymbolFlags.Value))
++          (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
++      ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
++        (result.id !== 0 && result.id <= c.maxMergedSymbolId))
+     )
+       checkResolvedBlockScopedVariable(this.checker, result, location);
+     // A module can't reference the value of a UMD global (`export as namespace`).
+@@ -297,7 +299,12 @@
+           declarationNameToString(file, location),
+         );
+     }
+-    if (location !== undefined && (meaning & SymbolFlags.Value) !== 0)
++    if (
++      location !== undefined &&
++      (meaning & SymbolFlags.Value) !== 0 &&
++      (result.flags & SymbolFlags.Alias) !== 0 &&
++      (result.flags & SymbolFlags.Value) === 0
++    )
+       checkTypeOnlyAliasUse(this.checker, location, result, result.name);
+     // Under isolatedModules, a value import named like a global value that the file uses must be type-only.
+     if (
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -1491,6 +1491,7 @@
+   c.inferenceCaches.unstartedInferences.clear();
+   c.inferenceCaches.longInferTargets.clear();
+   c.inferenceCaches.fastInferMemo = undefined;
++  c.inferenceCaches.freeStates.length = 0;
+ }
+ 
+ export const enum VarianceReporting {
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts
+@@ -3,14 +3,17 @@
+ // The checker subclasses `NameResolver` to resolve aliases and merged symbols, report errors
+ // and record uses; the defaults here only read the binder's tables.
+ import {
++  ArrowFunction,
+   BindingElement,
+   Block,
+   ConditionalTypeNode,
+   ExportSpecifier,
+   ExpressionWithTypeArguments,
++  FunctionDeclaration,
+   FunctionExpression,
+   HeritageClause,
+   InferTypeNode,
++  MethodDeclaration,
+   ModifierFlags,
+   ModuleDeclaration,
+   type Node,
+@@ -168,8 +171,9 @@
+     // For did-you-mean suggestions, which start at the original location.
+     const originalLocation = location;
+     const nameIsConst = name === 'const';
++    const nameIsArguments = (meaning & SymbolFlags.Variable) !== 0 && name === 'arguments';
+     const interceptsMisses = this.interceptsMisses;
+-    const trackDeferred = nameNotFoundMessage !== undefined;
++    const trackDeferred = nameNotFoundMessage !== undefined && (meaning & SymbolFlags.Value) === SymbolFlags.Value;
+     const stops = resolveStopsAt;
+     let current = location;
+     loop: while (current !== undefined) {
+@@ -202,7 +206,18 @@
+         (current as ModuleDeclaration).attributes !== undefined &&
+         lastLocation === (current as ModuleDeclaration).attributes;
+       if ((stop & StopFlags.HasLocals) !== 0) {
+-        const locals = kind === SyntaxKind.Block ? (current as Block).locals : getLocalsOf(current);
++        const locals =
++          kind === SyntaxKind.Block
++            ? (current as Block).locals
++            : kind === SyntaxKind.SourceFile
++              ? (current as SourceFile).locals
++              : kind === SyntaxKind.FunctionDeclaration
++                ? (current as FunctionDeclaration).locals
++                : kind === SyntaxKind.ArrowFunction
++                  ? (current as ArrowFunction).locals
++                  : kind === SyntaxKind.MethodDeclaration
++                    ? (current as MethodDeclaration).locals
++                    : getLocalsOf(current);
+         // Locals of a global source file are merged into the globals.
+         if (locals !== undefined && (kind !== SyntaxKind.SourceFile || !isGlobalSourceFile(current))) {
+           if (interceptsMisses) {
+@@ -213,7 +228,9 @@
+           }
+           if (result !== undefined) {
+             let useResult = true;
+-            if (isModuleAttributes) {
++            if (kind === SyntaxKind.Block || kind === SyntaxKind.SourceFile) {
++              // Fast exit: Block and SourceFile have no signature/conditional/module-attributes filter.
++            } else if (isModuleAttributes) {
+               useResult = false;
+             } else if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
+               // Type parameters are in scope in the whole signature, but local types only in the
+@@ -251,85 +268,22 @@
+       if (trackDeferred && !withinDeferredContext && (stop & StopFlags.Deferred) !== 0) {
+         withinDeferredContext = isDeferredContext(current, lastLocation);
+       }
+-      if ((stop & StopFlags.SwitchCase) !== 0) switch (current.kind) {
++      if (nameIsArguments && (stop & StopFlags.Arguments) !== 0) {
++        result = this.getArgumentsSymbol();
++        break loop;
++      }
++      if ((stop & StopFlags.SwitchCase) !== 0) switch (kind) {
+         case SyntaxKind.SourceFile:
+         case SyntaxKind.ModuleDeclaration: {
+-          if (current.kind === SyntaxKind.SourceFile && !isExternalOrCommonJSModule(current as SourceFile)) break;
++          if (kind === SyntaxKind.SourceFile && !isExternalOrCommonJSModule(current as SourceFile)) break;
+           if (isModuleAttributes) break;
+-          const moduleSymbol = this.getSymbolOfDeclaration(current);
+-          if (moduleSymbol === undefined) break;
+-          const rawExports = moduleSymbol.exports;
+-          if ((rawExports === undefined || rawExports.size === 0) && !interceptsMisses) break;
+-          const moduleExports = rawExports ?? emptyTable;
+-          let lookedUpExport = false;
+-          let moduleExport: Symbol | undefined;
+-          if (
+-            current.kind === SyntaxKind.SourceFile ||
+-            ((current.flags & NodeFlags.Ambient) !== 0 && !isGlobalScopeAugmentationNode(current))
+-          ) {
+-            if (moduleExports.size !== 0) {
+-              // An external module: the local name of its default export is in scope.
+-              result = moduleExports.get(InternalSymbolName.Default);
+-              if (result !== undefined) {
+-                const localSymbol = getLocalSymbolForExportDefault(result);
+-                if (localSymbol !== undefined && (result.flags & meaning) !== 0 && localSymbol.name === name) break loop;
+-                result = undefined;
+-              }
+-              // A name exported only by an export specifier isn't in scope. This checks the
+-              // flags without resolving the alias, which could be circular.
+-              moduleExport = moduleExports.get(name);
+-              lookedUpExport = true;
+-              if (
+-                moduleExport !== undefined &&
+-                moduleExport.flags === SymbolFlags.Alias &&
+-                (getDeclarationOfKind(moduleExport, SyntaxKind.ExportSpecifier) !== undefined ||
+-                  getDeclarationOfKind(moduleExport, SyntaxKind.NamespaceExport) !== undefined)
+-              )
+-                break;
+-            }
+-          }
+-          if (name !== InternalSymbolName.Default) {
+-            const modMeaning = meaning & SymbolFlags.ModuleMember;
+-            if (interceptsMisses) {
+-              result = this.lookup(moduleExports, name, modMeaning);
+-            } else if (modMeaning !== SymbolFlags.None) {
+-              const rawMod = lookedUpExport ? moduleExport : moduleExports.get(name);
+-              result = rawMod !== undefined ? this.lookupFound(rawMod, modMeaning) : undefined;
+-            }
+-            if (result !== undefined) {
+-              if (
+-                current.kind === SyntaxKind.SourceFile &&
+-                (current as SourceFile).commonJSModuleIndicator !== undefined &&
+-                (result.flags & SymbolFlags.Type) === 0
+-              )
+-                result = undefined;
+-              else break loop;
+-            }
+-          }
++          result = this.resolveModuleExports(current, name, meaning, interceptsMisses);
++          if (result !== undefined) break loop;
+           break;
+         }
+         case SyntaxKind.EnumDeclaration: {
+-          const enumSymbol = this.getSymbolOfDeclaration(current);
+-          if (enumSymbol === undefined) break;
+-          result = this.lookup(enumSymbol.exports ?? emptyTable, name, meaning & SymbolFlags.EnumMember);
+-          if (result !== undefined) {
+-            if (
+-              nameNotFoundMessage !== undefined &&
+-              getIsolatedModules(this.compilerOptions) &&
+-              (current.flags & NodeFlags.Ambient) === 0 &&
+-              result.valueDeclaration !== undefined &&
+-              getSourceFileOfNode(current) !== getSourceFileOfNode(result.valueDeclaration)
+-            ) {
+-              const flagName =
+-                this.compilerOptions.verbatimModuleSyntax === true ? 'verbatimModuleSyntax' : 'isolatedModules';
+-              this.error(
+-                originalLocation!,
+-                Diagnostics.Cannot_access_0_from_another_file_without_qualification_when_1_is_enabled_Use_2_instead,
+-                [name, flagName, enumSymbol.name + '.' + name],
+-              );
+-            }
+-            break loop;
+-          }
++          result = this.resolveEnumMember(current, name, meaning, nameNotFoundMessage, originalLocation);
++          if (result !== undefined) break loop;
+           break;
+         }
+         case SyntaxKind.PropertyDeclaration:
+@@ -346,46 +300,19 @@
+         case SyntaxKind.ClassDeclaration:
+         case SyntaxKind.ClassExpression:
+         case SyntaxKind.InterfaceDeclaration: {
+-          const classSymbol = this.getSymbolOfDeclaration(current);
+-          const typeMeaning = meaning & SymbolFlags.Type;
+-          if (interceptsMisses) {
+-            result =
+-              classSymbol === undefined
+-                ? undefined
+-                : this.lookup(classSymbol.members ?? emptyTable, name, typeMeaning);
+-          } else {
+-            const classMembers = classSymbol !== undefined ? classSymbol.members : undefined;
+-            const rawClass =
+-              classMembers !== undefined && classMembers.size !== 0 && typeMeaning !== SymbolFlags.None
+-                ? classMembers.get(name)
+-                : undefined;
+-            result = rawClass !== undefined ? this.lookupFound(rawClass, typeMeaning) : undefined;
+-          }
++          result = this.resolveClassOrInterface(
++            current,
++            lastLocation,
++            name,
++            meaning,
++            interceptsMisses,
++            nameNotFoundMessage,
++            originalLocation,
++          );
+           if (result !== undefined) {
+-            // Ignore type parameters declared elsewhere.
+-            if (!isTypeParameterSymbolDeclaredInContainer(result, current)) {
+-              result = undefined;
+-              break;
+-            }
+-            // Type parameters aren't in scope in static members.
+-            if (lastLocation !== undefined && isStatic(lastLocation)) {
+-              if (nameNotFoundMessage !== undefined)
+-                this.error(
+-                  originalLocation!,
+-                  Diagnostics.Static_members_cannot_reference_class_type_parameters,
+-                  noArgs,
+-                );
+-              return undefined;
+-            }
++            if (result === staticTypeParamError) return undefined;
+             break loop;
+           }
+-          if (current.kind === SyntaxKind.ClassExpression && (meaning & SymbolFlags.Class) !== 0) {
+-            const className = getName(current);
+-            if (className !== undefined && name === getText(className)) {
+-              result = symbolOfNode(current);
+-              break loop;
+-            }
+-          }
+           break;
+         }
+         case SyntaxKind.ExpressionWithTypeArguments: {
+@@ -436,21 +363,7 @@
+           }
+           break;
+         }
+-        case SyntaxKind.MethodDeclaration:
+-        case SyntaxKind.Constructor:
+-        case SyntaxKind.GetAccessor:
+-        case SyntaxKind.SetAccessor:
+-        case SyntaxKind.FunctionDeclaration:
+-          if ((meaning & SymbolFlags.Variable) !== 0 && name === 'arguments') {
+-            result = this.getArgumentsSymbol();
+-            break loop;
+-          }
+-          break;
+         case SyntaxKind.FunctionExpression: {
+-          if ((meaning & SymbolFlags.Variable) !== 0 && name === 'arguments') {
+-            result = this.getArgumentsSymbol();
+-            break loop;
+-          }
+           const functionName = (current as FunctionExpression).name;
+           if ((meaning & SymbolFlags.Function) !== 0 && functionName !== undefined && name === functionName.text) {
+             result = symbolOfNode(current);
+@@ -565,8 +478,139 @@
+         );
+     }
+     return result;
++  }
++
++  private resolveModuleExports(
++    current: Node,
++    name: string,
++    meaning: SymbolFlags,
++    interceptsMisses: boolean,
++  ): Symbol | undefined {
++    const moduleSymbol = this.getSymbolOfDeclaration(current);
++    if (moduleSymbol === undefined) return undefined;
++    const rawExports = moduleSymbol.exports;
++    if ((rawExports === undefined || rawExports.size === 0) && !interceptsMisses) return undefined;
++    const moduleExports = rawExports ?? emptyTable;
++    let lookedUpExport = false;
++    let moduleExport: Symbol | undefined;
++    if (
++      current.kind === SyntaxKind.SourceFile ||
++      ((current.flags & NodeFlags.Ambient) !== 0 && !isGlobalScopeAugmentationNode(current))
++    ) {
++      if (moduleExports.size !== 0) {
++        // An external module: the local name of its default export is in scope.
++        const def = moduleExports.get(InternalSymbolName.Default);
++        if (def !== undefined) {
++          const localSymbol = getLocalSymbolForExportDefault(def);
++          if (localSymbol !== undefined && (def.flags & meaning) !== 0 && localSymbol.name === name) return def;
++        }
++        // A name exported only by an export specifier isn't in scope. This checks the
++        // flags without resolving the alias, which could be circular.
++        moduleExport = moduleExports.get(name);
++        lookedUpExport = true;
++        if (
++          moduleExport !== undefined &&
++          moduleExport.flags === SymbolFlags.Alias &&
++          (getDeclarationOfKind(moduleExport, SyntaxKind.ExportSpecifier) !== undefined ||
++            getDeclarationOfKind(moduleExport, SyntaxKind.NamespaceExport) !== undefined)
++        )
++          return undefined;
++      }
++    }
++    if (name !== InternalSymbolName.Default) {
++      const modMeaning = meaning & SymbolFlags.ModuleMember;
++      let result: Symbol | undefined;
++      if (interceptsMisses) {
++        result = this.lookup(moduleExports, name, modMeaning);
++      } else if (modMeaning !== SymbolFlags.None) {
++        const rawMod = lookedUpExport ? moduleExport : moduleExports.get(name);
++        result = rawMod !== undefined ? this.lookupFound(rawMod, modMeaning) : undefined;
++      }
++      if (result !== undefined) {
++        if (
++          current.kind === SyntaxKind.SourceFile &&
++          (current as SourceFile).commonJSModuleIndicator !== undefined &&
++          (result.flags & SymbolFlags.Type) === 0
++        )
++          return undefined;
++        return result;
++      }
++    }
++    return undefined;
++  }
++
++  private resolveEnumMember(
++    current: Node,
++    name: string,
++    meaning: SymbolFlags,
++    nameNotFoundMessage: DiagnosticMessage | undefined,
++    originalLocation: Node | undefined,
++  ): Symbol | undefined {
++    const enumSymbol = this.getSymbolOfDeclaration(current);
++    if (enumSymbol === undefined) return undefined;
++    const result = this.lookup(enumSymbol.exports ?? emptyTable, name, meaning & SymbolFlags.EnumMember);
++    if (result !== undefined) {
++      if (
++        nameNotFoundMessage !== undefined &&
++        getIsolatedModules(this.compilerOptions) &&
++        (current.flags & NodeFlags.Ambient) === 0 &&
++        result.valueDeclaration !== undefined &&
++        getSourceFileOfNode(current) !== getSourceFileOfNode(result.valueDeclaration)
++      ) {
++        const flagName =
++          this.compilerOptions.verbatimModuleSyntax === true ? 'verbatimModuleSyntax' : 'isolatedModules';
++        this.error(
++          originalLocation!,
++          Diagnostics.Cannot_access_0_from_another_file_without_qualification_when_1_is_enabled_Use_2_instead,
++          [name, flagName, enumSymbol.name + '.' + name],
++        );
++      }
++      return result;
++    }
++    return undefined;
+   }
+ 
++  private resolveClassOrInterface(
++    current: Node,
++    lastLocation: Node | undefined,
++    name: string,
++    meaning: SymbolFlags,
++    interceptsMisses: boolean,
++    nameNotFoundMessage: DiagnosticMessage | undefined,
++    originalLocation: Node | undefined,
++  ): Symbol | undefined {
++    const classSymbol = this.getSymbolOfDeclaration(current);
++    const typeMeaning = meaning & SymbolFlags.Type;
++    let result: Symbol | undefined;
++    if (interceptsMisses) {
++      result =
++        classSymbol === undefined ? undefined : this.lookup(classSymbol.members ?? emptyTable, name, typeMeaning);
++    } else {
++      const classMembers = classSymbol !== undefined ? classSymbol.members : undefined;
++      const rawClass =
++        classMembers !== undefined && classMembers.size !== 0 && typeMeaning !== SymbolFlags.None
++          ? classMembers.get(name)
++          : undefined;
++      result = rawClass !== undefined ? this.lookupFound(rawClass, typeMeaning) : undefined;
++    }
++    if (result !== undefined) {
++      // Ignore type parameters declared elsewhere.
++      if (!isTypeParameterSymbolDeclaredInContainer(result, current)) return undefined;
++      // Type parameters aren't in scope in static members.
++      if (lastLocation !== undefined && isStatic(lastLocation)) {
++        if (nameNotFoundMessage !== undefined)
++          this.error(originalLocation!, Diagnostics.Static_members_cannot_reference_class_type_parameters, noArgs);
++        return staticTypeParamError;
++      }
++      return result;
++    }
++    if (current.kind === SyntaxKind.ClassExpression && (meaning & SymbolFlags.Class) !== 0) {
++      const className = getName(current);
++      if (className !== undefined && name === getText(className)) return symbolOfNode(current);
++    }
++    return undefined;
++  }
++
+   /**
+    * Whether a parameter default refers outside the function: names declared in the body
+    * aren't in scope there unless emit moves the parameter into the body.
+@@ -648,6 +692,7 @@
+ 
+ const noArgs: readonly string[] = [];
+ const emptyTable: SymbolTable = new Map<string, Symbol>();
++const staticTypeParamError = new Symbol(SymbolFlags.None, '');
+ 
+ const enum StopFlags {
+   HasLocals = 1 << 0,
+@@ -656,6 +701,7 @@
+   SelfRef = 1 << 3,
+   ConstAssert = 1 << 4,
+   SkipOwnName = 1 << 5,
++  Arguments = 1 << 6,
+ }
+ 
+ /**
+@@ -706,11 +752,6 @@
+     SyntaxKind.InterfaceDeclaration,
+     SyntaxKind.ExpressionWithTypeArguments,
+     SyntaxKind.ComputedPropertyName,
+-    SyntaxKind.MethodDeclaration,
+-    SyntaxKind.Constructor,
+-    SyntaxKind.GetAccessor,
+-    SyntaxKind.SetAccessor,
+-    SyntaxKind.FunctionDeclaration,
+     SyntaxKind.FunctionExpression,
+     SyntaxKind.Decorator,
+     SyntaxKind.Parameter,
+@@ -719,6 +760,15 @@
+     SyntaxKind.ExportSpecifier,
+   ];
+   for (const kind of switchKinds) table[kind]! |= StopFlags.SwitchCase;
++  const argumentsKinds: SyntaxKind[] = [
++    SyntaxKind.MethodDeclaration,
++    SyntaxKind.Constructor,
++    SyntaxKind.GetAccessor,
++    SyntaxKind.SetAccessor,
++    SyntaxKind.FunctionDeclaration,
++    SyntaxKind.FunctionExpression,
++  ];
++  for (const kind of argumentsKinds) table[kind]! |= StopFlags.Arguments;
+   const deferredKinds: SyntaxKind[] = [
+     SyntaxKind.ArrowFunction,
+     SyntaxKind.FunctionExpression,

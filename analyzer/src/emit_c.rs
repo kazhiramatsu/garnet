@@ -8146,6 +8146,137 @@ fn check_to_int32_uses(body: &[Inst], cand: &mut BTreeSet<u32>, used: &mut BTree
     }
 }
 
+fn remove_all_inst_refs(inst: &Inst, set: &mut BTreeSet<u32>) {
+    match inst {
+        Inst::If { cond, then_body, else_body } => {
+            set.remove(&cond.0);
+            for i in then_body {
+                remove_all_inst_refs(i, set);
+            }
+            for i in else_body {
+                remove_all_inst_refs(i, set);
+            }
+        }
+        Inst::Loop { cond_body, cond, body } => {
+            set.remove(&cond.0);
+            for i in cond_body {
+                remove_all_inst_refs(i, set);
+            }
+            for i in body {
+                remove_all_inst_refs(i, set);
+            }
+        }
+        Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+            if let Some(v) = catch_var {
+                set.remove(&v.0);
+            }
+            for i in try_body {
+                remove_all_inst_refs(i, set);
+            }
+            for i in catch_body {
+                remove_all_inst_refs(i, set);
+            }
+            for i in finally_body {
+                remove_all_inst_refs(i, set);
+            }
+        }
+        leaf => {
+            for r in inst_refs(leaf) {
+                set.remove(&r);
+            }
+        }
+    }
+}
+
+/// Parameters in `cand` that are unconditionally self-truncated to int32 at the top level of `body`
+/// (`p = p | 0`, `p = 0 | p`, `p = p >> 0`, `p = p << 0`) before any non-bitwise read or write of `p`.
+/// Since `ToInt32(ToInt32(x)) == ToInt32(x)` for all IEEE-754 numbers (including NaN, ±Inf, -0),
+/// truncating `p` to `ToInt32(p)` at entry is observationally identical for every caller.
+fn collect_entry_self_int32_params(body: &[Inst], cand: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut unread = cand.clone();
+    let mut found = BTreeSet::new();
+    let mut zero_consts = BTreeSet::new();
+    let mut trunc_of: BTreeMap<u32, u32> = BTreeMap::new();
+    let invalidate = |id: u32, zero_consts: &mut BTreeSet<u32>, trunc_of: &mut BTreeMap<u32, u32>| {
+        zero_consts.remove(&id);
+        trunc_of.remove(&id);
+        trunc_of.retain(|_, p| *p != id);
+    };
+    for inst in body {
+        if unread.is_empty() {
+            break;
+        }
+        match inst {
+            Inst::Const { dst, value } => {
+                unread.remove(&dst.0);
+                invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+                if matches!(value, ConstVal::NegZero)
+                    || matches!(value, ConstVal::Num { value } if *value == 0.0)
+                {
+                    zero_consts.insert(dst.0);
+                }
+            }
+            Inst::BinOp { dst, op, lhs, rhs } => {
+                let self_trunc_p = match op.as_str() {
+                    "|" if unread.contains(&lhs.0) && zero_consts.contains(&rhs.0) => Some(lhs.0),
+                    "|" if unread.contains(&rhs.0) && zero_consts.contains(&lhs.0) => Some(rhs.0),
+                    ">>" | "<<" if unread.contains(&lhs.0) && zero_consts.contains(&rhs.0) => Some(lhs.0),
+                    _ => None,
+                };
+                if let Some(p) = self_trunc_p {
+                    if dst.0 == p {
+                        unread.remove(&p);
+                        invalidate(p, &mut zero_consts, &mut trunc_of);
+                        found.insert(p);
+                    } else {
+                        unread.remove(&dst.0);
+                        invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+                        trunc_of.insert(dst.0, p);
+                    }
+                } else if matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>" | ">>>") {
+                    unread.remove(&dst.0);
+                    invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+                } else {
+                    unread.remove(&lhs.0);
+                    unread.remove(&rhs.0);
+                    unread.remove(&dst.0);
+                    invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+                }
+            }
+            Inst::UnOp { dst, op, operand } => {
+                if op != "~" {
+                    unread.remove(&operand.0);
+                }
+                unread.remove(&dst.0);
+                invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+            }
+            Inst::Copy { dst, src } => {
+                if trunc_of.get(&src.0) == Some(&dst.0) && unread.contains(&dst.0) {
+                    unread.remove(&dst.0);
+                    invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+                    found.insert(dst.0);
+                } else {
+                    unread.remove(&src.0);
+                    unread.remove(&dst.0);
+                    invalidate(dst.0, &mut zero_consts, &mut trunc_of);
+                }
+            }
+            Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. } => {
+                remove_all_inst_refs(inst, &mut unread);
+                zero_consts.clear();
+                trunc_of.clear();
+            }
+            leaf => {
+                for r in inst_refs(leaf) {
+                    unread.remove(&r);
+                    invalidate(r, &mut zero_consts, &mut trunc_of);
+                }
+            }
+        }
+    }
+    found
+}
+
 fn infer_to_int32_params(program: &Program, fclass: &BTreeMap<u32, u32>) -> BTreeMap<u32, BTreeSet<u32>> {
     let mut out = BTreeMap::new();
     if !direct_entry_enabled() {
@@ -8164,19 +8295,22 @@ fn infer_to_int32_params(program: &Program, fclass: &BTreeMap<u32, u32>) -> BTre
         let unboxed = unboxed_candidates(f, &local_class);
         let ncap = own_capture_count(f);
         let tp = this_param(f).map(|p| p.0);
-        let mut cand: BTreeSet<u32> = f
+        let all_cand: BTreeSet<u32> = f
             .params
             .iter()
             .skip(ncap)
             .map(|p| p.0)
             .filter(|id| unboxed.contains(id) && Some(*id) != tp)
             .collect();
-        if cand.is_empty() {
+        if all_cand.is_empty() {
             continue;
         }
+        let self_trunc = collect_entry_self_int32_params(&f.body, &all_cand);
+        let mut cand = all_cand;
         let mut used = BTreeSet::new();
         check_to_int32_uses(&f.body, &mut cand, &mut used);
         cand.retain(|p| used.contains(p));
+        cand.extend(self_trunc);
         if !cand.is_empty() {
             out.insert(f.id.0, cand);
         }
@@ -15638,6 +15772,56 @@ impl InstructionWorklist {
             self.first += 1;
         }
         Some(word * 64 + bits.trailing_zeros() as usize)
+    }
+}
+
+#[cfg(test)]
+mod entry_self_int32_tests {
+    use super::{collect_entry_self_int32_params, ConstVal, Inst, LocalId};
+    use std::collections::BTreeSet;
+
+    fn c0(dst: u32) -> Inst {
+        Inst::Const { dst: LocalId(dst), value: ConstVal::Num { value: 0.0 } }
+    }
+
+    #[test]
+    fn recognizes_leading_self_truncations_and_rejects_unsound_forms() {
+        let cand: BTreeSet<u32> = [1, 2, 3, 4].into_iter().collect();
+        // p1 = p1 | 0, p2 = 0 | p2, p3 = p3 >> 0, p4 = p4 << 0 -> all 4 qualify
+        let body = vec![
+            c0(10),
+            Inst::BinOp { dst: LocalId(11), op: "|".into(), lhs: LocalId(1), rhs: LocalId(10) },
+            Inst::Copy { dst: LocalId(1), src: LocalId(11) },
+            Inst::BinOp { dst: LocalId(12), op: "|".into(), lhs: LocalId(10), rhs: LocalId(2) },
+            Inst::Copy { dst: LocalId(2), src: LocalId(12) },
+            Inst::BinOp { dst: LocalId(13), op: ">>".into(), lhs: LocalId(3), rhs: LocalId(10) },
+            Inst::Copy { dst: LocalId(3), src: LocalId(13) },
+            Inst::BinOp { dst: LocalId(14), op: "<<".into(), lhs: LocalId(4), rhs: LocalId(10) },
+            Inst::Copy { dst: LocalId(4), src: LocalId(14) },
+        ];
+        assert_eq!(collect_entry_self_int32_params(&body, &cand), cand);
+
+        // Reject: read before truncation, unsigned shift `>>> 0`, branch-only truncation
+        let bad = vec![
+            c0(10),
+            // p1 read by `+` before `p1 = p1 | 0`
+            Inst::BinOp { dst: LocalId(20), op: "+".into(), lhs: LocalId(1), rhs: LocalId(10) },
+            Inst::BinOp { dst: LocalId(21), op: "|".into(), lhs: LocalId(1), rhs: LocalId(10) },
+            Inst::Copy { dst: LocalId(1), src: LocalId(21) },
+            // p2 truncated with `>>> 0` (ToUint32 != ToInt32)
+            Inst::BinOp { dst: LocalId(22), op: ">>>".into(), lhs: LocalId(2), rhs: LocalId(10) },
+            Inst::Copy { dst: LocalId(2), src: LocalId(22) },
+            // p3 truncated only inside `If`
+            Inst::If {
+                cond: LocalId(20),
+                then_body: vec![
+                    Inst::BinOp { dst: LocalId(23), op: "|".into(), lhs: LocalId(3), rhs: LocalId(10) },
+                    Inst::Copy { dst: LocalId(3), src: LocalId(23) },
+                ],
+                else_body: vec![],
+            },
+        ];
+        assert!(collect_entry_self_int32_params(&bad, &cand).is_empty());
     }
 }
 

@@ -16078,3 +16078,32 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
     (1) Cap `--fast` checker count using `tsrs`'s rule (`min(ncpu, max(4, floor(checkedFiles / 32)))`) -> immediately eliminates 10-checker over-duplication on `compiler` (`638MB -> ~300MB`, flips `compiler --fast` to WIN!),
     (2) Slash `tsc-ts` checker/AST cell footprint & GC overhead (shrink top classes `InstantiatedSymbol`, `ObjectType`, `TypeReference`, `Symbol`, `AST Node`; reduce minor/major GC work and XNU `_exit()` teardown; investigate `tsrs`'s `free_leaf_files` / `splitcheck` / `lazyMembers` parity),
     (3) Cut pre-check (`zod` 68ms vs `tsrs` 49ms, `playwright` 47ms vs 36ms, `compiler` 33ms vs 23ms, `vue` 29ms vs 21ms).
+
+### Session 373 (Checkpoint 9: Wave 17 — Entry self-truncating int32 param inference, RAM-aware full-GC threshold, `InferenceState` pooling, `NameResolver.resolve` shrinkage) — DONE
+- **Garnet Compiler (`analyzer/src/emit_c.rs`)**:
+  - Extended `infer_to_int32_params` with `collect_entry_self_int32_params` to recognize parameters unconditionally self-truncated at function entry (`p = p | 0`, `p = 0 | p`, `p = p >> 0`, `p = p << 0`) before any non-bitwise read or write of `p` (with unit test `entry_self_int32_tests::recognizes_leading_self_truncations_and_rejects_unsound_forms`). Promotes hot exported-class methods (`CompactLinkTable.get`/`set`, `NameResolver.resolve`, `TypeListCache.get`, `ReferenceCache.get`, `PendingInstantiatedMembers.ownMember`, `ArrayTypeMapper.map`, etc.) from `double` + repeated `ts_to_int32` calls to `ParamKind::I32` (`long long _p`) with pure integer arithmetic.
+- **Garnet Runtime (`runtime/ts_rt.c`)**:
+  - Scaled initial `full_threshold_bytes` with host RAM (`clamp(RAM / 32, 512 MiB, 1024 MiB)` on `>= 8 GiB` hosts unless overridden by `TSAOT_GC_FULL_THRESHOLD_BYTES`), eliminating a needless 512 MiB full GC on large single-threaded compilations (`zod 1T` `-12.5%` insns / `-13.6%` wall, `zod 1T --fast` `-11.9%` insns / `-14.2%` wall).
+  - Measured and reverted adaptive nursery growth (`32->64->128 MiB`), `ts_arena_begin` mid-parse young GC (abandoned open blocks, `+46MB` `unused_cell_slots`), and widened `EPURE_MAX_FLAT 25->40` + vtable `__epure` expansion (`+144KB` `__TEXT` I-cache regression).
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0032-wave-17-inference-state-pool-and-name-resolver-fastpaths.patch`)**:
+  - `checker-inference.ts` & `checker.ts`: pooled `InferenceState` instances on `InferenceCaches.freeStates` (cap 16, cleared on `resetChecker`), eliminating 83k 144B allocations on `zod MT` and 65k on `vue MT`.
+  - `name-resolver.ts` & `checker-symbols.ts`: split `StopFlags.Arguments` out of `StopFlags.SwitchCase`, read `.locals` directly on `Block`/`SourceFile`/`FunctionDeclaration`/`ArrowFunction`/`MethodDeclaration`, skipped function-like/conditional filters on `Block`/`SourceFile`, narrowed `trackDeferred` to value lookups, extracted cold `resolveModuleExports`/`resolveEnumMember`/`resolveClassOrInterface` helpers (shrinking `NameResolver_resolve_d` machine code `15.4KB -> 8.2KB`), and guarded `checkResolvedBlockScopedVariable` & `checkTypeOnlyAliasUse` in `CheckerNameResolver.onSuccessfullyResolvedSymbol`.
+  - Verified full replay of `0001`–`0032` onto upstream `8c3ea91` yields 0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s39/tsc-ts`: **25/25 0-diff** (including all 5 `counts`).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s39/tsc-ts`: **30/30 0-diff**.
+  - `--fast` parity vs `up-af` def: **5/5 SAME**; `1T zod --fast` vs `up-s27`: **72/72 lines byte-for-byte identical**; `TSAOT_ARENA_CHECK=1` (`hono`, `vue`, `zod`): **0 errors**.
+  - `cargo test` (22/22), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check + 4 runtime policy gates), `scripts/run_bundler_tests.sh` (66/66), `cell_header_gate` (10/10), `array_fields_gate`, `proof_check_gate`, `packed_field_store_gate`, `literal_projection_gate`, `mimalloc_static_link_gate`, `worker_start_gate` (fork + `TSAOT_THREADS=1`): ALL PASS.
+- **Benchmarks (`up-s36` -> `up-s39` vs `tsrs-7.1.0-beta.tsrs3-nopgo`, plain-vs-plain, `TSC_TS_CACHE=0`, aligned lib dir)**:
+  - **1T Instructions (15/15 improved, 0 regressions)**:
+    - `1T def`: `compiler` -1.47%, `vue` -0.12%, `hono` -0.62%, `zod` -12.53% (-15.2% cycles), `playwright` -1.74% (-2.8% cycles).
+    - `1T --fast`: `compiler` -0.73%, `vue` -0.69%, `hono` -1.54%, `zod` -11.87% (-13.2% cycles), `playwright` -0.27%.
+    - `1T --noCheck`: `compiler` -0.11%, `vue` -0.24%, `hono` -0.25%, `zod` -0.11%, `playwright` -0.27%.
+  - **7-trial MT Wall Median (`up-s36` -> `up-s39` vs `tsrs`)**:
+    - Default (**4/5 WIN**, geomean **0.998x vs `s36`**, **0.959x vs `tsrs` def**): `compiler` 125.8ms (**0.890x WIN**), `vue` 191.9ms (1.025x, +4.7ms), `hono` 57.2ms (**0.978x WIN**), `zod` 291.2ms (**0.943x WIN**), `playwright` 191.5ms (-3.9ms, **0.962x WIN**).
+    - `--fast` (geomean **0.998x vs `s36`**, **1.311x vs `tsrs --fast`**): `compiler` 124.3ms (-0.8ms, 1.048x), `vue` 161.8ms (1.358x), `hono` 56.3ms (-1.5ms, 1.341x), `zod` 273.7ms (-2.5ms, 1.469x), `playwright` 189.1ms (1.383x).
+- **Next (Wave 18)**:
+  - Flip `vue` Default (+4.7ms -> **5/5 Default SWEEP**) and `compiler --fast` (+5.7ms -> **WIN**), and close the remaining `--fast` gap (`1.31x -> <1.15x`):
+    (1) Pre-check critical path (`parse` + `bind` + `config read` + `ST merge` + 9-worker `FileLoader` cache duplication on `zod`/`hono`),
+    (2) Shrink top checker classes (`InstantiatedSymbol` 96B->80B, `Signature` lazy parameters instantiation, `k2` `ts_array` 144MB & `ArrayTypeMapper`/`SimpleTypeMapper` 32MB on `zod MT`),
+    (3) Avoid redundant `__wide` clones in `emit_c.rs` for `TO_INT32_PARAMS` parameters.
