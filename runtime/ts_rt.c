@@ -10416,18 +10416,30 @@ static void ts_case_append_lower(ts_cu_builder* out, uint32_t cp, ts_strview x,
 /* ASCII: no context, no expansion, one byte for one byte; a string with nothing to change is itself. 1 and *out when s is ASCII. */
 int ts_str_case_ascii(tsv s, int upper, tsv* out){
   ts_strview ax = ts_str_view_typed(s);
-  if (!ax.data || (ax.flags & TS_STR_FLAG_UTF16) || !ts_bytes_ascii(ax.data, ax.len)) return 0;
+  if (!ax.data || (ax.flags & TS_STR_FLAG_UTF16)) return 0;
   const unsigned char lo = upper ? 'a' : 'A';
+  const unsigned char* p = (const unsigned char*)ax.data;
+  uint32_t len = ax.len;
   uint32_t i = 0;
-  while (i < ax.len && (unsigned char)((unsigned char)ax.data[i] - lo) >= 26u) i++;
-  if (i == ax.len){ *out = s; return 1; }
+  for (; i < len; i++){
+    unsigned char c = p[i];
+    if (c >= 0x80u) return 0;
+    if ((unsigned char)(c - lo) < 26u) break;
+  }
+  if (i == len){ *out = s; return 1; }
+  /* Found first byte to flip at i; verify remaining bytes are ASCII and flip in one pass. */
   char stack[256];
-  char* buf = ax.len <= sizeof stack ? stack : (char*)malloc(ax.len);
-  for (uint32_t k = 0; k < ax.len; k++){
-    unsigned char c = (unsigned char)ax.data[k];
+  char* buf = len <= sizeof stack ? stack : (char*)malloc(len);
+  if (i) memcpy(buf, p, i);
+  for (uint32_t k = i; k < len; k++){
+    unsigned char c = p[k];
+    if (c >= 0x80u){
+      if (buf != stack) free(buf);
+      return 0;
+    }
     buf[k] = (char)((unsigned char)(c - lo) < 26u ? c ^ 0x20u : c);
   }
-  *out = ts_new_string(buf, ax.len);
+  *out = ts_new_string(buf, len);
   if (buf != stack) free(buf);
   return 1;
 }

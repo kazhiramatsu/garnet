@@ -8947,6 +8947,7 @@ const ENTRY_PURE_CALLS: &[&str] = &[
     "ts_is_str", "ts_is_bool", "ts_is_func", "ts_is_undefined_fast",
     "ts_is_indexed_array_fast", "ts_array_len_known", "ts_str_len_fast",
     "ts_eq_str_pure_try", "ts_eq_strlit_pure_try", "ts_array_get_pure_try", "ts_ta_try_load_i", "ts_ta_try_load_i32",
+    "ts_ta_try_length_u32", "ts_ta_no_own_props",
     "ts_str_charcodeat_pure_try", "ts_str_charcodeat_i64_pure_try", "ts_str_startswith_i64_pure_try",
     "ts_map_get_str_pure_try", "ts_map_get_num_pure_try", "ts_map_get_ref_pure_try",
     "ts_map_has_str_pure_try", "ts_map_has_num_pure_try", "ts_map_has_ref_pure_try", "ts_map_size_pure_try",
@@ -32437,16 +32438,60 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
     // when the receiver is null/undefined (typed struct reads took the
     // direct-offset path above; optional chaining guards the read out).
     if ctx.use_pic {
-        let pic = ctx.fresh_label();
-        let _ = writeln!(
-            s,
-            "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;",
-            pic
-        );
+        let is_ta_len = *elem != 0 && is_length_field(field.0);
+        if is_ta_len && !ctx.json_locals.contains(&dst.0) {
+            if let Some(leave) = ctx.entry_leave.as_deref() {
+                let assign = if ctx.int_local.contains(&dst.0) {
+                    format!("d{} = (long long)_tl;", dst.0)
+                } else if ctx.int32_use.contains(&dst.0) {
+                    if int32_codegen_enabled() {
+                        format!("d{} = (int32_t)_tl;", dst.0)
+                    } else {
+                        format!("d{} = (double)(int32_t)_tl;", dst.0)
+                    }
+                } else if ctx.unboxed.contains(&dst.0) {
+                    format!("d{} = (double)_tl;", dst.0)
+                } else {
+                    ctx.set_val(dst.0, &format!("{boxer}((double)_tl)", boxer = nonnan_boxer())).trim().to_string()
+                };
+                let _ = writeln!(
+                    s,
+                    "  {{ uint32_t _tl; if (TS_RT_UNLIKELY(!ts_ta_try_length_u32({}, &_tl))) {{ {} }} {} }}",
+                    ctx.val(obj.0), leave, assign
+                );
+                return;
+            }
+        }
+        let needs_pic = !(is_ta_len && !ctx.lazy_homes);
+        let pic = if needs_pic {
+            let p = ctx.fresh_label();
+            let _ = writeln!(
+                s,
+                "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;",
+                p
+            );
+            p
+        } else {
+            let _ = writeln!(s, "  {{");
+            0
+        };
         // a site whose receiver's static type admits a class instance (`sized`): the
         // inline read that probes the sized-receiver entries after the plain-object one
         let sz = if *sized { "_sized" } else { "" };
-        let get_expr = if ctx.lazy_homes {
+        let get_expr = if !needs_pic && ctx.lazy_frame {
+            format!(
+                "({{ ts_frame_push(&F.h, {n}); tsv _lz = ts_get_checked_cold({o}, {k}); ts_frame_pop(&F.h); _lz; }})",
+                o = ctx.val(obj.0), k = field.0, n = ctx.frame_nslots
+            )
+        } else if !needs_pic {
+            format!("ts_get_checked_cold({}, {})", ctx.val(obj.0), field.0)
+        } else if ctx.lazy_homes && is_ta_len {
+            format!(
+                "({{ {sp}tsv _lz = ts_get_linked({o}, {k}, &_ts_pic_{pic}, &F.h, {n});{rl} _lz; }})",
+                o = ctx.val(obj.0), k = field.0, pic = pic, n = ctx.frame_nslots,
+                sp = ctx.spill_now(), rl = ctx.reload_now()
+            )
+        } else if ctx.lazy_homes {
             let extra = if *sized {
                 format!(" && !ts_get_sized_pic_try({o}, {k}, &_ts_pic_{pic}, &_lz)", o = ctx.val(obj.0), k = field.0, pic = pic)
             } else {

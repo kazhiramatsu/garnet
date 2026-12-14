@@ -15805,3 +15805,68 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
     `zod` 363.8 -> 342.4ms (`-21.4ms`, `1.534x` vs tsrs 223.2ms),
     `playwright` 264.6 -> 240.8ms (`-23.8ms`, `1.518x` vs tsrs 158.7ms);
     geomean **0.937x (`-6.3%`)** over `up-s6 --fast`, **1.343x** vs `tsrs --fast`.
+
+### Session 373 (24): TypedArray.length PIC elimination, zero-malloc VFS directory prefetch, tsrs checker/lazy-DTS ports (Waves 8B–8D)
+
+- **Garnet compiler & runtime (`analyzer/src/emit_c.rs`, `runtime/ts_rt.c`, `runtime/node_host.c`)**:
+  - Added `ts_ta_try_length_u32` and `ts_ta_no_own_props` to `ENTRY_PURE_CALLS` and eliminated the 90-instruction inline
+    PIC + TLS load + `static ts_prop_ic` on `TypedArray.length` reads across frameless entry, framed, `lazy_frame`, and
+    `lazy_homes` paths in `emit_load_field_cached`.
+  - Fused ASCII validation and case-flip scanning into a single pass in `ts_str_case_ascii` (`runtime/ts_rt.c`).
+  - Eliminated per-entry `malloc`/`free` lock contention in `nh_readdir_fetch_packed` (`runtime/node_host.c`) using
+    stack-backed name pools, entry arrays, and caller scratch buffers across all 8 prefetch threads, plus an early
+    all-cached exit in `nh_prefetch_dirs` before allocating the 28 KiB batch struct.
+- **`tsc-ts` patch (`benchmarks/tsc_ts_native/upstream/patches/0026-waves-8b-8d-tsrs-ports-lazy-dts-and-prefetch.patch`)**:
+  - **Filtered directory prefetch (`vfs-match.ts`)**: removed unfiltered repo-root `prefetchDirectories(roots, 8)` that
+    walked unrelated subtrees (`dist-bench.noindex`, `tests`, `runtime-tests`, `packages-private`), moving recursive
+    prefetch into `GlobVisitor.visit` after `directoryMatcher.matchesDirectory` filtering and tracking
+    `prefetchedDepth` to skip redundant nested calls (`--showConfig`: `playwright` `17.0 -> 8.6ms`, `hono` `10.2 -> 6.9ms`,
+    `vue` `9.2 -> 8.0ms`, `zod` `13.7 -> 12.5ms`).
+  - **Lazy `.d.ts` member parsing by default in `--fast` (`parser.ts`, `file-loader.ts`, `checker-symbols.ts`)**:
+    extended `trySkipObjectTypeMembers` to both `InterfaceDeclaration` and `TypeLiteral` (rejecting `this`/`infer` and
+    JSDoc) in non-global `node_modules/**/*.d.ts` under `--fast && skipLibCheck`; fixed the `arktype` parity bug in
+    `getResolvedMembersOrExports` by preserving original `TypeParameter` `declaredType` across `combineSymbolTables`
+    when an interface declares a member with the same name as its own type parameter (`-41MB` RSS and `-4.5%` 1T insns on
+    `zod --fast`).
+  - **Exact `tsrs` checker ports (Default + `--fast`)**: memoized `shouldNormalizeIntersection` (`ObjectFlags`) and
+    `isWeakType` (zero-size `extraFlags` padding field on `Type`, cleared on `MembersResolved` reset), direct-mapped
+    4096-entry `nodeFileCache` in `compareNodes` & `declarationPlaces`, `isConstTypeVariable` fast exits,
+    `OrderedTypeSet` pooling & in-place `typeSet` shift, closure-free `getTypeOfPropertyOfContextualTypeEx` & lazy
+    intersection arrays, hoisted/closure-free `discriminateTypeByDiscriminants`, `unionImpureCount` tracking for
+    `fastInferMemo` & `indexedAccessUnionMemo`, `NameResolver` `classSymbol.members` PIC removal, `Scanner` int32/mask
+    cleanup, and shared tuple element type parameters in `--fast`.
+  - **`--fast` scheduler tuning (`parallel-check.ts`)**: ported `tsrs` `default_checker_count` (`ceil(checked/32)` for
+    small projects without huge files, giving `hono` 6 checkers) and fixed `planLocalityStaticSchedule` to rank heavy
+    tail files by pure own file length with `heavyThreshold = max(totalLen/(count*200), 2.5*avgLen)` so ~93% of files
+    retain warm directory/program order.
+  - Verified full replay of `0001`–`0026` via `patch --no-backup-if-mismatch -p3 -s -N` onto upstream `8c3ea91` yields
+    0-byte diff vs working tree.
+- **Verification**:
+  - `scripts/tsc_ts_up_same.sh build/up-af/tsc-ts build/up-s18/tsc-ts`: 25/25 0-diff (including counts).
+  - `scripts/tsc_ts_threads_same.py build/up-af/tsc-ts build/up-s18/tsc-ts`: 30/30 0-diff.
+  - `--fast` diagnostic parity vs `up-af` default (with `LAZY_DTS=1` on by default): 5/5 SAME.
+  - `cargo test` (21/21), `scripts/run_unit_tests.sh` (8/8), `scripts/run_runtime_tests.sh` (+ stack check),
+    `scripts/gate.sh bundler` (66/66), `tests/value_rep_gate.sh`, `tests/header_bytes_gate.sh`,
+    `tests/runtime_inline_policy_gate.sh`, `tests/cell_header_gate.sh` (10/10 matrix), `tests/array_fields_gate.sh`,
+    `tests/literal_projection_gate.sh`, `TSAOT_THREADS=1 tests/worker_start_gate.sh` (12/12),
+    `TSAOT_ARENA_CHECK=1` (`compiler`/`vue`/`zod` def & `--fast`), and 8-thread TSan stress test
+    (`arena_check=0` & `1`, including `prefetchDirs`, `readdirEntries`, `TypedArray.length`, case folding): ALL PASS.
+- **Deterministic GC-free 1T instruction delta (`up-s14` -> `up-s18`, `TSC_TS_PARSE_THREADS=1`, 4 GiB thresholds)**:
+  - 1T def: `compiler` `-1.14%`, `vue` `-2.95%`, `hono` `-5.77%`, `zod` `-2.13%`, `playwright` `-5.11%`.
+  - 1T `--fast`: `compiler` `-0.40%`, `vue` `-4.15%`, `hono` `-5.77%`, `zod` `-4.52%` (`-41MB` RSS), `playwright` `-6.63%` (`-15MB` RSS).
+  - 1T `--noCheck`: `compiler` `-1.88%`, `vue` `-2.58%`, `hono` `-8.16%`, `zod` `-1.58%`, `playwright` `-6.86%`.
+- **Interleaved plain-vs-plain benchmark (`TSAOT_PGO=off`, `TSC_TS_CACHE=0`, aligned lib dir, 7 trials median, load ~3.2)**:
+  - Default (`up-s14` -> `up-s18` vs `tsrs-7.1.0-beta.tsrs3-nopgo` def):
+    `compiler` 129.3 -> 129.6ms (**`0.902x` WIN** vs tsrs 143.7ms),
+    `vue` 195.5 -> 196.1ms (`1.038x` vs tsrs 188.9ms),
+    `hono` 62.1 -> 59.1ms (`-3.0ms`, **`0.990x` WIN** vs tsrs 59.7ms),
+    `zod` 298.4 -> 298.1ms (**`0.956x` WIN** vs tsrs 311.7ms),
+    `playwright` 207.6 -> 200.9ms (`-6.7ms`, **`0.980x` WIN** vs tsrs 205.1ms);
+    geomean **0.985x** over `up-s14`, **0.972x vs `tsrs` default (4/5 wins)**!
+  - `--fast` (`up-s14 --fast` -> `up-s18 --fast` vs `tsrs --fast`):
+    `compiler` 128.4 -> 129.0ms (`1.066x` vs tsrs 121.0ms),
+    `vue` 173.5 -> 166.5ms (`-7.0ms`, `1.359x` vs tsrs 122.5ms),
+    `hono` 62.4 -> 59.2ms (`-3.2ms`, `1.317x` vs tsrs 44.9ms),
+    `zod` 283.0 -> 286.2ms (`1.452x` vs tsrs 197.1ms),
+    `playwright` 204.1 -> 191.4ms (`-12.7ms`, `1.376x` vs tsrs 139.1ms);
+    geomean **0.972x (`-2.8%`)** over `up-s14 --fast`, **1.307x** vs `tsrs --fast`.

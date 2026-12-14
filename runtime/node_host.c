@@ -755,7 +755,7 @@ static tsv nh_readdir(tsv* a, int n){
   ts_gc_unroot(2);
   return out;
 }
-typedef struct { char* name; uint16_t len; uint8_t is_sym; } nh_ent_item;
+typedef struct { const char* name; uint32_t off; uint16_t len; uint8_t is_sym; } nh_ent_item;
 static int nh_ent_cmp(const void* a, const void* b){
   return strcmp(((const nh_ent_item*)a)->name, ((const nh_ent_item*)b)->name);
 }
@@ -788,11 +788,12 @@ static int nh_utf8_strict(const unsigned char* s, size_t n){
 }
 /* Pure C (thread-safe, no GC): read, classify, symlink-resolve, UTF-8 byte-sort, pack, and
    cache directory entries in g_vfs. Returns 1 on success (the packed buffer in *out_buf / *out_len,
-   the caller's to free where *out_owned == 1, inside g_vfs where it is 0), 0 where the directory
+   the caller's to free where *out_owned == 1, inside g_vfs or scratch where it is 0), 0 where the directory
    cannot be read, and 2 where it has a file or a directory whose name is not UTF-8: such a name
    decodes, and so sorts, by the decoder that reads it, and the directory is left to the caller's
    node:fs path (the answer the listing here must equal). */
 static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
+                                   uint8_t* scratch, uint32_t scratch_cap,
                                    const uint8_t** out_buf, uint32_t* out_len, int* out_owned){
   *out_buf = NULL; *out_len = 0; *out_owned = 0;
   uint64_t vh = 0;
@@ -815,9 +816,13 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
                  (oe == ENOENT || oe == ENOTDIR) ? NH_VFS_MISSING : NH_VFS_UNREADABLE);
     return 0;
   }
-  nh_ent_item* files = NULL; uint32_t nf = 0, cf = 0;
-  nh_ent_item* dirs = NULL;  uint32_t nd = 0, cd = 0;
-  nh_ent_item* syms = NULL;  uint32_t ns = 0, cs = 0;
+  nh_ent_item files_stk[64], dirs_stk[32], syms_stk[8];
+  nh_ent_item* files = files_stk; uint32_t nf = 0, cf = 64;
+  nh_ent_item* dirs = dirs_stk;   uint32_t nd = 0, cd = 32;
+  nh_ent_item* syms = syms_stk;   uint32_t ns = 0, cs = 8;
+  char name_stk[4096];
+  char* name_buf = name_stk;
+  uint32_t name_used = 0, name_cap = (uint32_t)sizeof name_stk;
   uint32_t total_name_bytes = 0;
   int foreign = 0;
   int has_other = 0;
@@ -854,36 +859,82 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
     if (kind != 1 && kind != 2) continue;
     size_t nlen = strlen(nm);
     if (nlen > 0xFFFFu || !nh_utf8_strict((const unsigned char*)nm, nlen)){ foreign = 1; break; }
-    char* copy = (char*)malloc(nlen + 1);
-    memcpy(copy, nm, nlen + 1);
-    nh_ent_item it = { copy, (uint16_t)nlen, (uint8_t)is_sym };
+    uint32_t need = (uint32_t)nlen + 1u;
+    if (name_used + need > name_cap){
+      uint32_t new_cap = name_cap * 2u;
+      while (new_cap < name_used + need) new_cap *= 2u;
+      if (name_buf == name_stk){
+        char* nb = (char*)malloc(new_cap);
+        memcpy(nb, name_stk, name_used);
+        name_buf = nb;
+      } else {
+        name_buf = (char*)realloc(name_buf, new_cap);
+      }
+      name_cap = new_cap;
+    }
+    uint32_t off = name_used;
+    memcpy(name_buf + off, nm, need);
+    name_used += need;
+    nh_ent_item it = { NULL, off, (uint16_t)nlen, (uint8_t)is_sym };
     if (kind == 1){
-      if (nf == cf){ cf = cf ? cf * 2 : 16; files = (nh_ent_item*)realloc(files, sizeof *files * cf); }
+      if (nf == cf){
+        uint32_t ncf = cf * 2u;
+        if (files == files_stk){
+          files = (nh_ent_item*)malloc(sizeof *files * ncf);
+          memcpy(files, files_stk, sizeof *files * nf);
+        } else {
+          files = (nh_ent_item*)realloc(files, sizeof *files * ncf);
+        }
+        cf = ncf;
+      }
       files[nf++] = it;
       total_name_bytes += 2u + (uint32_t)nlen;
     } else {
-      if (nd == cd){ cd = cd ? cd * 2 : 16; dirs = (nh_ent_item*)realloc(dirs, sizeof *dirs * cd); }
+      if (nd == cd){
+        uint32_t ncd = cd * 2u;
+        if (dirs == dirs_stk){
+          dirs = (nh_ent_item*)malloc(sizeof *dirs * ncd);
+          memcpy(dirs, dirs_stk, sizeof *dirs * nd);
+        } else {
+          dirs = (nh_ent_item*)realloc(dirs, sizeof *dirs * ncd);
+        }
+        cd = ncd;
+      }
       dirs[nd++] = it;
       total_name_bytes += 2u + (uint32_t)nlen;
     }
     if (is_sym){
-      if (ns == cs){ cs = cs ? cs * 2 : 8; syms = (nh_ent_item*)realloc(syms, sizeof *syms * cs); }
+      if (ns == cs){
+        uint32_t ncs = cs * 2u;
+        if (syms == syms_stk){
+          syms = (nh_ent_item*)malloc(sizeof *syms * ncs);
+          memcpy(syms, syms_stk, sizeof *syms * ns);
+        } else {
+          syms = (nh_ent_item*)realloc(syms, sizeof *syms * ncs);
+        }
+        cs = ncs;
+      }
       syms[ns++] = it;
       total_name_bytes += 2u + (uint32_t)nlen;
     }
   }
   closedir(dir);
   if (foreign){
-    for (uint32_t i = 0; i < nf; i++) free(files[i].name);
-    for (uint32_t i = 0; i < nd; i++) free(dirs[i].name);
-    free(files); free(dirs); free(syms);
+    if (name_buf != name_stk) free(name_buf);
+    if (files != files_stk) free(files);
+    if (dirs != dirs_stk) free(dirs);
+    if (syms != syms_stk) free(syms);
     if (g_vfs_enabled) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, NULL, 0, NH_VFS_FOREIGN);
     return 2;
   }
+  for (uint32_t i = 0; i < nf; i++) files[i].name = name_buf + files[i].off;
+  for (uint32_t i = 0; i < nd; i++) dirs[i].name = name_buf + dirs[i].off;
+  for (uint32_t i = 0; i < ns; i++) syms[i].name = name_buf + syms[i].off;
   if (nf > 1) qsort(files, nf, sizeof *files, nh_ent_cmp);
   if (nd > 1) qsort(dirs, nd, sizeof *dirs, nh_ent_cmp);
   uint32_t packed_len = 12u + total_name_bytes;
-  uint8_t* packed = (uint8_t*)malloc(packed_len);
+  int owned = !(scratch && packed_len <= scratch_cap);
+  uint8_t* packed = owned ? (uint8_t*)malloc(packed_len) : scratch;
   uint32_t hdr[3] = { nf, nd, ns | (has_other ? NH_VFS_HAS_OTHER : 0u) };
   memcpy(packed, hdr, 12);
   uint8_t* p = packed + 12;
@@ -899,14 +950,15 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
     uint16_t l = syms[i].len; memcpy(p, &l, 2); p += 2;
     memcpy(p, syms[i].name, l); p += l;
   }
-  for (uint32_t i = 0; i < nf; i++) free(files[i].name);
-  for (uint32_t i = 0; i < nd; i++) free(dirs[i].name);
-  free(files); free(dirs); free(syms);
+  if (name_buf != name_stk) free(name_buf);
+  if (files != files_stk) free(files);
+  if (dirs != dirs_stk) free(dirs);
+  if (syms != syms_stk) free(syms);
   /* Kept for the other processes; this caller reads its own copy (the slot of the key may be another's). */
   if (g_vfs_enabled) nh_vfs_put(NH_VFS_READDIR, path, plen, vh, packed, packed_len, packed_len);
   *out_buf = packed;
   *out_len = packed_len;
-  *out_owned = 1;
+  *out_owned = owned;
   return 1;
 }
 /* readdirEntries(path) -> [files, dirs, symlinks | undefined] (sorted by their UTF-8 bytes, a link among
@@ -917,8 +969,9 @@ static tsv nh_readdir_entries(tsv* a, int n){
   const char* path = nh_path_buf(nh_arg(a, n, 0), pbuf, sizeof pbuf, &owned);
   uint32_t plen = (uint32_t)strlen(path);
   while (plen > 1u && path[plen - 1u] == '/') plen--;
+  uint8_t scratch[4096];
   const uint8_t* buf = NULL; uint32_t blen = 0; int buf_owned = 0;
-  int ok = nh_readdir_fetch_packed(path, plen, &buf, &blen, &buf_owned);
+  int ok = nh_readdir_fetch_packed(path, plen, scratch, (uint32_t)sizeof scratch, &buf, &blen, &buf_owned);
   free(owned);
   if (!ok) return TS_UNDEFINED;
   if (ok == 2) return TS_NULL;
@@ -1067,6 +1120,7 @@ static void nh_pfb_enqueue_children(nh_pfb_batch* b, const char* parent, uint32_
 
 static void* nh_pfb_worker(void* arg){
   nh_pfb_batch* b = (nh_pfb_batch*)arg;
+  uint8_t scratch[4096];
   for (;;){
     pthread_mutex_lock(&b->mu);
     while (b->cursor >= b->count && b->active > 0u)
@@ -1083,7 +1137,7 @@ static void* nh_pfb_worker(void* arg){
     pthread_mutex_unlock(&b->mu);
 
     const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
-    int ok = nh_readdir_fetch_packed(path, plen, &buf, &blen, &owned);
+    int ok = nh_readdir_fetch_packed(path, plen, scratch, (uint32_t)sizeof scratch, &buf, &blen, &owned);
     if (ok == 1 && buf)
       nh_pfb_enqueue_children(b, path, plen, (uint8_t)(depth + 1u), buf, blen);
     if (owned) free((void*)buf);
@@ -1099,6 +1153,21 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
   ts_array* arr = (ts_array*)ts_ptr(a[0]);
   uint32_t len = arr->len;
   if (len == 0u || arr->sparse || !arr->data) return TS_UNDEFINED;
+  /* Fast check: if every requested root directory is already cached in g_vfs, skip batch allocation. */
+  int any_uncached = 0;
+  for (uint32_t i = 0; i < len; i++){
+    tsv item = arr->data[i];
+    if (!ts_is_str(item)) continue;
+    char pbuf[1024]; char* owned = NULL;
+    const char* path = nh_path_buf(item, pbuf, sizeof pbuf, &owned);
+    uint32_t plen = (uint32_t)strlen(path);
+    while (plen > 1u && path[plen - 1u] == '/') plen--;
+    uint64_t vh = nh_vfs_hash(NH_VFS_READDIR, path, plen);
+    int found = nh_vfs_find(NH_VFS_READDIR, path, plen, vh) != NULL;
+    free(owned);
+    if (!found){ any_uncached = 1; break; }
+  }
+  if (!any_uncached) return TS_UNDEFINED;
   nh_pfb_batch* batch = (nh_pfb_batch*)calloc(1, sizeof *batch);
   if (!batch) return TS_UNDEFINED;
   uint32_t max_depth = NH_PFB_MAX_DEPTH;
@@ -1157,10 +1226,11 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
   /* When seeded with 1..3 root directories, read them inline to discover their children before
      deciding whether to spawn worker threads for the subtree. */
   if (cnt >= 1u && cnt < 4u){
+    uint8_t scratch[4096];
     while (batch->cursor < batch->count && batch->count - batch->cursor < 4u){
       uint32_t cur = batch->cursor++;
       const uint8_t* buf = NULL; uint32_t blen = 0; int owned = 0;
-      int ok = nh_readdir_fetch_packed(batch->paths[cur], batch->lens[cur], &buf, &blen, &owned);
+      int ok = nh_readdir_fetch_packed(batch->paths[cur], batch->lens[cur], scratch, (uint32_t)sizeof scratch, &buf, &blen, &owned);
       if (ok == 1 && buf)
         nh_pfb_enqueue_children(batch, batch->paths[cur], batch->lens[cur], (uint8_t)(batch->depths[cur] + 1u), buf, blen);
       if (owned) free((void*)buf);
