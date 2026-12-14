@@ -1973,16 +1973,16 @@ void ts_value_check_failed(const char* what, tsv v){
    leave a sized instance's bytes alone (docs/cell_header_design.md; the
    header gate, tests/header_bytes_gate.sh, rejects any other). */
 static inline void gc_cards_all(ts_gc_header* h){
-  if (!(h->flags & TS_HDR_SIZED)) h->hdr_spare = 0xFF;
+  if (h->kind == TS_KIND_OBJECT && !(h->flags & TS_HDR_SIZED)) h->hdr_spare = 0xFF;
 }
 static inline void gc_cards_reset(ts_gc_header* h){
-  if (!(h->flags & TS_HDR_SIZED)) h->hdr_spare = 0;
+  if (h->kind == TS_KIND_OBJECT && !(h->flags & TS_HDR_SIZED)) h->hdr_spare = 0;
 }
 /* Merge a slot's card (eight slots per card, fifteen cards covered) into the
    dirty range: high nibble first card, low nibble end card (exclusive),
    0xFF every slot. */
 static inline void gc_cards_merge(ts_gc_header* h, uint32_t slot){
-  if (h->flags & TS_HDR_SIZED) return;
+  if (h->kind != TS_KIND_OBJECT || (h->flags & TS_HDR_SIZED)) return;
   uint32_t card = slot >> 3;
   uint8_t cur = h->hdr_spare;
   if (card >= 15u || cur == 0xFF){
@@ -2000,6 +2000,11 @@ static inline void gc_cards_merge(ts_gc_header* h, uint32_t slot){
 static void gc_remember(ts_gc_header* h){
   if (!h || h->gen != TS_GEN_OLD) return;
   if (h->kind == TS_KIND_OBJECT && h->hdr_spare == 0) gc_cards_all(h); /* no range known: every slot */
+  else if (h->kind == TS_KIND_ARRAY){
+    ts_array* a = (ts_array*)h;
+    if (!(h->hdr_spare & TS_ARRAY_DIRTY_ALL) && (ts_array_sparse(a) || a->data == a->inline_data || a->inline_data[0] == 0))
+      ts_array_dirty_all(a);
+  }
   if (h->flags & TS_HDR_REMEMBERED) return;
   if (g_rem_len == g_rem_cap){
     g_rem_cap = g_rem_cap ? g_rem_cap * 2 : 1024;
@@ -2011,7 +2016,7 @@ static void gc_remember(ts_gc_header* h){
 }
 void ts_gc_remember(ts_gc_header* h){
   if (h && h->gen == TS_GEN_OLD && h->kind == TS_KIND_ARRAY)
-    ((ts_array*)h)->gc_dirty_all = 1;
+    ts_array_dirty_all((ts_array*)h);
   else if (h && h->gen == TS_GEN_OLD && h->kind == TS_KIND_MAP)
     ((ts_map*)h)->gc_dirty_all = 1;
   else if (h && h->gen == TS_GEN_OLD && h->kind == TS_KIND_OBJECT){
@@ -3991,17 +3996,17 @@ tsv ts_new_compact_proto_site(size_t size, uint32_t site, uint32_t cls_word, tsv
 /* TS_ARRAY_HOLE and array_is_hole live in ts_rt.h (the inline element reader tests them). */
 static inline int array_uses_inline(ts_array* a){ return a->data == a->inline_data; }
 /* The element buffer's base: data less the prefix shift() consumed (ts_rt.h `front`). */
-static inline tsv* array_base(ts_array* a){ return a->data - a->front; }
+static inline tsv* array_base(ts_array* a){ return a->data - ts_array_front(a); }
 static inline void array_invalidate_dirty(ts_array* a);
 /* The shifted-off prefix folded back: the live run moves to the buffer's base, the stale copies
    behind it become holes, and the capacity regains the prefix. */
 static void array_compact_front(ts_array* a){
-  if (!a->front) return;
+  uint32_t f = ts_array_front(a);
+  if (!f) return;
   tsv* base = array_base(a);
-  uint32_t f = a->front;
   memmove(base, a->data, sizeof(tsv) * a->len);
   for (uint32_t i = a->len; i < a->len + f; i++) base[i] = TS_ARRAY_HOLE;
-  a->data = base; a->cap += f; a->front = 0;
+  a->data = base; a->cap += f; ts_array_set_front(a, 0);
   array_invalidate_dirty(a);
 }
 #define GC_CONTAINER_CARD_SHIFT TS_CONTAINER_CARD_SHIFT   /* (ts_rt.h: the in-line barrier's card) */
@@ -4013,22 +4018,27 @@ static inline int array_value_is_young(tsv value){
   if (!vp) return 0;   /* (a stack cell's header says NONHEAP: never young) */
   return ((const ts_gc_header*)(uintptr_t)vp)->gen == TS_GEN_YOUNG;
 }
-/* Indexed stores remember a bounded span of 64-element cards. Unknown stores
+/* Indexed stores remember an exact [first, end) span of 64-element cards packed into inline_data[0]
+   for external arrays (inline arrays are <=64 elems and set TS_ARRAY_DIRTY_ALL). Unknown stores
    still use ts_gc_remember, which requests the complete element scan. */
 static inline void array_write_barrier(ts_array* a, uint32_t index, tsv value){
   if (a->o.h.gen != TS_GEN_OLD || !array_value_is_young(value)) return;
-  uint32_t card = index >> GC_CONTAINER_CARD_SHIFT;
-  if (card >= UINT16_MAX) a->gc_dirty_all = 1;
-  else {
-    if (!a->gc_dirty_end || card < a->gc_dirty_first) a->gc_dirty_first = (uint16_t)card;
-    if (card >= a->gc_dirty_end) a->gc_dirty_end = (uint16_t)(card + 1u);
+  if (array_uses_inline(a)){
+    ts_array_dirty_all(a);
+  } else if (!(a->o.h.hdr_spare & TS_ARRAY_DIRTY_ALL)){
+    uint32_t card = index >> GC_CONTAINER_CARD_SHIFT;
+    uint64_t r = a->inline_data[0];
+    uint32_t first = (uint32_t)r, end = (uint32_t)(r >> 32);
+    if (!end || card < first) first = card;
+    if (card + 1u > end) end = card + 1u;
+    a->inline_data[0] = (uint64_t)first | ((uint64_t)end << 32);
   }
   gc_remember(&a->o.h);
 }
 /* The out-of-line half of ts_array_set_inline's barrier (an old array). */
 void ts_array_remember(ts_array* a, uint32_t index, tsv value){ array_write_barrier(a, index, value); }
 static inline void array_invalidate_dirty(ts_array* a){
-  if (a->o.h.gen == TS_GEN_OLD && (a->o.h.flags & TS_HDR_REMEMBERED)) a->gc_dirty_all = 1;
+  if (a->o.h.gen == TS_GEN_OLD && (a->o.h.flags & TS_HDR_REMEMBERED)) ts_array_dirty_all(a);
 }
 
 /* ---- sparse element storage (far stores; docs/sparse_elements_design.md) ----
@@ -4086,13 +4096,13 @@ static ts_sparse_elems* sparse_put(const ts_gc_header* owner, ts_sparse_elems* s
   return s;
 }
 static void array_free_data(ts_array* a){
-  if (a->sparse){ gc_owned_free(array_sparse_table(a)); a->inline_data[0] = TS_UNDEFINED; a->sparse = 0; return; }
+  if (ts_array_sparse(a)){ gc_owned_free(array_sparse_table(a)); a->inline_data[0] = TS_UNDEFINED; ts_array_set_sparse(a, 0); return; }
   if (a->data && !array_uses_inline(a)) gc_owned_free(array_base(a));
-  a->front = 0;
+  ts_array_set_front(a, 0);
 }
 /* A dying array: its buffers are payloads, released by not being marked. */
 static void array_release_dead(ts_array* a){
-  if (a->sparse) gc_owned_release_dead(array_sparse_table(a));
+  if (ts_array_sparse(a)) gc_owned_release_dead(array_sparse_table(a));
   else if (a->data && !array_uses_inline(a)) gc_owned_release_dead(array_base(a));
 }
 /* A store at i on a dense array goes sparse when the dense buffer would have
@@ -4115,7 +4125,7 @@ static void array_make_sparse(ts_array* a){
   ts_sparse_elems* s = sparse_alloc(&a->o.h, size);
   for (uint32_t i = 0; i < n; i++) if (!array_is_hole(a->data[i])) sparse_insert_new(s, i, a->data[i]);
   array_free_data(a);
-  a->data = NULL; a->cap = 0; a->sparse = 1; a->front = 0;
+  a->data = NULL; a->cap = 0; ts_array_set_sparse(a, 1); ts_array_set_front(a, 0);
   array_set_sparse_table(a, s);
   array_invalidate_dirty(a);
 }
@@ -4138,7 +4148,8 @@ static void array_densify(ts_array* a, uint32_t need){
     if (k != ARRAY_SPARSE_EMPTY && k < nc) nd[k] = vals[h];
   }
   gc_owned_free(s);
-  a->data = nd; a->cap = nc; a->sparse = 0; a->front = 0;
+  a->data = nd; a->cap = nc; ts_array_set_sparse(a, 0); ts_array_set_front(a, 0);
+  if (nd != a->inline_data) a->inline_data[0] = 0;
   array_invalidate_dirty(a);
 }
 /* The indices a sparse table holds, ascending: what enumerates a sparse array, which stays sparse and can be longer than
@@ -4201,7 +4212,7 @@ static void array_dict_store(tsv arr, uint32_t i, tsv v);
 static int array_dict_truncate(tsv arr, uint32_t newlen);
 static inline ts_array* arr_dense(tsv arr){   /* arr is an array: its dense form */
   ts_array* a = (ts_array*)ts_ptr(arr);
-  if (__builtin_expect(a->sparse, 0)) array_densify(a, 0);
+  if (__builtin_expect(ts_array_sparse(a), 0)) array_densify(a, 0);
   return a;
 }
 static void array_sparse_store(ts_array* a, uint32_t i, tsv v){
@@ -4209,7 +4220,7 @@ static void array_sparse_store(ts_array* a, uint32_t i, tsv v){
   ts_sparse_elems* s = sparse_put(&a->o.h, array_sparse_table(a), i, v);
   array_set_sparse_table(a, s);
   if (i >= a->len) a->len = i + 1u;
-  if (a->o.h.gen == TS_GEN_OLD && array_value_is_young(v)){ a->gc_dirty_all = 1; gc_remember(&a->o.h); }
+  if (a->o.h.gen == TS_GEN_OLD && array_value_is_young(v)){ ts_array_dirty_all(a); gc_remember(&a->o.h); }
   /* A table holding an eighth of the length is cheaper dense (V8's
      fast-elements heuristic): materialize it. */
   if ((uint64_t)s->count * 8u >= (uint64_t)a->len && a->len <= ARRAY_DENSE_LIMIT) array_densify(a, 0);
@@ -4217,7 +4228,7 @@ static void array_sparse_store(ts_array* a, uint32_t i, tsv v){
 /* delete arr[i] / a reviver's undefined: the slot becomes a hole */
 static void array_put_hole(ts_array* a, uint32_t i){
   if (i < a->cap) a->data[i] = TS_ARRAY_HOLE;
-  else if (a->sparse){
+  else if (ts_array_sparse(a)){
     ts_sparse_elems* s = array_sparse_table(a);
     uint32_t h = sparse_find(s, i);
     if (h != ARRAY_SPARSE_EMPTY) sparse_vals(s)[h] = TS_ARRAY_HOLE;
@@ -4243,18 +4254,20 @@ static void array_init_storage(ts_array* a, uint32_t len){
   a->len = len;
   if (len <= TS_ARRAY_INLINE_CAP){
     a->cap = TS_ARRAY_INLINE_CAP; a->data = a->inline_data;
-    tsv* d = a->data;   /* explicit stores keep a three-slot fill out of memset_pattern16 */
-    d[0] = TS_ARRAY_HOLE; d[1] = TS_ARRAY_HOLE; d[2] = TS_ARRAY_HOLE;
-    if (TS_ARRAY_INLINE_CAP == 4u) d[3] = TS_ARRAY_HOLE;
+    tsv* d = a->data;   /* explicit stores keep a small fill out of memset_pattern16 */
+    d[0] = TS_ARRAY_HOLE; d[1] = TS_ARRAY_HOLE;
+    if (TS_ARRAY_INLINE_CAP >= 3u) d[2] = TS_ARRAY_HOLE;
+    if (TS_ARRAY_INLINE_CAP >= 4u) d[3] = TS_ARRAY_HOLE;
   } else {
     a->cap = len; a->data = (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * len);
+    a->inline_data[0] = 0;
     array_fill_holes(a->data, len);
   }
 }
 static void array_ensure_cap(ts_array* a, uint32_t need){
   if (need <= a->cap) return;
-  if (__builtin_expect(a->sparse, 0)){ array_densify(a, need); return; }
-  if (a->front) array_compact_front(a);   /* the buffer grows from its base */
+  if (__builtin_expect(ts_array_sparse(a), 0)){ array_densify(a, need); return; }
+  if (ts_array_front(a)) array_compact_front(a);   /* the buffer grows from its base */
   uint32_t old = a->cap;
   uint32_t nc = old <= TS_ARRAY_INLINE_CAP ? 8u : old * 2u;   /* keep the first external buffer at eight slots */
   while (nc < need) nc *= 2;
@@ -4262,6 +4275,8 @@ static void array_ensure_cap(ts_array* a, uint32_t need){
     tsv* nd = (tsv*)gc_owned_alloc(&a->o.h, sizeof(tsv) * nc);
     for (uint32_t i=0;i<old;i++) nd[i] = a->data[i];
     a->data = nd;
+    a->inline_data[0] = 0;
+    array_invalidate_dirty(a);
   } else {
     a->data = (tsv*)gc_owned_realloc(&a->o.h, a->data, sizeof(tsv) * old, sizeof(tsv) * nc);
   }
@@ -4275,8 +4290,9 @@ static void array_ensure_cap(ts_array* a, uint32_t need){
 static void ts_array_set_length(tsv arr, uint32_t newlen){
   ts_array* a = (ts_array*)ts_obj_ptr(arr);
   uint32_t old = a->len;
-  if (__builtin_expect(a->sparse, 0)){
-    if (a->sparse == TS_ARRAY_DICT){
+  uint8_t sp = ts_array_sparse(a);
+  if (__builtin_expect(sp, 0)){
+    if (sp == TS_ARRAY_DICT){
       if (!array_dict_truncate(arr, newlen)){
         char buf[96];
         snprintf(buf, sizeof buf, "Cannot delete property '%u' of [object Array]", ((ts_array*)ts_obj_ptr(arr))->len - 1u);
@@ -4357,14 +4373,15 @@ static tsv new_array_lit_impl(uint32_t n, const tsv* vals, int pretenured){
    the inline slots (the first cut's loops over n and its stack array ran more instructions than the
    allocation and the checked stores it replaced). */
 static inline tsv new_array_lit4_impl(uint32_t n, tsv a, tsv b, tsv c, tsv d, int pretenured){
-  uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+  uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
   size_t size = ts_array_cell_bytes(cap);
   ts_array* arr = pretenured ? gc_alloc_pretenured(size, TS_KIND_ARRAY) : gc_alloc(size, TS_KIND_ARRAY);
   ts_array_init_header(arr);
   arr->len = n; arr->cap = cap;
   arr->data = ts_array_cell_elements(arr);
-  arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
-  if (cap == 4u) arr->data[3] = d;
+  arr->data[0] = a; arr->data[1] = b;
+  if (cap >= 3u) arr->data[2] = n >= 3u ? c : TS_ARRAY_HOLE;
+  if (cap >= 4u) arr->data[3] = n >= 4u ? d : TS_ARRAY_HOLE;
   tsv v = ts_obj(arr);
   if (TS_RT_UNLIKELY(pretenured)){
     if (n >= 1u) ts_array_remember(arr, 0, a);
@@ -4382,7 +4399,7 @@ static TS_RT_SLOW_CALL tsv ts_new_array_lit4_site_slow(uint32_t n, tsv a, tsv b,
   ts_alloc_site* s = as ? &as[site] : NULL;
   int old = s && site && s->state == TS_SITE_TENURED;
   if (old && GC_CELL_RUNS_ZEROED){
-    uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+    uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
     size_t size = ts_array_cell_bytes(cap);
     size_t csz = (size + 15u) & ~(size_t)15u;
     gc_pclass* pc = &g_cclass_old[csz / 16u - 1u];
@@ -4394,8 +4411,9 @@ static TS_RT_SLOW_CALL tsv ts_new_array_lit4_site_slow(uint32_t n, tsv a, tsv b,
       ts_array_init_header(arr);
       arr->len = n; arr->cap = cap;
       arr->data = ts_array_cell_elements(arr);
-      arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
-      if (cap == 4u) arr->data[3] = d;
+      arr->data[0] = a; arr->data[1] = b;
+      if (cap >= 3u) arr->data[2] = n >= 3u ? c : TS_ARRAY_HOLE;
+      if (cap >= 4u) arr->data[3] = n >= 4u ? d : TS_ARRAY_HOLE;
       if (n >= 1u) ts_array_remember(arr, 0, a);
       if (n >= 2u) ts_array_remember(arr, 1, b);
       if (n >= 3u) ts_array_remember(arr, 2, c);
@@ -4412,7 +4430,7 @@ tsv ts_new_array_lit4_site(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site
     ts_alloc_site* s = as ? &as[site] : NULL;
     int old = s && site && s->state == TS_SITE_TENURED;
     if (TS_RT_LIKELY(!g_alloc_every_slow && (old || !((g_young_log_kinds >> TS_KIND_ARRAY) & 1u)))){
-      uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+      uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
       size_t size = ts_array_cell_bytes(cap);
       size_t csz = (size + 15u) & ~(size_t)15u;
       gc_pclass* pc = old ? &g_cclass_old[csz / 16u - 1u] : &g_cclass[csz / 16u - 1u];
@@ -4429,8 +4447,9 @@ tsv ts_new_array_lit4_site(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site
         ts_array_init_header(arr);
         arr->len = n; arr->cap = cap;
         arr->data = ts_array_cell_elements(arr);
-        arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
-        if (cap == 4u) arr->data[3] = d;
+        arr->data[0] = a; arr->data[1] = b;
+        if (cap >= 3u) arr->data[2] = n >= 3u ? c : TS_ARRAY_HOLE;
+        if (cap >= 4u) arr->data[3] = n >= 4u ? d : TS_ARRAY_HOLE;
         if (old){
           if (n >= 1u) ts_array_remember(arr, 0, a);
           if (n >= 2u) ts_array_remember(arr, 1, b);
@@ -4463,8 +4482,9 @@ tsv ts_array_get(tsv arr, uint32_t i){
   }
   ts_array* a = ts_obj_ptr(arr);
   if (i < a->cap){ tsv v = a->data[i]; return array_is_hole(v) ? ts_array_hole_value(arr, i) : v; }
-  if (a->sparse){
-    if (a->sparse == TS_ARRAY_DICT) return ts_get(arr, array_index_key(i));
+  uint8_t sp = ts_array_sparse(a);
+  if (sp){
+    if (sp == TS_ARRAY_DICT) return ts_get(arr, array_index_key(i));
     ts_sparse_elems* s = array_sparse_table(a);
     uint32_t h = sparse_find(s, i);
     if (h != ARRAY_SPARSE_EMPTY){ tsv v = sparse_vals(s)[h]; if (!array_is_hole(v)) return v; }
@@ -4475,8 +4495,9 @@ int ts_array_has_index(tsv arr, uint32_t i){
   if (!ts_is_indexed_array_fast(arr)) return 0;
   ts_array* a = ts_obj_ptr(arr);
   if (i < a->cap) return !array_is_hole(a->data[i]);
-  if (a->sparse){
-    if (a->sparse == TS_ARRAY_DICT) return find_slot((ts_object*)a, array_index_key(i), 0) != NULL;
+  uint8_t sp = ts_array_sparse(a);
+  if (sp){
+    if (sp == TS_ARRAY_DICT) return find_slot((ts_object*)a, array_index_key(i), 0) != NULL;
     ts_sparse_elems* s = array_sparse_table(a);
     uint32_t h = sparse_find(s, i);
     return h != ARRAY_SPARSE_EMPTY && !array_is_hole(sparse_vals(s)[h]);
@@ -4520,9 +4541,10 @@ void ts_array_set(tsv arr, uint32_t i, tsv v){
 }
 /* i >= cap: grow the dense buffer, or store into the side table */
 static void ts_array_set_grow(ts_array* a, uint32_t i, tsv v){
-  if (a->sparse == TS_ARRAY_DICT){ array_dict_store(ts_obj(a), i, v); return; }
+  uint8_t sp = ts_array_sparse(a);
+  if (sp == TS_ARRAY_DICT){ array_dict_store(ts_obj(a), i, v); return; }
   if (i == UINT32_MAX){ ts_throw_range_error_msg("Invalid array length"); return; }   /* 2^32-1 is a named key: outside the element model (loud) */
-  if (a->sparse){ array_sparse_store(a, i, v); return; }
+  if (sp){ array_sparse_store(a, i, v); return; }
   if (array_store_is_far(a, i)){ array_make_sparse(a); array_sparse_store(a, i, v); return; }
   array_ensure_cap(a, i + 1u);
   a->data[i] = v;
@@ -4533,7 +4555,7 @@ void ts_array_push(tsv arr, tsv v){ if (ts_is_indexed_array_fast(arr)) ts_array_
 void ts_array_push_hole(tsv arr){
   if (!ts_is_indexed_array_fast(arr)) return;
   ts_array* a = ts_obj_ptr(arr);
-  if (a->sparse){ if (a->len != UINT32_MAX) a->len++; return; }   /* a hole past the end is only a length */
+  if (ts_array_sparse(a)){ if (a->len != UINT32_MAX) a->len++; return; }   /* a hole past the end is only a length */
   array_ensure_cap(a, a->len + 1);
   a->data[a->len++] = TS_ARRAY_HOLE;
 }
@@ -5306,7 +5328,7 @@ static ts_pref props_append_f(ts_object* o, ts_key key, uint32_t next_shape, uin
   ts_propmap* m = obj_map_w(o);   /* a sidecar object's sidecar, made on its first property */
   if (shaped){
     /* slots below inline_cap are in the cell; m->cap counts external slots. */
-    uint32_t icap = o->h.inline_cap;
+    uint32_t icap = (o->h.flags & TS_HDR_SIDECAR) ? 0u : o->h.inline_cap;
     if (m->len >= icap && m->len - icap == m->cap){
       uint32_t cap = m->cap;
       if (!cap) m->props = (ts_prop*)vals_alloc_small(&o->h);
@@ -5507,7 +5529,7 @@ static int array_link_get(ts_object* o, ts_key key, tsv* out){
   ts_array* a = (ts_array*)o;
   uint32_t idx;
   if (field_name_is(key, "length")){ *out = ts_num_nonnan((double)a->len); return 1; }
-  if (a->sparse != TS_ARRAY_DICT && prop_key_is_array_index(key, &idx) && ts_array_has_index(ts_obj(a), idx)){
+  if (ts_array_sparse(a) != TS_ARRAY_DICT && prop_key_is_array_index(key, &idx) && ts_array_has_index(ts_obj(a), idx)){
     *out = ts_array_get(ts_obj(a), idx);
     return 1;
   }
@@ -5800,7 +5822,7 @@ tsv ts_get(tsv obj, ts_key key){
       uint32_t nm_len = ts_field_name_len(key);
       if (field_bytes_is(nm, nm_len, "length")) return ts_num_nonnan((double)ts_array_len(obj));
       uint32_t idx;
-      if (prop_key_is_array_index(key, &idx) && idx < ts_array_len(obj) && ((ts_array*)o)->sparse != TS_ARRAY_DICT){
+      if (prop_key_is_array_index(key, &idx) && idx < ts_array_len(obj) && ts_array_sparse((ts_array*)o) != TS_ARRAY_DICT){
         return ts_array_get(obj, idx);
       }
     }
@@ -6175,7 +6197,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
     if (field_name_is(key, "length")){
       /* [[Set]] asks whether the property is writable before ArraySetLength converts the value: a frozen array's
          `length = NaN` is the TypeError, and the value's valueOf is never called (it was the RangeError) */
-      if (frozen || (((ts_array*)ts_ptr(obj))->kind_spare & TS_ARRAY_LENGTH_READONLY)){ ts_throw_readonly_write(obj, key); return; }
+      if (frozen || ts_array_length_readonly((ts_array*)ts_ptr(obj))){ ts_throw_readonly_write(obj, key); return; }
       ts_gc_root(&obj); ts_gc_root(&val);
       double d = ts_number_coerce(val);
       /* ArraySetLength converts twice, ToUint32 and then ToNumber: an object's valueOf runs twice, as under V8 */
@@ -6205,7 +6227,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
 static void array_dict_store(tsv arr, uint32_t i, tsv v){
   ts_array* a = (ts_array*)ts_ptr(arr);
   ts_key key = array_index_key(i);
-  if (i >= a->len && (a->kind_spare & TS_ARRAY_LENGTH_READONLY) && !find_slot((ts_object*)a, key, 0)){
+  if (i >= a->len && ts_array_length_readonly(a) && !find_slot((ts_object*)a, key, 0)){
     ts_throw_readonly_write(arr, ts_intern_field("length", 6));
   }
   proto_element_note((ts_object*)a, key);
@@ -9744,22 +9766,23 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     gc_visit_slot(&f->prototype_prop, mode, depth, stable);
     gc_visit_slot(&f->o.proto, mode, depth, stable);
   } else if (h->kind==TS_KIND_ARRAY){ ts_array* a=(ts_array*)h;
-    if (a->sparse) gc_scan_payload(array_sparse_table(a));
+    if (ts_array_sparse(a)) gc_scan_payload(array_sparse_table(a));
     else if (a->data && !array_uses_inline(a)) gc_scan_payload(array_base(a));
-    if (a->sparse){
+    if (ts_array_sparse(a)){
       /* side table (far stores): every entry; a sparse store dirties the whole cell */
       ts_sparse_elems* s = array_sparse_table(a); tsv* vals = sparse_vals(s);
       for (uint32_t i=0;i<=s->mask;i++) if (s->keys[i] != ARRAY_SPARSE_EMPTY) gc_visit_slot(&vals[i], mode, depth, stable);
       if (gc_marking_young(mode)) RT_STAT_ADD(kind_minor_elements[h->kind], s->count);
     } else {
-    uint32_t first = 0, end = a->len;
-    if (gc_marking_young(mode) && h->gen == TS_GEN_OLD && !a->gc_dirty_all){
-      first = (uint32_t)a->gc_dirty_first << GC_CONTAINER_CARD_SHIFT;
-      end = (uint32_t)a->gc_dirty_end << GC_CONTAINER_CARD_SHIFT;
-      if (end > a->len) end = a->len;
-    }
-    if (gc_marking_young(mode) && end > first) RT_STAT_ADD(kind_minor_elements[h->kind], end - first);
-    for (uint32_t i=first;i<end;i++) gc_visit_slot(&a->data[i], mode, depth, stable);
+      uint32_t first = 0, end = a->len;
+      if (gc_marking_young(mode) && h->gen == TS_GEN_OLD && !(a->o.h.hdr_spare & TS_ARRAY_DIRTY_ALL) && !array_uses_inline(a)){
+        uint64_t r = a->inline_data[0];
+        first = (uint32_t)r << GC_CONTAINER_CARD_SHIFT;
+        end = (uint32_t)(r >> 32) << GC_CONTAINER_CARD_SHIFT;
+        if (end > a->len) end = a->len;
+      }
+      if (gc_marking_young(mode) && end > first) RT_STAT_ADD(kind_minor_elements[h->kind], end - first);
+      for (uint32_t i=first;i<end;i++) gc_visit_slot(&a->data[i], mode, depth, stable);
     }
     /* compact header: rare custom prototype and named-property map live in compact_ext. */
     gc_mark_compact_ext((ts_object*)a, mode, depth, stable);
@@ -10050,10 +10073,10 @@ static void g0_count_fate(ts_gc_header* h, int fate){
   if (kind == TS_KIND_OBJECT) common = (ts_obj_common*)h;
   else if (kind == TS_KIND_ARRAY){
     ts_array* a = (ts_array*)h;
-    if (a->sparse){
+    if (ts_array_sparse(a)){
       ts_sparse_elems* sp = array_sparse_table(a);
       if (sp) g0_payload(fate, G0_P_SPARSE, sizeof(ts_sparse_elems) + (unsigned long long)(sp->mask + 1u) * (sizeof(uint32_t) + sizeof(tsv)), &any);
-    } else if (a->data && !array_uses_inline(a)) g0_payload(fate, G0_P_ELEMS, (unsigned long long)(a->cap + a->front) * sizeof(tsv), &any);
+    } else if (a->data && !array_uses_inline(a)) g0_payload(fate, G0_P_ELEMS, (unsigned long long)(a->cap + ts_array_front(a)) * sizeof(tsv), &any);
     common = (ts_object*)a;
   } else if (kind == TS_KIND_FUNC){
     ts_func* f = (ts_func*)h;
@@ -10215,8 +10238,7 @@ void ts_gc_collect_young(void){
     if (h->gen != TS_GEN_OLD) continue;
     if (h->kind == TS_KIND_CORO){ ts_gc_remember(h); continue; }
     if (h->kind == TS_KIND_ARRAY){
-      ts_array* a = (ts_array*)h;
-      a->gc_dirty_all = 0; a->gc_dirty_end = 0;
+      ts_array_dirty_clear((ts_array*)h);
     } else if (h->kind == TS_KIND_MAP){
       ts_map* m = (ts_map*)h;
       m->gc_dirty_all = 0; m->gc_dirty_end = 0;
@@ -10286,8 +10308,7 @@ void ts_gc_collect(void){
     ts_gc_header* remembered = g_remset[i];
     remembered->flags &= (uint8_t)~TS_HDR_REMEMBERED;
     if (remembered->kind == TS_KIND_ARRAY){
-      ts_array* a = (ts_array*)remembered;
-      a->gc_dirty_all = 0; a->gc_dirty_end = 0;
+      ts_array_dirty_clear((ts_array*)remembered);
     } else if (remembered->kind == TS_KIND_MAP){
       ts_map* m = (ts_map*)remembered;
       m->gc_dirty_all = 0; m->gc_dirty_end = 0;
@@ -11279,8 +11300,9 @@ tsv ts_new_uint16_array(tsv input){ return ts_new_typed_array(TS_TA_UINT16, &inp
 static ts_array* as_arr(tsv v){
   if (!ts_is_indexed_array_fast(v)) return NULL;
   ts_array* a = (ts_array*)ts_obj_ptr(v);
-  if (__builtin_expect(a->sparse, 0)){
-    if (a->sparse == TS_ARRAY_DICT) return NULL;
+  uint8_t sp = ts_array_sparse(a);
+  if (__builtin_expect(sp, 0)){
+    if (sp == TS_ARRAY_DICT) return NULL;
     array_densify(a, 0);   /* generic operations work on dense storage */
   }
   return a;
@@ -11821,7 +11843,7 @@ static tsv array_copy_ranges(tsv x, long xs, long xn, tsv y, long yn){
   ts_array* o = (ts_array*)ts_obj_ptr(out);
   if (xn) memcpy(o->data, ((ts_array*)ts_obj_ptr(x))->data + xs, sizeof(tsv) * (size_t)xn);
   if (yn) memcpy(o->data + xn, ((ts_array*)ts_obj_ptr(y))->data, sizeof(tsv) * (size_t)yn);
-  if (o->o.h.gen == TS_GEN_OLD){ o->gc_dirty_all = 1; gc_remember(&o->o.h); }
+  if (o->o.h.gen == TS_GEN_OLD){ ts_array_dirty_all(o); gc_remember(&o->o.h); }
   ts_gc_unroot(2);
   return out;
 }
@@ -11965,11 +11987,11 @@ static tsv ts_array_splice_impl(tsv arr, double start, double dc, int has_dc, ts
   int moved = del == ni;
   if (ni < del && s < tail && !array_uses_inline(a) && a->len > 16u){
     uint32_t up = (uint32_t)(del - ni);
-    if ((uint32_t)a->front + up > 255u) array_compact_front(a);
+    if ((uint32_t)ts_array_front(a) + up > 255u) array_compact_front(a);
     if (up <= 255u){
       memmove(a->data + up, a->data, sizeof(tsv) * (size_t)s);
       for (uint32_t i = 0; i < up; i++) a->data[i] = TS_ARRAY_HOLE;
-      a->data += up; a->front = (uint8_t)(a->front + up); a->cap -= up;
+      a->data += up; ts_array_set_front(a, (uint8_t)(ts_array_front(a) + up)); a->cap -= up;
       moved = 1;
     }
   }
@@ -12177,7 +12199,7 @@ tsv ts_array_pop(tsv arr){
   if(!a) return TS_ARRAY_PROXY(arr) ? ts_method_dynamic(arr, "pop", NULL, 0) : TS_UNDEFINED;
   if (TS_RT_UNLIKELY(ts_arr_sealed(arr)) && (a->len || ts_arr_frozen(arr))) array_refused();
   if(a->len==0) return TS_UNDEFINED;
-  if (a->sparse){   /* stays sparse: take the last entry, if any */
+  if (ts_array_sparse(a)){   /* stays sparse: take the last entry, if any */
     uint32_t last = a->len - 1u;
     ts_sparse_elems* s = array_sparse_table(a);
     uint32_t h = sparse_find(s, last);
@@ -15029,9 +15051,9 @@ tsv ts_array_shift(tsv arr){
        moves up one over the same buffer (its base stays data - front), the prefix folded back at 255
        slots: amortized O(1), as V8's left-trim; the slot holds a hole so the dead prefix refers to
        nothing. A short array moves its elements (below). */
-    if (a->front == 255u) array_compact_front(a);
+    if (ts_array_front(a) == 255u) array_compact_front(a);
     a->data[0] = TS_ARRAY_HOLE;
-    a->data++; a->front++; a->cap--; a->len--;
+    a->data++; ts_array_set_front(a, (uint8_t)(ts_array_front(a) + 1u)); a->cap--; a->len--;
     return array_is_hole(v) ? TS_UNDEFINED : v;
   }
   for(uint32_t i=0;i+1<a->len;i++) a->data[i]=a->data[i+1];
@@ -15042,9 +15064,9 @@ double ts_array_unshift(tsv arr, tsv v){
   if (TS_RT_UNLIKELY(g_proto_elements) && array_species_custom(arr)) return ts_number_coerce(array_species_call(arr, "unshift", &v, 1));
   ts_array* a=as_arr(arr); if(!a) return TS_ARRAY_PROXY(arr) ? ts_number_coerce(ts_method_dynamic(arr, "unshift", &v, 1)) : 0;
   if (TS_RT_UNLIKELY(ts_obj_integrity((ts_object*)a) & (1u|2u|4u))) array_refused();
-  if (a->front){   /* a slot shift() left before data: the element goes there */
+  if (ts_array_front(a)){   /* a slot shift() left before data: the element goes there */
     array_invalidate_dirty(a);
-    a->data--; a->front--; a->cap++;
+    a->data--; ts_array_set_front(a, (uint8_t)(ts_array_front(a) - 1u)); a->cap++;
     a->data[0]=v; a->len++; ts_write_barrier(arr, v); return (double)a->len;
   }
   ts_array_push(arr, TS_UNDEFINED);           /* grow by one */
@@ -16867,7 +16889,7 @@ tsv ts_object_get_own_property_names(tsv obj){
   }
   if (ts_is_indexed_array_fast(obj)){
     ts_array* a = (ts_array*)ts_ptr(obj);
-    if (a->sparse){
+    if (ts_array_sparse(a)){
       uint32_t n;
       uint32_t* idx = sparse_sorted_indices(a, &n);
       for (uint32_t t = 0; t < n; t++) push_index_name(arr, idx[t]);
@@ -18527,7 +18549,7 @@ static void struct_methods_collect_ex(tsv proto, int known_struct){
   if (!known_struct && !proto_chain_has_struct_class(proto)) return;
   if (ts_is_obj(proto)){
     ts_object* po = (ts_object*)ts_ptr(proto);
-    if (obj_shaped(po) && !po->h.inline_cap){
+    if (po->h.kind == TS_KIND_OBJECT && !(po->h.flags & TS_HDR_SIDECAR) && obj_shaped(po) && !po->h.inline_cap){
       uint32_t n = obj_map_plain(po)->len;
       const tsv* vals = (const tsv*)obj_map_plain(po)->props;
       const uint8_t* kf = shape_kflags(ts_obj_shape_id(po));
@@ -18999,7 +19021,7 @@ static void ts_prop_own_enum(tsv obj, ts_prop_enum_cb cb, void* ud){
     return;
   }
   if (ts_is_indexed_array_fast(obj)){
-    if (((ts_array*)ts_ptr(obj))->sparse){
+    if (ts_array_sparse((ts_array*)ts_ptr(obj))){
       uint32_t n;
       uint32_t* idx = sparse_sorted_indices((ts_array*)ts_ptr(obj), &n);
       ts_gc_root(&obj);
@@ -19883,7 +19905,7 @@ void ts_array_push_all(tsv dst, tsv src){
           d->data[at + i] = v;
         }
         d->len = at + i;
-        if (i && d->o.h.gen == TS_GEN_OLD){ d->gc_dirty_all = 1; gc_remember(&d->o.h); }
+        if (i && d->o.h.gen == TS_GEN_OLD){ ts_array_dirty_all(d); gc_remember(&d->o.h); }
       }
     }
     for(;i<len;i++){
@@ -20752,9 +20774,9 @@ static tsv ts_own_descriptor_by_key(tsv obj, ts_key key){
   if (ts_is_indexed_array_fast(obj) && nm){
     ts_array* a = ts_ptr(obj);
     uint32_t integ = ts_obj_integrity((ts_object*)a);   /* a frozen or sealed array's elements say so */
-    if (field_bytes_is(nm, nm_len, "length")) return build_data_descriptor(ts_num((double)a->len), !(integ & 1u) && !(a->kind_spare & TS_ARRAY_LENGTH_READONLY), 0, 0);
+    if (field_bytes_is(nm, nm_len, "length")) return build_data_descriptor(ts_num((double)a->len), !(integ & 1u) && !ts_array_length_readonly(a), 0, 0);
     long ix = ts_canonical_array_index(nm, nm_len);
-    if (ix >= 0 && a->sparse != TS_ARRAY_DICT && ts_array_has_index(obj, (uint32_t)ix))
+    if (ix >= 0 && ts_array_sparse(a) != TS_ARRAY_DICT && ts_array_has_index(obj, (uint32_t)ix))
       return build_data_descriptor(ts_array_get(obj, (uint32_t)ix), !(integ & 1u), 1, !(integ & (1u|4u)));
   }
   if (ts_is_typed_array(obj)){
@@ -20964,9 +20986,9 @@ static int ta_define_index(tsv obj, ts_key key, uint32_t idx, unsigned present, 
 /* Elements with attributes of their own: the elements move to the property map. */
 static void array_to_dict(tsv arr){
   ts_array* a = (ts_array*)ts_ptr(arr);
-  if (a->sparse == TS_ARRAY_DICT) return;
+  if (ts_array_sparse(a) == TS_ARRAY_DICT) return;
   ts_gc_root(&arr);
-  if (a->sparse){
+  if (ts_array_sparse(a)){
     uint32_t mask = array_sparse_table(a)->mask;
     for (uint32_t h = 0; h <= mask; h++){
       ts_sparse_elems* s = array_sparse_table((ts_array*)ts_ptr(arr));
@@ -20989,7 +21011,7 @@ static void array_to_dict(tsv arr){
     array_make_sparse(a);
   }
   a = (ts_array*)ts_ptr(arr);
-  a->sparse = TS_ARRAY_DICT;
+  ts_array_set_sparse(a, TS_ARRAY_DICT);
   g_has_proxies = 1;   /* the array methods' test for a receiver that is not plain */
   ts_gc_unroot(1);
 }
@@ -21031,7 +21053,7 @@ static int array_define_length(tsv obj, ts_key key, unsigned present, tsv value,
     newlen = u;
   }
   ts_array* a = (ts_array*)ts_ptr(obj);
-  int readonly = (a->kind_spare & TS_ARRAY_LENGTH_READONLY) || (ts_obj_integrity((ts_object*)a) & 1u);
+  int readonly = ts_array_length_readonly(a) || (ts_obj_integrity((ts_object*)a) & 1u);
   if (((present & DEF_CONFIGURABLE) && c) || ((present & DEF_ENUMERABLE) && e) || (present & (DEF_GET | DEF_SET)) ||
       (readonly && (((present & DEF_WRITABLE) && w) || newlen != a->len))){
     if (throws) define_property_error("Cannot redefine property: %s", key);
@@ -21039,7 +21061,7 @@ static int array_define_length(tsv obj, ts_key key, unsigned present, tsv value,
   }
   int ok = 1;
   if (newlen != a->len){
-    if (a->sparse == TS_ARRAY_DICT) ok = array_dict_truncate(obj, newlen);
+    if (ts_array_sparse(a) == TS_ARRAY_DICT) ok = array_dict_truncate(obj, newlen);
     else if (ts_obj_integrity((ts_object*)a) & 4u){
       array_to_dict(obj);
       ok = array_dict_truncate(obj, newlen);
@@ -21047,7 +21069,7 @@ static int array_define_length(tsv obj, ts_key key, unsigned present, tsv value,
   }
   if ((present & DEF_WRITABLE) && !w){
     array_to_dict(obj);
-    ((ts_array*)ts_ptr(obj))->kind_spare |= TS_ARRAY_LENGTH_READONLY;
+    ts_array_set_length_readonly((ts_array*)ts_ptr(obj));
   }
   if (!ok && throws) define_property_error("Cannot redefine property: %s", key);
   return ok;
@@ -21081,7 +21103,7 @@ static int define_own_property_ordinary(tsv obj, ts_key key, unsigned present, t
         ts_gc_root(&value); ts_gc_root(&getter); ts_gc_root(&setter); ts_gc_root(&obj);
         array_to_dict(obj);
         ts_gc_unroot(4);
-        if (idx >= ((ts_array*)ts_ptr(obj))->len && (((ts_array*)ts_ptr(obj))->kind_spare & TS_ARRAY_LENGTH_READONLY)){
+        if (idx >= ((ts_array*)ts_ptr(obj))->len && ts_array_length_readonly((ts_array*)ts_ptr(obj))){
           if (throws) define_property_error("Cannot define property %s, object is not extensible", key);
           return 0;
         }
@@ -21777,7 +21799,7 @@ tsv ts_arrproto_pop(tsv* a, int n){ (void)n; if (arrproto_generic(a[0], "pop")) 
 double ts_array_touch_length(tsv arr){
   if (!ts_is_indexed_array_fast(arr)) return ts_number_coerce(ts_get(arr, ts_intern_field("length", 6)));
   ts_array* a = (ts_array*)ts_ptr(arr);
-  if ((ts_obj_integrity((ts_object*)a) & 1u) || (a->kind_spare & TS_ARRAY_LENGTH_READONLY)) ts_throw_readonly_write(arr, ts_intern_field("length", 6));
+  if ((ts_obj_integrity((ts_object*)a) & 1u) || ts_array_length_readonly(a)) ts_throw_readonly_write(arr, ts_intern_field("length", 6));
   return (double)a->len;
 }
 tsv ts_arrproto_push(tsv* a, int n){ if (n == 1 && ts_is_indexed_array_fast(a[0])) return ts_num(ts_array_touch_length(a[0])); if (arrproto_generic(a[0], "push")) return arrlike_push(a[0], a + 1, n - 1); arrproto_mutating(a[0], "push"); for(int i=1;i<n;i++) ts_array_push(a[0], a[i]); return ts_num(ts_array_len(a[0])); }
@@ -26371,7 +26393,7 @@ int ts_array_adopt_layout(tsv arr, ts_lit_layout* L){
   if (!ts_is_indexed_array_fast(arr)) return 0;
   ts_object* o = (ts_object*)ts_ptr(arr);
   ts_propmap* m = obj_map(o);
-  if (o->shape != TS_SHAPE_EMPTY || m->len != 0 || m->cap != 0 || o->h.inline_cap != 0) return 0;
+  if (o->shape != TS_SHAPE_EMPTY || m->len != 0 || m->cap != 0) return 0;
   uint32_t sh = lit_layout_shape(L);
   uint32_t n = L->n;
   if (sh == UINT32_MAX || n == 0 || n > 4u || L->kinds) return 0;
@@ -26391,7 +26413,7 @@ int ts_array_adopt_layout_vals(tsv arr, ts_lit_layout* L, const tsv* vals){
   if (!ts_is_indexed_array_fast(arr)) return 0;
   ts_object* o = (ts_object*)ts_ptr(arr);
   ts_propmap* m = obj_map(o);
-  if (o->shape != TS_SHAPE_EMPTY || m->len != 0 || m->cap != 0 || o->h.inline_cap != 0) return 0;
+  if (o->shape != TS_SHAPE_EMPTY || m->len != 0 || m->cap != 0) return 0;
   uint32_t sh = lit_layout_shape(L);
   uint32_t n = L->n;
   if (sh == UINT32_MAX || n == 0 || n > 4u || L->kinds) return 0;
@@ -29825,7 +29847,7 @@ static void publish_children(publish_walk* w, ts_gc_header* h){
     publish_common_props(w, (ts_object*)f);
   } else if (h->kind == TS_KIND_ARRAY){
     ts_array* a = (ts_array*)h;
-    if (a->sparse){
+    if (ts_array_sparse(a)){
       ts_sparse_elems* s = array_sparse_table(a); tsv* vals = sparse_vals(s);
       for (uint32_t i = 0; i <= s->mask; i++) if (s->keys[i] != ARRAY_SPARSE_EMPTY) publish_push(w, vals[i]);
     } else {
@@ -29882,7 +29904,7 @@ static void publish_mark_payloads(ts_gc_header* h){
   }
   if (h->kind == TS_KIND_ARRAY){
     ts_array* a = (ts_array*)h;
-    if (a->sparse) publish_mark_payload_one(array_sparse_table(a));
+    if (ts_array_sparse(a)) publish_mark_payload_one(array_sparse_table(a));
     else if (a->data && !array_uses_inline(a)) publish_mark_payload_one(array_base(a));
   } else if (h->kind == TS_KIND_FUNC){
     ts_func* f = (ts_func*)h;

@@ -10,7 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-helpers="gc_cards_all gc_cards_reset gc_cards_merge gc_hdr_init_plain gc_hdr_unsize ts_hdr_init_sized"
+helpers="gc_cards_all gc_cards_reset gc_cards_merge gc_hdr_init_plain gc_hdr_unsize ts_hdr_init_sized ts_array_set_front ts_array_set_sparse ts_array_set_length_readonly ts_array_dirty_all ts_array_dirty_clear"
 assign='(hdr_spare|inline_cap)[[:space:]]*([-+*/|&^]|<<|>>)?=([^=]|$)'
 
 fail=0

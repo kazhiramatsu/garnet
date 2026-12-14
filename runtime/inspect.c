@@ -498,7 +498,7 @@ static void ins_format_array(ins_ctx* c, tsv v, int rt, ins_list* out){
   uint32_t len = val_len < (uint32_t)c->max_array ? val_len : (uint32_t)c->max_array;
   uint32_t remaining = val_len - len;
   ts_gc_root(&v);
-  int dict = ((ts_array*)ts_ptr(v))->sparse == TS_ARRAY_DICT;
+  int dict = ts_array_sparse((ts_array*)ts_ptr(v)) == TS_ARRAY_DICT;
   for (uint32_t i = 0; i < len; i++){
     if (!ts_array_has_index(v, i)){
       /* a hole: the keys that exist, the gaps between them */

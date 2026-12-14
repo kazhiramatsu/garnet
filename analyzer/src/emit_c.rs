@@ -1055,6 +1055,59 @@ fn emit_program_with_string_plans(
     let no_i64_fast: BTreeMap<u32, I64FuncInfo> = BTreeMap::new();
     let no_f64_fast: BTreeMap<u32, F64FuncInfo> = BTreeMap::new();
     let no_known_methods = KnownCallees::default();
+    EPURE_BY_NAME.with(|m| m.borrow_mut().clear());
+    EPURE_USED.with(|u| u.borrow_mut().clear());
+    if direct_entry_enabled() && entry_split_enabled() && entry_epure_enabled() && !proof_check_enabled() {
+        let mut scratch = String::new();
+        EPURE_PREPASS.with(|p| p.set(true));
+        // Round 1: small functions without any Inst::Call (pure leaves, LinkTable.get, Map/Set lookups).
+        // Round 2: small functions that may call Round 1 __epure helpers (e.g. existingNodeLinks, isThisTypeParameter).
+        for round in 0..2 {
+            for f in &program.functions {
+                if !direct_sigs.contains_key(&f.id.0)
+                    || f.is_async
+                    || f.is_generator
+                    || f.rest_param.is_some()
+                    || direct_entry_storage(f) != "static"
+                    || ENTRY_WHOLE.with(|w| w.borrow().contains(&f.id.0))
+                {
+                    continue;
+                }
+                let mut flat = Vec::new();
+                flatten_inst(&f.body, &mut flat);
+                if flat.len() > EPURE_MAX_FLAT {
+                    continue;
+                }
+                let has_call = flat.iter().any(|i| matches!(i, Inst::Call { .. }));
+                if (round == 0 && has_call) || (round == 1 && !has_call) {
+                    continue;
+                }
+                scratch.clear();
+                let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty_param_facts);
+                let _ = emit_function(
+                    &mut scratch,
+                    leaf_attributes,
+                    f,
+                    &strat,
+                    &classes,
+                    &fclass,
+                    &fn_names,
+                    &wksym,
+                    &functions_by_id,
+                    pf,
+                    &i64_fast,
+                    &f64_fast,
+                    &direct_sigs,
+                    &known_methods,
+                    &static_strings,
+                    string_metric_plan.functions.get(&f.id.0),
+                    string_materialization_plan.functions.get(&f.id.0),
+                    typed_keys_by_func.get(&f.id.0),
+                );
+            }
+        }
+        EPURE_PREPASS.with(|p| p.set(false));
+    }
     for f in &program.functions {
         let f_string_metrics = string_metric_plan.functions.get(&f.id.0);
         let f_string_materializations = string_materialization_plan.functions.get(&f.id.0);
@@ -1161,6 +1214,29 @@ fn emit_program_with_string_plans(
             let sig = &wide_sigs[&f.id.0];
             let _ = writeln!(direct_prototypes, "{}{} {}{} {}_d({});", keeps_calls(f), direct_entry_storage(f), attr, sig.c_ret(), cname(&w), sig.c_params());
         }
+    }
+    // Emit only the `__epure` helpers actually called by kept frameless entries (plus their transitive deps).
+    {
+        let mut needed: BTreeSet<String> = EPURE_USED.with(|u| u.borrow().clone());
+        EPURE_BY_NAME.with(|m| {
+            let map = m.borrow();
+            let mut work: Vec<String> = needed.iter().cloned().collect();
+            while let Some(name) = work.pop() {
+                if let Some(ep) = map.get(&name) {
+                    for dep in &ep.deps {
+                        if needed.insert(dep.clone()) {
+                            work.push(dep.clone());
+                        }
+                    }
+                }
+            }
+            for name in &needed {
+                if let Some(ep) = map.get(name) {
+                    let _ = writeln!(direct_prototypes, "{}", ep.proto);
+                    s.push_str(&ep.def);
+                }
+            }
+        });
     }
     s.insert_str(direct_prototypes_at, &direct_prototypes);
 
@@ -2352,6 +2428,9 @@ struct Ctx<'a> {
     /// which a path that would call or store leaves for the function in full, and the name it
     /// calls. A guarded field read's failing side leaves too.
     entry_leave: Option<String>,
+    /// True while emitting a pure-try `__epure` helper (`*_epure_out = val; return 1;` on return,
+    /// `return 0;` on leave).
+    entry_epure_ret: bool,
     /// label-id allocator for the plain finally lowering (interior mutability so
     /// emit_inst can allocate fresh labels through a shared &Ctx).
     label_ctr: std::cell::Cell<u32>,
@@ -8934,9 +9013,36 @@ fn entry_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TSAOT_ENTRY_SPLIT_LOG").is_ok())
 }
+/// TSAOT_EPURE=0 disables pure-try `__epure` helper generation for small callees inside entries.
+fn entry_epure_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("TSAOT_EPURE").as_deref(),
+            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+        )
+    })
+}
+const EPURE_MAX_FLAT: usize = 25;
+const EPURE_MAX_INSTS: u32 = 20;
+#[derive(Clone)]
+struct EpureFn {
+    epure_name: String,
+    ret_ty: &'static str,
+    insts: u32,
+    proto: String,
+    def: String,
+    deps: Vec<String>,
+}
 thread_local! {
     /// The functions whose calls must stay calls (a recursion without an exit): no entry.
     static ENTRY_WHOLE: std::cell::RefCell<BTreeSet<u32>> = std::cell::RefCell::new(BTreeSet::new());
+    /// True during the pre-pass that builds pure-try `__epure` helpers for small direct functions.
+    static EPURE_PREPASS: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// Available `__epure` helpers keyed by their base direct function name (`fn_<id>_<name>_d`).
+    static EPURE_BY_NAME: std::cell::RefCell<BTreeMap<String, EpureFn>> = std::cell::RefCell::new(BTreeMap::new());
+    /// Base names of `__epure` helpers actually referenced by kept frameless entries.
+    static EPURE_USED: std::cell::RefCell<BTreeSet<String>> = std::cell::RefCell::new(BTreeSet::new());
 }
 /// The header's helpers (and the keywords written like calls) an entry may use: each makes no
 /// call on any path and writes nothing.
@@ -9008,12 +9114,34 @@ fn entry_text_stores(t: &str) -> bool {
     }
     false
 }
-/// Emit `call_t` (a single pure direct call statement `lhs = fn_...(args...);`) with
-/// `TS_AOT_NOINLINE_CALL`, hoisting any argument containing a nested helper call (such as
-/// `ts_truthy_bool(v)`) into a `__typeof__` temp outside the attribute so `[[clang::noinline]]`
-/// never inhibits inlining of tiny inline conversion helpers.
+/// Split an optional leading nullish-receiver guard line (`if (TS_RT_UNLIKELY(!ts_is_obj(...))) { ... }`)
+/// from a single direct call statement line.
+fn split_leading_obj_guard(call_t: &str) -> Option<(&str, &str)> {
+    let mut lines = call_t.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    match lines.next() {
+        None => Some(("", first)),
+        Some(second) if lines.next().is_none()
+            && first.starts_with("if (TS_RT_UNLIKELY(!ts_is_obj(")
+            && first.ends_with('}') =>
+        {
+            Some((first, second))
+        }
+        _ => None,
+    }
+}
+/// Emit `call_t` (a single pure direct call statement `lhs = fn_...(args...);`, optionally preceded
+/// by a leading nullish-receiver guard line) with `TS_AOT_NOINLINE_CALL`, hoisting any argument
+/// containing a nested helper call (such as `ts_truthy_bool(v)`) into a `__typeof__` temp outside
+/// the attribute so `[[clang::noinline]]` never inhibits inlining of tiny inline conversion helpers.
 fn emit_entry_noinline_tail_call(s: &mut String, call_t: &str) {
-    let trimmed = call_t.trim();
+    let (guard, trimmed) = match split_leading_obj_guard(call_t) {
+        Some(pair) => pair,
+        None => ("", call_t.trim()),
+    };
+    if !guard.is_empty() {
+        let _ = writeln!(s, "  {}", guard);
+    }
     if let Some(fn_pos) = trimmed.find("fn_") {
         if let Some(rel_open) = trimmed[fn_pos..].find('(') {
             let open = fn_pos + rel_open;
@@ -9111,6 +9239,80 @@ fn entry_tail_call_pure(t: &str, full: &str) -> bool {
     direct_calls == 1
 }
 
+/// If `call_t` is a pure single direct call (with optional leading nullish-receiver guard) to a
+/// known `__epure` helper, return `(guard, stmt, callee_base_name, fn_start, open_paren, close_paren)`.
+fn extract_single_epure_call<'a>(call_t: &'a str, full: &str) -> Option<(&'a str, &'a str, String, usize, usize, usize)> {
+    let (guard, stmt) = split_leading_obj_guard(call_t)?;
+    if stmt.contains('{') || stmt.contains('}') {
+        return None;
+    }
+    if !entry_tail_call_pure(call_t, full) {
+        return None;
+    }
+    let self_name = full.strip_suffix("__full").unwrap_or("");
+    let b = stmt.as_bytes();
+    let mut i = 0;
+    let mut found: Option<(String, usize, usize)> = None;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let mut j = i;
+            while j < b.len() && b[j] == b' ' {
+                j += 1;
+            }
+            let id = &stmt[start..i];
+            if j < b.len() && b[j] == b'(' && id != full && !ENTRY_PURE_CALLS.contains(&id) {
+                if id.starts_with("fn_") && !id.ends_with("__i") && id != self_name && found.is_none() {
+                    found = Some((id.to_string(), start, j));
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let (callee, fn_start, open) = found?;
+    let mut depth = 0i32;
+    for (rel_i, ch) in stmt[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((guard, stmt, callee, fn_start, open, open + rel_i));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Scan C text for `__epure(` calls and return the referenced base direct function names.
+fn collect_epure_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let b = text.as_bytes();
+    while let Some(k) = text[from..].find("__epure(") {
+        let end = from + k;
+        let mut start = end;
+        while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+            start -= 1;
+        }
+        let base = &text[start..end];
+        if base.starts_with("fn_") && !out.iter().any(|x| x == base) {
+            out.push(base.to_string());
+        }
+        from = end + "__epure(".len();
+    }
+    out
+}
+
 /// What the entry emission counted: the instructions it holds, its pure returns, its direct tail
 /// calls, and its leaves to `__full`.
 #[derive(Default)]
@@ -9137,7 +9339,7 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
         let _ = writeln!(s, "  {}", ctx.entry_leave.as_deref().expect("entry mode"));
         n.leaves += 1;
     };
-    let max_insts = entry_split_max();
+    let max_insts = if ctx.entry_epure_ret { EPURE_MAX_INSTS } else { entry_split_max() };
     // Everything emitted in entry mode is pure (no side effects). Track the position after the
     // most recent statement that reached at least one return or direct tail call in this sequence:
     // if the remainder terminates solely by leaving to `__full`, truncate back to `last_ret_*`
@@ -9218,11 +9420,25 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     leave(s, n, inst, "(text)");
                     return true;
                 }
-                s.push_str(&t);
                 if matches!(inst, Inst::Return { .. }) {
+                    if ctx.entry_epure_ret {
+                        let tr = t.trim();
+                        if let Some(expr) = tr.strip_prefix("return ").and_then(|r| r.strip_suffix(';')) {
+                            let _ = writeln!(s, "  {{ *_epure_out = {}; return 1; }}", expr);
+                            n.returns += 1;
+                            return true;
+                        }
+                        s.truncate(last_ret_s);
+                        n.insts = last_ret_insts;
+                        n.leaves = last_ret_leaves;
+                        leave(s, n, inst, "(epure-ret)");
+                        return true;
+                    }
+                    s.push_str(&t);
                     n.returns += 1;
                     return true;
                 }
+                s.push_str(&t);
             }
             Inst::CallBuiltin { builtin, .. }
                 if matches!(builtin.as_str(), "map.get" | "map.has" | "map.size" | "set.has" | "set.size" | "string.charCodeAt" | "string.startsWith") =>
@@ -9245,13 +9461,56 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 args,
                 ..
             } => {
+                // First, try an inlineable pure-try `__epure` helper call (non-tail or tail):
+                // if the callee has an `__epure` helper and fits within the entry budget, emit
+                // `{ RetT _er; if (TS_RT_UNLIKELY(!fn_X__epure(..., &_er))) { <leave> } lhs = _er; }`
+                // and keep walking the caller's entry without bailing to `__full`.
+                let mut call_t = String::new();
+                let mut call_t_emitted = false;
+                if entry_epure_enabled() && !WIDE_BODY.with(|b| b.get()) {
+                    emit_inst_at(&mut call_t, inst, ctx, edge, index, false);
+                    call_t_emitted = true;
+                    if let Some((guard, stmt, callee, fn_start, open, close)) = extract_single_epure_call(&call_t, full) {
+                        let epure_info = EPURE_BY_NAME.with(|m| {
+                            m.borrow().get(&callee).map(|e| (e.epure_name.clone(), e.ret_ty, e.insts))
+                        });
+                        if let Some((epure_name, ret_ty, epure_insts)) = epure_info {
+                            if n.insts + epure_insts <= max_insts {
+                                let leave_stmt = ctx.entry_leave.as_deref().expect("entry mode");
+                                let arg_str = stmt[open + 1..close].trim();
+                                let epure_call = if arg_str.is_empty() {
+                                    format!("{}(&_er)", epure_name)
+                                } else {
+                                    format!("{}({}, &_er)", epure_name, arg_str)
+                                };
+                                let prefix = &stmt[..fn_start];
+                                let suffix = &stmt[close + 1..];
+                                let assign_stmt = if prefix.trim().is_empty() {
+                                    "(void)_er;".to_string()
+                                } else {
+                                    format!("{}_er{}", prefix, suffix)
+                                };
+                                if !guard.is_empty() {
+                                    let _ = writeln!(s, "  {}", guard);
+                                }
+                                let _ = writeln!(
+                                    s,
+                                    "  {{ {} _er; if (TS_RT_UNLIKELY(!{})) {{ {} }} {} }}",
+                                    ret_ty, epure_call, leave_stmt, assign_stmt
+                                );
+                                n.insts += epure_insts;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // Direct sibling tail call (`v = fn_slow(...); return v;`): only when all C args
                 // fit in ABI argument registers (<= 8 on arm64, <= 6 on x86_64) so sibling tail
                 // call fires with zero stack frame; `TS_AOT_NOINLINE_CALL` stops clang from
                 // inlining a small static helper back into the frameless entry.
                 let max_tail_args: usize = if cfg!(target_arch = "aarch64") { 8 } else { 6 };
                 let total_args = usize::from(recv.is_some()) + args.len();
-                let tail_ret = if total_args <= max_tail_args {
+                let tail_ret = if !ctx.entry_epure_ret && total_args <= max_tail_args {
                     match (dst, body.get(index + 1), body.get(index + 2)) {
                         (d, Some(ret @ Inst::Return { src }), _) if *src == *d => Some((None, index + 1, ret)),
                         (Some(d), Some(copy @ Inst::Copy { dst: cd, src: cs }), Some(ret @ Inst::Return { src }))
@@ -9265,8 +9524,9 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     None
                 };
                 if let Some((mid_copy, ret_idx, ret_inst)) = tail_ret {
-                    let mut call_t = String::new();
-                    emit_inst_at(&mut call_t, inst, ctx, edge, index, false);
+                    if !call_t_emitted {
+                        emit_inst_at(&mut call_t, inst, ctx, edge, index, false);
+                    }
                     let mut copy_t = String::new();
                     if let Some((ci, cinst)) = mid_copy {
                         emit_inst_at(&mut copy_t, cinst, ctx, edge, ci, false);
@@ -10832,17 +11092,9 @@ fn body_has_calls(body: &[Inst]) -> bool {
 /// its body's first instruction, `full` the name the leave calls. None where an entry would not
 /// pay or cannot be written: no return reached through instructions that change nothing, no path
 /// that leaves, more instructions than an entry may hold, or a head with a line this does not know.
-fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str) -> Option<String> {
-    let mut n = EntryCount::default();
-    let mut prefix = String::new();
-    emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, full, &mut n);
-    if n.returns == 0 || (n.leaves == 0 && !prefix.contains(full)) || n.insts > entry_split_max() {
-        if entry_log() {
-            let why = if n.returns == 0 { "no return before a call or a store" } else if n.leaves == 0 && !prefix.contains(full) { "nothing leaves" } else { "too long" };
-            eprintln!("[entry] fn {}: none ({}; {} instructions, {} returns, {} tail_calls, {} leaves)", cname(f), why, n.insts, n.returns, n.tail_calls, n.leaves);
-        }
-        return None;
-    }
+/// Clean dead `vN = GLOBALS[M];` lines from an entry prefix and attach only the head's
+/// referenced local declarations / parameter copies, ending with `trailer`.
+fn entry_clean_and_wrap(f: &Function, head: &str, mut prefix: String, trailer: &str) -> Option<String> {
     // Strip dead `vN = GLOBALS[M];` lines whose LHS is never referenced elsewhere in the entry
     // (typical for module-env loads only needed on the full body's slow paths), avoiding a
     // needless TS_ISO() TLS lookup on frameless fast paths.
@@ -10926,7 +11178,42 @@ fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str
         }
     }
     out.push_str(&prefix);
-    let _ = writeln!(out, "  return {};\n}}\n", default_ret);
+    out.push_str(trailer);
+    Some(out)
+}
+/// Pure-try `__epure` helper body for a small direct function `f`, returning `(body, insts, deps)`.
+fn entry_text_epure(f: &Function, ctx: &Ctx, head: &str, base_name: &str, default_ret: &str) -> Option<(String, u32, Vec<String>)> {
+    let mut n = EntryCount::default();
+    let mut prefix = String::new();
+    let full = format!("{}__full", base_name);
+    let all_exited = emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, &full, &mut n);
+    if !all_exited {
+        let _ = writeln!(prefix, "  {{ *_epure_out = {}; return 1; }}", default_ret);
+        n.returns += 1;
+    }
+    if n.returns == 0 || n.leaves > 0 || n.tail_calls > 0 || n.insts > EPURE_MAX_INSTS {
+        return None;
+    }
+    let out = entry_clean_and_wrap(f, head, prefix, "  return 0;\n}\n")?;
+    let deps = collect_epure_refs(&out);
+    Some((out, n.insts.max(1), deps))
+}
+fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str) -> Option<String> {
+    let mut n = EntryCount::default();
+    let mut prefix = String::new();
+    emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, full, &mut n);
+    if n.returns == 0 || (n.leaves == 0 && !prefix.contains(full)) || n.insts > entry_split_max() {
+        if entry_log() {
+            let why = if n.returns == 0 { "no return before a call or a store" } else if n.leaves == 0 && !prefix.contains(full) { "nothing leaves" } else { "too long" };
+            eprintln!("[entry] fn {}: none ({}; {} instructions, {} returns, {} tail_calls, {} leaves)", cname(f), why, n.insts, n.returns, n.tail_calls, n.leaves);
+        }
+        return None;
+    }
+    let trailer = format!("  return {};\n}}\n", default_ret);
+    let out = entry_clean_and_wrap(f, head, prefix, &trailer)?;
+    for dep in collect_epure_refs(&out) {
+        EPURE_USED.with(|u| { u.borrow_mut().insert(dep); });
+    }
     if entry_log() {
         eprintln!("[entry] fn {}: entry of {} lines, {} instructions", cname(f), out.lines().count(), n.insts);
     }
@@ -16971,6 +17258,40 @@ fn infer_program_param_facts(
         let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &empty_return_facts, &loads);
         let mut flat = Vec::new();
         flatten_inst(&f.body, &mut flat);
+        // Boolean locals (ConstVal::Bool, comparisons, `!`, `nullish`, `isundef`) carry a [0, 1]
+        // NumFact inside `infer_numeric_analysis` for intra-procedural numeric coercions, but at
+        // call boundaries they pass JS booleans (`TS_TRUE`/`TS_FALSE`), not numbers. Exclude only
+        // genuinely boolean/non-numeric definitions (NOT `nullish`/`isundef` operands, which may
+        // hold default-param integers) so boolean parameters never trigger false
+        // `ts_param_i64_fits(..., 0, 1)` deopts or redundant `__wide` clones.
+        let mut non_num_arg: BTreeSet<u32> = BTreeSet::new();
+        for inst in &flat {
+            match inst {
+                Inst::Const { dst, value } if matches!(value, ConstVal::Bool { .. }) => {
+                    non_num_arg.insert(dst.0);
+                }
+                Inst::UnOp { dst, op, .. } if matches!(op.as_str(), "!" | "nullish" | "isundef" | "typeof") => {
+                    non_num_arg.insert(dst.0);
+                }
+                Inst::BinOp { dst, op, .. } if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==") => {
+                    non_num_arg.insert(dst.0);
+                }
+                _ => {}
+            }
+        }
+        loop {
+            let before = non_num_arg.len();
+            for inst in &flat {
+                if let Inst::Copy { dst, src } = inst {
+                    if non_num_arg.contains(&src.0) {
+                        non_num_arg.insert(dst.0);
+                    }
+                }
+            }
+            if non_num_arg.len() == before {
+                break;
+            }
+        }
         let mut out: Vec<(u32, usize, NumFact)> = Vec::new();
         let mut relied: Vec<u32> = Vec::new();
         for inst in flat {
@@ -17011,6 +17332,7 @@ fn infer_program_param_facts(
                         for idx in 0..params.len() {
                             let fact = argv
                                 .get(idx)
+                                .filter(|a| !non_num_arg.contains(a))
                                 .and_then(|a| analysis.facts.get(a))
                                 .cloned()
                                 .unwrap_or_else(NumFact::unknown);
@@ -18116,6 +18438,7 @@ fn emit_i64_function(
         maybe_typedarrays: BTreeMap::new(),
         fact_tas: BTreeMap::new(),
         entry_leave: None,
+        entry_epure_ret: false,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -18386,6 +18709,7 @@ fn emit_f64_function(
         maybe_typedarrays: BTreeMap::new(),
         fact_tas: BTreeMap::new(),
         entry_leave: None,
+        entry_epure_ret: false,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -18597,6 +18921,7 @@ fn emit_function(
         maybe_typedarrays: BTreeMap::new(),
         fact_tas: BTreeMap::new(),
             entry_leave: None,
+        entry_epure_ret: false,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -18696,6 +19021,7 @@ fn emit_function(
         maybe_typedarrays: BTreeMap::new(),
         fact_tas: BTreeMap::new(),
             entry_leave: None,
+        entry_epure_ret: false,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -18795,6 +19121,7 @@ fn emit_function(
         maybe_typedarrays: BTreeMap::new(),
         fact_tas: BTreeMap::new(),
             entry_leave: None,
+        entry_epure_ret: false,
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -19181,6 +19508,7 @@ fn emit_function(
         maybe_typedarrays,
         fact_tas,
         entry_leave: None,
+        entry_epure_ret: false,
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -19232,6 +19560,54 @@ fn emit_function(
         RetKind::F64 => "0.0",
         _ => "0",
     };
+    if EPURE_PREPASS.with(|p| p.get()) {
+        if let Some(sig) = dsig {
+            if direct_entry_storage(f) == "static"
+                && !f.is_async
+                && !f.is_generator
+                && f.rest_param.is_none()
+                && !use_frame_roots
+                && nroot == 0
+                && ctx.root_cleanup().is_empty()
+                && method_this_check(f, "").is_empty()
+                && !proof_check_enabled()
+                && !ENTRY_WHOLE.with(|w| w.borrow().contains(&f.id.0))
+            {
+                let base_name = format!("{}_d", cname(f));
+                let epure_name = format!("{}__epure", base_name);
+                let head = s[definition_at..body_at].to_string();
+                ctx.entry_leave = Some("return 0;".to_string());
+                ctx.entry_epure_ret = true;
+                let res = entry_text_epure(f, &ctx, &head, &base_name, default_ret);
+                ctx.entry_leave = None;
+                ctx.entry_epure_ret = false;
+                if let Some((body_text, insts, deps)) = res {
+                    let c_params = sig.c_params();
+                    let epure_params = if c_params == "void" {
+                        format!("{}* _epure_out", sig.c_ret())
+                    } else {
+                        format!("{}, {}* _epure_out", c_params, sig.c_ret())
+                    };
+                    let proto = format!("static int {}({});", epure_name, epure_params);
+                    let def = format!("static int {}({}){{\n{}", epure_name, epure_params, body_text);
+                    EPURE_BY_NAME.with(|m| {
+                        m.borrow_mut().insert(
+                            base_name,
+                            EpureFn {
+                                epure_name,
+                                ret_ty: sig.c_ret(),
+                                insts,
+                                proto,
+                                def,
+                                deps,
+                            },
+                        );
+                    });
+                }
+            }
+        }
+        return "";
+    }
     let mut entry: Option<(String, String)> = None;
     if let Some(sig) = dsig.filter(|_| entry_split_enabled() && body_has_calls(&f.body)) {
         let why = if direct_entry_storage(f) != "static" || !attr.is_empty() { "storage or attribute" }
@@ -35074,7 +35450,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             let _ = writeln!(
                                 s,
                                 "  {{ int _sw; if (TS_RT_UNLIKELY(!ts_str_startswith_i64_pure_try({}, {}, {}, &_sw))) {{ {} }} {} }}",
-                                r, v(0), ip, leave, assign
+                                ctx.val(recv.0), v(0), ip, leave, assign
                             );
                             return;
                         }
@@ -36547,12 +36923,16 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         && !ctx.unboxed.contains(&r.0)
                     {
                         let v = ctx.val(r.0);
-                        let _ = writeln!(
-                            s,
-                            "  if (TS_RT_UNLIKELY(!ts_is_obj({v}))) ts_method_of_no_object({v}, {}, {});",
-                            c_string_lit(&name),
-                            u8::from(setter)
-                        );
+                        if let Some(leave) = ctx.entry_leave.as_deref() {
+                            let _ = writeln!(s, "  if (TS_RT_UNLIKELY(!ts_is_obj({v}))) {{ {leave} }}");
+                        } else {
+                            let _ = writeln!(
+                                s,
+                                "  if (TS_RT_UNLIKELY(!ts_is_obj({v}))) ts_method_of_no_object({v}, {}, {});",
+                                c_string_lit(&name),
+                                u8::from(setter)
+                            );
+                        }
                     }
                 }
             }

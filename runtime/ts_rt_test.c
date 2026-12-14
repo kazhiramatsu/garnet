@@ -2668,7 +2668,7 @@ int main(){
     ts_weakset_proto_init();
     tsv ap = ts_array_proto();
     CK("compact Array/Map/Set/String cell sizes",
-       sizeof(ts_array) == 64 && sizeof(ts_map) == 96 && sizeof(ts_set_t) == 80 && sizeof(ts_string) == 32);
+       sizeof(ts_array) == 48 && sizeof(ts_map) == 96 && sizeof(ts_set_t) == 80 && sizeof(ts_string) == 32);
     CK("Array.prototype is an Array inheriting from Object.prototype",
        ts_is_array(ap) && ts_strict_eq(ts_get_proto(ap), ts_object_proto()));
     tsv a = ts_new_array(0), m = ts_new_map(), wm = ts_new_weakmap(), s = ts_new_set(), ws = ts_new_weakset();

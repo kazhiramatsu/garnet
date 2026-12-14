@@ -1,0 +1,1550 @@
+diff --git a/packages/tsc-ts/src/compiler/checker-contextual.ts b/packages/tsc-ts/src/compiler/checker-contextual.ts
+--- a/packages/tsc-ts/src/compiler/checker-contextual.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/checker-contextual.ts	2026-12-14 23:20:42
+@@ -255,8 +255,9 @@
+ export function isCheckedWithoutContextualType(c: Checker, node: Node): boolean {
+   if (c.flowLoopStack.length !== 0) return false;
+   if (c.flowReduceLabels.length !== 0) return false;
+-  if (findContextualNode(c, node, true) >= 0) return false;
+-  if (getInferenceContext(c, node) !== undefined) return false;
++  const caches = c.inferenceCaches;
++  if (caches.contextualDepth !== 0 && findContextualNode(c, node, true) >= 0) return false;
++  if (caches.activeInferenceCount !== 0 && getInferenceContext(c, node) !== undefined) return false;
+   const parent = node.parent;
+   if (parent === undefined) return true;
+   switch (parent.kind) {
+@@ -363,6 +364,7 @@
+ /** The inference context of the innermost call argument containing `node`. */
+ export function getInferenceContext(c: Checker, node: Node): InferenceContext | undefined {
+   const caches = c.inferenceCaches;
++  if (caches.activeInferenceCount === 0) return undefined;
+   for (let i = caches.inferenceDepth - 1; i >= 0; i--)
+     if (isNodeDescendantOf(node, caches.inferenceNodes[i]!)) return caches.inferenceContexts[i];
+   return undefined;
+diff --git a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+--- a/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-14 23:21:39
+@@ -958,16 +958,28 @@
+     const names = this.names;
+     if (names === undefined) {
+       const len = properties.length;
+-      for (let i = 0; i < len; i = (i + 1) | 0) {
+-        const p = properties[i]!;
+-        if (p.name === name) return p;
+-      }
+-      return undefined;
++      if (len === 0) return undefined;
++      const p0 = properties[0]!;
++      if (p0.name === name) return p0;
++      if (len === 1) return undefined;
++      const p1 = properties[1]!;
++      if (p1.name === name) return p1;
++      if (len === 2) return undefined;
++      return this.getLinearFrom2(properties, name, len);
+     }
+     const position = names.positions.get(name);
+     return position !== undefined ? properties[position | 0] : undefined;
+   }
+ 
++  private getLinearFrom2(properties: Symbol[], name: string, len: number): Symbol | undefined {
++    len = len | 0;
++    for (let i = 2; i < len; i = (i + 1) | 0) {
++      const p = properties[i]!;
++      if (p.name === name) return p;
++    }
++    return undefined;
++  }
++
+   has(name: string): number {
+     return this.get(name) !== undefined ? 1 : 0;
+   }
+@@ -2490,6 +2502,93 @@
+   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+ }
+ 
++function rememberPendingHit(pending: PendingInstantiatedMembers, hit: Symbol, pos: number): Symbol {
++  if (pending.firstInstantiated === undefined) {
++    pending.firstInstantiated = hit;
++    pending.firstPos = pos | 0;
++  } else if (pending.secondInstantiated === undefined) {
++    pending.secondInstantiated = hit;
++    pending.secondPos = pos | 0;
++  }
++  return hit;
++}
++
++function finishPendingHitOrMiss(
++  c: Checker,
++  t: StructuredType,
++  name: string,
++  hit: Symbol | undefined,
++  skipObjectFunctionPropertyAugment: boolean,
++  includeTypeOnlyMembers: boolean,
++): Symbol | undefined {
++  if (hit !== undefined) {
++    if (includeTypeOnlyMembers) return hit;
++    const tSym = t.symbol;
++    if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
++      return hit;
++  } else {
++    if (skipObjectFunctionPropertyAugment) return undefined;
++    const allAug = c.augmentMemberNames;
++    if (allAug !== undefined) {
++      const len = name.length;
++      if (
++        len !== 0 &&
++        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
++          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
++      )
++        return undefined;
++      if (!allAug.has(name)) return undefined;
++    }
++  }
++  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++}
++
++function finishPendingInherited(
++  c: Checker,
++  t: StructuredType,
++  pending: PendingInstantiatedMembers,
++  name: string,
++  skipObjectFunctionPropertyAugment: boolean,
++  includeTypeOnlyMembers: boolean,
++): Symbol | undefined {
++  const hit = pending.getInheritedOnly(name);
++  return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++}
++
++function finishPendingInstantiate(
++  c: Checker,
++  t: StructuredType,
++  pending: PendingInstantiatedMembers,
++  name: string,
++  pos: number,
++  skipObjectFunctionPropertyAugment: boolean,
++  includeTypeOnlyMembers: boolean,
++): Symbol | undefined {
++  const hit = pending.ownMemberInstantiate(pos | 0, pending.sourceMembers[pos | 0]!);
++  return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++}
++
++function getPropertyOfSmallPropertyMembers(
++  c: Checker,
++  t: StructuredType,
++  pending: PropertyMembers,
++  name: string,
++  skipObjectFunctionPropertyAugment: boolean,
++  includeTypeOnlyMembers: boolean,
++): Symbol | undefined {
++  const properties = pending.materializedProperties!;
++  const len = properties.length;
++  let hit: Symbol | undefined;
++  for (let i = 1; i < len; i = (i + 1) | 0) {
++    const p = properties[i]!;
++    if (p.name === name) {
++      hit = p;
++      break;
++    }
++  }
++  return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++}
++
+ function getPropertyOfPendingMembers(
+   c: Checker,
+   t: StructuredType,
+@@ -2508,7 +2607,7 @@
+       const position = pending.positions.get(name);
+       if (position === undefined) {
+         if ((pending.baseAndFlags >>> 8) !== 0) {
+-          hit = pending.getInheritedOnly(name);
++          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+         }
+       } else {
+         const pos = position | 0;
+@@ -2516,19 +2615,29 @@
+         const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+         if (st === MemberState.Kept) {
+           hit = pending.sourceMembers[pos]!;
+-          if (pending.firstInstantiated === undefined) {
+-            pending.firstInstantiated = hit;
+-            pending.firstPos = pos;
+-          } else if (pending.secondInstantiated === undefined) {
+-            pending.secondInstantiated = hit;
+-            pending.secondPos = pos;
++          if (
++            includeTypeOnlyMembers ||
++            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++              (hit.flags & SymbolFlags.Value) !== 0)
++          ) {
++            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
++            return rememberPendingHit(pending, hit, pos);
+           }
+         } else if (st === MemberState.Instantiated) {
+           const byPos = pending.instantiatedByPos;
+           if (byPos !== undefined) hit = byPos[pos];
+-          if (hit === undefined) hit = pending.ownMemberInstantiate(pos, pending.sourceMembers[pos]!);
++          if (hit === undefined)
++            return finishPendingInstantiate(
++              c,
++              t,
++              pending,
++              name,
++              pos,
++              skipObjectFunctionPropertyAugment,
++              includeTypeOnlyMembers,
++            );
+         } else if ((pending.baseAndFlags >>> 8) !== 0) {
+-          hit = pending.getInheritedOnly(name);
++          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+         }
+       }
+     }
+@@ -2575,6 +2684,31 @@
+             return undefined;
+           if (!allAug.has(name)) return undefined;
+         }
++      }
++    } else {
++      const properties = pending.materializedProperties!;
++      const len = properties.length;
++      if (len > 0) {
++        const p0 = properties[0]!;
++        if (p0.name === name) {
++          if (includeTypeOnlyMembers) return p0;
++          const tSym = t.symbol;
++          if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (p0.flags & SymbolFlags.Value) !== 0)
++            return p0;
++        } else if (len > 1) {
++          return getPropertyOfSmallPropertyMembers(
++            c,
++            t,
++            pending,
++            name,
++            skipObjectFunctionPropertyAugment,
++            includeTypeOnlyMembers,
++          );
++        } else if (skipObjectFunctionPropertyAugment) {
++          return undefined;
++        }
++      } else if (skipObjectFunctionPropertyAugment) {
++        return undefined;
+       }
+     }
+   } else {
+diff --git a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-14 23:20:51
+@@ -2841,7 +2841,7 @@
+     target.symbol,
+   ) as TypeReference;
+   type.target = target;
+-  type.resolvedTypeArguments = c.typeLists.intern(hash, typeArguments);
++  type.resolvedTypeArguments = c.typeLists.intern(hash, typeArguments, false);
+   references.add(hash, type);
+   return type;
+ }
+diff --git a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+--- a/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-15 00:05:35
+@@ -585,37 +585,14 @@
+       const b = types[1]!;
+       if (this.firstTwoA === a && this.firstTwoB === b) return this.firstTwoVal;
+       const lists = this.lists;
+-      return lists === undefined ? undefined : this.get2Hashed(hash | 0, a, b, lists);
++      if (lists === undefined) return undefined;
++      return this.get2Hashed(hash | 0, a, b, lists);
+     }
+     const lists = this.lists;
+     if (lists === undefined) return undefined;
+     const h = hash | 0;
+     const slots = this.slots;
+-    if (slots === undefined) {
+-      if (lists.length === 0 || this.firstHash !== h) return undefined;
+-      const tags = this.tags;
+-      const aliases = this.aliases;
+-      if (tags !== undefined && (tags[0]! | 0) !== wantTag) return undefined;
+-      if (tags === undefined && wantTag !== 0) return undefined;
+-      const existing = lists[0]!;
+-      if (aliases === undefined && alias === undefined) {
+-        if (
+-          existing === types ||
+-          (existing.length === len &&
+-            (len === 0 ||
+-              (len === 3
+-                ? existing[0] === types[0] && existing[1] === types[1] && existing[2] === types[2]
+-                : len === 2
+-                  ? existing[0] === types[0] && existing[1] === types[1]
+-                  : len === 1
+-                    ? existing[0] === types[0]
+-                    : false)))
+-        )
+-          return this.values![0];
+-        if (existing.length !== len || len <= 3) return undefined;
+-      }
+-      return this.getSingleSlow(types, alias, existing, aliases);
+-    }
++    if (slots === undefined) return this.getSingle(h, types, alias, wantTag, lists);
+     const mask = this.mask;
+     const i0 = (h ^ (h >>> 15)) & mask;
+     const p0 = i0 << 1;
+@@ -642,15 +619,24 @@
+           return this.values![entry];
+       }
+     }
+-    return this.getProbe(h, types, alias, wantTag, i0, mask, lists, slots);
++    return this.getProbe(h, types, alias, wantTag, i0);
+   }
+ 
+-  private getSingleSlow(
++  private getSingle(
++    h: number,
+     types: readonly Type[],
+     alias: TypeAlias | undefined,
+-    existing: readonly Type[],
+-    aliases: (TypeAlias | undefined)[] | undefined,
++    wantTag: number,
++    lists: (readonly Type[])[],
+   ): V | undefined {
++    h = h | 0;
++    wantTag = wantTag | 0;
++    if (lists.length === 0 || this.firstHash !== h) return undefined;
++    const tags = this.tags;
++    if (tags !== undefined && (tags[0]! | 0) !== wantTag) return undefined;
++    if (tags === undefined && wantTag !== 0) return undefined;
++    const aliases = this.aliases;
++    const existing = lists[0]!;
+     if (
+       (existing === types || sameTypeListParts(existing, types)) &&
+       (aliases === undefined ? alias === undefined : sameAliasParts(aliases[0], alias))
+@@ -665,14 +651,13 @@
+     alias: TypeAlias | undefined,
+     wantTag: number,
+     i: number,
+-    mask: number,
+-    lists: (readonly Type[])[],
+-    slots: Int32Array,
+   ): V | undefined {
+     h = h | 0;
+     wantTag = wantTag | 0;
+     i = i | 0;
+-    mask = mask | 0;
++    const mask = this.mask | 0;
++    const lists = this.lists!;
++    const slots = this.slots!;
+     const len = types.length;
+     const tags = this.tags;
+     const aliases = this.aliases;
+@@ -900,6 +885,19 @@
+     const h = hash | 0;
+     const slots = this.slots;
+     const mask = this.mask;
++    const i = (h ^ (h >>> 15)) & mask;
++    const p = i << 1;
++    const e1 = slots[p + 1]! | 0;
++    if (e1 !== 0 && (slots[p]! | 0) === h) {
++      const existing = this.lists[(e1 - 1) | 0]!;
++      if (existing.length === 2 && existing[0] === t0 && existing[1] === t1) return existing;
++    }
++    return this.intern2Slow(h, t0, t1);
++  }
++
++  private intern2Slow(h: number, t0: Type, t1: Type): Type[] {
++    const slots = this.slots;
++    const mask = this.mask;
+     const lists = this.lists;
+     let i = (h ^ (h >>> 15)) & mask;
+     for (;;) {
+@@ -930,6 +928,29 @@
+     const h = hash | 0;
+     const slots = this.slots;
+     const mask = this.mask;
++    const i = (h ^ (h >>> 15)) & mask;
++    const p = i << 1;
++    const e1 = slots[p + 1]! | 0;
++    if (e1 !== 0 && (slots[p]! | 0) === h) {
++      const existing = this.lists[(e1 - 1) | 0]!;
++      if (
++        existing === types ||
++        (len === 2 && existing.length === 2 && existing[0] === types[0] && existing[1] === types[1]) ||
++        (len === 3 &&
++          existing.length === 3 &&
++          existing[0] === types[0] &&
++          existing[1] === types[1] &&
++          existing[2] === types[2])
++      )
++        return existing;
++    }
++    return this.internSlow(h, types, borrowed);
++  }
++
++  private internSlow(h: number, types: Type[], borrowed: boolean): Type[] {
++    const len = types.length;
++    const slots = this.slots;
++    const mask = this.mask;
+     const lists = this.lists;
+     const t0 = len === 2 ? types[0] : undefined;
+     const t1 = len === 2 ? types[1] : undefined;
+@@ -1095,17 +1116,22 @@
+       const first = this.first;
+       if (first === undefined || this.firstHash !== h) return undefined;
+       const args = first.resolvedTypeArguments!;
+-      if (
+-        args === typeArguments ||
+-        (len === 2
+-          ? args.length === 2 && args[0] === typeArguments[0] && args[1] === typeArguments[1]
+-          : sameTypeListParts(args, typeArguments))
+-      )
+-        return first;
+-      return undefined;
++      if (args === typeArguments) return first;
++      if (len === 2) return args.length === 2 && args[0] === typeArguments[0] && args[1] === typeArguments[1] ? first : undefined;
++      return this.getFirstSlow(typeArguments, first);
+     }
++    return this.getTable(h, typeArguments, slots);
++  }
++
++  private getFirstSlow(typeArguments: readonly Type[], first: TypeReference): TypeReference | undefined {
++    return sameTypeListParts(first.resolvedTypeArguments!, typeArguments) ? first : undefined;
++  }
++
++  private getTable(h: number, typeArguments: readonly Type[], slots: Int32Array): TypeReference | undefined {
++    h = h | 0;
+     const refs = this.refs!;
+     const mask = this.mask;
++    const len = typeArguments.length;
+     const t0 = len === 2 ? typeArguments[0] : undefined;
+     const t1 = len === 2 ? typeArguments[1] : undefined;
+     let i = (h ^ (h >>> 15)) & mask;
+@@ -2237,7 +2263,12 @@
+ 
+ /** What `mapper` maps `t` to, a distributed type parameter as the type parameter it was made from. */
+ export function getMappedType(t: Type, mapper: TypeMapper): Type {
+-  return mapper.map(getNonDistributedTypeParameter(t));
++  const k =
++    (t.flags & TypeFlags.TypeParameter) !== 0 && (t.objectFlags & ObjectFlags.IsDistributed) !== 0
++      ? (t as TypeParameter).constraint!
++      : t;
++  if (mapper instanceof SimpleTypeMapper) return k === mapper.source ? mapper.target : k;
++  return mapper.map(k);
+ }
+ 
+ /** `keyof T`. */
+@@ -2700,6 +2731,14 @@
+     const sources = this.sources;
+     const len = sources.length;
+     if (len === 2) return type === sources[0] ? this.targets[0]! : type === sources[1] ? this.targets[1]! : type;
++    if (len === 3)
++      return type === sources[0]
++        ? this.targets[0]!
++        : type === sources[1]
++          ? this.targets[1]!
++          : type === sources[2]
++            ? this.targets[2]!
++            : type;
+     for (let i = 0; i < len; i++) if (type === sources[i]!) return this.targets[i]!;
+     return type;
+   }
+diff --git a/packages/tsc-ts/src/compiler/diagnostics.ts b/packages/tsc-ts/src/compiler/diagnostics.ts
+--- a/packages/tsc-ts/src/compiler/diagnostics.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/diagnostics.ts	2026-12-15 00:05:35
+@@ -465,6 +465,15 @@
+   // rounds the trip count with a libm ceil call on every call.
+   const aLength = a.length | 0;
+   const bLength = b.length | 0;
++  if (aLength === 0) return -1;
++  if (bLength === 0) return 1;
++  const x0 = a.charCodeAt(0) | 0;
++  const y0 = b.charCodeAt(0) | 0;
++  if (x0 !== y0 && x0 < 0xd800 && y0 < 0xd800) return x0 < y0 ? -1 : 1;
++  return compareCodePointsLoop(a, b, aLength, bLength);
++}
++
++function compareCodePointsLoop(a: string, b: string, aLength: number, bLength: number): number {
+   const length = aLength < bLength ? aLength : bLength;
+   for (let i = 0; i < length; i++) {
+     let x = a.charCodeAt(i) | 0;
+diff --git a/packages/tsc-ts/src/compiler/file-loader.ts b/packages/tsc-ts/src/compiler/file-loader.ts
+--- a/packages/tsc-ts/src/compiler/file-loader.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/file-loader.ts	2026-12-14 22:58:00
+@@ -261,7 +261,7 @@
+  * A file to load. Its lists are created on first use: most tasks never get sub-tasks, traces or processing
+  * diagnostics, and large programs create hundreds of thousands of tasks.
+  */
+-class ParseTask {
++export class ParseTask {
+   path = '';
+   file: SourceFile | undefined = undefined;
+   redirectedParseTask: ParseTask | undefined = undefined;
+@@ -865,6 +865,16 @@
+    * (libraries by name). `depth` is the file's `maxNodeModuleJsDepth` depth.
+    */
+   loadAhead(kind: LoadKind, name: string, depth: number, out: LoadJobs): LoadedFile | undefined {
++    const task = this.loadAheadParse(kind, name);
++    return task === undefined ? undefined : this.loadAheadResolve(task, depth, out);
++  }
++
++  /**
++   * Phase 1 of batched chunk loading on a parse thread: parses, binds, and grammar-checks the file
++   * (inside the host's arena scope) without running module resolution yet, so a whole chunk's arenas
++   * execute back-to-back before module-resolution scratch is allocated.
++   */
++  loadAheadParse(kind: LoadKind, name: string): ParseTask | undefined {
+     let task: ParseTask;
+     if (kind === LoadKind.Library) {
+       const libFile = this.pathForLibFile(name);
+@@ -906,7 +916,13 @@
+       task = new ParseTask(fileName, undefined, undefined, false, false, false, undefined);
+     }
+     task.path = this.toPath(task.normalizedFilePath);
+-    this.loadTask(task);
++    this.loadTaskParse(task);
++    return task;
++  }
++
++  /** Phase 2 of batched chunk loading: runs triple-slash/module resolution and builds `LoadedFile`. */
++  loadAheadResolve(task: ParseTask, depth: number, out: LoadJobs): LoadedFile | undefined {
++    this.loadTaskResolve(task);
+     const redirected = task.redirectedParseTask;
+     if (redirected !== undefined) {
+       // A source file of a referenced project: queue its output declaration file, which the program
+@@ -1299,6 +1315,96 @@
+       if (!other.loaded && !other.isForAutomaticTypeDirective && !isPrepared(other.normalizedFilePath))
+         return other.normalizedFilePath;
+     return undefined;
++  }
++
++  private loadTaskParse(task: ParseTask): void {
++    task.loaded = true;
++    if (task.isForAutomaticTypeDirective || task.failedLookup) return;
++    const redirect = this.mapper.getParseFileRedirect(task.path);
++    if (redirect !== '') {
++      const redirected = new ParseTask(
++        normalizePath(redirect),
++        task.libFile,
++        task.includeReason,
++        false,
++        false,
++        false,
++        undefined,
++      );
++      task.redirectedParseTask = redirected;
++      task.subTasks = [redirected];
++      return;
++    }
++
++    const fs = this.host.fs;
++    if (hasExtension(task.normalizedFilePath) && this.options.allowNonTsExtensions !== true) {
++      const canonicalFileName = getCanonicalFileName(task.normalizedFilePath, fs.useCaseSensitiveFileNames);
++      if (!this.isSupportedExtension(canonicalFileName)) {
++        task.addProcessingDiagnostic(
++          hasJSFileExtension(canonicalFileName)
++            ? ProcessingDiagnostic.explainingFileInclude(
++                '',
++                task.includeReason,
++                Diagnostics.File_0_is_a_JavaScript_file_Did_you_mean_to_enable_the_allowJs_option,
++                [task.normalizedFilePath],
++              )
++            : ProcessingDiagnostic.explainingFileInclude(
++                '',
++                task.includeReason,
++                Diagnostics.File_0_has_an_unsupported_extension_The_only_supported_extensions_are_1,
++                [task.normalizedFilePath, this.supportedExtensionsList()],
++              ),
++        );
++        return;
++      }
++    }
++
++    // Default libraries are scripts: skip looking up their package.json.
++    task.metadata =
++      task.libFile !== undefined ? libFileMetadata : this.loadSourceFileMetadata(task.normalizedFilePath);
++    const options = this.mapper.getCompilerOptionsForFile(task.path, task.normalizedFilePath);
++    // For the host that walks the grammar of the file as it parses it (parse-thread.ts).
++    this.host.loadingSourceFileMetadata = task.metadata;
++    const externalOptions = getExternalModuleIndicatorOptions(task.normalizedFilePath, options, task.metadata);
++    const lazyDom =
++      this.lazyDefaultLibraries &&
++      task.libFile !== undefined &&
++      task.libFile.name === 'lib.dom.d.ts' &&
++      !task.libFile.replaced &&
++      this.lazyDomTask === undefined;
++    const file = lazyDom
++      ? this.takeLazyDefaultLibrary(task, externalOptions)
++      : this.host.getSourceFile(task.normalizedFilePath, task.path, externalOptions);
++    if (file === undefined) return;
++    task.file = file;
++    if (task.libFile === undefined) this.nonLibraryFiles.push(file);
++    else if (!lazyDom) this.parsedLibraries.push(file);
++  }
++
++  private loadTaskResolve(task: ParseTask): void {
++    if (task.isForAutomaticTypeDirective) {
++      this.loadAutomaticTypeDirectives(task);
++      return;
++    }
++    const file = task.file;
++    if (file === undefined || task.redirectedParseTask !== undefined) return;
++    if (this.options.noResolve !== true) {
++      for (let i = 0; i < file.referencedFiles.length; i++) this.resolveTripleSlashPathReference(task, file, i);
++      this.resolveTypeReferenceDirectives(task, file);
++    }
++    if (this.options.noLib !== true) {
++      for (let i = 0; i < file.libReferenceDirectives.length; i++) {
++        const reason = FileIncludeReason.reference(FileIncludeKind.LibReferenceDirective, task.path, i, undefined);
++        const name = getLibFileName(file.libReferenceDirectives[i].fileName);
++        if (name === '') {
++          task.addProcessingDiagnostic(ProcessingDiagnostic.unknownReference(reason));
++          continue;
++        }
++        const libFile = this.pathForLibFile(name);
++        task.addSubTask(libFile.path, libFile, reason, false, false, undefined);
++      }
++    }
++    this.resolveImportsAndModuleAugmentations(task, file);
+   }
+ 
+   private loadTask(task: ParseTask): void {
+diff --git a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-14 23:20:51
+@@ -1262,7 +1262,7 @@
+   } else {
+     const instantiated = instantiateTypes(c, src, mapper);
+     typeArguments =
+-      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated);
++      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
+   }
+   // The alias's type keeps its type arguments.
+   return new TypeAlias(alias.symbol, typeArguments);
+@@ -1474,10 +1474,9 @@
+       (CheckFlags.Readonly | CheckFlags.Late | CheckFlags.OptionalParameter | CheckFlags.RestParameter));
+   result.copyDeclarationsFrom(symbol);
+   result.parent = symbol.parent;
+-  const id = getSymbolId(result);
+   if (c.symbolNameTypes.size !== 0) {
+     const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
+-    if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
++    if (nameType !== undefined) c.symbolNameTypes.set(getSymbolId(result), nameType);
+   }
+   return result;
+ }
+diff --git a/packages/tsc-ts/src/compiler/jsdoc.ts b/packages/tsc-ts/src/compiler/jsdoc.ts
+--- a/packages/tsc-ts/src/compiler/jsdoc.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/jsdoc.ts	2026-12-14 23:20:42
+@@ -420,23 +420,25 @@
+     }
+     let precedingLineBreak = p.scanner.hasPrecedingLineBreak();
+     let seenLineBreak = false;
+-    let indents: string[] = [];
++    let indentStart = -1;
++    let indentEnd = -1;
+     while (
+       (precedingLineBreak && p.token() === SyntaxKind.AsteriskToken) ||
+       p.token() === SyntaxKind.WhitespaceTrivia ||
+       p.token() === SyntaxKind.NewLineTrivia
+     ) {
+-      indents.push(p.scanner.getTokenText());
+       if (p.token() === SyntaxKind.NewLineTrivia) {
+         precedingLineBreak = true;
+         seenLineBreak = true;
+-        indents = [];
+-      } else if (p.token() === SyntaxKind.AsteriskToken) {
+-        precedingLineBreak = false;
++        indentStart = p.scanner.getTokenEnd();
++        indentEnd = indentStart;
++      } else {
++        if (seenLineBreak) indentEnd = p.scanner.getTokenEnd();
++        if (p.token() === SyntaxKind.AsteriskToken) precedingLineBreak = false;
+       }
+       p.nextTokenJSDoc();
+     }
+-    return seenLineBreak ? indents.join('') : '';
++    return seenLineBreak && indentEnd > indentStart ? p.scanner.text.substring(indentStart, indentEnd) : '';
+   }
+ 
+   parseTag(tags: readonly Node[], margin: number): Node {
+diff --git a/packages/tsc-ts/src/compiler/module-resolution.ts b/packages/tsc-ts/src/compiler/module-resolution.ts
+--- a/packages/tsc-ts/src/compiler/module-resolution.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/module-resolution.ts	2026-12-14 22:55:41
+@@ -285,11 +285,16 @@
+ const threadModuleCaches = new Map<Resolver, Map<string, ResolvedModule>>();
+ const threadTypeReferenceCaches = new Map<Resolver, Map<string, ResolvedTypeReferenceDirective>>();
+ 
++const NO_STRINGS: readonly string[] = [];
++
+ export class Resolver {
+   readonly packageJsonInfoCache: PackageJsonInfoCache;
+   private readonly moduleCache = new Map<string, ResolvedModule>();
+   private readonly typeReferenceCache = new Map<string, ResolvedTypeReferenceDirective>();
+   private pathPatterns: ParsedPatterns | undefined;
++  private readonly conditionsImport: readonly string[];
++  private readonly conditionsRequire: readonly string[];
++  private readonly conditionsNone: readonly string[];
+   private shared = false;
+ 
+   constructor(
+@@ -302,8 +307,21 @@
+   ) {
+     this.packageJsonInfoCache =
+       packageJsonInfoCache ?? new PackageJsonInfoCache(host.getCurrentDirectory(), host.useCaseSensitiveFileNames());
++    this.conditionsImport = getConditions(options, ModuleKind.ESNext);
++    this.conditionsRequire = getConditions(options, ModuleKind.CommonJS);
++    this.conditionsNone = getConditions(options, ModuleKind.None);
+   }
+ 
++  /** Cached conditions for the resolver's own options. */
++  getCachedConditions(options: CompilerOptions, mode: ResolutionMode): readonly string[] {
++    if (options === this.options) {
++      if (mode === ModuleKind.ESNext) return this.conditionsImport;
++      if (mode === ModuleKind.CommonJS) return this.conditionsRequire;
++      if (mode === ModuleKind.None) return this.conditionsNone;
++    }
++    return getConditions(options, mode);
++  }
++
+   /**
+    * Called before the resolver is shared with other threads, which makes it immutable
+    * (parallel-check.ts): from then on, each thread caches the results and `package.json` lookups the
+@@ -673,7 +691,7 @@
+   isConfigLookup = false;
+   features: number = Features.None;
+   esmMode = false;
+-  conditions: readonly string[] = [];
++  conditions: readonly string[] = NO_STRINGS;
+   extensions: number;
+   resolvePackageDirectoryOnly = false;
+   /**
+@@ -682,7 +700,7 @@
+    */
+   candidateEndingIsFromConfig = false;
+   resolvedPackageDirectory = false;
+-  diagnostics: Diagnostic[] = [];
++  diagnostics: Diagnostic[] | undefined = undefined;
+   private pathPatterns: ParsedPatterns | undefined;
+ 
+   constructor(
+@@ -704,16 +722,16 @@
+       case ModuleResolutionKind.Node16:
+         this.features = Features.Node16Default;
+         this.esmMode = mode === ModuleKind.ESNext;
+-        this.conditions = getConditions(options, mode);
++        this.conditions = resolver.getCachedConditions(options, mode);
+         break;
+       case ModuleResolutionKind.NodeNext:
+         this.features = Features.NodeNextDefault;
+         this.esmMode = mode === ModuleKind.ESNext;
+-        this.conditions = getConditions(options, mode);
++        this.conditions = resolver.getCachedConditions(options, mode);
+         break;
+       case ModuleResolutionKind.Bundler:
+         this.features = bundlerFeatures(options);
+-        this.conditions = getConditions(options, mode);
++        this.conditions = resolver.getCachedConditions(options, mode);
+         break;
+     }
+   }
+@@ -860,13 +878,14 @@
+       }
+       this.features &= ~Features.Exports;
+       this.extensions &= Extensions.TypeScript | Extensions.Declaration;
+-      const diagnosticsCount = this.diagnostics.length;
++      const diagnosticsCount = this.diagnostics !== undefined ? this.diagnostics.length : 0;
+       const alternate = this.resolveNodeLikeWorker();
+       if (alternate.resolvedFileName !== '' && alternate.isExternalLibraryImport) {
+         result.alternateResult = alternate.resolvedFileName;
+       }
+       // Results share the array, so truncate a copy.
+-      if (this.diagnostics.length !== diagnosticsCount) this.diagnostics = this.diagnostics.slice(0, diagnosticsCount);
++      if (this.diagnostics !== undefined && this.diagnostics.length !== diagnosticsCount)
++        this.diagnostics = diagnosticsCount === 0 ? undefined : this.diagnostics.slice(0, diagnosticsCount);
+     }
+     return result;
+   }
+@@ -1279,6 +1298,7 @@
+     } else if (configFilePath !== '') {
+       rootDir = getDirectoryPath(configFilePath);
+     } else {
++      if (this.diagnostics === undefined) this.diagnostics = [];
+       this.diagnostics.push(
+         createDiagnostic(
+           undefined,
+@@ -1523,7 +1543,7 @@
+   }
+ 
+   createResolvedModule(resolved: Resolved | undefined, isExternalLibraryImport: boolean): ResolvedModule {
+-    const diagnostics = this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics;
++    const diagnostics = this.diagnostics === undefined || this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics;
+     if (resolved === undefined) return unresolvedModule(diagnostics);
+     return {
+       resolvedFileName: resolved.path,
+@@ -1547,7 +1567,7 @@
+       false,
+       undefined,
+       false,
+-      this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics,
++      this.diagnostics === undefined || this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics,
+     );
+     if (resolved === undefined || resolved.path === '') return result;
+     if (!extensionIsTs(resolved.extension)) throw new Error('expected a TypeScript file extension');
+diff --git a/packages/tsc-ts/src/compiler/parse-thread.ts b/packages/tsc-ts/src/compiler/parse-thread.ts
+--- a/packages/tsc-ts/src/compiler/parse-thread.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/parse-thread.ts	2026-12-14 22:57:38
+@@ -10,7 +10,7 @@
+ import { forgetRangeScannerFile } from './binder-utilities.js';
+ import { checkGrammarSourceFileInParseThread } from './checker-grammar.js';
+ import { useThreadTextCaches } from './diagnostics.js';
+-import { CompilerHost, FileLoader } from './file-loader.js';
++import { CompilerHost, FileLoader, type ParseTask } from './file-loader.js';
+ import { isFastMode } from './fast-mode.js';
+ import { computeHash } from './incremental.js';
+ import { type CompilerOptions, isIncremental } from './options.js';
+@@ -179,12 +179,34 @@
+     const start = performance.now();
+     const added = new LoadJobs();
+     const files = this.host.prepared;
+-    for (let i = 0; i < chunk.names.length; i++) {
+-      const before = files.length;
+-      const loaded = this.loader.loadAhead(chunk.kinds[i]!, chunk.names[i]!, chunk.depths[i]!, added);
+-      // What the loader found loading the file it just prepared.
+-      if (loaded !== undefined && files.length === before + 1 && files[before]!.file === loaded.file)
+-        files[before]!.loaded = loaded;
++    const count = chunk.names.length;
++    if (count <= 1) {
++      for (let i = 0; i < count; i++) {
++        const before = files.length;
++        const loaded = this.loader.loadAhead(chunk.kinds[i]!, chunk.names[i]!, chunk.depths[i]!, added);
++        // What the loader found loading the file it just prepared.
++        if (loaded !== undefined && files.length === before + 1 && files[before]!.file === loaded.file)
++          files[before]!.loaded = loaded;
++      }
++    } else {
++      // Parse+bind all files in the chunk back-to-back before running module resolution for any of
++      // them, so transient module-resolution scratch stays in young gen instead of being promoted
++      // to old/published memory by the next file's arena.
++      const tasks: (ParseTask | undefined)[] = [];
++      const preparedIdx: number[] = [];
++      for (let i = 0; i < count; i++) {
++        const before = files.length;
++        const task = this.loader.loadAheadParse(chunk.kinds[i]!, chunk.names[i]!);
++        tasks.push(task);
++        preparedIdx.push(files.length === before + 1 ? before : -1);
++      }
++      for (let i = 0; i < count; i++) {
++        const task = tasks[i];
++        if (task === undefined) continue;
++        const loaded = this.loader.loadAheadResolve(task, chunk.depths[i]!, added);
++        const idx = preparedIdx[i]!;
++        if (loaded !== undefined && idx >= 0 && files[idx]!.file === loaded.file) files[idx]!.loaded = loaded;
++      }
+     }
+     this.host.prepared = [];
+     // Deduplicate added jobs already reported by this thread at <= depth, then stat only unique files.
+diff --git a/packages/tsc-ts/src/compiler/scanner.ts b/packages/tsc-ts/src/compiler/scanner.ts
+--- a/packages/tsc-ts/src/compiler/scanner.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/compiler/scanner.ts	2026-12-14 23:20:42
+@@ -462,6 +462,80 @@
+   }
+ 
+   /**
++   * Combined intern + record + name lookup for `Scanner.takeIdentifierName`: stays 100% frameless
++   * on the ~99% already-recorded slot-0 hit path.
++   */
++  internName(text: string, start: number, end: number, hash: number, identifierTexts: string[]): IdentifierName {
++    start = start | 0;
++    end = end | 0;
++    hash = hash | 0;
++    const length = (end - start) | 0;
++    const slots = this.slots;
++    const lengths = this.lengths;
++    const texts = this.texts;
++    const mask = this.mask | 0;
++    const slot0 = hash & mask;
++    const p0 = slot0 << 1;
++    const entry0 = slots[p0]! | 0;
++    if (entry0 !== 0) {
++      if ((slots[p0 + 1]! | 0) === hash) {
++        const idx = (entry0 - 1) | 0;
++        if ((lengths[idx]! | 0) === length && text.startsWith(texts[idx]!, start)) {
++          if ((this.recorded[idx]! | 0) !== 0) return this.names[idx]!;
++          return this.recordAndReturnName(idx, identifierTexts);
++        }
++      }
++      return this.internNameProbe(text, start, end, hash, length, (slot0 + 1) & mask, mask, identifierTexts);
++    }
++    return this.internNameInsert(text, start, end, hash, length, slot0, mask, identifierTexts);
++  }
++
++  private recordAndReturnName(idx: number, identifierTexts: string[]): IdentifierName {
++    idx = idx | 0;
++    this.recorded[idx] = 1;
++    const name = this.names[idx]!;
++    identifierTexts.push(name.text);
++    return name;
++  }
++
++  private internNameProbe(
++    text: string,
++    start: number,
++    end: number,
++    hash: number,
++    length: number,
++    slot: number,
++    mask: number,
++    identifierTexts: string[],
++  ): IdentifierName {
++    const idx = this.internProbe(text, start, end, hash, length, slot, mask);
++    if ((this.recorded[idx]! | 0) === 0) {
++      this.recorded[idx] = 1;
++      const name = this.names[idx]!;
++      identifierTexts.push(name.text);
++      return name;
++    }
++    return this.names[idx]!;
++  }
++
++  private internNameInsert(
++    text: string,
++    start: number,
++    end: number,
++    hash: number,
++    length: number,
++    slot: number,
++    mask: number,
++    identifierTexts: string[],
++  ): IdentifierName {
++    const idx = this.internInsert(text, start, end, hash, length, slot, mask);
++    this.recorded[idx] = 1;
++    const name = this.names[idx]!;
++    identifierTexts.push(name.text);
++    return name;
++  }
++
++  /**
+    * The entry of `text.substring(start, end)`, added when the table has no equal range; `hash` is its
+    * `rangeHash`. A candidate of the same hash and length is compared with `startsWith`, which natively
+    * compares the bytes of both strings at once.
+@@ -814,9 +888,9 @@
+     this.valueStart = -1;
+     this.tokenName = undefined;
+     this.valueEnd = -1;
+-    this.valueHash = 0;
+-    this.hashStart = -1;
+-    this.hashEnd = -1;
++    this.valueHash = 0 | 0;
++    this.hashStart = -1 | 0;
++    this.hashEnd = -1 | 0;
+     this.commentDirectives = [];
+     this.skipJSDocLeadingAsterisks = 0;
+     this.cutUnits = new Uint16Array(4);
+@@ -1039,14 +1113,8 @@
+       const end = this.valueEnd;
+       const hash =
+         start === this.hashStart && end === this.hashEnd ? this.valueHash : rangeHash(this.chars, start, end);
+-      const entry = this.identifiers.intern(this.text, start, end, hash);
+-      this.lastEntry = entry;
+-      const name = this.identifiers.name(entry);
+-      this.tokenName = name;
+-      this.tokenValue = name.text;
+       this.valueStart = -1;
+-      if (this.identifiers.markEntryRecorded(entry)) identifierTexts.push(name.text);
+-      return name;
++      return this.identifiers.internName(this.text, start, end, hash, identifierTexts);
+     }
+     const text = this.tokenValue;
+     if (this.identifiers.markRecorded(this.lastEntry, text)) identifierTexts.push(text);
+@@ -1220,77 +1288,80 @@
+     const rawEnd = this.end | 0;
+     const charsLen = chars.length | 0;
+     const end = rawEnd < charsLen ? rawEnd : charsLen;
+-    let pos = this.pos | 0;
+-    this.fullStartPos = pos;
++    let curPos = this.pos | 0;
++    this.fullStartPos = curPos;
+     let flags = TokenFlags.None;
++    let ch = CharacterCodes.EOF;
+     if (this.skipTrivia) {
+-      for (; pos < end; pos = (pos + 1) | 0) {
+-        const c = chars[pos] | 0;
++      for (; curPos < end; curPos = (curPos + 1) | 0) {
++        const c = chars[curPos] | 0;
+         if (c === CharacterCodes.space || c === CharacterCodes.tab) {
+         } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
+           flags |= TokenFlags.PrecedingLineBreak;
+         } else {
++          ch = c;
+           break;
+         }
+       }
+-      this.pos = pos;
++      this.pos = curPos;
++    } else if (curPos < end) {
++      ch = chars[curPos] | 0;
+     }
+     this.tokenFlags = flags;
++    this.tokenStart = curPos;
++    if ((((ch | 32) - 97) >>> 0) < 26) {
++      return this.scanAsciiIdentifier(ch, curPos, end);
++    }
+     for (;;) {
+-      const curPos = this.pos | 0;
+-      const ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
+-      this.tokenStart = curPos;
+-      if ((((ch | 32) - 97) >>> 0) < 26) {
+-        return this.scanAsciiIdentifier(ch, curPos, end);
+-      }
+       switch (ch) {
+         case CharacterCodes.tab:
+         case CharacterCodes.verticalTab:
+         case CharacterCodes.formFeed:
+         case CharacterCodes.space:
+           if (this.skipTrivia) {
+-            let pos = (this.pos + 1) | 0;
+-            const end = this.end;
++            let pos = (curPos + 1) | 0;
+             while (pos < end) {
+               const c = chars[pos] | 0;
+               if (c !== CharacterCodes.space && c !== CharacterCodes.tab) break;
+               pos = (pos + 1) | 0;
+             }
+             this.pos = pos;
+-            continue;
++            break;
+           }
+-          this.pos = (this.pos + 1) | 0;
+-          while (this.pos < this.end && isWhiteSpaceSingleLine(chars[this.pos] | 0)) this.pos = (this.pos + 1) | 0;
++          curPos = (curPos + 1) | 0;
++          while (curPos < end && isWhiteSpaceSingleLine(chars[curPos] | 0)) curPos = (curPos + 1) | 0;
++          this.pos = curPos;
+           return (this.token = SyntaxKind.WhitespaceTrivia);
+         case CharacterCodes.lineFeed:
+         case CharacterCodes.carriageReturn:
+           this.tokenFlags |= TokenFlags.PrecedingLineBreak;
+           if (this.skipTrivia) {
+-            let pos = (this.pos + 1) | 0;
+-            const end = this.end;
++            let pos = (curPos + 1) | 0;
+             while (pos < end) {
+               const c = chars[pos] | 0;
+               if (c !== CharacterCodes.space && (c < CharacterCodes.tab || c > CharacterCodes.carriageReturn)) break;
+               pos = (pos + 1) | 0;
+             }
+             this.pos = pos;
+-            continue;
++            break;
+           }
+           this.pos =
+-            (this.pos +
+-              (ch === CharacterCodes.carriageReturn && (chars[this.pos + 1] | 0) === CharacterCodes.lineFeed ? 2 : 1)) |
++            (curPos +
++              (ch === CharacterCodes.carriageReturn && (chars[(curPos + 1) | 0] | 0) === CharacterCodes.lineFeed
++                ? 2
++                : 1)) |
+             0;
+           return (this.token = SyntaxKind.NewLineTrivia);
+         case CharacterCodes.exclamation:
+-          if ((chars[this.pos + 1] | 0) === CharacterCodes.equals) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.equals) {
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.ExclamationEqualsEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.ExclamationEqualsToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.ExclamationToken);
+         case CharacterCodes.doubleQuote:
+         case CharacterCodes.singleQuote:
+@@ -1299,121 +1370,121 @@
+         case CharacterCodes.backtick:
+           return (this.token = this.scanTemplateAndSetTokenValue(false));
+         case CharacterCodes.percent:
+-          if ((chars[this.pos + 1] | 0) === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.equals) {
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.PercentEqualsToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.PercentToken);
+         case CharacterCodes.ampersand: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (next === CharacterCodes.ampersand) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.AmpersandAmpersandEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.AmpersandAmpersandToken);
+           }
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.AmpersandEqualsToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.AmpersandToken);
+         }
+         case CharacterCodes.openParen:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.OpenParenToken);
+         case CharacterCodes.closeParen:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.CloseParenToken);
+         case CharacterCodes.asterisk: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.AsteriskEqualsToken);
+           }
+           if (next === CharacterCodes.asterisk) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.AsteriskAsteriskEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.AsteriskAsteriskToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           if (
+             this.skipJSDocLeadingAsterisks !== 0 &&
+             (this.tokenFlags & TokenFlags.PrecedingJSDocLeadingAsterisks) === 0 &&
+             (this.tokenFlags & TokenFlags.PrecedingLineBreak) !== 0
+           ) {
+             this.tokenFlags |= TokenFlags.PrecedingJSDocLeadingAsterisks;
+-            continue;
++            break;
+           }
+           return (this.token = SyntaxKind.AsteriskToken);
+         }
+         case CharacterCodes.plus: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.PlusEqualsToken);
+           }
+           if (next === CharacterCodes.plus) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.PlusPlusToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.PlusToken);
+         }
+         case CharacterCodes.comma:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.CommaToken);
+         case CharacterCodes.minus: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.MinusEqualsToken);
+           }
+           if (next === CharacterCodes.minus) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.MinusMinusToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.MinusToken);
+         }
+         case CharacterCodes.dot: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (isDigit(next)) return (this.token = this.scanNumber());
+-          if (next === CharacterCodes.dot && (chars[this.pos + 2] | 0) === CharacterCodes.dot) {
+-            this.pos = (this.pos + 3) | 0;
++          if (next === CharacterCodes.dot && (chars[(curPos + 2) | 0] | 0) === CharacterCodes.dot) {
++            this.pos = (curPos + 3) | 0;
+             return (this.token = SyntaxKind.DotDotDotToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.DotToken);
+         }
+         case CharacterCodes.slash: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (next === CharacterCodes.slash) {
+-            const pos = this.lineCommentEnd((this.pos + 2) | 0);
++            const pos = this.lineCommentEnd((curPos + 2) | 0);
+             this.pos = pos;
+-            this.processCommentDirective(this.tokenStart, pos, false);
+-            if (this.skipTrivia) continue;
++            this.processCommentDirective(curPos, pos, false);
++            if (this.skipTrivia) break;
+             return (this.token = SyntaxKind.SingleLineCommentTrivia);
+           }
+           if (next === CharacterCodes.asterisk) {
+-            if (this.scanMultiLineComment()) continue;
++            if (this.scanMultiLineComment()) break;
+             return (this.token = SyntaxKind.MultiLineCommentTrivia);
+           }
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.SlashEqualsToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.SlashToken);
+         }
+         case CharacterCodes._0: {
+-          const next = chars[this.pos + 1] | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
+           if (next === CharacterCodes.X || next === CharacterCodes.x) return (this.token = this.scanHexNumber());
+           if (next === CharacterCodes.B || next === CharacterCodes.b)
+             return (this.token = this.scanBinaryOrOctalNumber(2));
+@@ -1432,143 +1503,143 @@
+         case CharacterCodes._9:
+           return (this.token = this.scanNumber());
+         case CharacterCodes.colon:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.ColonToken);
+         case CharacterCodes.semicolon:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.SemicolonToken);
+         case CharacterCodes.lessThan: {
+-          const next = chars[this.pos + 1] | 0;
+-          if (next === CharacterCodes.lessThan && isConflictMarkerTrivia(this.text, this.pos)) {
+-            if (this.scanConflictMarker()) continue;
++          const next = chars[(curPos + 1) | 0] | 0;
++          if (next === CharacterCodes.lessThan && isConflictMarkerTrivia(this.text, curPos)) {
++            if (this.scanConflictMarker()) break;
+             return (this.token = SyntaxKind.ConflictMarkerTrivia);
+           }
+           if (next === CharacterCodes.lessThan) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.LessThanLessThanEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.LessThanLessThanToken);
+           }
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.LessThanEqualsToken);
+           }
+           if (
+             this.languageVariant === LanguageVariant.JSX &&
+             next === CharacterCodes.slash &&
+-            (chars[this.pos + 2] | 0) !== CharacterCodes.asterisk
++            (chars[(curPos + 2) | 0] | 0) !== CharacterCodes.asterisk
+           ) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.LessThanSlashToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.LessThanToken);
+         }
+         case CharacterCodes.equals: {
+-          const next = chars[this.pos + 1] | 0;
+-          if (next === CharacterCodes.equals && isConflictMarkerTrivia(this.text, this.pos)) {
+-            if (this.scanConflictMarker()) continue;
++          const next = chars[(curPos + 1) | 0] | 0;
++          if (next === CharacterCodes.equals && isConflictMarkerTrivia(this.text, curPos)) {
++            if (this.scanConflictMarker()) break;
+             return (this.token = SyntaxKind.ConflictMarkerTrivia);
+           }
+           if (next === CharacterCodes.equals) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.EqualsEqualsEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.EqualsEqualsToken);
+           }
+           if (next === CharacterCodes.greaterThan) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.EqualsGreaterThanToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.EqualsToken);
+         }
+         case CharacterCodes.greaterThan:
+-          if ((chars[this.pos + 1] | 0) === CharacterCodes.greaterThan && isConflictMarkerTrivia(this.text, this.pos)) {
+-            if (this.scanConflictMarker()) continue;
++          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.greaterThan && isConflictMarkerTrivia(this.text, curPos)) {
++            if (this.scanConflictMarker()) break;
+             return (this.token = SyntaxKind.ConflictMarkerTrivia);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.GreaterThanToken);
+         case CharacterCodes.question: {
+-          const next = chars[this.pos + 1] | 0;
+-          if (next === CharacterCodes.dot && !isDigit(chars[this.pos + 2] | 0)) {
+-            this.pos = (this.pos + 2) | 0;
++          const next = chars[(curPos + 1) | 0] | 0;
++          if (next === CharacterCodes.dot && !isDigit(chars[(curPos + 2) | 0] | 0)) {
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.QuestionDotToken);
+           }
+           if (next === CharacterCodes.question) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.QuestionQuestionEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.QuestionQuestionToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.QuestionToken);
+         }
+         case CharacterCodes.openBracket:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.OpenBracketToken);
+         case CharacterCodes.closeBracket:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.CloseBracketToken);
+         case CharacterCodes.caret:
+-          if ((chars[this.pos + 1] | 0) === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.equals) {
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.CaretEqualsToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.CaretToken);
+         case CharacterCodes.openBrace:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.OpenBraceToken);
+         case CharacterCodes.bar: {
+-          const next = chars[this.pos + 1] | 0;
+-          if (next === CharacterCodes.bar && isConflictMarkerTrivia(this.text, this.pos)) {
+-            if (this.scanConflictMarker()) continue;
++          const next = chars[(curPos + 1) | 0] | 0;
++          if (next === CharacterCodes.bar && isConflictMarkerTrivia(this.text, curPos)) {
++            if (this.scanConflictMarker()) break;
+             return (this.token = SyntaxKind.ConflictMarkerTrivia);
+           }
+           if (next === CharacterCodes.bar) {
+-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
+-              this.pos = (this.pos + 3) | 0;
++            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
++              this.pos = (curPos + 3) | 0;
+               return (this.token = SyntaxKind.BarBarEqualsToken);
+             }
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.BarBarToken);
+           }
+           if (next === CharacterCodes.equals) {
+-            this.pos = (this.pos + 2) | 0;
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.BarEqualsToken);
+           }
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.BarToken);
+         }
+         case CharacterCodes.closeBrace:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.CloseBraceToken);
+         case CharacterCodes.tilde:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.TildeToken);
+         case CharacterCodes.at:
+-          this.pos = (this.pos + 1) | 0;
++          this.pos = (curPos + 1) | 0;
+           return (this.token = SyntaxKind.AtToken);
+         case CharacterCodes.backslash:
+           if (this.scanIdentifier(0, IdentifierVariant.Standard))
+             return (this.token = getIdentifierToken(this.tokenValue));
+           return this.scanInvalidCharacter();
+         case CharacterCodes.hash:
+-          if ((chars[this.pos + 1] | 0) === CharacterCodes.exclamation) {
+-            if (this.pos === 0) {
++          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.exclamation) {
++            if (curPos === 0) {
+               this.pos = scanShebangTrivia(this.text, 0) | 0;
+-              continue;
++              break;
+             }
+-            this.errorAt(Diagnostics.X_can_only_be_used_at_the_start_of_a_file, this.pos, 2, noArgs);
+-            this.pos = (this.pos + 2) | 0;
++            this.errorAt(Diagnostics.X_can_only_be_used_at_the_start_of_a_file, curPos, 2, noArgs);
++            this.pos = (curPos + 2) | 0;
+             return (this.token = SyntaxKind.Unknown);
+           }
+           if (!this.scanIdentifier(1, IdentifierVariant.Standard)) {
+@@ -1578,7 +1649,7 @@
+           return (this.token = SyntaxKind.PrivateIdentifier);
+         default: {
+           if (ch < 0) return (this.token = SyntaxKind.EndOfFile);
+-          if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
++          if (ch === CharacterCodes._ || ch === CharacterCodes.$) {
+             return this.scanAsciiIdentifier(ch, curPos, end);
+           }
+           if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
+@@ -1589,39 +1660,49 @@
+             return (this.token = SyntaxKind.NonTextFileMarkerTrivia);
+           }
+           if (isWhiteSpaceSingleLine(codePoint)) {
+-            this.pos = (this.pos + 1) | 0;
+-            if (codePoint === CharacterCodes.nextLine || this.skipTrivia) continue;
+-            while (this.pos < this.end && isWhiteSpaceSingleLine(chars[this.pos] | 0)) this.pos = (this.pos + 1) | 0;
++            curPos = (curPos + 1) | 0;
++            this.pos = curPos;
++            if (codePoint === CharacterCodes.nextLine || this.skipTrivia) break;
++            while (curPos < end && isWhiteSpaceSingleLine(chars[curPos] | 0)) curPos = (curPos + 1) | 0;
++            this.pos = curPos;
+             return (this.token = SyntaxKind.WhitespaceTrivia);
+           }
+           if (isLineBreak(codePoint)) {
+             this.tokenFlags |= TokenFlags.PrecedingLineBreak;
+-            this.pos = (this.pos + 1) | 0;
+-            continue;
++            this.pos = (curPos + 1) | 0;
++            break;
+           }
+           return this.scanInvalidCharacter();
+         }
+       }
++      curPos = this.pos | 0;
++      ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
++      this.tokenStart = curPos;
++      if ((((ch | 32) - 97) >>> 0) < 26) {
++        return this.scanAsciiIdentifier(ch, curPos, end);
++      }
+     }
+   }
+ 
+   /** Fast path for ASCII identifiers and keywords, outlined out of `scan` to avoid spilling in the 45-case switch. */
+-  private scanAsciiIdentifier(ch: number, start: number, rawEnd: number): SyntaxKind {
++  private scanAsciiIdentifier(ch: number, start: number, _rawEnd: number): SyntaxKind {
+     ch = ch | 0;
+     start = start | 0;
+-    rawEnd = rawEnd | 0;
+     const chars = this.chars;
+-    const charsLen = chars.length | 0;
+-    const end = rawEnd < charsLen ? rawEnd : charsLen;
+-    const identPart = asciiIdentPart;
+     let p = (start + 1) | 0;
+     let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
+-    for (; p < end; p = (p + 1) | 0) {
++    let next = 0;
++    const identPart = asciiIdentPart;
++    // `chars` is zero-padded by 4 units at `this.end`, so `c === 0` terminates cleanly without `p < end`.
++    for (;;) {
+       const c = chars[p]! | 0;
+-      if (c >= 128 || (identPart[c]! | 0) === 0) break;
++      if (c >= 128 || identPart[c] === 0) {
++        next = c;
++        break;
++      }
+       hash = Math.imul(hash ^ c, 0x01000193);
++      p = (p + 1) | 0;
+     }
+-    const next = p < end ? chars[p]! | 0 : CharacterCodes.EOF;
+     if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
+       this.pos = p | 0;
+       this.valueStart = start | 0;
+@@ -1639,8 +1720,8 @@
+         const base = (kind * 12) | 0;
+         const kwUnits = keywordUnits;
+         let k = 0;
+-        for (; k < length; k++) {
+-          if ((chars[start + k]! | 0) !== (kwUnits[base + k]! | 0)) break;
++        for (; k < length; k = (k + 1) | 0) {
++          if ((chars[(start + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
+         }
+         if (k === length) return (this.token = kind);
+       }
+diff --git a/packages/tsc-ts/src/drivers/node-system.ts b/packages/tsc-ts/src/drivers/node-system.ts
+--- a/packages/tsc-ts/src/drivers/node-system.ts	2026-12-15 00:23:45
++++ b/packages/tsc-ts/src/drivers/node-system.ts	2026-12-14 22:54:58
+@@ -68,6 +68,7 @@
+ 
+ const hostFiles: HostFiles | undefined = (globalThis as { __garnet_node?: HostFiles }).__garnet_node;
+ const noSymlinks: ReadonlySet<string> = new Set<string>();
++const emptyNodeDirectoryEntries = new DirectoryEntries([], [], noSymlinks);
+ 
+ const bundledPrefix = 'bundled:///libs/';
+ 
+@@ -173,11 +174,7 @@
+   }
+ 
+   getAccessibleEntries(path: string): DirectoryEntries {
+-    const files: string[] = [];
+-    const directories: string[] = [];
+-    const symlinks = new Set<string>();
+-    let entries: Dirent[];
+-    if (isNetworkPath(path)) return new DirectoryEntries(files, directories, symlinks);
++    if (isNetworkPath(path)) return emptyNodeDirectoryEntries;
+     if (hostFiles !== undefined && hostFiles.readdirEntries !== undefined) {
+       // The files and the directories by name, a link among what it leads to, and the links' names.
+       let packed: [string[], string[], string[] | undefined] | null | undefined;
+@@ -186,18 +183,22 @@
+       } catch {
+         packed = undefined;
+       }
+-      if (packed === undefined) return new DirectoryEntries(files, directories, symlinks);
++      if (packed === undefined) return emptyNodeDirectoryEntries;
+       if (packed !== null) {
+         const links = packed[2];
+         return new DirectoryEntries(packed[0]!, packed[1]!, links !== undefined ? new Set<string>(links) : noSymlinks);
+       }
+       // A directory the host leaves to the entries below.
+     }
++    let entries: Dirent[];
+     try {
+       entries = readdirSync(this.toOsPath(path), { withFileTypes: true });
+     } catch {
+-      return new DirectoryEntries(files, directories, symlinks);
++      return emptyNodeDirectoryEntries;
+     }
++    const files: string[] = [];
++    const directories: string[] = [];
++    const symlinks = new Set<string>();
+     // Each entry's name and kind, read once, then the entries by name.
+     const names: string[] = [];
+     const kinds: number[] = [];

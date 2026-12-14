@@ -1615,7 +1615,8 @@ pub fn split(
     for it in &items {
         if let Item::Func { name, body, .. } = it {
             let u = &unit_of[name];
-            if no_copies(u) || name == "main" || inline_body_lines(body) > opt.inline_lines || has_local_static(body) || keeps_calls.contains(name.as_str()) {
+            let max_lines = if name.ends_with("__epure") { 120 } else { opt.inline_lines };
+            if no_copies(u) || name == "main" || inline_body_lines(body) > max_lines || has_local_static(body) || keeps_calls.contains(name.as_str()) {
                 continue;
             }
             if callers_units.get(name).map_or(false, |us| us.iter().any(|x| x != u && !no_copies(x))) {
@@ -1726,7 +1727,8 @@ pub fn split(
                     if !seen_proto.contains(name) {
                         let _ = writeln!(entry.0, "static {};", sig);
                     }
-                    let _ = writeln!(entry.1, "static {}{}", sig, body.trim_end());
+                    let kw = if name.ends_with("__epure") { "static inline" } else { "static" };
+                    let _ = writeln!(entry.1, "{} {}{}", kw, sig, body.trim_end());
                 } else {
                     if let Some(caller) = part_caller.get(name) {
                         // the caller's unit declares it: the header does not change with the chunks

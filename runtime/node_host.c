@@ -751,7 +751,7 @@ static tsv nh_readdir(tsv* a, int n){
     ts_array_push(kinds, ts_num(kind));
   }
   closedir(dir); free(owned);
-  tsv out = ts_new_array_lit4(2, names, kinds, TS_UNDEFINED, TS_UNDEFINED);
+  tsv out = ts_new_array_lit4(2, names, kinds, TS_ARRAY_HOLE, TS_ARRAY_HOLE);
   ts_gc_unroot(2);
   return out;
 }
@@ -1000,7 +1000,7 @@ static tsv nh_readdir_entries(tsv* a, int n){
     p += l;
   }
   if (buf_owned) free((void*)buf);
-  tsv out = ts_new_array_lit4(3, files, dirs, syms, TS_UNDEFINED);
+  tsv out = ts_new_array_lit4(3, files, dirs, syms, TS_ARRAY_HOLE);
   ts_gc_unroot(3);
   return out;
 }
@@ -1152,7 +1152,7 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
   if (!g_vfs_enabled || n < 1 || !ts_is_array(a[0])) return TS_UNDEFINED;
   ts_array* arr = (ts_array*)ts_ptr(a[0]);
   uint32_t len = arr->len;
-  if (len == 0u || arr->sparse || !arr->data) return TS_UNDEFINED;
+  if (len == 0u || ts_array_sparse(arr) || !arr->data) return TS_UNDEFINED;
   /* Fast check: if every requested root directory is already cached in g_vfs, skip batch allocation. */
   int any_uncached = 0;
   for (uint32_t i = 0; i < len; i++){
@@ -1178,7 +1178,7 @@ static tsv nh_prefetch_dirs(tsv* a, int n){
   batch->max_depth = (uint8_t)max_depth;
   if (n >= 3 && ts_is_array(a[2])){
     ts_array* sarr = (ts_array*)ts_ptr(a[2]);
-    if (!sarr->sparse && sarr->data){
+    if (!ts_array_sparse(sarr) && sarr->data){
       for (uint32_t i = 0; i < sarr->len; i++){
         tsv item = sarr->data[i];
         if (!ts_is_str(item)) continue;

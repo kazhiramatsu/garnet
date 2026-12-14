@@ -420,7 +420,9 @@ typedef struct ts_gc_header {
      (object model v2, slice A3) and its remembered dirty card range in
      hdr_spare; a sized class instance (TS_HDR_SIZED) keeps its struct
      extent there instead, in words after the ts_object header (inline_cap
-     the low byte, hdr_spare the high one; docs/cell_header_design.md).
+     the low byte, hdr_spare the high one; docs/cell_header_design.md);
+     an array (TS_KIND_ARRAY) keeps its shift() prefix `front` in inline_cap
+     and its packed sparse/readonly/dirty-card flags in hdr_spare.
      No other kind reads them. */
   union {
     uint32_t pin_word;
@@ -955,7 +957,7 @@ static inline void ts_obj_add_integrity(ts_object* o, uint32_t flags){
 #define TS_INLINE_SLOTS_MAX 255u
 static inline tsv* ts_obj_inline_vals(ts_object* o){ return (tsv*)((char*)o + sizeof(ts_object)); }
 static inline tsv* ts_obj_slot_ptr(ts_object* o, uint32_t slot){
-  uint32_t ic = o->h.inline_cap;
+  uint32_t ic = (o->h.flags & TS_HDR_SIDECAR) ? 0u : o->h.inline_cap;
   return slot < ic ? &ts_obj_inline_vals(o)[slot] : &((tsv*)obj_map(o)->props)[slot - ic];
 }
 static inline tsv* ts_obj_slot_ptr_plain(ts_object* o, uint32_t slot){
@@ -1671,27 +1673,23 @@ long long ts_str_split_join_metric3(tsv s, tsv sep, tsv join_sep,
 #if defined(TSAOT_COMPACT_ARRAYS) && !TSAOT_COMPACT_ARRAYS
 #define TS_ARRAY_INLINE_CAP 4u
 #else
-#define TS_ARRAY_INLINE_CAP 3u
+#define TS_ARRAY_INLINE_CAP 2u
 #endif
 typedef struct ts_array {
-  ts_compact_head o;   /* compact prefix (16B): default proto is Array.prototype; rare own props/custom proto live in compact_ext */
+  /* compact prefix (16B): default proto is Array.prototype; rare own props/custom proto live in compact_ext.
+     o.h.inline_cap holds `front` (shift() consumed prefix before data, 0..255).
+     o.h.hdr_spare holds packed flags:
+       bits 0..1: sparse state (0=dense, 1=sparse side table in inline_data[0], 2=TS_ARRAY_DICT)
+       bit  2:    TS_ARRAY_LENGTH_READONLY
+       bit  3:    TS_ARRAY_DIRTY_ALL (scan all elements on minor GC)
+     When dense and external (data != inline_data), inline_data[0] holds the exact minor-GC dirty
+     card range [first, end) packed as two uint32_t words (64 elements/card, zero overflow). */
+  ts_compact_head o;
   tsv* data; uint32_t len, cap;   /* element fast path */
-  uint8_t kind_spare;            /* spare (typed arrays are their own kind) */
-  /* Minor-GC dirty cards fit in the existing padding before inline_data.
-     A zero end means empty; generic writes/reordering request a full scan. */
-  uint8_t gc_dirty_all;
-  uint16_t gc_dirty_first, gc_dirty_end;
-  /* Sparse element storage (far stores): nonzero means data is NULL, cap is 0
-     and inline_data[0] holds the index -> value side table (ts_rt.c). Dense
-     arrays keep every slot in [len, cap) a hole, so readers bound by cap. */
-  uint8_t sparse;
-  /* Elements shift() consumed before data: the buffer's base is data - front and cap counts the
-     slots from data (an O(1) shift; the prefix is folded back at 255 or when the buffer grows). */
-  uint8_t front;
   tsv inline_data[TS_ARRAY_INLINE_CAP];             /* avoids a second malloc for small arrays */
 } ts_array;
-#if TS_ARRAY_INLINE_CAP == 3u
-_Static_assert(sizeof(ts_array) == 64, "small arrays fit the 64-byte cell class");
+#if TS_ARRAY_INLINE_CAP == 2u
+_Static_assert(sizeof(ts_array) == 48, "small arrays fit the 48-byte cell class");
 #endif
 
 /* A fresh array uses the 16-byte compact prefix; named properties (if ever added)
@@ -1700,6 +1698,8 @@ static inline void ts_array_init_header(ts_array* a){
   a->o.h.flags |= TS_HDR_SIDECAR;
   a->o.shape = TS_SHAPE_COMPACT_BIT | TS_SHAPE_EMPTY;
 }
+#define TS_ARRAY_HOLE TS_BOX(TS_SEL_SHORTSTR, 0x4152484Fu)
+static inline int array_is_hole(tsv v){ return v == TS_ARRAY_HOLE; }
 
 /* Compact literals extend the trailing element storage inside the same cell. */
 static inline size_t ts_array_cell_bytes(uint32_t n){
@@ -1716,10 +1716,25 @@ static inline int ts_is_indexed_array_fast(tsv v){
    an attribute of its own, or a read-only length, moved every element to the property map under its index key. cap is
    0, as for a sparse array, so every inline path leaves for the runtime, and as_arr answers NULL: the methods take the
    receiver as they take a Proxy. `len` stays the length. */
-#define TS_ARRAY_DICT 2
-#define TS_ARRAY_LENGTH_READONLY 1u   /* kind_spare */
+#define TS_ARRAY_SPARSE_MASK     0x03u
+#define TS_ARRAY_DICT            2u
+#define TS_ARRAY_LENGTH_READONLY 0x04u
+#define TS_ARRAY_DIRTY_ALL       0x08u
+static inline uint8_t ts_array_sparse(const ts_array* a){ return (uint8_t)(a->o.h.hdr_spare & TS_ARRAY_SPARSE_MASK); }
+static inline void ts_array_set_sparse(ts_array* a, uint8_t s){
+  a->o.h.hdr_spare = (uint8_t)((a->o.h.hdr_spare & ~TS_ARRAY_SPARSE_MASK) | (s & TS_ARRAY_SPARSE_MASK));
+}
+static inline int ts_array_length_readonly(const ts_array* a){ return (a->o.h.hdr_spare & TS_ARRAY_LENGTH_READONLY) != 0; }
+static inline void ts_array_set_length_readonly(ts_array* a){ a->o.h.hdr_spare |= TS_ARRAY_LENGTH_READONLY; }
+static inline uint8_t ts_array_front(const ts_array* a){ return a->o.h.inline_cap; }
+static inline void ts_array_set_front(ts_array* a, uint8_t f){ a->o.h.inline_cap = f; }
+static inline void ts_array_dirty_all(ts_array* a){ a->o.h.hdr_spare |= TS_ARRAY_DIRTY_ALL; }
+static inline void ts_array_dirty_clear(ts_array* a){
+  a->o.h.hdr_spare &= (uint8_t)~TS_ARRAY_DIRTY_ALL;
+  if (!ts_array_sparse(a) && a->data != a->inline_data) a->inline_data[0] = 0;
+}
 static inline int ts_is_plain_array(tsv v){
-  return ts_is_indexed_array_fast(v) && ((ts_array*)ts_obj_ptr(v))->sparse != TS_ARRAY_DICT;
+  return ts_is_indexed_array_fast(v) && ts_array_sparse((ts_array*)ts_obj_ptr(v)) != TS_ARRAY_DICT;
 }
 static inline int ts_array_is_empty(tsv v){ return ts_is_plain_array(v) && ((ts_array*)ts_obj_ptr(v))->len == 0; }
 /* Typed arrays (docs/typed_arrays_design.md): a buffer owns bytes outside the
@@ -2524,7 +2539,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
    sites bump from g_cclass_old directly when no initial element is a young heap cell needing a
    remembered-set entry (n == 0 constant-folds to zero element checks). */
 TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site){
-  uint32_t cap = n < 4u ? TS_ARRAY_INLINE_CAP : 4u;
+  uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
   size_t csz = (ts_array_cell_bytes(cap) + 15u) & ~(size_t)15u;
   ts_alloc_site* as = g_alloc_sites;
   int old = as && site && as[site].state == TS_SITE_TENURED;
@@ -2544,8 +2559,9 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
     ts_array_init_header(arr);
     arr->len = n; arr->cap = cap;
     arr->data = ts_array_cell_elements(arr);
-    arr->data[0] = a; arr->data[1] = b; arr->data[2] = c;
-    if (cap == 4u) arr->data[3] = d;
+    arr->data[0] = a; arr->data[1] = b;
+    if (cap >= 3u) arr->data[2] = n >= 3u ? c : TS_ARRAY_HOLE;
+    if (cap >= 4u) arr->data[3] = n >= 4u ? d : TS_ARRAY_HOLE;
     if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
     return ts_obj(arr);
   }
@@ -2778,29 +2794,81 @@ int    ts_str_endswith(tsv s, tsv suf, double endpos, int has_endpos);
 TS_RT_ALWAYS_INLINE int ts_str_startswith_i64_pure_try(tsv s, tsv pre, long long pos, int* out){
   if (TS_RT_LIKELY(ts_is_heap_str(s))){
     const ts_string* x = ts_str_ptr_typed(s);
-    if (TS_RT_UNLIKELY(x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16))) return 0;
+    uint32_t xfl = x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16);
+    if (TS_RT_UNLIKELY(xfl & TS_STR_FLAG_VIEW)) return 0;
     uint32_t xlen = x->len;
     uint32_t start = pos <= 0 ? 0u : ((uint64_t)pos > xlen ? xlen : (uint32_t)pos);
     uint32_t rem = xlen - start;
+    if (TS_RT_LIKELY(xfl == 0)){
+      if (ts_is_short_str(pre)){
+        uint32_t plen = ts_short_str_len(pre);
+        *out = plen <= rem && (plen == 0 || ts_short_str_eq_bytes(pre, x->data + start, plen));
+        return 1;
+      }
+      if (TS_RT_LIKELY(ts_is_heap_str(pre))){
+        const ts_string* p = ts_str_ptr_typed(pre);
+        uint32_t plen = p->len;
+        const char* pd;
+        if (TS_RT_LIKELY(!(p->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))){
+          pd = p->data;
+        } else if (!(p->flags & TS_STR_FLAG_UTF16) && ts_is_heap_str(p->parent)){
+          const ts_string* par = ts_str_ptr_typed(p->parent);
+          if (TS_RT_LIKELY(!(par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) pd = par->data + p->offset;
+          else return 0;
+        } else return 0;
+        if (plen > rem){ *out = 0; return 1; }
+        *out = plen == 0 || (plen <= 16u ? ts_str_bytes_eq(x->data + start, pd, plen) : memcmp(x->data + start, pd, plen) == 0);
+        return 1;
+      }
+      return 0;
+    }
+    /* Flat UTF-16 receiver (e.g. a large source file with a few non-ASCII comment characters). */
+    const char* xd = x->data + (size_t)start * 2u;
     if (ts_is_short_str(pre)){
       uint32_t plen = ts_short_str_len(pre);
-      *out = plen <= rem && (plen == 0 || ts_short_str_eq_bytes(pre, x->data + start, plen));
-      return 1;
+      if (plen > rem){ *out = 0; return 1; }
+      uint64_t pv = ts_payload(pre);
+      for (uint32_t k = 0; k < plen; k++){
+        uint16_t cu; memcpy(&cu, xd + (size_t)k * 2u, 2);
+        if (cu != (uint16_t)((pv >> (k * 8u)) & 0xFFu)){ *out = 0; return 1; }
+      }
+      *out = 1; return 1;
     }
     if (TS_RT_LIKELY(ts_is_heap_str(pre))){
       const ts_string* p = ts_str_ptr_typed(pre);
       uint32_t plen = p->len;
-      const char* pd;
-      if (TS_RT_LIKELY(!(p->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))){
-        pd = p->data;
-      } else if (!(p->flags & TS_STR_FLAG_UTF16) && ts_is_heap_str(p->parent)){
-        const ts_string* par = ts_str_ptr_typed(p->parent);
-        if (TS_RT_LIKELY(!(par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) pd = par->data + p->offset;
-        else return 0;
-      } else return 0;
       if (plen > rem){ *out = 0; return 1; }
-      *out = plen == 0 || (plen <= 16u ? ts_str_bytes_eq(x->data + start, pd, plen) : memcmp(x->data + start, pd, plen) == 0);
-      return 1;
+      if (plen == 0){ *out = 1; return 1; }
+      uint32_t pfl = p->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16);
+      if (pfl == TS_STR_FLAG_UTF16){
+        *out = (plen <= 8u ? ts_str_bytes_eq(xd, p->data, plen * 2u) : memcmp(xd, p->data, (size_t)plen * 2u) == 0);
+        return 1;
+      }
+      if (pfl == 0){
+        for (uint32_t k = 0; k < plen; k++){
+          uint16_t cu; memcpy(&cu, xd + (size_t)k * 2u, 2);
+          if (cu != (uint8_t)p->data[k]){ *out = 0; return 1; }
+        }
+        *out = 1; return 1;
+      }
+      if ((pfl & TS_STR_FLAG_VIEW) && ts_is_heap_str(p->parent)){
+        const ts_string* par = ts_str_ptr_typed(p->parent);
+        uint32_t parfl = par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16);
+        if (parfl == TS_STR_FLAG_UTF16){
+          const char* pd = par->data + (size_t)p->offset * 2u;
+          *out = (plen <= 8u ? ts_str_bytes_eq(xd, pd, plen * 2u) : memcmp(xd, pd, (size_t)plen * 2u) == 0);
+          return 1;
+        }
+        if (parfl == 0){
+          const char* pd = par->data + p->offset;
+          for (uint32_t k = 0; k < plen; k++){
+            uint16_t cu; memcpy(&cu, xd + (size_t)k * 2u, 2);
+            if (cu != (uint8_t)pd[k]){ *out = 0; return 1; }
+          }
+          *out = 1; return 1;
+        }
+      }
+      return 0;
     }
     return 0;
   }
@@ -5110,8 +5178,7 @@ tsv ts_get_linked(tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint
 
 void ts_set_linked(tsv obj, ts_key key, tsv value, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots);
 /* The hole marker of a sparse array element (never a user-visible value). */
-#define TS_ARRAY_HOLE TS_BOX(TS_SEL_SHORTSTR, 0x4152484Fu)
-static inline int array_is_hole(tsv v){ return v == TS_ARRAY_HOLE; }
+/* TS_ARRAY_HOLE and array_is_hole are defined alongside ts_array above. */
 /* The value of a captured binding before its declaration has run (never a user-visible value: docs/tdz_design.md). */
 #define TS_TDZ_HOLE TS_BOX(TS_SEL_SHORTSTR, 0x54445A5Au)
 /* A hole reads undefined, unless Array.prototype or Object.prototype was given an element (the library that tracks
@@ -5142,7 +5209,7 @@ static inline tsv ts_array_get_inline(tsv arr, int64_t i){
 #endif
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; return TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; }
-    if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
+    if (TS_RT_HOT_BRANCH(!ts_array_sparse(a) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
   }
   return ts_array_get_key_i64(arr, i);
 }
@@ -5153,7 +5220,7 @@ static inline tsv ts_array_get_inline(tsv arr, int64_t i){
 static inline tsv ts_array_get_known(tsv arr, int64_t i){
   ts_array* a = (ts_array*)ts_obj_ptr(arr);
   if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; return TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; }
-  if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
+  if (TS_RT_HOT_BRANCH(!ts_array_sparse(a) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)) return ts_array_hole_value(arr, i);
   return ts_array_get_key_i64(arr, i);
 }
 static inline uint32_t ts_array_len_known(tsv arr){ return ((ts_array*)ts_obj_ptr(arr))->len; }
@@ -5174,8 +5241,15 @@ TS_RT_SLOW_CALL void ts_array_remember(ts_array* a, uint32_t index, tsv value);
 #define TS_CONTAINER_CARD_SHIFT 6u
 static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
   if (TS_RT_LIKELY(a->o.h.gen != TS_GEN_OLD)) return;
-  uint32_t card = u >> TS_CONTAINER_CARD_SHIFT;
-  if ((a->o.h.flags & TS_HDR_REMEMBERED) && (a->gc_dirty_all || (card >= a->gc_dirty_first && card < a->gc_dirty_end))) return;
+  if (a->o.h.flags & TS_HDR_REMEMBERED){
+    if (a->o.h.hdr_spare & TS_ARRAY_DIRTY_ALL) return;
+    if (a->data != a->inline_data){
+      uint32_t card = u >> TS_CONTAINER_CARD_SHIFT;
+      uint64_t r = a->inline_data[0];
+      uint32_t first = (uint32_t)r, end = (uint32_t)(r >> 32);
+      if (card >= first && card < end) return;
+    }
+  }
   /* a value that is no young cell is nothing to remember (a number, undefined, an old cell): the test the
      out-of-line half starts with, made here, as a field's barrier makes it (ts_write_barrier_hdr). Most
      stores into an old array that reach this line are such: the call returned at once (1.1% of tsc-ts's
@@ -5274,7 +5348,7 @@ static inline int ts_array_set_length_try(tsv arr, tsv val){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     double d = ts_to_num(val);
     uint32_t old = a->len;
-    if (TS_RT_LIKELY(!a->sparse && ts_obj_integrity((ts_object*)a) == 0u && !(a->kind_spare & TS_ARRAY_LENGTH_READONLY)
+    if (TS_RT_LIKELY(!(a->o.h.hdr_spare & (TS_ARRAY_SPARSE_MASK | TS_ARRAY_LENGTH_READONLY)) && ts_obj_integrity((ts_object*)a) == 0u
                      && d >= 0.0 && d <= (double)old)){
       uint32_t n = (uint32_t)d;
       if (TS_RT_LIKELY((double)n == d)){
@@ -5359,7 +5433,7 @@ static inline int ts_array_get_inline_try(tsv arr, int64_t i, tsv* out){
   if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; *out = TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; return 1; }
-    if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)){ *out = ts_array_hole_value(arr, i); return 1; }
+    if (TS_RT_HOT_BRANCH(!ts_array_sparse(a) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT)){ *out = ts_array_hole_value(arr, i); return 1; }
   }
   return 0;
 }
@@ -5394,7 +5468,7 @@ static inline tsv ts_array_get_inline_lazy(tsv arr, int64_t i, ts_frame_hdr* fra
   if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; if (TS_RT_LIKELY(!array_is_hole(v) || !g_proto_elements)) return TS_RT_COLD_BRANCH(array_is_hole(v)) ? TS_UNDEFINED : v; }
-    else if (TS_RT_HOT_BRANCH(!a->sparse && (uint64_t)i < TS_ARRAY_INDEX_LIMIT && !g_proto_elements)) return TS_UNDEFINED;
+    else if (TS_RT_HOT_BRANCH(!ts_array_sparse(a) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT && !g_proto_elements)) return TS_UNDEFINED;
   }
   ts_frame_push(frame, nslots);
   tsv r = ts_array_get_key_i64(arr, i);
