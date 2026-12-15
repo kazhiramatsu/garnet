@@ -1060,18 +1060,23 @@ fn emit_program_with_string_plans(
     if direct_entry_enabled() && entry_split_enabled() && entry_epure_enabled() && !proof_check_enabled() {
         let mut scratch = String::new();
         EPURE_PREPASS.with(|p| p.set(true));
-        // Round 1: small functions without any Inst::Call (pure leaves, LinkTable.get, Map/Set lookups).
-        // Round 2: small functions that may call Round 1 __epure helpers (e.g. existingNodeLinks, isThisTypeParameter).
-        for round in 0..2 {
+        // Round 0: small functions without any Inst::Call (pure leaves, LinkTable.get, CompactLinkTable.get, getters).
+        // Round 1-2: small functions that call earlier-round __epure helpers (e.g. existingNodeLinks, getText, nodeText).
+        for round in 0..3 {
             for f in &program.functions {
                 if !direct_sigs.contains_key(&f.id.0)
                     || f.is_async
                     || f.is_generator
                     || f.rest_param.is_some()
-                    || direct_entry_storage(f) != "static"
                     || ENTRY_WHOLE.with(|w| w.borrow().contains(&f.id.0))
                 {
                     continue;
+                }
+                if round > 0 {
+                    let base_name = format!("{}_d", cname(f));
+                    if EPURE_BY_NAME.with(|m| m.borrow().contains_key(&base_name)) {
+                        continue;
+                    }
                 }
                 let mut flat = Vec::new();
                 flatten_inst(&f.body, &mut flat);
@@ -1079,7 +1084,7 @@ fn emit_program_with_string_plans(
                     continue;
                 }
                 let has_call = flat.iter().any(|i| matches!(i, Inst::Call { .. }));
-                if (round == 0 && has_call) || (round == 1 && !has_call) {
+                if (round == 0 && has_call) || (round > 0 && !has_call) {
                     continue;
                 }
                 scratch.clear();
@@ -4691,6 +4696,9 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
         &facts.by_class,
     );
     let mut seed: BTreeSet<u32> = BTreeSet::new();
+    if let Some(&tp) = facts.unfrozen_ctor_this.get(&f.id.0) {
+        seed.insert(tp);
+    }
     if use_param_unfrozen {
         if let Some(up) = facts.unfrozen_params.get(&f.id.0) {
             seed.extend(up.iter().copied());
@@ -5452,6 +5460,21 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
         }
     }
 
+    #[derive(Clone, Default)]
+    struct LoopFlow {
+        back: Option<BTreeSet<u32>>,
+        exit: Option<BTreeSet<u32>>,
+    }
+    impl LoopFlow {
+        fn meet(slot: &mut Option<BTreeSet<u32>>, proven: &BTreeSet<u32>) {
+            match slot {
+                Some(cur) => cur.retain(|x| proven.contains(x)),
+                None => *slot = Some(proven.clone()),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         block: &[Inst],
         ctx: &Ctx,
@@ -5460,7 +5483,8 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
         ta_facts: &TypedArrayFacts,
         empty_fresh: &BTreeSet<u32>,
         st: &mut State,
-        out: &mut BTreeSet<usize>,
+        loop_stack: &mut Vec<LoopFlow>,
+        mut out: Option<&mut BTreeSet<usize>>,
     ) -> bool {
         for inst in block {
             let addr = inst as *const Inst as usize;
@@ -5494,8 +5518,8 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                             }
                         }
                     }
-                    let then_live = walk(then_body, ctx, facts, arr_facts, ta_facts, empty_fresh, st, out);
-                    let else_live = walk(else_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut else_st, out);
+                    let then_live = walk(then_body, ctx, facts, arr_facts, ta_facts, empty_fresh, st, loop_stack, out.as_deref_mut());
+                    let else_live = walk(else_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut else_st, loop_stack, out.as_deref_mut());
                     match (then_live, else_live) {
                         (true, true) => {
                             // Short-circuit `&&` lowers to `if (cond) { ... cond = rhs; }` with empty `else_body`.
@@ -5525,6 +5549,17 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                     let mut flat = Vec::new();
                     flatten_inst(cond_body, &mut flat);
                     flatten_inst(body, &mut flat);
+                    let mut loop_defs = BTreeSet::new();
+                    for &sub in &flat {
+                        let def = match sub {
+                            Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+                            Inst::TryCatch { catch_var, .. } => catch_var.map(|l| l.0),
+                            _ => inst_def(sub),
+                        };
+                        if let Some(d) = def {
+                            loop_defs.insert(d);
+                        }
+                    }
                     let mut inv_mu = st.mu.clone();
                     if !inv_mu.is_empty() {
                         loop {
@@ -5549,11 +5584,70 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                             }
                         }
                     }
+                    let entry_proven = st.proven.clone();
                     st.kill_region(cond_body);
                     st.kill_region(body);
                     st.mu.extend(inv_mu);
+                    // Greatest fixed point of loop-header `proven` across loop back-edges:
+                    // any local proven on entry AND re-proven on every reachable back-edge
+                    // (body fallthrough and `continue` targeting this loop) holds at every
+                    // iteration's header.
+                    let mut loop_proven = st.proven.clone();
+                    if loop_stack.len() < 4 && !entry_proven.is_disjoint(&loop_defs) {
+                        let mut cand = entry_proven;
+                        loop {
+                            let mut dry_st = st.clone();
+                            dry_st.proven = cand.clone();
+                            dry_st.mu.extend(cand.iter().copied());
+                            let mut dry_stack = vec![LoopFlow::default()];
+                            if walk(cond_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut dry_st, &mut dry_stack, None) {
+                                if dry_st.mu.contains(&cond.0) {
+                                    dry_st.proven.insert(cond.0);
+                                }
+                                if let Some((x, true)) = dry_st.pending.get(&cond.0).copied() {
+                                    if dry_st.mu.contains(&x) {
+                                        dry_st.proven.insert(x);
+                                    }
+                                }
+                                if let Some((xs, true)) = dry_st.pending_obj.get(&cond.0).cloned() {
+                                    for x in xs {
+                                        dry_st.proven.insert(x);
+                                        dry_st.mu.insert(x);
+                                    }
+                                }
+                                if walk(body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut dry_st, &mut dry_stack, None) {
+                                    LoopFlow::meet(&mut dry_stack[0].back, &dry_st.proven);
+                                }
+                            }
+                            let next = match dry_stack.pop().and_then(|lf| lf.back) {
+                                Some(back_p) => cand.intersection(&back_p).copied().collect(),
+                                None => cand.clone(),
+                            };
+                            if next == cand {
+                                loop_proven = cand;
+                                break;
+                            }
+                            cand = next;
+                        }
+                    }
                     let mut iter_st = st.clone();
-                    if walk(cond_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, out) {
+                    iter_st.proven = loop_proven;
+                    iter_st.mu.extend(iter_st.proven.iter().copied());
+                    loop_stack.push(LoopFlow::default());
+                    if walk(cond_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, loop_stack, out.as_deref_mut()) {
+                        // Normal loop exit when `cond` evaluates falsy.
+                        let mut cond_false_proven = iter_st.proven.clone();
+                        if let Some((x, false)) = iter_st.pending.get(&cond.0).copied() {
+                            if iter_st.mu.contains(&x) {
+                                cond_false_proven.insert(x);
+                            }
+                        }
+                        if let Some((xs, false)) = iter_st.pending_obj.get(&cond.0).cloned() {
+                            cond_false_proven.extend(xs);
+                        }
+                        if let Some(lf) = loop_stack.last_mut() {
+                            LoopFlow::meet(&mut lf.exit, &cond_false_proven);
+                        }
                         if iter_st.mu.contains(&cond.0) {
                             iter_st.proven.insert(cond.0);
                         }
@@ -5568,24 +5662,75 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                                 iter_st.mu.insert(x);
                             }
                         }
-                        walk(body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, out);
+                        if walk(body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, loop_stack, out.as_deref_mut()) {
+                            if let Some(lf) = loop_stack.last_mut() {
+                                LoopFlow::meet(&mut lf.back, &iter_st.proven);
+                            }
+                        }
+                    }
+                    let lf = loop_stack.pop().unwrap();
+                    match lf.exit {
+                        Some(exit_p) => {
+                            st.proven = exit_p;
+                            st.mu.extend(st.proven.iter().copied());
+                        }
+                        None => return false,
                     }
                 }
                 Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
                     let mut t_st = st.clone();
-                    walk(try_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut t_st, out);
+                    walk(try_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut t_st, loop_stack, out.as_deref_mut());
                     st.kill_region(try_body);
                     if let Some(var) = catch_var {
                         st.kill(var.0);
                     }
                     let mut c_st = st.clone();
-                    walk(catch_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut c_st, out);
+                    walk(catch_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut c_st, loop_stack, out.as_deref_mut());
                     st.kill_region(catch_body);
-                    if !walk(finally_body, ctx, facts, arr_facts, ta_facts, empty_fresh, st, out) {
+                    // A non-empty `finally` runs before any `break`/`continue` leaving `try`/`catch`;
+                    // conservatively drop locals modified by `finally` from enclosing loop edges.
+                    if !finally_body.is_empty() && !loop_stack.is_empty() {
+                        let mut fin_flat = Vec::new();
+                        flatten_inst(finally_body, &mut fin_flat);
+                        let mut fin_defs = BTreeSet::new();
+                        for sub in fin_flat {
+                            let def = match sub {
+                                Inst::SetProto { dst, .. } => dst.map(|l| l.0),
+                                Inst::TryCatch { catch_var, .. } => catch_var.map(|l| l.0),
+                                _ => inst_def(sub),
+                            };
+                            if let Some(d) = def {
+                                fin_defs.insert(d);
+                            }
+                        }
+                        if !fin_defs.is_empty() {
+                            for lf in loop_stack.iter_mut() {
+                                if let Some(b) = &mut lf.back {
+                                    b.retain(|x| !fin_defs.contains(x));
+                                }
+                                if let Some(e) = &mut lf.exit {
+                                    e.retain(|x| !fin_defs.contains(x));
+                                }
+                            }
+                        }
+                    }
+                    if !walk(finally_body, ctx, facts, arr_facts, ta_facts, empty_fresh, st, loop_stack, out.as_deref_mut()) {
                         return false;
                     }
                 }
-                Inst::Return { .. } | Inst::Throw { .. } | Inst::Continue { .. } | Inst::Break { .. } => {
+                Inst::Continue { up } => {
+                    if let Some(slot) = loop_stack.len().checked_sub(1 + *up as usize) {
+                        LoopFlow::meet(&mut loop_stack[slot].back, &st.proven);
+                    }
+                    return false;
+                }
+                Inst::Break { up } => {
+                    if let Some(slot) = loop_stack.len().checked_sub(1 + *up as usize) {
+                        LoopFlow::meet(&mut loop_stack[slot].exit, &st.proven);
+                    }
+                    return false;
+                }
+                Inst::Return { .. } | Inst::Throw { .. } => {
                     return false;
                 }
                 Inst::Const { dst, value } => {
@@ -5679,7 +5824,9 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                 }
                 Inst::LoadField { dst, obj, field, cls, .. } => {
                     if st.proven.contains(&obj.0) {
-                        out.insert(addr);
+                        if let Some(o) = out.as_deref_mut() {
+                            o.insert(addr);
+                        }
                     }
                     let eff_cls = if *cls == 0 {
                         ctx.narrowed_fields.get(&addr).map(|&nc| nc + 1).unwrap_or(0)
@@ -5701,7 +5848,12 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                             || arr_facts.field_level(dc, field.0, ctx.classes) == ARR_ALWAYS
                             || matches!(ta_facts.field_level(dc, field.0, ctx.classes), TaLevel::Always(_))
                     });
-                    let is_mu = is_obj || dc_opt.is_some_and(|dc| facts.is_maybe_undef_object_field(dc, field.0, ctx.classes));
+                    let is_mu = is_obj
+                        || dc_opt.is_some_and(|dc| {
+                            facts.is_maybe_undef_object_field(dc, field.0, ctx.classes)
+                                || arr_facts.field_level(dc, field.0, ctx.classes) == ARR_MAYBE
+                                || matches!(ta_facts.field_level(dc, field.0, ctx.classes), TaLevel::Maybe(_))
+                        });
                     st.kill(dst.0);
                     if is_obj {
                         st.proven.insert(dst.0);
@@ -5712,7 +5864,9 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                 }
                 Inst::StoreField { obj, field, cls, .. } => {
                     if st.proven.contains(&obj.0) {
-                        out.insert(addr);
+                        if let Some(o) = out.as_deref_mut() {
+                            o.insert(addr);
+                        }
                     }
                     let eff_cls = if *cls == 0 {
                         ctx.narrowed_fields.get(&addr).map(|&nc| nc + 1).unwrap_or(0)
@@ -5731,25 +5885,33 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                 }
                 Inst::LoadIndex { dst, arr, .. } => {
                     if st.proven.contains(&arr.0) {
-                        out.insert(addr);
+                        if let Some(o) = out.as_deref_mut() {
+                            o.insert(addr);
+                        }
                     }
                     st.kill(dst.0);
                 }
                 Inst::StoreIndex { arr, .. } | Inst::ArrayPush { arr, .. } | Inst::ArrayPushAll { arr, .. } => {
                     if st.proven.contains(&arr.0) {
-                        out.insert(addr);
+                        if let Some(o) = out.as_deref_mut() {
+                            o.insert(addr);
+                        }
                     }
                 }
                 Inst::ArrayLen { dst, arr } => {
                     if st.proven.contains(&arr.0) {
-                        out.insert(addr);
+                        if let Some(o) = out.as_deref_mut() {
+                            o.insert(addr);
+                        }
                     }
                     st.kill(dst.0);
                 }
                 Inst::Call { dst, callee, recv, .. } => {
                     if let Some(r) = recv {
                         if st.proven.contains(&r.0) {
-                            out.insert(addr);
+                            if let Some(o) = out.as_deref_mut() {
+                                o.insert(addr);
+                            }
                         }
                         if nullish_receivers_mode() & 2 != 0
                             && !ctx.unboxed.contains(&r.0)
@@ -5917,7 +6079,8 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
     }
     let empty_fresh = BTreeSet::new();
     let mut out = BTreeSet::new();
-    walk(&f.body, ctx, &facts, &arr_facts, &ta_facts, &empty_fresh, &mut st, &mut out);
+    let mut loop_stack = Vec::new();
+    walk(&f.body, ctx, &facts, &arr_facts, &ta_facts, &empty_fresh, &mut st, &mut loop_stack, Some(&mut out));
     out
 }
 
@@ -10114,6 +10277,7 @@ const EPURE_MAX_INSTS: u32 = 20;
 struct EpureFn {
     epure_name: String,
     ret_ty: &'static str,
+    c_params: String,
     insts: u32,
     proto: String,
     def: String,
@@ -10137,7 +10301,8 @@ const ENTRY_PURE_CALLS: &[&str] = &[
     "ts_obj_ptr", "ts_is_obj", "ts_is_num", "ts_is_undef", "ts_is_null", "ts_is_nullish_fast",
     "ts_is_str", "ts_is_bool", "ts_is_func", "ts_is_undefined_fast",
     "ts_is_indexed_array_fast", "ts_array_len_known", "ts_str_len_fast",
-    "ts_eq_str_pure_try", "ts_eq_strlit_pure_try", "ts_array_get_pure_try", "ts_ta_try_load_i", "ts_ta_try_load_i32",
+    "ts_eq_str_pure_try", "ts_eq_strlit_pure_try", "ts_array_get_pure_try", "ts_array_get_known_pure_try",
+    "ts_ta_try_load_i", "ts_ta_try_load_i32", "ts_ta_elem_load", "ts_ta_elem_load_i32",
     "ts_ta_try_length_u32", "ts_ta_no_own_props",
     "ts_str_charcodeat_pure_try", "ts_str_charcodeat_i64_pure_try", "ts_str_startswith_i64_pure_try",
     "ts_map_get_str_pure_try", "ts_map_get_num_pure_try", "ts_map_get_ref_pure_try",
@@ -10636,7 +10801,7 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
             }
             Inst::Call {
                 dst,
-                callee: CalleeRef::Direct { .. } | CalleeRef::Method { recv_stable: true, .. },
+                callee: callee @ (CalleeRef::Direct { .. } | CalleeRef::Method { .. }),
                 recv,
                 args,
                 ..
@@ -10645,44 +10810,123 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 // if the callee has an `__epure` helper and fits within the entry budget, emit
                 // `{ RetT _er; if (TS_RT_UNLIKELY(!fn_X__epure(..., &_er))) { <leave> } lhs = _er; }`
                 // and keep walking the caller's entry without bailing to `__full`.
+                let direct_or_stable = matches!(
+                    callee,
+                    CalleeRef::Direct { .. } | CalleeRef::Method { recv_stable: true, .. }
+                );
                 let mut call_t = String::new();
                 let mut call_t_emitted = false;
                 if entry_epure_enabled() && !WIDE_BODY.with(|b| b.get()) {
-                    emit_inst_at(&mut call_t, inst, ctx, edge, index, false);
-                    call_t_emitted = true;
-                    if let Some((guard, stmt, callee, fn_start, open, close)) = extract_single_epure_call(&call_t, full) {
-                        let epure_info = EPURE_BY_NAME.with(|m| {
-                            m.borrow().get(&callee).map(|e| (e.epure_name.clone(), e.ret_ty, e.insts))
-                        });
-                        if let Some((epure_name, ret_ty, epure_insts)) = epure_info {
-                            if n.insts + epure_insts <= max_insts {
-                                let leave_stmt = ctx.entry_leave.as_deref().expect("entry mode");
-                                let arg_str = stmt[open + 1..close].trim();
-                                let epure_call = if arg_str.is_empty() {
-                                    format!("{}(&_er)", epure_name)
-                                } else {
-                                    format!("{}({}, &_er)", epure_name, arg_str)
-                                };
-                                let prefix = &stmt[..fn_start];
-                                let suffix = &stmt[close + 1..];
-                                let assign_stmt = if prefix.trim().is_empty() {
-                                    "(void)_er;".to_string()
-                                } else {
-                                    format!("{}_er{}", prefix, suffix)
-                                };
-                                if !guard.is_empty() {
-                                    let _ = writeln!(s, "  {}", guard);
+                    if direct_or_stable {
+                        emit_inst_at(&mut call_t, inst, ctx, edge, index, false);
+                        call_t_emitted = true;
+                        if let Some((guard, stmt, callee_name, fn_start, open, close)) = extract_single_epure_call(&call_t, full) {
+                            let epure_info = EPURE_BY_NAME.with(|m| {
+                                m.borrow().get(&callee_name).map(|e| (e.epure_name.clone(), e.ret_ty, e.insts))
+                            });
+                            if let Some((epure_name, ret_ty, epure_insts)) = epure_info {
+                                if n.insts + epure_insts <= max_insts {
+                                    let leave_stmt = ctx.entry_leave.as_deref().expect("entry mode");
+                                    let arg_str = stmt[open + 1..close].trim();
+                                    let epure_call = if arg_str.is_empty() {
+                                        format!("{}(&_er)", epure_name)
+                                    } else {
+                                        format!("{}({}, &_er)", epure_name, arg_str)
+                                    };
+                                    let prefix = &stmt[..fn_start];
+                                    let suffix = &stmt[close + 1..];
+                                    let assign_stmt = if prefix.trim().is_empty() {
+                                        "(void)_er;".to_string()
+                                    } else {
+                                        format!("{}_er{}", prefix, suffix)
+                                    };
+                                    if !guard.is_empty() {
+                                        let _ = writeln!(s, "  {}", guard);
+                                    }
+                                    let _ = writeln!(
+                                        s,
+                                        "  {{ {} _er; if (TS_RT_UNLIKELY(!{})) {{ {} }} {} }}",
+                                        ret_ty, epure_call, leave_stmt, assign_stmt
+                                    );
+                                    n.insts += epure_insts;
+                                    if let Some(d) = dst {
+                                        ctx.entry_guards.borrow_mut().kill(d.0);
+                                    }
+                                    continue;
                                 }
-                                let _ = writeln!(
-                                    s,
-                                    "  {{ {} _er; if (TS_RT_UNLIKELY(!{})) {{ {} }} {} }}",
-                                    ret_ty, epure_call, leave_stmt, assign_stmt
-                                );
-                                n.insts += epure_insts;
-                                if let Some(d) = dst {
-                                    ctx.entry_guards.borrow_mut().kill(d.0);
+                            }
+                        }
+                    }
+                    // Devirtualized single-target method/getter call (even when recv_stable is false,
+                    // since the runtime `_vk < span && !relinked && !shadow` check guards dispatch):
+                    // on class mismatch or pure-try miss, bail to `<leave>` instead of vtable fallback.
+                    if let (CalleeRef::Method { recv_class, method, .. }, Some(r)) = (callee, recv) {
+                        let plan = VT_PLANS.with(|p| p.borrow().get(&(recv_class.0, method.0)).cloned());
+                        if let Some(plan) = plan {
+                            if let (Some(f), Some(sig)) = (plan.single_fn, &plan.sig) {
+                                let base_name = format!("{}_d", ctx.fn_name_of(f));
+                                let self_name = full.strip_suffix("__full").unwrap_or("");
+                                if base_name != self_name {
+                                    let epure_info = EPURE_BY_NAME.with(|m| {
+                                        m.borrow().get(&base_name).and_then(|e| {
+                                            if e.ret_ty == sig.c_ret() && e.c_params == sig.c_params() {
+                                                Some((e.epure_name.clone(), e.ret_ty, e.insts))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    });
+                                    if let Some((epure_name, ret_ty, epure_insts)) = epure_info {
+                                        if n.insts + epure_insts + 2 <= max_insts {
+                                            let mut argv = Vec::with_capacity(1 + args.len());
+                                            argv.push(r.0);
+                                            for a in args {
+                                                argv.push(a.0);
+                                            }
+                                            let recv_expr = ctx.val(argv[0]);
+                                            let args_s = format_vtable_direct_args(ctx, sig, &argv);
+                                            let set_s = if dst.is_some() {
+                                                ctx.set_call_result(dst, "_er", sig.ret)
+                                            } else {
+                                                "(void)_er;".to_string()
+                                            };
+                                            if entry_text_pure(&recv_expr, full)
+                                                && entry_text_pure(&args_s, full)
+                                                && entry_text_pure(&set_s, full)
+                                            {
+                                                let shadow = if shadow_guard_enabled() {
+                                                    " && !(_vo->shape & TS_SHAPE_HAS_EXT_BIT)"
+                                                } else {
+                                                    ""
+                                                };
+                                                let leave_stmt = ctx.entry_leave.as_deref().expect("entry mode");
+                                                let epure_call = if args_s.trim().is_empty() {
+                                                    format!("{}(&_er)", epure_name)
+                                                } else {
+                                                    format!("{}({}, &_er)", epure_name, args_s)
+                                                };
+                                                let _ = writeln!(
+                                                    s,
+                                                    "  {{ ts_object* _vo = ts_is_obj({recv}) ? (ts_object*)ts_obj_ptr({recv}) : NULL; uint32_t _vk = _vo ? _vo->cls - {lo}u : UINT32_MAX; if (TS_RT_UNLIKELY(!(_vk < {span}u{relinked}{shadow}))) {{ {leave} }} {ret_ty} _er; if (TS_RT_UNLIKELY(!{epure_call})) {{ {leave} }} {set_s} }}",
+                                                    recv = recv_expr,
+                                                    lo = plan.lo,
+                                                    span = plan.span,
+                                                    relinked = relink_guard(),
+                                                    shadow = shadow,
+                                                    leave = leave_stmt,
+                                                    ret_ty = ret_ty,
+                                                    epure_call = epure_call,
+                                                    set_s = set_s.trim(),
+                                                );
+                                                n.insts += epure_insts + 2;
+                                                if let Some(d) = dst {
+                                                    ctx.entry_guards.borrow_mut().kill(d.0);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
                                 }
-                                continue;
                             }
                         }
                     }
@@ -10693,7 +10937,7 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                 // inlining a small static helper back into the frameless entry.
                 let max_tail_args: usize = if cfg!(target_arch = "aarch64") { 8 } else { 6 };
                 let total_args = usize::from(recv.is_some()) + args.len();
-                let tail_ret = if !ctx.entry_epure_ret && total_args <= max_tail_args {
+                let tail_ret = if direct_or_stable && !ctx.entry_epure_ret && total_args <= max_tail_args {
                     match (dst, body.get(index + 1), body.get(index + 2)) {
                         (d, Some(ret @ Inst::Return { src }), _) if *src == *d => Some((None, index + 1, ret)),
                         (Some(d), Some(copy @ Inst::Copy { dst: cd, src: cs }), Some(ret @ Inst::Return { src }))
@@ -12721,6 +12965,8 @@ struct ParamObjectFacts {
     obj_family: BTreeMap<u32, u32>,
     /// func_id -> parameter local ids proven `!ts_store_frozen(v)` (or non-object) at every direct entry.
     unfrozen_params: BTreeMap<u32, BTreeSet<u32>>,
+    /// func_id -> `this` local id of pure class constructors proven unfrozen on EVERY entry (direct + ts_construct).
+    unfrozen_ctor_this: BTreeMap<u32, u32>,
     /// func_id -> every path of the direct entry returns an unfrozen object (or non-object).
     unfrozen_returns: BTreeSet<u32>,
     /// func_id -> every return path yields a primitive or undefined (never an object).
@@ -12783,6 +13029,7 @@ static PARAM_OBJECTS: std::sync::RwLock<ParamObjectFacts> = std::sync::RwLock::n
     maybe_undef_object_returns: BTreeSet::new(),
     obj_family: BTreeMap::new(),
     unfrozen_params: BTreeMap::new(),
+    unfrozen_ctor_this: BTreeMap::new(),
     unfrozen_returns: BTreeSet::new(),
     returns_non_obj: BTreeSet::new(),
     never_freezes: BTreeSet::new(),
@@ -19047,8 +19294,50 @@ fn infer_param_objects_and_frozen(
         facts.maybe_undef_object_returns = mu_returns;
     }
 
-    // 3) Greatest fixpoint for `unfrozen_params` and `unfrozen_returns`.
+    // 3) Greatest fixpoint for `unfrozen_params`, `unfrozen_ctor_this`, and `unfrozen_returns`.
     if frozen_tests_on() && frozen_elide_v2_enabled() {
+        // Pure class constructors (referenced indirectly only via `AllocClassValue`, where
+        // `ts_class_refuse_call` rejects non-`new` calls and `ts_construct` allocates a fresh
+        // unfrozen `this` after `GetPrototypeFromConstructor`): seed their `this` parameter as
+        // unfrozen even when `indirect` contains them, then verify all direct calls (`super()`).
+        let mut ctor_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut non_ctor_indirect: BTreeSet<u32> = program.exports.iter().map(|id| id.0).collect();
+        let wksym_ids: BTreeSet<u32> = program.well_known_symbols.iter().map(|w| w.name_id.0).collect();
+        for c in &program.classes {
+            for meth in &c.own_methods {
+                // Constructor entries appear in `own_methods` with `MethodKind::Method`, no
+                // property name, and no well-known symbol (keyed only by an internal
+                // `TS_KEY_METHOD` slot). Any JS-named, symbol-keyed, or accessor method can be
+                // reached indirectly and stays excluded.
+                if !matches!(meth.kind, MethodKind::Method)
+                    || method_prop_name_units(meth).is_some()
+                    || wksym_ids.contains(&meth.name.0)
+                {
+                    non_ctor_indirect.insert(meth.func.0);
+                }
+            }
+        }
+        for f in &program.functions {
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in flat {
+                match inst {
+                    Inst::AllocClassValue { ctor, .. } => {
+                        ctor_ids.insert(ctor.0);
+                    }
+                    Inst::AllocClosure { func, .. } => {
+                        non_ctor_indirect.insert(func.0);
+                    }
+                    Inst::LoadMethodValue { method, .. } => {
+                        if let Some(fs) = by_name.get(method) {
+                            non_ctor_indirect.extend(fs.iter().copied());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut pure_ctors: BTreeMap<u32, u32> = BTreeMap::new();
         let mut unfrozen_params: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut unfrozen_returns: BTreeSet<u32> = BTreeSet::new();
         for f in &program.functions {
@@ -19056,6 +19345,17 @@ fn infer_param_objects_and_frozen(
                 let ps: BTreeSet<u32> = f.params.iter().skip(f.capture_count as usize).map(|p| p.0).collect();
                 if !ps.is_empty() {
                     unfrozen_params.insert(f.id.0, ps);
+                }
+            }
+            if ctor_ids.contains(&f.id.0)
+                && !non_ctor_indirect.contains(&f.id.0)
+                && !f.is_async
+                && !f.is_generator
+                && f.capture_count == 0
+            {
+                if let Some(tp) = this_param(f) {
+                    pure_ctors.insert(f.id.0, tp.0);
+                    unfrozen_params.entry(f.id.0).or_default().insert(tp.0);
                 }
             }
             if direct_sigs.contains_key(&f.id.0)
@@ -19484,6 +19784,21 @@ fn infer_param_objects_and_frozen(
             }
         }
 
+        // Preserve pure class constructors whose `this` survived the fixpoint in
+        // `unfrozen_ctor_this` (holds for both direct calls and `ts_construct`), and drop
+        // indirect-ctor `this` from `unfrozen_params` so we don't emit unnecessary `__wide` clones.
+        let mut unfrozen_ctor_this: BTreeMap<u32, u32> = BTreeMap::new();
+        for (&fid, &tp) in &pure_ctors {
+            if unfrozen_params.get(&fid).is_some_and(|up| up.contains(&tp)) {
+                unfrozen_ctor_this.insert(fid, tp);
+                if indirect.contains(&fid) {
+                    if let Some(up) = unfrozen_params.get_mut(&fid) {
+                        up.remove(&tp);
+                    }
+                }
+            }
+        }
+
         // Backward usefulness pruning for `unfrozen_params`.
         let mut useful_uf: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut uf_edges: Vec<((u32, u32), (u32, u32))> = Vec::new();
@@ -19561,6 +19876,7 @@ fn infer_param_objects_and_frozen(
         }
         unfrozen_params.retain(|_, up| !up.is_empty());
         facts.unfrozen_params = unfrozen_params;
+        facts.unfrozen_ctor_this = unfrozen_ctor_this;
         facts.unfrozen_returns = unfrozen_returns;
     }
 
@@ -19570,7 +19886,7 @@ fn infer_param_objects_and_frozen(
         let n_mu_p: usize = facts.mu_params.values().map(|s| s.len()).sum();
         let n_uf_p: usize = facts.unfrozen_params.values().map(|s| s.len()).sum();
         eprintln!(
-            "[param-objects] no_num_acc={} wild_nf={} coerce={} sync_iter={} async_iter={} own_get={} own_set={} get={} set={} never_freezes={}/{} obj_fields={} mu_fields={} obj_params={} ({} fns) mu_params={} returns={} unfrozen_params={} ({} fns) unfrozen_returns={}",
+            "[param-objects] no_num_acc={} wild_nf={} coerce={} sync_iter={} async_iter={} own_get={} own_set={} get={} set={} never_freezes={}/{} obj_fields={} mu_fields={} obj_params={} ({} fns) mu_params={} returns={} unfrozen_params={} ({} fns) unfrozen_ctor_this={} unfrozen_returns={}",
             facts.no_numeric_accessors,
             facts.wild_nf,
             facts.all_coercions_nf,
@@ -19590,6 +19906,7 @@ fn infer_param_objects_and_frozen(
             facts.returns.len(),
             n_uf_p,
             facts.unfrozen_params.len(),
+            facts.unfrozen_ctor_this.len(),
             facts.unfrozen_returns.len(),
         );
         if log_lvl.as_deref() == Some("2") {
@@ -23624,6 +23941,26 @@ mod to_int32_fact_tests {
             "fn_1_f_d__full"
         ));
     }
+
+    #[test]
+    fn entry_pure_accepts_known_ta_and_array_loads() {
+        assert!(super::entry_text_pure(
+            "  { ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr(v0); d2 = TS_RT_LIKELY((uint64_t)d1 < _ta->length) ? ts_ta_elem_load_i32(_ta->data, (uint32_t)d1, 5) : 0; }",
+            "fn_1_f_d__full"
+        ));
+        assert!(super::entry_text_pure(
+            "  { if (TS_RT_UNLIKELY(!ts_is_obj(v0))) { return fn_1_f_d__full(v0, d1); } ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr(v0); if (TS_RT_UNLIKELY((uint64_t)d1 >= _ta->length)) { return fn_1_f_d__full(v0, d1); } double _tv = ts_ta_elem_load(_ta->data, (uint32_t)d1, 8); d2 = _tv; }",
+            "fn_1_f_d__full"
+        ));
+        assert!(super::entry_text_pure(
+            "  { tsv _el; if (TS_RT_UNLIKELY(!ts_array_get_known_pure_try(v0, d1, &_el))) { return fn_1_f_d__full(v0, d1); } v2 = _el; }",
+            "fn_1_f_d__full"
+        ));
+        assert!(!super::entry_text_pure(
+            "  { ((Class1*)ts_obj_ptr(v0))->f1 = v1; }",
+            "fn_1_f_d__full"
+        ));
+    }
 }
 
 thread_local! {
@@ -25731,7 +26068,7 @@ fn emit_function(
     };
     if EPURE_PREPASS.with(|p| p.get()) {
         if let Some(sig) = dsig {
-            if direct_entry_storage(f) == "static"
+            if sig.c_ret() != "void"
                 && !f.is_async
                 && !f.is_generator
                 && f.rest_param.is_none()
@@ -25765,6 +26102,7 @@ fn emit_function(
                             EpureFn {
                                 epure_name,
                                 ret_ty: sig.c_ret(),
+                                c_params,
                                 insts,
                                 proto,
                                 def,
@@ -42613,7 +42951,57 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     let i = format!("d{}", index.0);
                     if *elem != 0 {
                         let e = *elem - 1;
-                        if e <= 5 && (ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0)) {
+                        let known_obj = ctx.entry_guards.borrow().objs.contains(&arr.0)
+                            || ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize));
+                        let known_ta = ctx.known_typedarrays.get(&arr.0) == Some(&e)
+                            || (known_obj && ctx.maybe_typedarrays.get(&arr.0) == Some(&e));
+                        let maybe_ta = !known_ta && ctx.maybe_typedarrays.get(&arr.0) == Some(&e);
+                        if known_ta || maybe_ta {
+                            let obj_chk = if maybe_ta {
+                                ctx.entry_guards.borrow_mut().objs.insert(arr.0);
+                                format!("if (TS_RT_UNLIKELY(!ts_is_obj({a}))) {{ {leave} }} ")
+                            } else {
+                                String::new()
+                            };
+                            if int32_codegen_enabled() && e <= 6 && ctx.int32_use.contains(&dst.0) {
+                                let _ = writeln!(
+                                    s,
+                                    "  {{ {obj_chk}ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); d{dst} = TS_RT_LIKELY((uint64_t){i} < _ta->length) ? ts_ta_elem_load_i32(_ta->data, (uint32_t){i}, {e}) : 0; }}",
+                                    obj_chk = obj_chk,
+                                    a = a,
+                                    i = i,
+                                    e = e,
+                                    dst = dst.0
+                                );
+                            } else if e <= 5 && ctx.int_local.contains(&dst.0) {
+                                let _ = writeln!(
+                                    s,
+                                    "  {{ {obj_chk}ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); if (TS_RT_UNLIKELY((uint64_t){i} >= _ta->length)) {{ {leave} }} d{dst} = ts_ta_elem_load_i32(_ta->data, (uint32_t){i}, {e}); }}",
+                                    obj_chk = obj_chk,
+                                    a = a,
+                                    i = i,
+                                    e = e,
+                                    leave = leave,
+                                    dst = dst.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    s,
+                                    "  {{ {obj_chk}ts_typedarray* _ta = (ts_typedarray*)ts_obj_ptr({a}); if (TS_RT_UNLIKELY((uint64_t){i} >= _ta->length)) {{ {leave} }} double _tv = ts_ta_elem_load(_ta->data, (uint32_t){i}, {e}); {set} }}",
+                                    obj_chk = obj_chk,
+                                    a = a,
+                                    i = i,
+                                    e = e,
+                                    leave = leave,
+                                    set = if ctx.unboxed.contains(&dst.0) {
+                                        ctx.set_num(dst.0, "_tv").trim().to_string()
+                                    } else {
+                                        let boxer = if e <= 6 { nonnan_boxer() } else { "ts_num" };
+                                        ctx.set_val(dst.0, &format!("{}(_tv)", boxer)).trim().to_string()
+                                    }
+                                );
+                            }
+                        } else if e <= 5 && (ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0)) {
                             let _ = writeln!(
                                 s,
                                 "  {{ int32_t _tv; if (TS_RT_UNLIKELY(!ts_ta_try_load_i32({a}, {i}, {e}, &_tv))) {{ {leave} }} d{dst} = _tv; }}",
@@ -42641,9 +43029,15 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         }
                         return;
                     } else if index_keys_enabled() {
+                        let known_obj = ctx.entry_guards.borrow().objs.contains(&arr.0)
+                            || ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize));
+                        let known_arr = ctx.known_arrays.contains(&arr.0)
+                            || (known_obj && ctx.maybe_arrays.contains(&arr.0));
+                        let try_fn = if known_arr { "ts_array_get_known_pure_try" } else { "ts_array_get_pure_try" };
                         let _ = writeln!(
                             s,
-                            "  {{ tsv _el; if (TS_RT_UNLIKELY(!ts_array_get_pure_try({a}, {i}, &_el))) {{ {leave} }} {set} }}",
+                            "  {{ tsv _el; if (TS_RT_UNLIKELY(!{try_fn}({a}, {i}, &_el))) {{ {leave} }} {set} }}",
+                            try_fn = try_fn,
                             a = a,
                             i = i,
                             leave = leave,

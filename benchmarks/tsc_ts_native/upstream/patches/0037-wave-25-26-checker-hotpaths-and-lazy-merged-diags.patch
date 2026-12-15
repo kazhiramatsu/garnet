@@ -1,0 +1,996 @@
+diff -ruN a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+--- a/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-16 01:02:50
++++ b/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-16 03:35:18
+@@ -2669,72 +2669,45 @@
+ ): Symbol | undefined {
+   const src = pending.sourceMembers;
+   const srcLen = src.length | 0;
+-  let hit: Symbol | undefined;
+   if (srcLen === 0) {
+     if ((pending.baseAndFlags >>> 8) !== 0) {
+       return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+     }
+-  } else {
+-    hit = pending.firstInstantiated;
+-    if (hit === undefined || hit.name !== name) {
+-      const second = pending.secondInstantiated;
+-      hit = second !== undefined && second.name === name ? second : undefined;
+-    }
+-    if (hit === undefined) {
+-      let pos = -1;
+-      if (srcLen <= 3) {
+-        for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
+-          if (src[i]!.name === name) {
+-            pos = i;
+-            break;
+-          }
+-        }
+-      } else {
+-        const position = pending.positions.get(name);
+-        if (position !== undefined) pos = position | 0;
+-      }
+-      if (pos < 0) {
+-        if ((pending.baseAndFlags >>> 8) !== 0) {
+-          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-        }
+-      } else {
+-        const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+-        const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+-        if (st === MemberState.Kept) {
+-          hit = src[pos]!;
+-          if (
+-            includeTypeOnlyMembers ||
+-            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+-              (hit.flags & SymbolFlags.Value) !== 0)
+-          ) {
+-            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
+-            return rememberPendingHit(pending, hit, pos);
+-          }
+-        } else if (st === MemberState.Instantiated) {
+-          const byPos = pending.instantiatedByPos;
+-          if (byPos !== undefined) hit = byPos[pos];
+-          if (hit === undefined)
+-            return finishPendingInstantiate(
+-              c,
+-              t,
+-              pending,
+-              name,
+-              pos,
+-              skipObjectFunctionPropertyAugment,
+-              includeTypeOnlyMembers,
+-            );
+-        } else if ((pending.baseAndFlags >>> 8) !== 0) {
+-          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-        }
+-      }
+-    }
++    return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+   }
+-  if (hit !== undefined) {
+-    if (includeTypeOnlyMembers) return hit;
+-    const tSym = t.symbol;
+-    if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+-      return hit;
++  const first = pending.firstInstantiated;
++  if (first !== undefined && first.name === name) {
++    if (
++      includeTypeOnlyMembers ||
++      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++        (first.flags & SymbolFlags.Value) !== 0)
++    )
++      return first;
++    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++  }
++  const second = pending.secondInstantiated;
++  if (second !== undefined && second.name === name) {
++    if (
++      includeTypeOnlyMembers ||
++      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++        (second.flags & SymbolFlags.Value) !== 0)
++    )
++      return second;
++    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++  }
++  let pos = -1;
++  if (srcLen <= 3) {
++    if (srcLen === 3 && src[2]!.name === name) pos = 2;
++    else if (srcLen >= 2 && src[1]!.name === name) pos = 1;
++    else if (src[0]!.name === name) pos = 0;
+   } else {
++    const position = pending.positions.get(name);
++    if (position !== undefined) pos = position | 0;
++  }
++  if (pos < 0) {
++    if ((pending.baseAndFlags >>> 8) !== 0) {
++      return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++    }
+     if (skipObjectFunctionPropertyAugment) return undefined;
+     const allAug = c.augmentMemberNames;
+     if (allAug !== undefined) {
+@@ -2747,7 +2720,69 @@
+         return undefined;
+       if (!allAug.has(name)) return undefined;
+     }
++    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+   }
++  const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
++  const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
++  if (st === MemberState.Kept) {
++    const hit = src[pos]!;
++    if (
++      includeTypeOnlyMembers ||
++      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++        (hit.flags & SymbolFlags.Value) !== 0)
++    ) {
++      if (first !== undefined && second !== undefined) return hit;
++      return rememberPendingHit(pending, hit, pos);
++    }
++    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++  }
++  if (st === MemberState.Instantiated) {
++    const byPos = pending.instantiatedByPos;
++    const hit = byPos !== undefined ? byPos[pos] : undefined;
++    if (hit !== undefined) {
++      if (
++        includeTypeOnlyMembers ||
++        ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++          (hit.flags & SymbolFlags.Value) !== 0)
++      )
++        return hit;
++      return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++    }
++    return finishPendingInstantiate(
++      c,
++      t,
++      pending,
++      name,
++      pos,
++      skipObjectFunctionPropertyAugment,
++      includeTypeOnlyMembers,
++    );
++  }
++  if ((pending.baseAndFlags >>> 8) !== 0) {
++    return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++  }
++  return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++}
++
++function getPropertyOfPendingMissing(
++  c: Checker,
++  t: StructuredType,
++  name: string,
++  skipObjectFunctionPropertyAugment: boolean,
++  includeTypeOnlyMembers: boolean,
++): Symbol | undefined {
++  if (skipObjectFunctionPropertyAugment) return undefined;
++  const allAug = c.augmentMemberNames;
++  if (allAug !== undefined) {
++    const len = name.length;
++    if (
++      len !== 0 &&
++      ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
++        (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
++    )
++      return undefined;
++    if (!allAug.has(name)) return undefined;
++  }
+   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+ }
+ 
+@@ -3255,6 +3290,19 @@
+   return 0;
+ }
+ 
++function canNameBeAugmented(c: Checker, name: string): boolean {
++  const allAug = c.augmentMemberNames;
++  if (allAug === undefined) return true;
++  const nlen = name.length | 0;
++  if (
++    nlen !== 0 &&
++    ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
++      (c.augmentLastMask & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0)
++  )
++    return false;
++  return allAug.has(name);
++}
++
+ export function createUnionOrIntersectionProperty(
+   c: Checker,
+   containingType: UnionOrIntersectionType,
+@@ -3273,14 +3321,18 @@
+   let optionalFlag = isUnion ? SymbolFlags.None : SymbolFlags.Optional;
+   let syntheticFlag = CheckFlags.SyntheticMethod;
+   let mergedInstantiations = false;
++  const skipLeafAugment = skipObjectFunctionPropertyAugment || !canNameBeAugmented(c, name);
++  const lateName = isUnion && isLateBoundName(name);
+   for (const current of containingType.types) {
+     let t: Type;
+     let prop: Symbol | undefined;
++    let resolvedNoIndex = false;
+     if (current.flags === TypeFlags.Object && (current.objectFlags & ObjectFlags.Mapped) === 0) {
+       t = current;
+       if ((current.objectFlags & ObjectFlags.MembersResolved) !== 0) {
+         const resolved = current as StructuredType;
+         if (resolved.pendingMembers === undefined) {
++          if (c.fastMode && resolved.indexInfos.length === 0) resolvedNoIndex = true;
+           const members = resolved.membersValue;
+           const sym = members !== undefined ? members.get(name) : undefined;
+           if (sym !== undefined) {
+@@ -3293,7 +3345,7 @@
+             } else {
+               prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
+             }
+-          } else if (skipObjectFunctionPropertyAugment) {
++          } else if (skipLeafAugment) {
+             prop = undefined;
+           } else {
+             prop = getPropertyOfTypeEx(c, t, name, false, false);
+@@ -3369,7 +3421,7 @@
+       if ((modifiers & ModifierFlags.Static) !== 0) checkFlags |= CheckFlags.ContainsStatic;
+       if (!isPrototypeProperty(prop)) syntheticFlag = CheckFlags.SyntheticProperty;
+     } else if (isUnion) {
+-      const indexInfo = !isLateBoundName(name) ? getApplicableIndexInfoForName(c, t, name) : undefined;
++      const indexInfo = !lateName && !resolvedNoIndex ? getApplicableIndexInfoForName(c, t, name) : undefined;
+       if (indexInfo !== undefined) {
+         propFlags = (propFlags & ~SymbolFlags.Accessor) | SymbolFlags.Property;
+         checkFlags |= CheckFlags.WritePartial | (indexInfo.isReadonly ? CheckFlags.Readonly : 0);
+diff -ruN a/packages/tsc-ts/src/compiler/checker-narrowing.ts b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts	2026-12-16 01:32:08
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts	2026-12-16 03:28:32
+@@ -841,21 +841,27 @@
+   let sharedFlow: FlowNode | undefined = undefined;
+   let frameClearedShared = false;
+   let frameSteps = 0;
++  let walk = f.walk;
++  const flowMemo = c.flowMemo;
++  const fMemoHash = f.memoHash | 0;
++  const memoSym = f.memoSymbol;
++  const refIdentName = memoSym !== undefined ? (f.reference as Identifier).identifierName : undefined;
++  const refIdentText = refIdentName !== undefined ? refIdentName.text : '';
++  const fastAssignReject = refIdentName !== undefined && refIdentText !== 'this';
+   for (;;) {
+-    f.steps++;
+     if (++frameSteps === flowWalkAnchorSteps) {
+       f.anchorSteps++;
+       if (f.keepsWalk && !f.lookedUp) {
+         f.lookedUp = true;
+         if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
+         if (f.refKey !== '' && !hasKeyCharacterInName(c, f.reference)) {
+-          f.walk = c.flowWalks.get(f.refKey);
++          walk = c.flowWalks.get(f.refKey);
++          f.walk = walk;
+           // Only the first frame's nodes have the walk's result as their type.
+           if (f.depth === 1) f.anchor = flow;
+         }
+       }
+     }
+-    const walk = f.walk;
+     const flags = flow.flags;
+     if ((flags & FlowFlags.Shared) !== 0) {
+       // Shared nodes are cached for the duration of one walk.
+@@ -865,6 +871,7 @@
+         if (sharedCount - sharedStart >= sharedFlowIndexThreshold) {
+           const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
+           if (i !== undefined) {
++            f.steps += frameSteps;
+             takeSharedFlowHit(c, f, i);
+             if (memo) {
+               if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
+@@ -879,6 +886,7 @@
+           const sharedNodes = c.sharedFlowNodes;
+           for (let i = sharedStart; i < sharedCount; i++) {
+             if (sharedNodes[i]! === flow) {
++              f.steps += frameSteps;
+               takeSharedFlowHit(c, f, i);
+               if (memo) {
+                 if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
+@@ -903,16 +911,17 @@
+       t = complete(f, f.initialType);
+     } else {
+       if (memo && !f.memoBlocked && walk === undefined) {
+-        const e = c.flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
++        const e = flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + fMemoHash) >>> flowMemoShift]!;
+         if (
+           e.flow === flow &&
+-          e.symbol === f.memoSymbol &&
++          e.symbol === memoSym &&
+           e.declaredType === f.declaredType &&
+           e.initialType === f.initialType &&
+           e.flowContainer === f.flowContainer
+         ) {
+           hit = tryApplyFlowMemoHit(c, f, e, frameSteps);
+           if (hit !== 0) {
++            f.steps += frameSteps;
+             if ((e.flags & 2) !== 0) frameClearedShared = true;
+             if (hit === 1) {
+               if (e.sharedCount !== 0 || sharedFlow !== undefined) hitSkippedShared = true;
+@@ -940,6 +949,39 @@
+         if (nextMax > f.maxDepth) f.maxDepth = nextMax;
+         t = complete(f, walk.type);
+       } else if ((flags & FlowFlags.Assignment) !== 0) {
++        if (fastAssignReject) {
++          const node = flow.node!;
++          const nk = node.kind;
++          if (nk === SyntaxKind.Identifier) {
++            const nName = (node as Identifier).identifierName;
++            if (nName !== refIdentName && nName.text !== refIdentText) {
++              flow = flow.antecedent!;
++              continue;
++            }
++          } else if (nk === SyntaxKind.VariableDeclaration) {
++            const vname = (node as VariableDeclaration).name;
++            if (vname !== undefined && vname.kind === SyntaxKind.Identifier) {
++              const nName = (vname as Identifier).identifierName;
++              if (
++                nName !== refIdentName &&
++                nName.text !== refIdentText &&
++                node.parent!.parent!.kind !== SyntaxKind.ForInStatement
++              ) {
++                flow = flow.antecedent!;
++                continue;
++              }
++            }
++          } else if (nk === SyntaxKind.BindingElement) {
++            const bname = (node as BindingElement).name;
++            if (bname !== undefined && bname.kind === SyntaxKind.Identifier) {
++              const nName = (bname as Identifier).identifierName;
++              if (nName !== refIdentName && nName.text !== refIdentText) {
++                flow = flow.antecedent!;
++                continue;
++              }
++            }
++          }
++        }
+         const assigned = getTypeAtFlowAssignment(c, f, flow);
+         if (assigned === undefined) {
+           flow = flow.antecedent!;
+@@ -1006,6 +1048,7 @@
+         t = complete(f, convertAutoToAny(c, f.declaredType));
+       }
+     }
++    if (hit === 0) f.steps += frameSteps;
+     const height = f.maxDepth - f.depth + 1;
+     let keep = false;
+     let pure = false;
+diff -ruN a/packages/tsc-ts/src/compiler/checker-source-file.ts b/packages/tsc-ts/src/compiler/checker-source-file.ts
+--- a/packages/tsc-ts/src/compiler/checker-source-file.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/checker-source-file.ts	2026-12-16 02:54:30
+@@ -207,6 +207,7 @@
+  * and a check that a symbol's first declaration runs reports on all its declarations.
+  */
+ export function checkSourceFileRange(c: Checker, file: SourceFile, start: number, end: number): boolean {
++  c.ensureMergedDiagnostics(file.fileName);
+   const statements = getStatements(file)!;
+   // A range of a file's statements is part of its module body: narrowing stopped by a body too large for
+   // control flow analysis (flowAnalysisDisabled, checker-narrowing.ts) starts over in the next range.
+diff -ruN a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-15 19:16:09
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-16 02:54:09
+@@ -993,8 +993,11 @@
+   readonly patternAmbientModuleAugmentationTargets: Map<string, Symbol>;
+   /** Whether the global `undefined` is the checker's own (no declaration of `undefined` merged). */
+   readonly ownUndefined: boolean;
+-  /** Copies of the checker's `mergeDiagnostics`. */
++  /** Global (file-less) merge diagnostics, indexed by step (`2*step` errors, `2*step+1` suggestions). */
+   readonly diagnostics: Diagnostic[][] = [];
++  /** Per-file merge diagnostics, lazily injected only for files a worker actually checks. */
++  readonly diagnosticsByFile = new Map<string, Diagnostic[]>();
++  readonly suggestionsByFile = new Map<string, Diagnostic[]>();
+ 
+   constructor(c: Checker) {
+     this.fileIndex = c.fileIndex;
+@@ -1014,24 +1017,51 @@
+     // Shared symbols are never written, so they need their ids now.
+     for (const target of this.mergedSymbols.values()) getSymbolId(target);
+     // The checker can add related information to its diagnostics later.
+-    for (const list of c.mergeDiagnostics) this.diagnostics.push(copyDiagnostics(list));
++    for (let idx = 0; idx < c.mergeDiagnostics.length; idx++) {
++      const list = c.mergeDiagnostics[idx]!;
++      const globalsOnly: Diagnostic[] = [];
++      const byFile = (idx & 1) === 0 ? this.diagnosticsByFile : this.suggestionsByFile;
++      for (let i = 0; i < list.length; i++) {
++        const copy = cloneDiagnostic(list[i]!);
++        const file = copy.file;
++        if (file === undefined) {
++          globalsOnly.push(copy);
++        } else {
++          let arr = byFile.get(file.fileName);
++          if (arr === undefined) {
++            arr = [];
++            byFile.set(file.fileName, arr);
++          }
++          arr.push(copy);
++        }
++      }
++      this.diagnostics.push(globalsOnly);
++    }
+   }
+ }
+ 
++export function cloneDiagnostic(diagnostic: Diagnostic): Diagnostic {
++  const copy = diagnostic.clone();
++  copy.relatedInformation = diagnostic.relatedInformation.slice();
++  return copy;
++}
++
+ function copyDiagnostics(list: readonly Diagnostic[]): Diagnostic[] {
+   const result: Diagnostic[] = [];
+-  for (const diagnostic of list) {
+-    const copy = diagnostic.clone();
+-    copy.relatedInformation = diagnostic.relatedInformation.slice();
+-    result.push(copy);
+-  }
++  for (let i = 0; i < list.length; i++) result.push(cloneDiagnostic(list[i]!));
+   return result;
+ }
+ 
+-/** Adds the diagnostics and suggestions of `merged`'s merge `step` (0: globals, 1: augmentations). */
++/** Adds the global (file-less) diagnostics and suggestions of `merged`'s merge `step` (0: globals, 1: augmentations). */
+ function addMergeDiagnostics(c: Checker, merged: MergedGlobals, step: number): void {
+-  for (const diagnostic of copyDiagnostics(merged.diagnostics[2 * step]!)) c.diagnostics.add(diagnostic);
+-  for (const diagnostic of copyDiagnostics(merged.diagnostics[2 * step + 1]!)) c.suggestionDiagnostics.add(diagnostic);
++  const errs = merged.diagnostics[2 * step]!;
++  if (errs.length !== 0) {
++    for (const diagnostic of copyDiagnostics(errs)) c.diagnostics.add(diagnostic);
++  }
++  const suggs = merged.diagnostics[2 * step + 1]!;
++  if (suggs.length !== 0) {
++    for (const diagnostic of copyDiagnostics(suggs)) c.suggestionDiagnostics.add(diagnostic);
++  }
+ }
+ 
+ /**
+@@ -1041,6 +1071,7 @@
+ export function shareMergedGlobals(c: Checker): MergedGlobals {
+   const merged = new MergedGlobals(c);
+   c.mergedGlobals = merged;
++  c.hasAllMergedDiagnostics = true;
+   return merged;
+ }
+ 
+@@ -2202,15 +2233,16 @@
+     }
+     return;
+   }
+-  // Precompute (fileIndex, pos) once per symbol so the O(N log N) sort compares integers
+-  // instead of walking parent chains / fileIndex on every comparison (`tsrs` Round 4).
++  // Precompute (fileIndex, pos) once per symbol and run a stable typed mergesort over Int32Array
++  // indices so O(N log N) comparisons stay unboxed with zero comparator closure / ts_call overhead.
+   const fileIdx = new Int32Array(len);
+   const declPos = new Int32Array(len);
+-  const indices: number[] = new Array<number>(len);
++  const idx = new Int32Array(len);
++  const tmp = new Int32Array(len);
+   let lastParent: Node | undefined;
+   let lastFile = 0;
+-  for (let i = 0; i < len; i++) {
+-    indices[i] = i;
++  for (let i = 0; i < len; i = (i + 1) | 0) {
++    idx[i] = i;
+     const d = symbols[i]!.declaration;
+     if (d !== undefined) {
+       const p = d.parent;
+@@ -2227,14 +2259,65 @@
+       declPos[i] = 0x7fffffff;
+     }
+   }
+-  indices.sort(
+-    (a, b) =>
+-      fileIdx[a]! - fileIdx[b]! ||
+-      declPos[a]! - declPos[b]! ||
+-      compareSymbols(c, symbols[a]!, symbols[b]!),
+-  );
++  const run = 16;
++  for (let start = 0; start < len; start = (start + run) | 0) {
++    const end = start + run < len ? (start + run) | 0 : len;
++    for (let i = (start + 1) | 0; i < end; i = (i + 1) | 0) {
++      const a = idx[i]! | 0;
++      const af = fileIdx[a]! | 0;
++      const ap = declPos[a]! | 0;
++      let j = (i - 1) | 0;
++      while (j >= start) {
++        const b = idx[j]! | 0;
++        const df = ((fileIdx[b]! | 0) - af) | 0;
++        const cmp = df !== 0 ? df : ((declPos[b]! | 0) - ap) | 0 || compareSymbols(c, symbols[b]!, symbols[a]!);
++        if (cmp <= 0) break;
++        idx[j + 1] = b;
++        j = (j - 1) | 0;
++      }
++      idx[j + 1] = a;
++    }
++  }
++  let src = idx;
++  let dst = tmp;
++  for (let width = run; width < len; width = (width << 1) | 0) {
++    for (let lo = 0; lo < len; lo = (lo + (width << 1)) | 0) {
++      const mid = lo + width < len ? (lo + width) | 0 : len;
++      const hi = lo + (width << 1) < len ? (lo + (width << 1)) | 0 : len;
++      let i = lo;
++      let j = mid;
++      let k = lo;
++      while (i < mid && j < hi) {
++        const a = src[i]! | 0;
++        const b = src[j]! | 0;
++        const df = ((fileIdx[a]! | 0) - (fileIdx[b]! | 0)) | 0;
++        const cmp = df !== 0 ? df : ((declPos[a]! | 0) - (declPos[b]! | 0)) | 0 || compareSymbols(c, symbols[a]!, symbols[b]!);
++        if (cmp <= 0) {
++          dst[k] = a;
++          i = (i + 1) | 0;
++        } else {
++          dst[k] = b;
++          j = (j + 1) | 0;
++        }
++        k = (k + 1) | 0;
++      }
++      while (i < mid) {
++        dst[k] = src[i]!;
++        i = (i + 1) | 0;
++        k = (k + 1) | 0;
++      }
++      while (j < hi) {
++        dst[k] = src[j]!;
++        j = (j + 1) | 0;
++        k = (k + 1) | 0;
++      }
++    }
++    const swap = src;
++    src = dst;
++    dst = swap;
++  }
+   const copy = symbols.slice();
+-  for (let i = 0; i < len; i++) symbols[i] = copy[indices[i]!]!;
++  for (let i = 0; i < len; i = (i + 1) | 0) symbols[i] = copy[src[i]! | 0]!;
+ }
+ 
+ // ---- Entity names
+diff -ruN a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 00:36:57
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 03:27:50
+@@ -671,7 +671,7 @@
+     ? TypeMapperKind.Unknown
+     : r === TypeMapperKind.ThisArgument || r === TypeMapperKind.IndexedArray
+       ? TypeMapperKind.Array
+-      : r === TypeMapperKind.Prepend
++      : r === TypeMapperKind.Prepend || r === TypeMapperKind.ImpurePrepend || r === TypeMapperKind.ImpureMerged
+         ? TypeMapperKind.Merged
+         : r;
+ }
+@@ -699,9 +699,11 @@
+       return r !== 0 ? r : compareMapperTargets(c, a, b);
+     }
+     case TypeMapperKind.Merged: {
+-      if (r1 === TypeMapperKind.Prepend) {
++      const p1 = r1 === TypeMapperKind.Prepend || r1 === TypeMapperKind.ImpurePrepend;
++      const p2 = r2 === TypeMapperKind.Prepend || r2 === TypeMapperKind.ImpurePrepend;
++      if (p1) {
+         const a = m1 as PrependTypeMapper;
+-        if (r2 === TypeMapperKind.Prepend) {
++        if (p2) {
+           const b = m2 as PrependTypeMapper;
+           const rs = compareTypes(c, a.source, b.source);
+           if (rs !== 0) return rs;
+@@ -717,7 +719,7 @@
+         const rt = compareTypes(c, a.target, bs.target);
+         return rt !== 0 ? rt : compareTypeMappers(c, a.next, b.m2);
+       }
+-      if (r2 === TypeMapperKind.Prepend) {
++      if (p2) {
+         const a = m1 as MergedTypeMapper;
+         const b = m2 as PrependTypeMapper;
+         const ak1 = normalizeMapperKind(a.m1.mapperKind);
+diff -ruN a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+--- a/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-16 00:36:28
++++ b/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-16 03:35:18
+@@ -2272,7 +2272,7 @@
+     const sm = mapper as SimpleTypeMapper;
+     return k === sm.source ? sm.target : k;
+   }
+-  if (mk === TypeMapperKind.Prepend) {
++  if (mk === TypeMapperKind.Prepend || mk === TypeMapperKind.ImpurePrepend) {
+     const pm = mapper as PrependTypeMapper;
+     if (k === pm.source) {
+       const target = pm.target;
+@@ -2329,10 +2329,10 @@
+   return false;
+ }
+ 
+-function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
++export function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
+   mk = mk | 0;
+   for (;;) {
+-    if (mk === TypeMapperKind.Prepend) {
++    if (mk === TypeMapperKind.Prepend || mk === TypeMapperKind.ImpurePrepend) {
+       const pm = mapper as PrependTypeMapper;
+       if (k === pm.source) {
+         k = pm.target;
+@@ -2342,7 +2342,7 @@
+       mk = mapper.mapperKind | 0;
+       continue;
+     }
+-    if (mk === TypeMapperKind.Merged) {
++    if (mk === TypeMapperKind.Merged || mk === TypeMapperKind.ImpureMerged) {
+       const mm = mapper as MergedTypeMapper;
+       const m1 = mm.m1;
+       const mk1 = m1.mapperKind | 0;
+@@ -2352,7 +2352,7 @@
+           k = sm.target;
+           if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+         }
+-      } else if (mk1 === TypeMapperKind.Prepend) {
++      } else if (mk1 === TypeMapperKind.Prepend || mk1 === TypeMapperKind.ImpurePrepend) {
+         const pm = m1 as PrependTypeMapper;
+         if (k === pm.source) {
+           k = pm.target;
+@@ -2371,6 +2371,23 @@
+             break;
+           }
+         }
++      } else if (mk1 === TypeMapperKind.ThisArgument) {
++        const tm = m1 as ThisArgumentTypeMapper;
++        const sources = tm.sources;
++        const last = (sources.length - 1) | 0;
++        let matched = false;
++        for (let i = 0; i < last; i = (i + 1) | 0) {
++          if (k === sources[i]) {
++            k = tm.targets[i]!;
++            if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
++            matched = true;
++            break;
++          }
++        }
++        if (!matched && k === sources[last]) {
++          k = tm.thisTarget;
++          if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
++        }
+       } else {
+         k = getMappedTypeSlow(k, m1, mk1);
+         if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+@@ -2814,6 +2831,7 @@
+ 
+ export const enum TypeMapperKind {
+   Unknown = 0,
++  /** Pure leaf / pure-combinator kinds occupy 1..7 so `((mk - 1) >>> 0) < 7` tests purity in one compare. */
+   Simple = 1,
+   Array = 2,
+   Merged = 3,
+@@ -2822,6 +2840,8 @@
+   IndexedArray = 6,
+   Prepend = 7,
+   Composite = 8,
++  ImpureMerged = 9,
++  ImpurePrepend = 10,
+ }
+ 
+ /** Maps type parameters to types. Subclasses replace tsgo's function mappers. */
+@@ -3014,11 +3034,18 @@
+ 
+   constructor(m1: TypeMapper, m2: TypeMapper) {
+     super();
+-    this.mapperKind = TypeMapperKind.Merged;
++    this.mapperKind =
++      ((m1.mapperKind - 1) >>> 0) < 7 && ((m2.mapperKind - 1) >>> 0) < 7
++        ? TypeMapperKind.Merged
++        : TypeMapperKind.ImpureMerged;
+     this.m1 = m1;
+     this.m2 = m2;
+   }
+ 
++  kind(): TypeMapperKind {
++    return TypeMapperKind.Merged;
++  }
++
+   map(type: Type): Type {
+     return this.m2.map(this.m1.map(type));
+   }
+@@ -3032,10 +3059,15 @@
+ 
+   constructor(source: Type, target: Type, next: TypeMapper) {
+     super();
+-    this.mapperKind = TypeMapperKind.Prepend;
++    this.mapperKind =
++      ((next.mapperKind - 1) >>> 0) < 7 ? TypeMapperKind.Prepend : TypeMapperKind.ImpurePrepend;
+     this.source = source;
+     this.target = target;
+     this.next = next;
++  }
++
++  kind(): TypeMapperKind {
++    return TypeMapperKind.Merged;
+   }
+ 
+   map(type: Type): Type {
+diff -ruN a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+--- a/packages/tsc-ts/src/compiler/checker.ts	2026-12-15 19:16:53
++++ b/packages/tsc-ts/src/compiler/checker.ts	2026-12-16 02:54:30
+@@ -112,6 +112,7 @@
+   type MergedGlobals,
+   TableChanges,
+   borrowLibGlobals,
++  cloneDiagnostic,
+   findLibGlobals,
+   returnLibGlobals,
+   setGlobal,
+@@ -537,6 +538,10 @@
+   libGlobals: LibGlobals | undefined;
+   /** The program's globals and module augmentations as another checker merged them, shared with it. */
+   mergedGlobals: MergedGlobals | undefined;
++  /** True on the publishing checker (which already holds all merge diagnostics in `this.diagnostics`). */
++  hasAllMergedDiagnostics = false;
++  /** Files whose per-file merge diagnostics from `mergedGlobals` have been added to this checker. */
++  private mergedDiagnosticsLoaded: Set<string> | undefined = undefined;
+   /**
+    * The diagnostics and suggestions the merges reported: those of the globals, then those of the
+    * ambient modules and module augmentations.
+@@ -1189,8 +1194,32 @@
+ 
+   // ---- Public API
+ 
++  /** Lazily copies per-file merge diagnostics from `mergedGlobals` for `fileName` on first check. */
++  ensureMergedDiagnostics(fileName: string): void {
++    if (this.hasAllMergedDiagnostics) return;
++    const merged = this.mergedGlobals;
++    if (merged === undefined || (merged.diagnosticsByFile.size === 0 && merged.suggestionsByFile.size === 0)) return;
++    let loaded = this.mergedDiagnosticsLoaded;
++    if (loaded === undefined) {
++      loaded = new Set<string>();
++      this.mergedDiagnosticsLoaded = loaded;
++    } else if (loaded.has(fileName)) {
++      return;
++    }
++    loaded.add(fileName);
++    const diags = merged.diagnosticsByFile.get(fileName);
++    if (diags !== undefined) {
++      for (let i = 0; i < diags.length; i++) this.diagnostics.add(cloneDiagnostic(diags[i]!));
++    }
++    const suggs = merged.suggestionsByFile.get(fileName);
++    if (suggs !== undefined) {
++      for (let i = 0; i < suggs.length; i++) this.suggestionDiagnostics.add(cloneDiagnostic(suggs[i]!));
++    }
++  }
++
+   /** Checks `file` if needed and returns its semantic diagnostics, sorted. */
+   getDiagnostics(file: SourceFile): Diagnostic[] {
++    this.ensureMergedDiagnostics(file.fileName);
+     const options = this.compilerOptions;
+     checkSourceFile(this, file, options.noUnusedLocals === true || options.noUnusedParameters === true);
+     return this.diagnostics.forFile(file.fileName);
+@@ -1198,6 +1227,7 @@
+ 
+   /** Checks `file`, including unused identifiers, and returns its suggestion diagnostics. */
+   getSuggestionDiagnostics(file: SourceFile): Diagnostic[] {
++    this.ensureMergedDiagnostics(file.fileName);
+     checkSourceFile(this, file, true);
+     checkObjectLiteralDeprecations(this, file);
+     return this.suggestionDiagnostics.forFile(file.fileName);
+diff -ruN a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 01:02:50
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 03:41:19
+@@ -56,6 +56,7 @@
+   TypeListCache,
+   typeListHash2,
+   getMappedType,
++  getMappedTypeSlow,
+   getNonDistributedTypeParameter,
+   mapperMapsThisOnly,
+ } from './checker-types.js';
+@@ -338,8 +339,10 @@
+       mk === TypeMapperKind.ThisArgument ||
+       mk === TypeMapperKind.IndexedArray ||
+       mk === TypeMapperKind.ArrayToSingle
+-    )
+-      return getMappedType(type, mapper);
++    ) {
++      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
++      return getMappedTypeSlow(tp, mapper, mk);
++    }
+   }
+   let depth = 0;
+   let aliasCacheKey: string | undefined = undefined;
+@@ -358,47 +361,30 @@
+       if (cached !== undefined) return cached;
+     }
+   } else {
+-    // Leaf TypeParameter lookup on a top-level Simple/Array/ArrayToSingle mapper cannot recurse or touch any cache.
++    // Leaf TypeParameter lookup on any pure top-level mapper cannot recurse or touch any cache.
+     if (isTypeParam) {
+       const mk = mapper.mapperKind | 0;
+-      if (mk === TypeMapperKind.Simple) {
++      if (((mk - 1) >>> 0) < 7) {
+         c.instantiationCount++;
+         c.totalInstantiations++;
+-        const sm = mapper as SimpleTypeMapper;
+         const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-        return tp === sm.source ? sm.target : tp;
+-      }
+-      if (mk === TypeMapperKind.Array) {
+-        c.instantiationCount++;
+-        c.totalInstantiations++;
+-        const am = mapper as ArrayTypeMapper;
+-        const sources = am.sources;
+-        const targets = am.targets;
+-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-        if (sources.length === 2)
+-          return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+-        return am.map(tp);
+-      }
+-      if (mk === TypeMapperKind.ThisArgument) {
+-        c.instantiationCount++;
+-        c.totalInstantiations++;
+-        const tm = mapper as ThisArgumentTypeMapper;
+-        const sources = tm.sources;
+-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-        if (sources.length === 2)
+-          return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+-        return tm.map(tp);
+-      }
+-      if (mk === TypeMapperKind.IndexedArray) {
+-        c.instantiationCount++;
+-        c.totalInstantiations++;
+-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-        return (mapper as IndexedArrayTypeMapper).map(tp);
+-      }
+-      if (mk === TypeMapperKind.ArrayToSingle) {
+-        c.instantiationCount++;
+-        c.totalInstantiations++;
+-        return getMappedType(type, mapper);
++        if (mk === TypeMapperKind.Simple) {
++          const sm = mapper as SimpleTypeMapper;
++          return tp === sm.source ? sm.target : tp;
++        }
++        if (mk === TypeMapperKind.Array) {
++          const am = mapper as ArrayTypeMapper;
++          const sources = am.sources;
++          const targets = am.targets;
++          if (sources.length === 2)
++            return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
++        } else if (mk === TypeMapperKind.ThisArgument) {
++          const tm = mapper as ThisArgumentTypeMapper;
++          const sources = tm.sources;
++          if (sources.length === 2)
++            return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
++        }
++        return getMappedTypeSlow(tp, mapper, mk);
+       }
+     }
+     depth = c.activeMapperDepth | 0;
+diff -ruN a/packages/tsc-ts/src/compiler/name-resolver.ts b/packages/tsc-ts/src/compiler/name-resolver.ts
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-16 01:02:50
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-16 03:28:32
+@@ -194,12 +194,14 @@
+     let current = location;
+     loop: while (current !== undefined) {
+       // An ancestor of a kind nothing below reads (an expression, mostly) is only stepped over.
+-      let stop = stops[current.kind]! | 0;
++      let kind = current.kind | 0;
++      let stop = stops[kind]! | 0;
+       while (stop === 0) {
+         lastLocation = current;
+         current = current.parent;
+         if (current === undefined) break loop;
+-        stop = stops[current.kind]! | 0;
++        kind = current.kind | 0;
++        stop = stops[kind]! | 0;
+       }
+       // `const` in `as const` is the expression's constant type, not a lookup.
+       if ((stop & StopFlags.ConstAssert) !== 0 && name === 'const' && isConstAssertion(current)) return undefined;
+@@ -212,10 +214,10 @@
+         lastLocation = current;
+         current = current.parent;
+         if (current === undefined) break;
+-        stop = stops[current.kind]! | 0;
++        kind = current.kind | 0;
++        stop = stops[kind]! | 0;
+         if (stop === 0) continue;
+       }
+-      const kind = current.kind | 0;
+       if ((stop & StopFlags.HasLocals) !== 0) {
+         const locals =
+           kind === SyntaxKind.Block
+diff -ruN a/packages/tsc-ts/src/compiler/parallel-check.ts b/packages/tsc-ts/src/compiler/parallel-check.ts
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-16 01:32:08
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-16 03:57:56
+@@ -3001,50 +3001,56 @@
+   const structure = structureOf();
+   const files = program.getSourceFiles();
+   const length = textLengths(program);
+-  const isChecked: boolean[] = [];
++  const nFiles = files.length;
++  const isLib = new Uint8Array(nFiles);
+   let declarationFiles = 0;
+   let nodeModulesFiles = 0;
+-  for (let i = 0; i < files.length; i++) {
+-    isChecked.push(false);
+-    if (files[i]!.isDeclarationFile) declarationFiles++;
+-    if (files[i]!.path.indexOf('/node_modules/') >= 0) nodeModulesFiles++;
++  for (let i = 0; i < nFiles; i++) {
++    const f = files[i]!;
++    if (f.isDeclarationFile) declarationFiles++;
++    if (f.path.indexOf('/node_modules/') >= 0) nodeModulesFiles++;
++    if (!program.isSourceFileDefaultLibrary(f.path) && isExternalModuleFile(f)) isLib[i] = 1;
+   }
+-  for (const i of structure.order) isChecked[i] = true;
++  for (let k = 0; k < structure.order.length; k++) isLib[structure.order[k]!] = 0;
+   let library = 0;
+   let own = 0;
+   // The libraries every range reaches together, each counted once (`CheckSignals.redundancy`).
+-  const union = new Set<number>();
++  const inUnion = new Uint8Array(nFiles);
++  const seen = new Int32Array(nFiles);
++  const stack: number[] = [];
+   let unionChars = 0;
+   for (let r = 0; r < ranges; r++) {
+-    // The libraries the range's files import, and what they reach through other libraries (as checkCosts counts them).
+-    const reached = new Set<number>();
+-    const stack: number[] = [];
+-    for (let p = plan.ranges[2 * r]!; p < plan.ranges[2 * r + 1]!; p++) {
++    const stamp = (r + 1) | 0;
++    const pEnd = plan.ranges[2 * r + 1]!;
++    for (let p = plan.ranges[2 * r]!; p < pEnd; p++) {
+       const i = plan.order[p]!;
+       own += length[i]!;
+-      for (const k of structure.libraries[i]!)
+-        if (!reached.has(k)) {
+-          reached.add(k);
++      const libs = structure.libraries[i]!;
++      for (let j = 0; j < libs.length; j++) {
++        const k = libs[j]!;
++        if (seen[k] !== stamp) {
++          seen[k] = stamp;
+           stack.push(k);
+         }
++      }
+     }
+     while (stack.length > 0) {
+       const k = stack.pop()!;
+       library += length[k]!;
+-      if (!union.has(k)) {
+-        union.add(k);
++      if (inUnion[k] === 0) {
++        inUnion[k] = 1;
+         unionChars += length[k]!;
+       }
+-      for (const t of structure.imports[k] ?? [])
+-        if (
+-          !reached.has(t) &&
+-          !isChecked[t]! &&
+-          !program.isSourceFileDefaultLibrary(files[t]!.path) &&
+-          isExternalModuleFile(files[t]!)
+-        ) {
+-          reached.add(t);
+-          stack.push(t);
++      const imps = structure.imports[k];
++      if (imps !== undefined) {
++        for (let j = 0; j < imps.length; j++) {
++          const t = imps[j]!;
++          if (seen[t] !== stamp && isLib[t] !== 0) {
++            seen[t] = stamp;
++            stack.push(t);
++          }
+         }
++      }
+     }
+   }
+   signals.library = library / ranges;
+diff -ruN a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+--- a/packages/tsc-ts/src/compiler/relations.ts	2026-12-16 01:18:57
++++ b/packages/tsc-ts/src/compiler/relations.ts	2026-12-16 03:35:18
+@@ -261,10 +261,8 @@
+  * interned id otherwise), so `hi === 0` marks a free slot. `lo` holds the remaining 26 key bits
+  * shifted left by 6, leaving the low 6 bits for `RelationComparisonResult`.
+  */
+-const emptyRelationSlots = new Int32Array(2);
+-
+ export class Relation {
+-  slots: Int32Array = emptyRelationSlots;
++  slots: Int32Array = new Int32Array(2);
+   mask = 0;
+   private count = 0;
+   private growAt = 0;
+@@ -5555,6 +5553,7 @@
+     return false;
+   }
+   for (let i = s0; i < e0; i = (i + 1) | 0) {
++    if (c.fastMode && isEntry && ((count + (e0 - i)) | 0) < md) return false;
+     let known = identities[i]! | 0;
+     if (known === 0) {
+       const s = stack[i]!;

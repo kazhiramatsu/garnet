@@ -10910,7 +10910,7 @@ int ts_str_case_ascii(tsv s, int upper, tsv* out){
     }
     buf[k] = (char)((unsigned char)(c - lo) < 26u ? c ^ 0x20u : c);
   }
-  *out = ts_new_string(buf, len);
+  *out = ts_new_string_ascii(buf, len);
   if (buf != stack) free(buf);
   return 1;
 }
@@ -18901,6 +18901,19 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
   uint32_t cid = raw - 1;
   if (cid >= g_class_meta_cap || g_class_size[cid] == 0){ fprintf(stderr, "tsaot: TypeError: unregistered class in new\n"); abort(); }
   ts_gc_root(&ctorv);
+  tsv target = g_construct_target;
+  g_construct_target = TS_UNDEFINED;
+  tsv proto = TS_UNDEFINED;
+  int retargeted = 0;
+  if (TS_RT_UNLIKELY(!ts_is_undef(target))){
+    ts_gc_root(&target);
+    tsv tp = ts_get(target, ts_intern_field("prototype", 9));
+    ts_gc_unroot(1);
+    if (!proto_value_is_object(tp)) tp = ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
+    tsv orig = ((ts_func*)ts_ptr(ctorv))->prototype_prop;
+    if (tp != orig){ proto = tp; retargeted = 1; } else proto = orig;
+  }
+  if (TS_RT_UNLIKELY(retargeted)) ts_gc_root(&proto);
   /* A field-less class allocates the plain shaped instance (see
      ts_new_sized_impl) sized by the slack learned from earlier instances of
      this constructor, exactly as a plain function constructor does. */
@@ -18919,17 +18932,8 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
        sizeof(ts_object)) */
     inst = ts_new_sized(g_class_nfields[cid] ? g_class_size[cid] : sizeof(ts_sized_head));
   }
-  tsv proto = ((ts_func*)ts_ptr(ctorv))->prototype_prop;
-  tsv target = g_construct_target;
-  g_construct_target = TS_UNDEFINED;
-  int retargeted = 0;
-  if (!ts_is_undef(target)){
-    ts_gc_root(&inst);
-    tsv tp = ts_get(target, ts_intern_field("prototype", 9));
-    ts_gc_unroot(1);
-    if (!proto_value_is_object(tp)) tp = ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
-    if (tp != proto){ proto = tp; retargeted = 1; }
-  }
+  if (TS_RT_UNLIKELY(retargeted)) ts_gc_unroot(1);
+  else proto = ((ts_func*)ts_ptr(ctorv))->prototype_prop;
   tsv eff_proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
   if (cid < g_class_index_n) ((ts_object*)ts_obj_ptr(inst))->cls = cls_word;
   ts_obj_set_proto_raw((ts_object*)ts_obj_ptr(inst), eff_proto);

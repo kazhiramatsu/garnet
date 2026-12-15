@@ -5579,6 +5579,14 @@ static inline int ts_array_get_pure_try(tsv arr, int64_t i, tsv* out){
   }
   return 0;
 }
+static inline int ts_array_get_known_pure_try(tsv arr, int64_t i, tsv* out){
+  ts_array* a = (ts_array*)ts_obj_ptr(arr);
+  if (TS_RT_LIKELY((uint64_t)i < a->cap)){
+    tsv v = a->data[i];
+    if (TS_RT_LIKELY(!array_is_hole(v))){ *out = v; return 1; }
+  }
+  return 0;
+}
 static inline int ts_array_get_try(tsv arr, int64_t i, tsv* out){
   if (ts_is_indexed_array_fast(arr) && (uint64_t)i < TS_ARRAY_INDEX_LIMIT){ *out = ts_array_get(arr, (uint32_t)i); return 1; }
   return 0;
