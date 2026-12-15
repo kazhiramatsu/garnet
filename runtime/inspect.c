@@ -575,7 +575,7 @@ static void ins_format_map(ins_ctx* c, tsv v, int rt, ins_list* out){
   for (uint32_t i = 0; printed < max; i++){
     m = (ts_map*)ts_ptr(v);
     if (i >= m->len) break;
-    tsv key = m->keys[i], val = m->vals[i];
+    tsv key = m->keys[i], val = ts_map_vals(m)[i];
     if (key == TS_MAPSET_HOLE) continue;
     printed++;
     ts_gc_root(&val);

@@ -271,6 +271,7 @@ fn fresh(next: &mut u32, new_locals: &mut Vec<Local>, reference: bool) -> u32 {
         nullable_numeric: false,
         key_kind: None,
         ty_kind: None,
+        non_callable: false,
     });
     id
 }

@@ -343,7 +343,9 @@ extern void __asan_poison_memory_region(const void *addr, size_t size);
 #endif
 #define GC_BLOCK_SHIFT 16u
 #define GC_BLOCK_BYTES ((size_t)1u << GC_BLOCK_SHIFT)
-#define GC_BLOCK_GRANULES (GC_BLOCK_BYTES >> 4)
+#define GC_GRANULE_SHIFT 3u
+#define GC_GRANULE_BYTES (1u << GC_GRANULE_SHIFT)
+#define GC_BLOCK_GRANULES (GC_BLOCK_BYTES >> GC_GRANULE_SHIFT)
 #define GC_BLOCK_BITMAP_WORDS (GC_BLOCK_GRANULES / 64u)
 #define GC_PAYLOAD_SMALL_MAX ((size_t)32768u)
 #define GC_CAGE_COMMIT_BLOCKS 128u  /* the frontier commits 8 MiB at a time */
@@ -410,6 +412,7 @@ static uint32_t g_free_blocks = 0;        /* single free blocks (index + 1) */
 static uint32_t g_large_head = 0;         /* large runs (index + 1) */
 static uint32_t g_payload_epoch = 1;
 static gc_pclass g_pclass[GC_PAYLOAD_NCLASS];
+static void* g_payload_freelist[GC_PAYLOAD_NCLASS];
 /* The cell space (G3): cells in blocks of their size class, beside the payload blocks. */
 gc_pclass g_cclass[GC_PAYLOAD_NCLASS];   /* (ts_rt.h: the generated code's array literals) */
 /* Old cells (the pretenured constructions) take their runs from blocks of
@@ -438,7 +441,7 @@ static uint64_t g_pclass_inv[GC_PAYLOAD_NCLASS];
    cell): a block's free run is then found with word operations. */
 static uint32_t g_pclass_lim[GC_PAYLOAD_NCLASS];
 static uint64_t g_pclass_starts[GC_PAYLOAD_NCLASS][GC_BLOCK_BITMAP_WORDS];
-static uint8_t g_pclass_of[(GC_PAYLOAD_SMALL_MAX >> 4) + 1];
+static uint8_t g_pclass_of[(GC_PAYLOAD_SMALL_MAX >> GC_GRANULE_SHIFT) + 1];
 static int g_pclass_n = 0;
 /* Debug modes (TSAOT_GC_ZAP, ASan): the runs handed out in the current cycle,
    so that after a minor collection only those are checked for cells that
@@ -501,16 +504,19 @@ static void gc_cage_init_once(void){
   g_cage_block_owner = (uint32_t*)ow;
   g_cage_block_pub = (uint8_t*)pb;
 #endif
-  /* Size classes: exact 16-byte steps up to 256 B (matching the inline cell allocators in ts_rt.h),
-     then power-of-two aligned sub-steps (8/pow2 for 256..1024 B, 4/pow2 for 1024..32768 B -> 52 classes).
-     Aligning to powers of two eliminates internal waste and 64 KB block-tail waste on power-of-two
-     arrays/pages (512..32768 B) as well as ts_map buffers (20 * 2^k = 320, 640, 1280, 2560, 5120, ...). */
+  /* Size classes: exact 8-byte steps up to 128 B and 16-byte steps from 144..256 B
+     (matching ts_gc_small_cls/ts_gc_small_csz in ts_rt.h), then power-of-two aligned
+     sub-steps (8/pow2 for 256..1024 B, 4/pow2 for 1024..32768 B).
+     8-byte steps eliminate the 8 B padding waste on odd-8B AST/checker classes and
+     small strings/arrays while preserving power-of-two alignment for larger buffers. */
   uint32_t sz = 16u;
   while (g_pclass_n < GC_PAYLOAD_NCLASS){
     g_pclass_size[g_pclass_n++] = sz;
     if (sz >= GC_PAYLOAD_SMALL_MAX) break;
     uint32_t next;
-    if (sz < 256u){
+    if (sz < 128u){
+      next = sz + 8u;
+    } else if (sz < 256u){
       next = sz + 16u;
     } else {
       uint32_t pow2 = 1u << (31u - (unsigned)__builtin_clz(sz));
@@ -521,8 +527,8 @@ static void gc_cage_init_once(void){
   }
   if (g_pclass_size[g_pclass_n - 1] != GC_PAYLOAD_SMALL_MAX) ts_abort_msg("payload size classes do not reach the small maximum");
   int c = 0;
-  for (uint32_t g = 0; g <= (GC_PAYLOAD_SMALL_MAX >> 4); g++){
-    while (g_pclass_size[c] < g * 16u) c++;
+  for (uint32_t g = 0; g <= (GC_PAYLOAD_SMALL_MAX >> GC_GRANULE_SHIFT); g++){
+    while (g_pclass_size[c] < g * GC_GRANULE_BYTES) c++;
     g_pclass_of[g] = (uint8_t)c;
   }
   for (int k = 0; k < g_pclass_n; k++){
@@ -530,7 +536,7 @@ static void gc_cage_init_once(void){
     g_pclass_lim[k] = ncells * size;
     g_pclass_inv[k] = (((uint64_t)1 << 32) + size - 1u) / size;
     for (uint32_t i = 0; i < ncells; i++){
-      uint32_t g = (i * size) >> 4;
+      uint32_t g = (i * size) >> GC_GRANULE_SHIFT;
       g_pclass_starts[k][g >> 6] |= (uint64_t)1u << (g & 63u);
     }
   }
@@ -548,12 +554,12 @@ static inline char* gc_block_base(uint32_t bi){ return g_cage_base + ((size_t)bi
 static inline uint64_t* gc_alloc_bits(uint32_t bi){ return g_cage_alloc_bits + (size_t)bi * GC_BLOCK_BITMAP_WORDS; }
 static inline void gc_alloc_bit_set(const void* p){
   uintptr_t off = (uintptr_t)p - (uintptr_t)g_cage_base;
-  uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
+  uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
   gc_alloc_bits((uint32_t)(off >> GC_BLOCK_SHIFT))[g >> 6] |= (uint64_t)1u << (g & 63u);
 }
 static inline void gc_alloc_bit_clear(const void* p){
   uintptr_t off = (uintptr_t)p - (uintptr_t)g_cage_base;
-  uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
+  uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
   gc_alloc_bits((uint32_t)(off >> GC_BLOCK_SHIFT))[g >> 6] &= ~((uint64_t)1u << (g & 63u));
 }
 static inline int gc_alloc_bit_test(uint32_t bi, uint32_t g){
@@ -567,8 +573,8 @@ static inline int gc_alloc_bit_test(uint32_t bi, uint32_t g){
 static void gc_alloc_bits_fill(const char* lo, const char* hi){
   uintptr_t off = (uintptr_t)lo - (uintptr_t)g_cage_base;
   uint64_t* w = gc_alloc_bits((uint32_t)(off >> GC_BLOCK_SHIFT));
-  uint32_t g0 = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
-  uint32_t g1 = g0 + (uint32_t)(((size_t)(hi - lo) + 15u) >> 4);   /* exclusive */
+  uint32_t g0 = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
+  uint32_t g1 = g0 + (uint32_t)(((size_t)(hi - lo) + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT);   /* exclusive */
   uint32_t w0 = g0 >> 6, w1 = (g1 - 1u) >> 6;
   uint64_t first = ~(uint64_t)0 << (g0 & 63u), last = ~(uint64_t)0 >> (63u - ((g1 - 1u) & 63u));
   if (w0 == w1){ w[w0] |= first & last; return; }
@@ -777,7 +783,7 @@ static int gc_payload_block_run(uint32_t bi, unsigned cls, char** ptr, char** en
   }
   const uint64_t* bm = gc_block_bitmap(bi);
   const uint64_t* starts = g_pclass_starts[cls];
-  uint32_t g = b->cursor >> 4, w = g >> 6;
+  uint32_t g = b->cursor >> GC_GRANULE_SHIFT, w = g >> 6;
   uint64_t free_starts = ~bm[w] & starts[w] & (~(uint64_t)0 << (g & 63u));
   while (!free_starts){
     if (++w == GC_BLOCK_BITMAP_WORDS){ b->cursor = lim; return 0; }
@@ -786,10 +792,10 @@ static int gc_payload_block_run(uint32_t bi, unsigned cls, char** ptr, char** en
   uint32_t first = (w << 6) + (uint32_t)__builtin_ctzll(free_starts);
   uint64_t set = bm[w] & (~(uint64_t)0 << (first & 63u));
   while (!set && ++w < GC_BLOCK_BITMAP_WORDS) set = bm[w];
-  uint32_t stop = set ? ((w << 6) + (uint32_t)__builtin_ctzll(set)) << 4 : lim;
+  uint32_t stop = set ? ((w << 6) + (uint32_t)__builtin_ctzll(set)) << GC_GRANULE_SHIFT : lim;
   if (stop > lim) stop = lim;
   b->cursor = stop;
-  *ptr = gc_block_base(bi) + ((size_t)first << 4); *end = gc_block_base(bi) + stop;
+  *ptr = gc_block_base(bi) + ((size_t)first << GC_GRANULE_SHIFT); *end = gc_block_base(bi) + stop;
   return 1;
 }
 static void gc_payload_zap_run(char* p, size_t n){
@@ -889,7 +895,7 @@ static char* gc_payload_refill(unsigned cls){ return gc_space_refill(g_pclass, G
    time two threads write a block's bitmap and its live count. */
 static int g_publish_walkers = 1;
 static inline void gc_payload_mark_small(uint32_t bi, uintptr_t off_in_block){
-  uint32_t g = (uint32_t)(off_in_block >> 4);
+  uint32_t g = (uint32_t)(off_in_block >> GC_GRANULE_SHIFT);
   uint64_t* w = &gc_block_bitmap(bi)[g >> 6];
   uint64_t m = (uint64_t)1u << (g & 63u);
   if (TS_RT_UNLIKELY(__atomic_load_n(&g_publish_walkers, __ATOMIC_RELAXED) > 1)){
@@ -960,10 +966,19 @@ static void* gc_payload_alloc_large(size_t bytes, int old){
 static void* gc_payload_alloc(size_t bytes, int old){
   if (bytes > GC_PAYLOAD_SMALL_MAX) return gc_payload_alloc_large(bytes, old);
   if (TS_RT_UNLIKELY(!g_cage_base)) gc_cage_init();
-  unsigned cls = g_pclass_of[(bytes + 15u) >> 4];
-  gc_pclass* c = &g_pclass[cls];
+  unsigned cls = g_pclass_of[(bytes + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT];
   size_t size = g_pclass_size[cls];
-  char* p = c->ptr;
+  char* p = (char*)g_payload_freelist[cls];
+  if (p){
+    g_payload_freelist[cls] = *(void**)p;
+    if (old || TS_RT_UNLIKELY(g_runs_on)){
+      uintptr_t off = (uintptr_t)(p - g_cage_base);
+      gc_payload_mark_small((uint32_t)(off >> GC_BLOCK_SHIFT), off & (GC_BLOCK_BYTES - 1u));
+    }
+    return p;
+  }
+  gc_pclass* c = &g_pclass[cls];
+  p = c->ptr;
   if (TS_RT_UNLIKELY(!p || p + size > c->end)){
     p = gc_payload_refill(cls);
     if (TS_RT_UNLIKELY(g_runs_on)) gc_run_log(p, c->end, cls, GC_RUN_PAYLOAD);
@@ -1121,11 +1136,30 @@ static void gc_payload_free(void* p){
   gc_block* b = &g_blocks[bi];
   if (b->state == GC_BLK_PAYLOAD){
     uint32_t size = g_pclass_size[b->cls];
-    uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
+    uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
     uint64_t* w = &gc_block_bitmap(bi)[g >> 6];
     uint64_t m = (uint64_t)1u << (g & 63u);
     if (*w & m){ *w &= ~m; b->live -= size; }
     gc_payload_zap_run((char*)p, size);
+    /* Immediate reuse of explicitly freed payloads (Array/Map/Set/TypedArray growth)
+       between collections: safe outside arenas, collection phases, and debug zap/ASan,
+       for unpublished blocks whose scan cursor in the current epoch has already passed
+       this slot (otherwise gc_payload_block_run will naturally reclaim it when it scans
+       the block, and pushing to freelist too would allow a double handout).
+       In TS_ISO_MODE, checking !g_arena_depth + !g_cage_block_pub[bi] also allows
+       recycled parse-to-checker workers (which keep runs_on=1 until a minor GC) to
+       reuse freed payloads immediately while ts_arena_begin() always drains the freelist. */
+#if TS_ISO_MODE
+    if (!GC_PAYLOAD_CHECKED && !g_arena_depth && !g_gc_collecting &&
+        b->epoch == g_payload_epoch && (off & (GC_BLOCK_BYTES - 1u)) < b->cursor &&
+        !__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)){
+#else
+    if (!GC_PAYLOAD_CHECKED && !g_runs_on && !g_gc_collecting &&
+        b->epoch == g_payload_epoch && (off & (GC_BLOCK_BYTES - 1u)) < b->cursor){
+#endif
+      *(void**)p = g_payload_freelist[b->cls];
+      g_payload_freelist[b->cls] = p;
+    }
   } else if (b->state == GC_BLK_LARGE){
     if (b->prev) g_blocks[b->prev - 1u].next = b->next; else g_large_head = b->next;
     if (b->next) g_blocks[b->next - 1u].prev = b->prev;
@@ -1188,6 +1222,7 @@ static inline void gc_owned_release_dead(void* p){
 /* A full collection re-marks every payload it reaches. */
 static void gc_payload_begin_full(void){
   if (!g_cage_base) return;
+  memset(g_payload_freelist, 0, sizeof g_payload_freelist);
   for (int cls = 0; cls < g_pclass_n; cls++){
     gc_pclass_merge_full(&g_pclass[cls], 0);
     for (uint32_t l = g_pclass[cls].head; l; l = g_blocks[l - 1u].next){
@@ -1213,11 +1248,12 @@ static void gc_payload_begin_full(void){
 static inline int gc_payload_cell_marked(char* p){
   uintptr_t off = (uintptr_t)(p - g_cage_base);
   uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
-  uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
+  uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
   return (int)(gc_block_bitmap(bi)[g >> 6] >> (g & 63u) & 1u);
 }
 static void gc_payload_after_collection(int full){
   if (!g_cage_base) return;
+  memset(g_payload_freelist, 0, sizeof g_payload_freelist);
   g_payload_epoch++;
   if (!g_payload_epoch) g_payload_epoch = 1;
   if (GC_PAYLOAD_CHECKED){
@@ -1715,9 +1751,9 @@ static inline ts_gc_header* ts_heap_ptr(tsv v){
     if (!gc_direct_stack_plausible(h) || !gc_direct_header_readable(h)) return NULL;
     return (h->gen == TS_GEN_NONHEAP && gc_kind_valid(h->kind)) ? h : NULL;
   }
-  /* a heap cell: in the cage, 16-byte aligned */
+  /* a heap cell: in the cage, 8-byte aligned */
   ts_gc_header* h = (ts_gc_header*)(uintptr_t)payload;
-  if (!gc_payload_in_cage(h) || (payload & 0xFu) != 0) return NULL;
+  if (!gc_payload_in_cage(h) || (payload & 7u) != 0) return NULL;
   return (gc_kind_valid(h->kind) && h->gen <= TS_GEN_OLD) ? h : NULL;
 }
 static tsv ts_string_slice_copy(tsv src, uint32_t start, uint32_t len);
@@ -2133,8 +2169,8 @@ static void gc_old_class_close(gc_pclass* c, unsigned cls){
   if (c->acc == c->ptr) return;
   size_t bytes = (size_t)(c->ptr - c->acc);
   uintptr_t off = (uintptr_t)(c->acc - g_cage_base);
-  uint32_t g0 = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
-  gc_mark_bits_fill_run((uint32_t)(off >> GC_BLOCK_SHIFT), cls, g0, g0 + (uint32_t)(bytes >> 4));
+  uint32_t g0 = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
+  gc_mark_bits_fill_run((uint32_t)(off >> GC_BLOCK_SHIFT), cls, g0, g0 + (uint32_t)(bytes >> GC_GRANULE_SHIFT));
   if (g_conservative_roots) gc_alloc_bits_fill(c->acc, c->ptr);
   g_old_bytes += bytes;
   g_heap_bytes += bytes;
@@ -2335,7 +2371,7 @@ static inline size_t gc_young_room(size_t size){
    triggers run and a new grant taken; the refill when the run is exhausted; the next limit. */
 __attribute__((noinline)) static void* gc_young_cell_slow(gc_pclass* classes, size_t bytes){
   if (TS_RT_UNLIKELY(!g_cage_base)) gc_cage_init();
-  unsigned cls = g_pclass_of[(bytes + 15u) >> 4];
+  unsigned cls = g_pclass_of[(bytes + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT];
   size_t size = g_pclass_size[cls];
   gc_pclass* c = &classes[cls];
   gc_young_class_close(c);
@@ -2364,7 +2400,7 @@ __attribute__((noinline)) static void* gc_young_cell_slow(gc_pclass* classes, si
    rollback close and account each cell immediately, and leave no inline room. */
 __attribute__((noinline)) static void* gc_old_cell_slow(gc_pclass* classes, size_t bytes){
   if (TS_RT_UNLIKELY(!g_cage_base)) gc_cage_init();
-  unsigned cls = g_pclass_of[(bytes + 15u) >> 4];
+  unsigned cls = g_pclass_of[(bytes + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT];
   gc_pclass* c = &classes[cls];
   size_t size = g_pclass_size[cls];
   gc_old_class_close(c, cls);
@@ -2391,14 +2427,14 @@ __attribute__((noinline)) static void* gc_old_cell_slow(gc_pclass* classes, size
   }
   return p;
 }
-/* The fast path: a size of 256 bytes or less is its class by arithmetic (16-byte steps), a
-   larger one through the table (the slow path initializes it). */
+/* The fast path: a size of 256 bytes or less is its class by arithmetic (8-byte steps
+   up to 128 B, 16-byte above), a larger one through the table (the slow path initializes it). */
 static inline void* gc_small_cell(gc_pclass* classes, size_t bytes, int old){
   unsigned cls; size_t size;
-  if (bytes <= 256u){ cls = (unsigned)((bytes + 15u) >> 4) - 1u; size = ((bytes + 15u) >> 4) << 4; }
+  if (bytes <= 256u){ cls = ts_gc_small_cls(bytes); size = ts_gc_small_csz(bytes); }
   else {
     if (TS_RT_UNLIKELY(!g_cage_base)) return old ? gc_old_cell_slow(classes, bytes) : gc_young_cell_slow(classes, bytes);
-    cls = g_pclass_of[(bytes + 15u) >> 4]; size = g_pclass_size[cls];
+    cls = g_pclass_of[(bytes + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT]; size = g_pclass_size[cls];
   }
   gc_pclass* c = &classes[cls];
   uintptr_t p = (uintptr_t)c->ptr;
@@ -2938,7 +2974,7 @@ static inline tsv ts_compact_default_proto(const ts_object* o){
       return ts_proto_ref(p) ? p : TS_NULL;
     }
     case TS_KIND_SET: {
-      tsv p = ((const ts_set_t*)o)->weak ? g_weakset_proto_v : g_set_proto_v;
+      tsv p = ts_set_is_weak((const ts_set_t*)o) ? g_weakset_proto_v : g_set_proto_v;
       return ts_proto_ref(p) ? p : TS_NULL;
     }
     default: {
@@ -2968,7 +3004,7 @@ tsv ts_obj_default_proto_slow(const ts_object* o){
       return ts_proto_ref(p) ? p : TS_NULL;
     }
     case TS_KIND_SET: {
-      tsv p = ((const ts_set_t*)o)->weak ? g_weakset_proto_v : g_set_proto_v;
+      tsv p = ts_set_is_weak((const ts_set_t*)o) ? g_weakset_proto_v : g_set_proto_v;
       return ts_proto_ref(p) ? p : TS_NULL;
     }
     case TS_KIND_FUNC: return ts_proto_ref(g_function_proto_v) ? g_function_proto_v : TS_NULL;
@@ -3884,8 +3920,8 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
   if (GC_CELL_RUNS_ZEROED && size > sizeof(ts_sized_head) && size <= 256u &&
       (size - sizeof(ts_sized_head)) % sizeof(tsv) == 0){
     if (!old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)){
-      size_t csz = (size + 15u) & ~(size_t)15u;
-      gc_pclass* c = &g_cclass_sized[csz / 16u - 1u];
+      size_t csz = ts_gc_small_csz(size);
+      gc_pclass* c = &g_cclass_sized[ts_gc_small_cls(size)];
       char* p = c->ptr;
       if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
         c->ptr = p + csz;
@@ -3901,8 +3937,8 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
         return ts_obj(sh);
       }
     } else if (old){
-      size_t csz = (size + 15u) & ~(size_t)15u;
-      gc_pclass* c = &g_cclass_old_sized[csz / 16u - 1u];
+      size_t csz = ts_gc_small_csz(size);
+      gc_pclass* c = &g_cclass_old_sized[ts_gc_small_cls(size)];
       char* p = c->ptr;
       if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
         c->ptr = p + csz;
@@ -3989,8 +4025,8 @@ static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, 
   int old = s && site && s->state == TS_SITE_TENURED;
   if (old && GC_CELL_RUNS_ZEROED && size > sizeof(ts_compact_head) && size <= 256u &&
       (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
-    size_t csz = (size + 15u) & ~(size_t)15u;
-    gc_pclass* c = &g_cclass_old_sized[csz / 16u - 1u];
+    size_t csz = ts_gc_small_csz(size);
+    gc_pclass* c = &g_cclass_old_sized[ts_gc_small_cls(size)];
     char* p = c->ptr;
     if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
       c->ptr = p + csz;
@@ -4014,8 +4050,9 @@ tsv ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word){
     ts_alloc_site* s = as ? &as[site] : NULL;
     int old = s && site && s->state == TS_SITE_TENURED;
     if (TS_RT_LIKELY(!g_alloc_every_slow && (old ? g_tenured_inline : !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)))){
-      size_t csz = (size + 15u) & ~(size_t)15u;
-      gc_pclass* c = old ? &g_cclass_old_sized[csz / 16u - 1u] : &g_cclass_sized[csz / 16u - 1u];
+      size_t csz = ts_gc_small_csz(size);
+      unsigned cls = ts_gc_small_cls(size);
+      gc_pclass* c = old ? &g_cclass_old_sized[cls] : &g_cclass_sized[cls];
       char* p = c->ptr;
       if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
         c->ptr = p + csz;
@@ -4426,7 +4463,7 @@ static tsv new_array_lit_impl(uint32_t n, const tsv* vals, int pretenured){
    the inline slots (the first cut's loops over n and its stack array ran more instructions than the
    allocation and the checked stores it replaced). */
 static inline tsv new_array_lit4_impl(uint32_t n, tsv a, tsv b, tsv c, tsv d, int pretenured){
-  uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
+  uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : (n <= 4u ? n : 4u);
   size_t size = ts_array_cell_bytes(cap);
   ts_array* arr = pretenured ? gc_alloc_pretenured(size, TS_KIND_ARRAY) : gc_alloc(size, TS_KIND_ARRAY);
   ts_array_init_header(arr);
@@ -4452,10 +4489,10 @@ static TS_RT_SLOW_CALL tsv ts_new_array_lit4_site_slow(uint32_t n, tsv a, tsv b,
   ts_alloc_site* s = as ? &as[site] : NULL;
   int old = s && site && s->state == TS_SITE_TENURED;
   if (old && GC_CELL_RUNS_ZEROED){
-    uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
+    uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : (n <= 4u ? n : 4u);
     size_t size = ts_array_cell_bytes(cap);
-    size_t csz = (size + 15u) & ~(size_t)15u;
-    gc_pclass* pc = &g_cclass_old[csz / 16u - 1u];
+    size_t csz = ts_gc_small_csz(size);
+    gc_pclass* pc = &g_cclass_old[ts_gc_small_cls(size)];
     char* p = pc->ptr;
     if ((uintptr_t)p + csz <= (uintptr_t)pc->limit){
       pc->ptr = p + csz;
@@ -4483,10 +4520,11 @@ tsv ts_new_array_lit4_site(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site
     ts_alloc_site* s = as ? &as[site] : NULL;
     int old = s && site && s->state == TS_SITE_TENURED;
     if (TS_RT_LIKELY(!g_alloc_every_slow && (old || !((g_young_log_kinds >> TS_KIND_ARRAY) & 1u)))){
-      uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : 4u;
+      uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : (n <= 4u ? n : 4u);
       size_t size = ts_array_cell_bytes(cap);
-      size_t csz = (size + 15u) & ~(size_t)15u;
-      gc_pclass* pc = old ? &g_cclass_old[csz / 16u - 1u] : &g_cclass[csz / 16u - 1u];
+      size_t csz = ts_gc_small_csz(size);
+      unsigned cls = ts_gc_small_cls(size);
+      gc_pclass* pc = old ? &g_cclass_old[cls] : &g_cclass[cls];
       char* p = pc->ptr;
       if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)pc->limit)){
         pc->ptr = p + csz;
@@ -7834,8 +7872,8 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
       if (len == n) return src;
       if (len < 13u){
         size_t req = sizeof(ts_string) + (size_t)len + 1u;
-        size_t csz = (req + 15u) & ~(size_t)15u;
-        gc_pclass* c = &g_cclass[(csz >> 4) - 1u];
+        size_t csz = ts_gc_small_csz(req);
+        gc_pclass* c = &g_cclass[ts_gc_small_cls(req)];
         char* p = c->ptr;
         if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && (uintptr_t)p + csz <= (uintptr_t)c->limit && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
           c->ptr = p + csz;
@@ -7862,8 +7900,8 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
       if (n > 65536u && len * 8u < n){
         size_t req = sizeof(ts_string) + (size_t)len + 1u;
         if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && req <= 256u && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
-          size_t csz = (req + 15u) & ~(size_t)15u;
-          gc_pclass* c = &g_cclass[(csz >> 4) - 1u];
+          size_t csz = ts_gc_small_csz(req);
+          gc_pclass* c = &g_cclass[ts_gc_small_cls(req)];
           char* p = c->ptr;
           if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
             c->ptr = p + csz;
@@ -7882,8 +7920,8 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
         return ts_string_slice_copy(src, start, len);
       }
       {
-        size_t csz = (sizeof(ts_string) + 15u) & ~(size_t)15u;
-        gc_pclass* c = &g_cclass[(csz >> 4) - 1u];
+        size_t csz = ts_gc_small_csz(sizeof(ts_string));
+        gc_pclass* c = &g_cclass[ts_gc_small_cls(sizeof(ts_string))];
         char* p = c->ptr;
         if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && (uintptr_t)p + csz <= (uintptr_t)c->limit && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
           c->ptr = p + csz;
@@ -9676,7 +9714,7 @@ static void gc_mark_conservative_word(uint64_t w, gc_mark_mode mode){
     uint32_t size = g_pclass_size[b->cls];
     uint32_t inb = (uint32_t)(off & (GC_BLOCK_BYTES - 1u));
     uint32_t start = inb - inb % size;
-    if (!gc_alloc_bit_test(bi, start >> 4)) return;
+    if (!gc_alloc_bit_test(bi, start >> GC_GRANULE_SHIFT)) return;
     h = (ts_gc_header*)(gc_block_base(bi) + start);
   } else if (b->state == GC_BLK_LARGE_CELL || b->state == GC_BLK_LARGE_CONT){
     while (b->state == GC_BLK_LARGE_CONT && bi){ bi--; b = &g_blocks[bi]; }
@@ -9728,7 +9766,7 @@ int ts_gc_debug_alloc_bit(tsv v){
   gc_alloc_count_all();   /* settle allocation bits before inspecting one */
   uintptr_t off = (uintptr_t)ts_payload(v) - (uintptr_t)g_cage_base;
   if (off >= g_cage_bytes) return 0;
-  return gc_alloc_bit_test((uint32_t)(off >> GC_BLOCK_SHIFT), (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4));
+  return gc_alloc_bit_test((uint32_t)(off >> GC_BLOCK_SHIFT), (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT));
 }
 /* ts_prop keeps a compact user-Symbol id rather than a tagged heap reference.
    Recover and trace that identity here so `obj[sym]` is a genuine strong edge.
@@ -9850,6 +9888,98 @@ TS_RT_ALWAYS_INLINE void gc_mark_compact_ext_ctx(ts_object* o, gc_mark_ctx ctx, 
 #endif
   }
 }
+/* Isolate-local side table for Map/Set iteration order when a collection is
+   cleared or compacted while observed by an iterator/cursor. Keeping this out
+   of ts_map / ts_set_t shrinks Map cells to 64B and Set cells to 48B; normal
+   unmutated iterations stay on state OBS (1) with zero table lookups. */
+typedef struct ts_mapset_iter_entry {
+  const ts_gc_header* key;   /* NULL = empty, (const ts_gc_header*)1 = tombstone */
+  uint64_t* order;
+  uint64_t next;
+} ts_mapset_iter_entry;
+#if !TS_ISO_MODE
+static void* g_mapset_iter_entries_raw = NULL;
+static uint32_t g_mapset_iter_cap = 0;
+static uint32_t g_mapset_iter_len = 0;
+static uint32_t g_mapset_iter_tombs = 0;
+#endif
+static inline uint32_t mapset_iter_hash(const ts_gc_header* h){
+  uint64_t x = ((uintptr_t)h >> 4) * 0x9E3779B97F4A7C15ull;
+  return (uint32_t)(x >> 32);
+}
+static ts_mapset_iter_entry* mapset_iter_find(const ts_gc_header* h){
+  uint32_t cap = g_mapset_iter_cap;
+  if (!cap) return NULL;
+  ts_mapset_iter_entry* tab = (ts_mapset_iter_entry*)g_mapset_iter_entries_raw;
+  uint32_t mask = cap - 1u;
+  uint32_t slot = mapset_iter_hash(h) & mask;
+  for (;;){
+    const ts_gc_header* k = tab[slot].key;
+    if (!k) return NULL;
+    if (k == h) return &tab[slot];
+    slot = (slot + 1u) & mask;
+  }
+}
+static void mapset_iter_rehash(uint32_t nc){
+  ts_mapset_iter_entry* nw = (ts_mapset_iter_entry*)calloc(nc, sizeof(ts_mapset_iter_entry));
+  if (!nw) abort();
+  uint32_t mask = nc - 1u;
+  ts_mapset_iter_entry* old = (ts_mapset_iter_entry*)g_mapset_iter_entries_raw;
+  uint32_t ocap = g_mapset_iter_cap;
+  for (uint32_t i = 0; i < ocap; i++){
+    const ts_gc_header* k = old[i].key;
+    if (!k || k == (const ts_gc_header*)1) continue;
+    uint32_t slot = mapset_iter_hash(k) & mask;
+    while (nw[slot].key) slot = (slot + 1u) & mask;
+    nw[slot] = old[i];
+  }
+  free(old);
+  g_mapset_iter_entries_raw = nw;
+  g_mapset_iter_cap = nc;
+  g_mapset_iter_tombs = 0;
+}
+static ts_mapset_iter_entry* mapset_iter_ensure(const ts_gc_header* h){
+  if (!g_mapset_iter_cap || (uint64_t)(g_mapset_iter_len + g_mapset_iter_tombs + 1u) * 4u >= (uint64_t)g_mapset_iter_cap * 3u){
+    uint32_t nc = 16u;
+    while ((uint64_t)(g_mapset_iter_len + 1u) * 4u >= (uint64_t)nc * 3u) nc <<= 1;
+    mapset_iter_rehash(nc);
+  }
+  ts_mapset_iter_entry* tab = (ts_mapset_iter_entry*)g_mapset_iter_entries_raw;
+  uint32_t mask = g_mapset_iter_cap - 1u;
+  uint32_t slot = mapset_iter_hash(h) & mask;
+  long ins = -1;
+  for (;;){
+    const ts_gc_header* k = tab[slot].key;
+    if (!k){
+      uint32_t at = ins >= 0 ? (uint32_t)ins : slot;
+      if (ins >= 0) g_mapset_iter_tombs--;
+      tab[at] = (ts_mapset_iter_entry){ h, NULL, 1u };
+      g_mapset_iter_len++;
+      return &tab[at];
+    }
+    if (k == h) return &tab[slot];
+    if (k == (const ts_gc_header*)1 && ins < 0) ins = (long)slot;
+    slot = (slot + 1u) & mask;
+  }
+}
+static uint64_t* mapset_iter_remove(const ts_gc_header* h){
+  ts_mapset_iter_entry* e = mapset_iter_find(h);
+  if (!e) return NULL;
+  uint64_t* ord = e->order;
+  e->key = (const ts_gc_header*)1;
+  e->order = NULL;
+  e->next = 0;
+  g_mapset_iter_len--;
+  g_mapset_iter_tombs++;
+  return ord;
+}
+int ts_mapset_has_explicit_order(const ts_gc_header* h){
+  if (!h) return 0;
+  if (h->kind == TS_KIND_MAP && ((const ts_map*)h)->has_iter_order != TS_MAP_ITER_TABLE) return 0;
+  if (h->kind == TS_KIND_SET && !ts_set_has_iter_table((const ts_set_t*)h)) return 0;
+  ts_mapset_iter_entry* e = mapset_iter_find(h);
+  return e != NULL && e->order != NULL;
+}
 TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, int depth){
   if (!h) return;
   RT_STAT_INC(kind_scan[h->kind]);
@@ -9905,7 +10035,11 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     gc_mark_compact_ext_ctx((ts_object*)a, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_MAP){ ts_map* m=(ts_map*)h;
     gc_scan_payload(m->keys);
-    gc_scan_payload(m->index); gc_scan_payload(m->iteration_order);
+    gc_scan_payload(m->index);
+    if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)){
+      ts_mapset_iter_entry* ie = mapset_iter_find(h);
+      if (ie && ie->order) gc_scan_payload(ie->order);
+    }
     if (m->weak){
       /* Ephemeron entries are deliberately skipped here. Their values are
          marked after the ordinary transitive closure, iff their keys are live. */
@@ -9917,20 +10051,27 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
         end = (uint32_t)m->gc_dirty_end << GC_CONTAINER_CARD_SHIFT;
         if (end > m->len) end = m->len;
       }
-      if (gc_marking_young(mode) && end > first) RT_STAT_ADD(kind_minor_elements[h->kind], 2ull * (end - first));
-      tsv* keys = m->keys;
-      tsv* vals = m->vals;
-      for (uint32_t i=first;i<end;i++){
-        gc_visit_slot_ctx(&keys[i], ctx, mode, depth, stable);
-        gc_visit_slot_ctx(&vals[i], ctx, mode, depth, stable);
+      if (end > first){
+        if (gc_marking_young(mode)) RT_STAT_ADD(kind_minor_elements[h->kind], 2ull * (end - first));
+        tsv* keys = m->keys;
+        tsv* vals = ts_map_vals(m);
+        for (uint32_t i=first;i<end;i++){
+          gc_visit_slot_ctx(&keys[i], ctx, mode, depth, stable);
+          gc_visit_slot_ctx(&vals[i], ctx, mode, depth, stable);
+        }
       }
     }
     gc_mark_compact_ext_ctx((ts_object*)m, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_SET){ ts_set_t* st=(ts_set_t*)h;
     gc_scan_payload(st->elems);
-    gc_scan_payload(st->index); gc_scan_payload(st->iteration_order);
-    if (gc_marking_young(mode) && !st->weak) RT_STAT_ADD(kind_minor_elements[h->kind], st->len);
-    if (st->weak){ gc_weak_enqueue(h); }
+    if (st->index_cap) gc_scan_payload(st->index);
+    if (TS_RT_UNLIKELY(ts_set_has_iter_table(st))){
+      ts_mapset_iter_entry* ie = mapset_iter_find(h);
+      if (ie && ie->order) gc_scan_payload(ie->order);
+    }
+    int is_weak = ts_set_is_weak(st);
+    if (gc_marking_young(mode) && !is_weak) RT_STAT_ADD(kind_minor_elements[h->kind], st->len);
+    if (is_weak){ gc_weak_enqueue(h); }
     else {
       tsv* elems = st->elems;
       uint32_t slen = st->len;
@@ -9982,9 +10123,14 @@ static void gc_free_cell_payload(ts_gc_header* h){
   } else if (h->kind==TS_KIND_FUNC){
     ts_func* f=(ts_func*)h; props_release_dead((ts_object*)f);   /* the environment is a payload */
   } else if (h->kind==TS_KIND_MAP){
-    ts_map* m=(ts_map*)h; gc_owned_release_dead(m->keys); gc_owned_release_dead(m->index); gc_owned_release_dead(m->iteration_order); props_release_dead((ts_object*)m);
+    ts_map* m=(ts_map*)h; gc_owned_release_dead(m->keys); gc_owned_release_dead(m->index);
+    if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)) gc_owned_release_dead(mapset_iter_remove(h));
+    props_release_dead((ts_object*)m);
   } else if (h->kind==TS_KIND_SET){
-    ts_set_t* s=(ts_set_t*)h; gc_owned_release_dead(s->elems); gc_owned_release_dead(s->index); gc_owned_release_dead(s->iteration_order); props_release_dead((ts_object*)s);
+    ts_set_t* s=(ts_set_t*)h; gc_owned_release_dead(s->elems);
+    if (s->index_cap) gc_owned_release_dead(s->index);
+    if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))) gc_owned_release_dead(mapset_iter_remove(h));
+    props_release_dead((ts_object*)s);
   }
   else if (h->kind==TS_KIND_ARRAYBUFFER){
     ts_arraybuffer* ab=(ts_arraybuffer*)h;
@@ -10054,7 +10200,7 @@ static void gc_cell_quarantine_trim(void){
     g_cq_bytes -= gc_cell_footprint(b);
     if (b->state == GC_BLK_LARGE_CELL){ gc_cell_release_large(h); continue; }
     uintptr_t off = (uintptr_t)h - (uintptr_t)g_cage_base;
-    uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> 4);
+    uint32_t g = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
     uint64_t* w = &gc_block_bitmap((uint32_t)(off >> GC_BLOCK_SHIFT))[g >> 6];
     uint64_t m = (uint64_t)1u << (g & 63u);
     if (*w & m){ *w &= ~m; b->live -= g_pclass_size[b->cls]; }
@@ -10098,6 +10244,10 @@ static void gc_promote_survivors(void){
       if (TS_RT_UNLIKELY(!s->touched)) gc_site_touch(s, site);
     }
     added += gc_cell_heap_bytes(h, gc_cell_promote(h));
+#if TS_ISO_MODE
+    if (TS_RT_UNLIKELY(g_region_mode && g_runs_on && h->kind == TS_KIND_STRING))
+      gc_cell_block_mark_pub(h);
+#endif
     if (TS_RT_UNLIKELY(h->kind == TS_KIND_CORO)) ts_gc_remember(h);
   }
   g_old_bytes += added;
@@ -10135,7 +10285,7 @@ static void gc_cells_sweep_old(void){
         while (bits){
           uint32_t g = (w << 6) + (uint32_t)__builtin_ctzll(bits);
           bits &= bits - 1u;
-          ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << 4));
+          ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << GC_GRANULE_SHIFT));
 #if TS_ISO_MODE
           if (TS_RT_UNLIKELY(h->flags & TS_HDR_PUBLISHED)) continue;
 #endif
@@ -10219,20 +10369,23 @@ static void g0_count_fate(ts_gc_header* h, int fate){
   } else if (kind == TS_KIND_MAP){
     ts_map* m = (ts_map*)h;
     unsigned long long b = 0;
-    if (m->keys) b += (unsigned long long)m->cap * sizeof(tsv);
-    if (m->vals) b += (unsigned long long)m->cap * sizeof(tsv);
-    if (m->hashes) b += (unsigned long long)m->cap * sizeof(uint32_t);
+    if (m->keys) b += (unsigned long long)m->cap * (sizeof(tsv) * 2u + sizeof(uint32_t));
     if (m->index) b += (unsigned long long)m->index_cap * sizeof(uint32_t);
-    if (m->iteration_order) b += (unsigned long long)m->cap * sizeof(uint64_t);
+    if (m->has_iter_order == TS_MAP_ITER_TABLE){
+      ts_mapset_iter_entry* ie = mapset_iter_find(h);
+      if (ie && ie->order) b += (unsigned long long)m->cap * sizeof(uint64_t);
+    }
     if (b) g0_payload(fate, G0_P_MAP, b, &any);
     common = (ts_object*)m;
   } else if (kind == TS_KIND_SET){
     ts_set_t* st = (ts_set_t*)h;
     unsigned long long b = 0;
-    if (st->elems) b += (unsigned long long)st->cap * sizeof(tsv);
-    if (st->hashes) b += (unsigned long long)st->cap * sizeof(uint32_t);
-    if (st->index) b += (unsigned long long)st->index_cap * sizeof(uint32_t);
-    if (st->iteration_order) b += (unsigned long long)st->cap * sizeof(uint64_t);
+    if (st->elems) b += (unsigned long long)st->cap * (sizeof(tsv) + sizeof(uint32_t));
+    if (st->index_cap) b += (unsigned long long)st->index_cap * sizeof(uint32_t);
+    if (ts_set_has_iter_table(st)){
+      ts_mapset_iter_entry* ie = mapset_iter_find(h);
+      if (ie && ie->order) b += (unsigned long long)st->cap * sizeof(uint64_t);
+    }
     if (b) g0_payload(fate, G0_P_SET, b, &any);
     common = (ts_object*)st;
   } else if (kind == TS_KIND_PROMISE){
@@ -10265,7 +10418,7 @@ static void g0_dump(FILE* out){
         for (uint32_t w = 0; w < GC_BLOCK_BITMAP_WORDS; w++)
           for (uint64_t bits = bm[w]; bits; bits &= bits - 1u){
             uint32_t g = (w << 6) + (uint32_t)__builtin_ctzll(bits);
-            g0_count_fate((ts_gc_header*)(gc_block_base(l - 1u) + ((size_t)g << 4)), G0_RESIDENT_OLD);
+            g0_count_fate((ts_gc_header*)(gc_block_base(l - 1u) + ((size_t)g << GC_GRANULE_SHIFT)), G0_RESIDENT_OLD);
           }
       }
       }
@@ -10446,6 +10599,7 @@ void ts_gc_collect_young(void){
 #endif
   if (g_gc_protect) gc_cell_quarantine_trim();
   gc_payload_after_collection(0);
+  g_runs_on = 0; g_runs_len = 0;
   gc_alloc_restart();
   gc_alloc_bits_settle();
   g_gc_collecting = 0;
@@ -10535,6 +10689,7 @@ void ts_gc_collect(void){
   gc_clear_nonheap_marks();
   if (g_gc_protect) gc_cell_quarantine_trim();
   gc_payload_after_collection(1);
+  g_runs_on = 0; g_runs_len = 0;
   gc_alloc_restart();
   gc_alloc_bits_settle();
   g_gc_collecting = 0;
@@ -12440,7 +12595,7 @@ int ts_is_map(tsv v){
 }
 int ts_is_set(tsv v){
   return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_SET &&
-         !((ts_set_t*)ts_obj_ptr(v))->weak;
+         !ts_set_is_weak((const ts_set_t*)ts_obj_ptr(v));
 }
 int ts_is_weakmap(tsv v){
   return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_MAP &&
@@ -12448,30 +12603,29 @@ int ts_is_weakmap(tsv v){
 }
 int ts_is_weakset(tsv v){
   return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_SET &&
-         ((ts_set_t*)ts_obj_ptr(v))->weak;
+         ts_set_is_weak((const ts_set_t*)ts_obj_ptr(v));
 }
 
 static tsv ts_new_map_impl(int weak){
   ts_map* m = gc_alloc(sizeof(ts_map), TS_KIND_MAP);
   m->o.h.flags |= TS_HDR_SIDECAR;
   m->o.shape = TS_SHAPE_COMPACT_BIT;
-  m->keys=NULL; m->vals=NULL; m->hashes=NULL; m->len=0; m->cap=0;
+  m->keys=NULL; m->len=0; m->cap=0;
   m->index=NULL; m->index_cap=0; m->tombs=0;
-  m->weak=(uint8_t)(weak != 0);
-  m->is_direct=0;
   m->bloom=0;
-  m->iteration_order=NULL; m->next_iteration_order=0;
+  m->gc_dirty_first=0; m->gc_dirty_end=0;
+  m->weak=(uint8_t)(weak != 0);
+  m->is_direct=0; m->gc_dirty_all=0; m->no_direct=0;
+  m->has_iter_order=TS_MAP_ITER_NONE;
   return ts_obj(m);
 }
 static tsv ts_new_set_impl(int weak){
   ts_set_t* s = gc_alloc(sizeof(ts_set_t), TS_KIND_SET);
   s->o.h.flags |= TS_HDR_SIDECAR;
   s->o.shape = TS_SHAPE_COMPACT_BIT;
-  s->elems=NULL; s->hashes=NULL; s->len=0; s->cap=0;
+  s->elems=NULL; s->len=0; s->cap=0;
   s->index=NULL; s->index_cap=0; s->tombs=0;
-  s->weak=(uint8_t)(weak != 0);
-  s->bloom=0;
-  s->iteration_order=NULL; s->next_iteration_order=0;
+  if (weak) ts_set_set_weak(s);
   return ts_obj(s);
 }
 tsv ts_new_map(void){ return ts_new_map_impl(0); }
@@ -12546,7 +12700,7 @@ __attribute__((noinline)) int ts_mapset_key_eq_slow(tsv key, tsv k){
     if ((fa & fb & TS_STR_FLAG_HASHED) && a->hash != b->hash) return 0;
     if (!((fa | fb) & TS_STR_FLAG_VIEW) && ((fa ^ fb) & TS_STR_FLAG_UTF16) == 0){
       size_t bytes = (fa & TS_STR_FLAG_UTF16) ? (size_t)a->len * 2u : (size_t)a->len;
-      return memcmp(a->data, b->data, bytes) == 0;
+      return ts_str_bytes_eq(a->data, b->data, bytes);
     }
     if (!((fa | fb) & TS_STR_FLAG_UTF16)){
       const char* da = a->data;
@@ -12563,7 +12717,7 @@ __attribute__((noinline)) int ts_mapset_key_eq_slow(tsv key, tsv k){
         if (pb->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)) goto fallback;
         db = pb->data + b->offset;
       }
-      return memcmp(da, db, a->len) == 0;
+      return ts_str_bytes_eq(da, db, a->len);
     }
   }
 fallback:
@@ -12736,20 +12890,21 @@ static void map_direct_build(ts_map* m, uint32_t maxk){
 static void map_direct_to_hash(ts_map* m){
   gc_owned_free(m->index); m->index = NULL; m->index_cap = 0; m->is_direct = 0;
   uint32_t bloom = 0;
+  uint32_t* hashes = m->len ? ts_map_hashes(m) : NULL;
   for (uint32_t i = 0; i < m->len; i++){
     tsv k = m->keys[i];
     if (k == TS_MAPSET_HOLE) continue;
     uint32_t h = sv0_hash(k);
-    m->hashes[i] = h;
+    hashes[i] = h;
     bloom |= ts_mapset_bloom32(h);
   }
   m->bloom = bloom;
   if (m->len - m->tombs >= TS_MAPSET_LINEAR_MAX){
-    m->index = mapset_index_build(&m->o.h, m->keys, m->hashes, m->len, &m->index_cap);
+    m->index = mapset_index_build(&m->o.h, m->keys, hashes, m->len, &m->index_cap);
   }
 }
 /* the Map's index after an insertion in linear or hash mode: the direct table
-   where the keys allow, else the hash index (Sets keep mapset_index_maintain) */
+   where the keys allow, else the hash index (Sets keep set_index_maintain) */
 static void map_index_maintain(ts_map* m){
   uint32_t live = m->len - m->tombs;
   if (!m->index){
@@ -12764,7 +12919,7 @@ static void map_index_maintain(ts_map* m){
       return;
     }
   }
-  uint32_t* nw = mapset_index_build(&m->o.h, m->keys, m->hashes, m->len, &m->index_cap);
+  uint32_t* nw = mapset_index_build(&m->o.h, m->keys, ts_map_hashes(m), m->len, &m->index_cap);
   gc_owned_free(m->index); m->index = nw; m->is_direct = 0;
 }
 static inline long map_direct_find(const ts_map* m, tsv k){
@@ -12785,7 +12940,7 @@ static long map_find(ts_map* m, tsv k){
     RT_STAT_INC(map_linear);
     uint32_t b = ts_mapset_bloom32(h);
     if ((m->bloom & b) != b) return -1;
-    return mapset_scan(m->keys, m->hashes, m->len, k, h);
+    return mapset_scan(m->keys, ts_map_hashes(m), m->len, k, h);
   }
   if (ts_is_obj(k) || ts_is_func(k)){
     if (TS_RT_LIKELY(!(TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k)))){
@@ -12802,7 +12957,7 @@ static long map_find(ts_map* m, tsv k){
   RT_STAT_INC(map_linear);
   uint32_t b = ts_mapset_bloom32(h);
   if ((m->bloom & b) != b) return -1;
-  return mapset_scan(m->keys, m->hashes, m->len, k, h);
+  return mapset_scan(m->keys, ts_map_hashes(m), m->len, k, h);
 }
 static void map_grow(ts_map* m){
   if (m->len < m->cap) return;
@@ -12817,44 +12972,69 @@ static void map_grow(ts_map* m){
   if (old_cap){
     if (m->len){
       memcpy(nk, m->keys, sizeof(tsv) * m->len);
-      memcpy(nv, m->vals, sizeof(tsv) * m->len);
-      if (!m->is_direct) memcpy(nh, m->hashes, sizeof(uint32_t) * m->len);
+      memcpy(nv, ts_map_vals(m), sizeof(tsv) * m->len);
+      if (!m->is_direct) memcpy(nh, ts_map_hashes(m), sizeof(uint32_t) * m->len);
     }
     gc_owned_free(m->keys);
   }
-  m->keys = nk; m->vals = nv; m->hashes = nh;
-  if (m->iteration_order) m->iteration_order = (uint64_t*)gc_owned_realloc(ow, m->iteration_order, sizeof(uint64_t) * old_cap, sizeof(uint64_t) * nc);
-  m->cap = nc;
+  m->keys = nk; m->cap = nc;
+  if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)){
+    ts_mapset_iter_entry* ie = mapset_iter_find(ow);
+    if (ie && ie->order) ie->order = (uint64_t*)gc_owned_realloc(ow, ie->order, sizeof(uint64_t) * old_cap, sizeof(uint64_t) * nc);
+  }
 }
 /* Map and Set iterators keep an insertion id across calls. Until a deletion
-   moves entries, the id is just first + dense index. Without an order array,
-   next_iteration_order holds that first id, or zero for a collection never
-   iterated. Clear advances the first id past all old entries. A published
-   collection is immutable, so its readers can use the implicit ids forever. */
-static inline void mapset_observe(const ts_gc_header* owner, uint64_t* next){
-  if (!*next && !(owner->flags & TS_HDR_PUBLISHED)) *next = 1;
+   moves entries or clear advances the base, the id is just 1 + dense index
+   with state OBS (1) and no side-table entry. Clear or compaction moves the
+   collection to state TABLE (2) with an isolate-local entry. A published
+   collection is immutable, so readers use the implicit ids forever without
+   mutating the shared cell. */
+static inline void mapset_observe_map(ts_map* m){
+  if (!m->has_iter_order && !(m->o.h.flags & TS_HDR_PUBLISHED)) m->has_iter_order = TS_MAP_ITER_OBS;
 }
-static void mapset_before_move(const ts_gc_header* owner, uint32_t len, uint32_t cap,
-                               uint64_t** order, uint64_t* next){
-  if (*order || !*next) return;
-  uint64_t* ids = gc_owned_alloc(owner, sizeof(uint64_t) * cap);
+static inline void mapset_observe_set(ts_set_t* s){
+  if (!ts_set_has_iter(s) && !(s->o.h.flags & TS_HDR_PUBLISHED)) ts_set_set_iter(s);
+}
+static uint64_t* mapset_before_move_impl(const ts_gc_header* owner, uint32_t len, uint32_t cap){
+  ts_mapset_iter_entry* e = mapset_iter_ensure(owner);
+  if (e->order) return e->order;
+  uint64_t* ids = (uint64_t*)gc_owned_alloc(owner, sizeof(uint64_t) * cap);
   if (!ids) abort();
-  for (uint32_t i = 0; i < len; i++) ids[i] = *next + i;
-  *order = ids;
-  *next += len;
+  uint64_t base = e->next ? e->next : 1u;
+  for (uint32_t i = 0; i < len; i++) ids[i] = base + i;
+  e->order = ids;
+  e->next = base + len;
+  return ids;
+}
+static inline uint64_t* mapset_before_move_map(ts_map* m){
+  if (!m->has_iter_order) return NULL;
+  m->has_iter_order = TS_MAP_ITER_TABLE;
+  return mapset_before_move_impl(&m->o.h, m->len, m->cap);
+}
+static inline uint64_t* mapset_before_move_set(ts_set_t* s){
+  if (!ts_set_has_iter(s)) return NULL;
+  ts_set_set_iter_table(s);
+  return mapset_before_move_impl(&s->o.h, s->len, s->cap);
+}
+static inline void mapset_iter_append_order(const ts_gc_header* owner, uint32_t idx){
+  ts_mapset_iter_entry* e = mapset_iter_find(owner);
+  if (e && e->order) e->order[idx] = e->next++;
 }
 /* Shift live entries down over the holes (order preserved) and rebuild the
    index. Delete-path only: iteration positions move, which is the same
    observable class as the pre-index implementation's immediate shift. */
 static void map_compact(ts_map* m){
-  mapset_before_move(&m->o.h, m->len, m->cap, &m->iteration_order, &m->next_iteration_order);
+  uint64_t* ord = TS_RT_UNLIKELY(m->has_iter_order) ? mapset_before_move_map(m) : NULL;
   if (m->o.h.gen == TS_GEN_OLD && (m->o.h.flags & TS_HDR_REMEMBERED)) m->gc_dirty_all = 1;
   uint32_t w = 0;
+  tsv* keys = m->keys;
+  tsv* vals = m->len ? ts_map_vals(m) : NULL;
+  uint32_t* hashes = m->len ? ts_map_hashes(m) : NULL;
   for (uint32_t i = 0; i < m->len; i++){
-    if (m->keys[i] == TS_MAPSET_HOLE) continue;
-    m->keys[w] = m->keys[i]; m->vals[w] = m->vals[i];
-    if (m->iteration_order) m->iteration_order[w] = m->iteration_order[i];
-    m->hashes[w] = m->hashes[i]; w++;
+    if (keys[i] == TS_MAPSET_HOLE) continue;
+    keys[w] = keys[i]; vals[w] = vals[i];
+    if (ord) ord[w] = ord[i];
+    hashes[w] = hashes[i]; w++;
   }
   m->len = w; m->tombs = 0; m->no_direct = 0;
   if (m->is_direct){
@@ -12863,7 +13043,7 @@ static void map_compact(ts_map* m){
     return;
   }
   if (m->index){
-    uint32_t* nw = mapset_index_build(&m->o.h, m->keys, m->hashes, m->len, &m->index_cap);
+    uint32_t* nw = mapset_index_build(&m->o.h, keys, hashes, m->len, &m->index_cap);
     gc_owned_free(m->index); m->index = nw;
   }
 }
@@ -12886,23 +13066,23 @@ static tsv map_set_hashed(ts_map* m, tsv mv, tsv k, tsv v){
   long i;
   if (m->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot); }
   else if (!m->len || (m->bloom & b) != b){ i = -1; }
-  else { RT_STAT_INC(map_find_calls); i = mapset_scan(m->keys, m->hashes, m->len, k, h); }
+  else { RT_STAT_INC(map_find_calls); i = mapset_scan(m->keys, ts_map_hashes(m), m->len, k, h); }
   if (i >= 0){
-    m->vals[i] = v;
+    ts_map_vals(m)[i] = v;
     if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
     return mv;
   }
   if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
   uint32_t idx = m->len++;
-  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
-  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)) mapset_iter_append_order(&m->o.h, idx);
+  m->keys[idx] = k; ts_map_vals(m)[idx] = v; ts_map_hashes(m)[idx] = h;
   m->bloom |= b; m->no_direct = 1;
   if (m->index){
     m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(m->len + 2u) * 4u > (uint64_t)m->index_cap * 3u))
-      mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+      mapset_index_maintain(&m->o.h, m->keys, ts_map_hashes(m), m->len, m->tombs, &m->index, &m->index_cap);
   } else if (TS_RT_UNLIKELY(m->len - m->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+    mapset_index_maintain(&m->o.h, m->keys, ts_map_hashes(m), m->len, m->tombs, &m->index, &m->index_cap);
   }
   if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)){
     map_write_barrier(m, idx, k);
@@ -12918,7 +13098,7 @@ static inline tsv map_set_num_body(ts_map* m, tsv mv, double d, tsv v){
         if (TS_RT_LIKELY(u < m->index_cap)){
           uint32_t di = m->index[u];
           if (di){
-            m->vals[di - 1u] = v;
+            ts_map_vals(m)[di - 1u] = v;
             if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, di - 1u, v);
             return mv;
           }
@@ -12934,9 +13114,9 @@ static inline tsv map_set_num_body(ts_map* m, tsv mv, double d, tsv v){
         }
         if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
         uint32_t idx = m->len++;
-        if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
+        if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)) mapset_iter_append_order(&m->o.h, idx);
         double du = (double)u;
-        m->keys[idx] = ts_num_nonnan(du); m->vals[idx] = v;
+        m->keys[idx] = ts_num_nonnan(du); ts_map_vals(m)[idx] = v;
         m->index[u] = idx + 1u;
         if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, idx, v);
         return mv;
@@ -12954,7 +13134,7 @@ hashed_num:;
   if (TS_RT_UNLIKELY(d != d)){
     if (m->index) i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot);
     else if (!m->len || (m->bloom & b) != b) i = -1;
-    else i = mapset_scan(m->keys, m->hashes, m->len, k, h);
+    else i = mapset_scan(m->keys, ts_map_hashes(m), m->len, k, h);
   } else if (m->index){
     i = mapset_probe_ident(m->index, m->index_cap, m->keys, k, h, &slot);
   } else if (!m->len || (m->bloom & b) != b){
@@ -12963,15 +13143,15 @@ hashed_num:;
     i = mapset_scan_ident(m->keys, m->len, k);
   }
   if (i >= 0){
-    m->vals[i] = v;
+    ts_map_vals(m)[i] = v;
     if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
     return mv;
   }
   if (!(d >= 0.0 && d < (double)TS_MAP_DIRECT_MAX && (double)(uint32_t)d == d)) m->no_direct = 1;
   if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
   uint32_t idx = m->len++;
-  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
-  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)) mapset_iter_append_order(&m->o.h, idx);
+  m->keys[idx] = k; ts_map_vals(m)[idx] = v; ts_map_hashes(m)[idx] = h;
   m->bloom |= b;
   if (m->index){
     m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
@@ -12990,23 +13170,23 @@ static inline tsv map_set_str_body(ts_map* m, tsv mv, tsv k, tsv v){
   long i;
   if (m->index) i = mapset_probe(m->index, m->index_cap, m->keys, k, h, &slot);
   else if (!m->len || (m->bloom & b) != b) i = -1;
-  else i = mapset_scan(m->keys, m->hashes, m->len, k, h);
+  else i = mapset_scan(m->keys, ts_map_hashes(m), m->len, k, h);
   if (i >= 0){
-    m->vals[i] = v;
+    ts_map_vals(m)[i] = v;
     if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
     return mv;
   }
   if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
   uint32_t idx = m->len++;
-  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
-  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)) mapset_iter_append_order(&m->o.h, idx);
+  m->keys[idx] = k; ts_map_vals(m)[idx] = v; ts_map_hashes(m)[idx] = h;
   m->bloom |= b; m->no_direct = 1;
   if (m->index){
     m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(m->len + 2u) * 4u > (uint64_t)m->index_cap * 3u))
-      mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+      mapset_index_maintain(&m->o.h, m->keys, ts_map_hashes(m), m->len, m->tombs, &m->index, &m->index_cap);
   } else if (TS_RT_UNLIKELY(m->len - m->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+    mapset_index_maintain(&m->o.h, m->keys, ts_map_hashes(m), m->len, m->tombs, &m->index, &m->index_cap);
   }
   if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)){
     map_write_barrier(m, idx, k);
@@ -13024,21 +13204,21 @@ static inline tsv map_set_ref_body(ts_map* m, tsv mv, tsv k, tsv v){
   else if (!m->len || (m->bloom & b) != b) i = -1;
   else i = mapset_scan_ident(m->keys, m->len, k);
   if (i >= 0){
-    m->vals[i] = v;
+    ts_map_vals(m)[i] = v;
     if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)) map_write_barrier(m, (uint32_t)i, v);
     return mv;
   }
   if (TS_RT_UNLIKELY(m->len >= m->cap)) map_grow(m);
   uint32_t idx = m->len++;
-  if (TS_RT_UNLIKELY(m->iteration_order != NULL)) m->iteration_order[idx] = m->next_iteration_order++;
-  m->keys[idx] = k; m->vals[idx] = v; m->hashes[idx] = h;
+  if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)) mapset_iter_append_order(&m->o.h, idx);
+  m->keys[idx] = k; ts_map_vals(m)[idx] = v; ts_map_hashes(m)[idx] = h;
   m->bloom |= b; m->no_direct = 1;
   if (m->index){
     m->index[slot] = TS_MAPSET_SLOT(idx, h, m->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(m->len + 2u) * 4u > (uint64_t)m->index_cap * 3u))
-      mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+      mapset_index_maintain(&m->o.h, m->keys, ts_map_hashes(m), m->len, m->tombs, &m->index, &m->index_cap);
   } else if (TS_RT_UNLIKELY(m->len - m->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&m->o.h, m->keys, m->hashes, m->len, m->tombs, &m->index, &m->index_cap);
+    mapset_index_maintain(&m->o.h, m->keys, ts_map_hashes(m), m->len, m->tombs, &m->index, &m->index_cap);
   }
   if (TS_RT_UNLIKELY(m->o.h.gen == TS_GEN_OLD)){
     map_write_barrier(m, idx, k);
@@ -13127,7 +13307,7 @@ tsv ts_map_get(tsv mv, tsv k){
   long i = map_find_num_fast(m, k);
   MAP_STAT_KEY(k, i);
   if (TS_RT_UNLIKELY(i == -2)) i = map_find(m, k);
-  return i>=0 ? m->vals[i] : TS_UNDEFINED;
+  return i>=0 ? ts_map_vals(m)[i] : TS_UNDEFINED;
 }
 int ts_map_has(tsv mv, tsv k){
   if (TS_RT_UNLIKELY(!ts_is_map(mv))) return ts_truthy(ts_collection_method_dynamic(mv, "has", &k, 1));
@@ -13145,7 +13325,7 @@ static int map_delete_unchecked(tsv mv, tsv k){
     i = map_direct_find(m, k);
     if (i < 0) return 0;
     m->index[(uint32_t)ts_to_num(m->keys[i])] = 0;
-    m->keys[i] = TS_MAPSET_HOLE; m->vals[i] = TS_UNDEFINED;
+    m->keys[i] = TS_MAPSET_HOLE; ts_map_vals(m)[i] = TS_UNDEFINED;
     m->tombs++;
     if (m->tombs > 64u && m->tombs * 2u >= m->len) map_compact(m);
     return 1;
@@ -13155,7 +13335,7 @@ static int map_delete_unchecked(tsv mv, tsv k){
     i = mapset_probe(m->index, m->index_cap, m->keys, k, sv0_hash(k), &slot);
     if (i < 0) return 0;
     m->index[slot] = 1u; /* tombstone */
-    m->keys[i] = TS_MAPSET_HOLE; m->vals[i] = TS_UNDEFINED;
+    m->keys[i] = TS_MAPSET_HOLE; ts_map_vals(m)[i] = TS_UNDEFINED;
     m->tombs++;
     if (m->tombs > 64u && m->tombs * 2u >= m->len) map_compact(m);
     return 1;
@@ -13163,11 +13343,14 @@ static int map_delete_unchecked(tsv mv, tsv k){
   i = map_find(m, k);
   if (i < 0) return 0;
   if (m->o.h.gen == TS_GEN_OLD && (m->o.h.flags & TS_HDR_REMEMBERED)) m->gc_dirty_all = 1;
-  mapset_before_move(&m->o.h, m->len, m->cap, &m->iteration_order, &m->next_iteration_order);
+  uint64_t* ord = TS_RT_UNLIKELY(m->has_iter_order) ? mapset_before_move_map(m) : NULL;
+  tsv* keys = m->keys;
+  tsv* vals = ts_map_vals(m);
+  uint32_t* hashes = ts_map_hashes(m);
   for (uint32_t j=(uint32_t)i; j+1<m->len; j++){
-    m->keys[j]=m->keys[j+1]; m->vals[j]=m->vals[j+1];
-    if (m->iteration_order) m->iteration_order[j]=m->iteration_order[j+1];
-    m->hashes[j]=m->hashes[j+1];
+    keys[j]=keys[j+1]; vals[j]=vals[j+1];
+    if (ord) ord[j]=ord[j+1];
+    hashes[j]=hashes[j+1];
   }
   m->len--; return 1;
 }
@@ -13182,7 +13365,11 @@ void ts_map_clear(tsv mv){
   if (ts_is_map(mv)){
     ts_map* m=ts_obj_ptr(mv);
     if (!m->len) return;
-    if (!m->iteration_order && m->next_iteration_order) m->next_iteration_order += m->len;
+    if (TS_RT_UNLIKELY(m->has_iter_order)){
+      m->has_iter_order = TS_MAP_ITER_TABLE;
+      ts_mapset_iter_entry* ie = mapset_iter_ensure(&m->o.h);
+      if (!ie->order && ie->next) ie->next += m->len;
+    }
     if (m->index){
       if (m->is_direct){
         if (!m->tombs && m->len <= m->index_cap / 16u){
@@ -13194,8 +13381,9 @@ void ts_map_clear(tsv mv){
            from every home to the first empty slot, including wraparound.
            A slot already cleared ends the walk, so each is erased once. */
         uint32_t mask = m->index_cap - 1u;
+        const uint32_t* hashes = ts_map_hashes(m);
         for (uint32_t i = 0; i < m->len; i++){
-          uint32_t slot = m->hashes[i] & mask;
+          uint32_t slot = hashes[i] & mask;
           while (m->index[slot]){ m->index[slot] = 0; slot = (slot + 1u) & mask; }
         }
       } else memset(m->index, 0, sizeof(uint32_t)*m->index_cap);
@@ -13426,22 +13614,30 @@ typedef struct {
 static inline mapset_view mapset_cursor_view(tsv coll){
   if (ts_is_map(coll)){
     ts_map* m = ts_obj_ptr(coll);
-    return (mapset_view){ m->len, m->keys, m->vals, m->iteration_order, m->next_iteration_order };
+    const uint64_t* ord = NULL; uint64_t first = 1u;
+    if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)){
+      ts_mapset_iter_entry* ie = mapset_iter_find(&m->o.h);
+      if (ie){ ord = ie->order; first = ie->next ? ie->next : 1u; }
+    }
+    return (mapset_view){ m->len, m->keys, m->len ? ts_map_vals(m) : NULL, ord, first };
   }
   if (ts_is_set(coll)){
     ts_set_t* s = ts_obj_ptr(coll);
-    return (mapset_view){ s->len, s->elems, s->elems, s->iteration_order, s->next_iteration_order };
+    const uint64_t* ord = NULL; uint64_t first = 1u;
+    if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))){
+      ts_mapset_iter_entry* ie = mapset_iter_find(&s->o.h);
+      if (ie){ ord = ie->order; first = ie->next ? ie->next : 1u; }
+    }
+    return (mapset_view){ s->len, s->elems, s->elems, ord, first };
   }
   ts_throw_type_error_msg("for-of over a Map or Set requires a Map or Set receiver");
   return (mapset_view){0};
 }
 static inline void mapset_start(tsv coll){
   if (ts_is_map(coll)){
-    ts_map* m = ts_obj_ptr(coll);
-    mapset_observe(&m->o.h, &m->next_iteration_order);
+    mapset_observe_map((ts_map*)ts_obj_ptr(coll));
   } else if (ts_is_set(coll)){
-    ts_set_t* s = ts_obj_ptr(coll);
-    mapset_observe(&s->o.h, &s->next_iteration_order);
+    mapset_observe_set((ts_set_t*)ts_obj_ptr(coll));
   }
 }
 static inline uint64_t mapset_first(mapset_view v){ return v.first ? v.first : 1; }
@@ -13564,14 +13760,13 @@ tsv ts_map_entries(tsv mv){ return ts_map_iterator(mv, 2); }
 double ts_map_cursor_next(tsv coll, double last, double prev){
   if (TS_RT_LIKELY(ts_is_map(coll))){
     ts_map* m = (ts_map*)ts_obj_ptr(coll);
-    if (TS_RT_LIKELY(!m->iteration_order)){
-      if (last < 0) mapset_observe(&m->o.h, &m->next_iteration_order);
+    if (TS_RT_LIKELY(m->has_iter_order != TS_MAP_ITER_TABLE)){
+      if (last < 0) mapset_observe_map(m);
       uint32_t len = m->len;
       uint32_t low = 0u;
       if (last >= 0){
-        uint64_t first = m->next_iteration_order ? m->next_iteration_order : 1u;
-        if (last >= (double)first){
-          double offset = last - (double)first;
+        if (last >= 1.0){
+          double offset = last - 1.0;
           if (offset >= (double)len) return -1.0;
           low = (uint32_t)offset + 1u;
         }
@@ -13593,11 +13788,14 @@ double ts_map_cursor_order(tsv coll, double idx){
     ts_map* m = (ts_map*)ts_obj_ptr(coll);
     if (TS_RT_LIKELY(idx >= 0 && idx < (double)m->len)){
       uint32_t i = (uint32_t)idx;
-      if (TS_RT_LIKELY(!m->iteration_order)){
-        uint64_t first = m->next_iteration_order ? m->next_iteration_order : 1u;
+      if (TS_RT_LIKELY(m->has_iter_order != TS_MAP_ITER_TABLE)) return (double)(1u + i);
+      ts_mapset_iter_entry* ie = mapset_iter_find(&m->o.h);
+      if (!ie) return (double)(1u + i);
+      if (!ie->order){
+        uint64_t first = ie->next ? ie->next : 1u;
         return (double)(first + i);
       }
-      return (double)m->iteration_order[i];
+      return (double)ie->order[i];
     }
     return -1.0;
   }
@@ -13624,7 +13822,7 @@ tsv ts_map_cursor_val(tsv coll, double idx){
     if (TS_RT_LIKELY(idx >= 0 && idx < (double)m->len)){
       uint32_t i = (uint32_t)idx;
       if (TS_RT_UNLIKELY(m->tombs && m->keys[i] == TS_MAPSET_HOLE)) return TS_UNDEFINED;
-      return m->vals[i];
+      return ts_map_vals(m)[i];
     }
     return TS_UNDEFINED;
   }
@@ -13656,36 +13854,47 @@ void ts_map_foreach(tsv mv, tsv cb){
     last = ts_map_cursor_order(mv, at);
     ts_map* m = ts_obj_ptr(mv);
     uint32_t i = (uint32_t)at;
-    tsv args[3] = { m->vals[i], m->keys[i], mv };
+    tsv args[3] = { ts_map_vals(m)[i], m->keys[i], mv };
     cb_call(&cbf, cb, args, 3);
   }
   ts_gc_unroot(2);
 }
 
+static void set_index_maintain(ts_set_t* s){
+  uint32_t live = s->len - s->tombs;
+  if (!s->index_cap){
+    if (live < TS_MAPSET_LINEAR_MAX) return;
+    s->index = mapset_index_build(&s->o.h, s->elems, ts_set_hashes(s), s->len, &s->index_cap);
+    return;
+  }
+  if ((uint64_t)(s->len + 2u) * 4u <= (uint64_t)s->index_cap * 3u) return;
+  uint32_t* nw = mapset_index_build(&s->o.h, s->elems, ts_set_hashes(s), s->len, &s->index_cap);
+  gc_owned_free(s->index); s->index = nw;
+}
 static long set_find(ts_set_t* s, tsv v){
   RT_STAT_INC(map_find_calls);
   if (!s->len) return -1;
   if (TS_RT_LIKELY(ts_is_str(v))){
     uint32_t h = ts_str_hash_fast(v);
-    if (s->index) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
+    if (s->index_cap) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
     uint32_t b = ts_mapset_bloom32(h);
     if ((s->bloom & b) != b) return -1;
-    return mapset_scan(s->elems, s->hashes, s->len, v, h);
+    return mapset_scan(s->elems, ts_set_hashes(s), s->len, v, h);
   }
   if (ts_is_obj(v) || ts_is_func(v)){
     if (TS_RT_LIKELY(!(TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(v)))){
       uint32_t h = ts_ref_hash(v);
-      if (s->index) return mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, NULL);
+      if (s->index_cap) return mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, NULL);
       uint32_t b = ts_mapset_bloom32(h);
       if ((s->bloom & b) != b) return -1;
       return mapset_scan_ident(s->elems, s->len, v);
     }
   }
   uint32_t h = sv0_hash(v);
-  if (s->index) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
+  if (s->index_cap) return mapset_probe(s->index, s->index_cap, s->elems, v, h, NULL);
   uint32_t b = ts_mapset_bloom32(h);
   if ((s->bloom & b) != b) return -1;
-  return mapset_scan(s->elems, s->hashes, s->len, v, h);
+  return mapset_scan(s->elems, ts_set_hashes(s), s->len, v, h);
 }
 static void set_grow(ts_set_t* s){
   if (s->len < s->cap) return;
@@ -13699,27 +13908,31 @@ static void set_grow(ts_set_t* s){
   if (old_cap){
     if (s->len){
       memcpy(ne, s->elems, sizeof(tsv) * s->len);
-      memcpy(nh, s->hashes, sizeof(uint32_t) * s->len);
+      memcpy(nh, ts_set_hashes(s), sizeof(uint32_t) * s->len);
     }
     gc_owned_free(s->elems);
   }
-  s->elems = ne; s->hashes = nh;
-  if (s->iteration_order) s->iteration_order = (uint64_t*)gc_owned_realloc(ow, s->iteration_order, sizeof(uint64_t) * old_cap, sizeof(uint64_t) * nc);
-  s->cap = nc;
+  s->elems = ne; s->cap = nc;
+  if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))){
+    ts_mapset_iter_entry* ie = mapset_iter_find(ow);
+    if (ie && ie->order) ie->order = (uint64_t*)gc_owned_realloc(ow, ie->order, sizeof(uint64_t) * old_cap, sizeof(uint64_t) * nc);
+  }
 }
 static void set_compact(ts_set_t* s){
-  mapset_before_move(&s->o.h, s->len, s->cap, &s->iteration_order, &s->next_iteration_order);
+  uint64_t* ord = TS_RT_UNLIKELY(ts_set_has_iter(s)) ? mapset_before_move_set(s) : NULL;
   uint32_t w = 0;
+  tsv* elems = s->elems;
+  uint32_t* hashes = s->len ? ts_set_hashes(s) : NULL;
   for (uint32_t i = 0; i < s->len; i++){
-    if (s->elems[i] == TS_MAPSET_HOLE) continue;
-    s->elems[w] = s->elems[i];
-    if (s->iteration_order) s->iteration_order[w] = s->iteration_order[i];
-    s->hashes[w] = s->hashes[i];
+    if (elems[i] == TS_MAPSET_HOLE) continue;
+    elems[w] = elems[i];
+    if (ord) ord[w] = ord[i];
+    hashes[w] = hashes[i];
     w++;
   }
   s->len = w; s->tombs = 0;
-  if (s->index){
-    uint32_t* nw = mapset_index_build(&s->o.h, s->elems, s->hashes, s->len, &s->index_cap);
+  if (s->index_cap){
+    uint32_t* nw = mapset_index_build(&s->o.h, elems, hashes, s->len, &s->index_cap);
     gc_owned_free(s->index); s->index = nw;
   }
 }
@@ -13731,10 +13944,10 @@ static inline tsv set_add_num_body(ts_set_t* s, tsv sv, double d){
   uint32_t slot = 0;
   long i;
   if (TS_RT_UNLIKELY(d != d)){
-    if (s->index) i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot);
+    if (s->index_cap) i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot);
     else if (!s->len || (s->bloom & b) != b) i = -1;
-    else i = mapset_scan(s->elems, s->hashes, s->len, v, h);
-  } else if (s->index){
+    else i = mapset_scan(s->elems, ts_set_hashes(s), s->len, v, h);
+  } else if (s->index_cap){
     i = mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, &slot);
   } else if (!s->len || (s->bloom & b) != b){
     i = -1;
@@ -13744,15 +13957,16 @@ static inline tsv set_add_num_body(ts_set_t* s, tsv sv, double d){
   if (i >= 0) return sv;
   if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
   uint32_t idx = s->len++;
-  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
-  s->elems[idx] = v; s->hashes[idx] = h;
-  s->bloom |= b;
-  if (s->index){
+  if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))) mapset_iter_append_order(&s->o.h, idx);
+  s->elems[idx] = v; ts_set_hashes(s)[idx] = h;
+  if (s->index_cap){
     s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
-      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
-  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+      set_index_maintain(s);
+  } else {
+    s->bloom |= b;
+    if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX))
+      set_index_maintain(s);
   }
   return sv;
 }
@@ -13761,21 +13975,22 @@ static inline tsv set_add_str_body(ts_set_t* s, tsv sv, tsv v){
   uint32_t b = ts_mapset_bloom32(h);
   uint32_t slot = 0;
   long i;
-  if (s->index) i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot);
+  if (s->index_cap) i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot);
   else if (!s->len || (s->bloom & b) != b) i = -1;
-  else i = mapset_scan(s->elems, s->hashes, s->len, v, h);
+  else i = mapset_scan(s->elems, ts_set_hashes(s), s->len, v, h);
   if (i >= 0) return sv;
   if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
   uint32_t idx = s->len++;
-  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
-  s->elems[idx] = v; s->hashes[idx] = h;
-  s->bloom |= b;
-  if (s->index){
+  if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))) mapset_iter_append_order(&s->o.h, idx);
+  s->elems[idx] = v; ts_set_hashes(s)[idx] = h;
+  if (s->index_cap){
     s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
-      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
-  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+      set_index_maintain(s);
+  } else {
+    s->bloom |= b;
+    if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX))
+      set_index_maintain(s);
   }
   if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
   return sv;
@@ -13785,21 +14000,22 @@ static inline tsv set_add_ref_body(ts_set_t* s, tsv sv, tsv v){
   uint32_t b = ts_mapset_bloom32(h);
   uint32_t slot = 0;
   long i;
-  if (s->index) i = mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, &slot);
+  if (s->index_cap) i = mapset_probe_ident(s->index, s->index_cap, s->elems, v, h, &slot);
   else if (!s->len || (s->bloom & b) != b) i = -1;
   else i = mapset_scan_ident(s->elems, s->len, v);
   if (i >= 0) return sv;
   if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
   uint32_t idx = s->len++;
-  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
-  s->elems[idx] = v; s->hashes[idx] = h;
-  s->bloom |= b;
-  if (s->index){
+  if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))) mapset_iter_append_order(&s->o.h, idx);
+  s->elems[idx] = v; ts_set_hashes(s)[idx] = h;
+  if (s->index_cap){
     s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
-      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
-  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+      set_index_maintain(s);
+  } else {
+    s->bloom |= b;
+    if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX))
+      set_index_maintain(s);
   }
   if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
   return sv;
@@ -13817,21 +14033,22 @@ static tsv set_add_unchecked(tsv sv, tsv v){
   uint32_t h = sv0_hash(v);
   uint32_t b = ts_mapset_bloom32(h);
   long i;
-  if (s->index){ RT_STAT_INC(map_find_calls); i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot); }
+  if (s->index_cap){ RT_STAT_INC(map_find_calls); i = mapset_probe(s->index, s->index_cap, s->elems, v, h, &slot); }
   else if (!s->len || (s->bloom & b) != b){ i = -1; }
-  else { RT_STAT_INC(map_find_calls); i = mapset_scan(s->elems, s->hashes, s->len, v, h); }
+  else { RT_STAT_INC(map_find_calls); i = mapset_scan(s->elems, ts_set_hashes(s), s->len, v, h); }
   if (i >= 0) return sv;                   /* dedup */
   if (TS_RT_UNLIKELY(s->len >= s->cap)) set_grow(s);
   uint32_t idx = s->len++;
-  if (TS_RT_UNLIKELY(s->iteration_order != NULL)) s->iteration_order[idx] = s->next_iteration_order++;
-  s->elems[idx]=v; s->hashes[idx]=h;
-  s->bloom |= b;
-  if (s->index){
+  if (TS_RT_UNLIKELY(ts_set_has_iter_table(s))) mapset_iter_append_order(&s->o.h, idx);
+  s->elems[idx]=v; ts_set_hashes(s)[idx]=h;
+  if (s->index_cap){
     s->index[slot] = TS_MAPSET_SLOT(idx, h, s->index_cap - 1u);
     if (TS_RT_UNLIKELY((uint64_t)(s->len + 2u) * 4u > (uint64_t)s->index_cap * 3u))
-      mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
-  } else if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX)){
-    mapset_index_maintain(&s->o.h, s->elems, s->hashes, s->len, s->tombs, &s->index, &s->index_cap);
+      set_index_maintain(s);
+  } else {
+    s->bloom |= b;
+    if (TS_RT_UNLIKELY(s->len - s->tombs >= TS_MAPSET_LINEAR_MAX))
+      set_index_maintain(s);
   }
   if (TS_RT_UNLIKELY(s->o.h.gen == TS_GEN_OLD)) ts_write_barrier(sv, v);
   return sv;
@@ -13865,7 +14082,7 @@ static int set_delete_unchecked(tsv sv, tsv v){
   ts_set_t* s = ts_obj_ptr(sv);
   uint32_t slot = 0;
   long i;
-  if (s->index){
+  if (s->index_cap){
     RT_STAT_INC(map_find_calls);
     i = mapset_probe(s->index, s->index_cap, s->elems, v, sv0_hash(v), &slot);
     if (i < 0) return 0;
@@ -13877,11 +14094,13 @@ static int set_delete_unchecked(tsv sv, tsv v){
   }
   i = set_find(s, v);
   if (i < 0) return 0;
-  mapset_before_move(&s->o.h, s->len, s->cap, &s->iteration_order, &s->next_iteration_order);
+  uint64_t* ord = TS_RT_UNLIKELY(ts_set_has_iter(s)) ? mapset_before_move_set(s) : NULL;
+  tsv* elems = s->elems;
+  uint32_t* hashes = ts_set_hashes(s);
   for (uint32_t j=(uint32_t)i; j+1<s->len; j++){
-    s->elems[j]=s->elems[j+1];
-    if (s->iteration_order) s->iteration_order[j]=s->iteration_order[j+1];
-    s->hashes[j]=s->hashes[j+1];
+    elems[j]=elems[j+1];
+    if (ord) ord[j]=ord[j+1];
+    hashes[j]=hashes[j+1];
   }
   s->len--; return 1;
 }
@@ -13895,9 +14114,15 @@ void ts_set_clear(tsv sv){
   TS_PUBLISHED_CHECK(sv, "Set");
   if (ts_is_set(sv)){
     ts_set_t* s=ts_obj_ptr(sv);
-    if (!s->iteration_order && s->next_iteration_order) s->next_iteration_order += s->len;
-    s->len=0; s->tombs=0; s->bloom=0;
-    if (s->index) memset(s->index, 0, sizeof(uint32_t)*s->index_cap);
+    if (!s->len) return;
+    if (TS_RT_UNLIKELY(ts_set_has_iter(s))){
+      ts_set_set_iter_table(s);
+      ts_mapset_iter_entry* ie = mapset_iter_ensure(&s->o.h);
+      if (!ie->order && ie->next) ie->next += s->len;
+    }
+    s->len=0; s->tombs=0;
+    if (s->index_cap) memset(s->index, 0, sizeof(uint32_t)*s->index_cap);
+    else s->bloom=0;
   }
 }
 double ts_set_size(tsv sv){
@@ -13968,7 +14193,7 @@ tsv ts_weakmap_get(tsv mv, tsv key){
   if (!weak_key_valid(key)) return TS_UNDEFINED;
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
   long i = map_find(m, key);
-  return i >= 0 ? m->vals[i] : TS_UNDEFINED;
+  return i >= 0 ? ts_map_vals(m)[i] : TS_UNDEFINED;
 }
 int ts_weakmap_has(tsv mv, tsv key){
   weak_receiver_require(mv, 1);
@@ -14020,13 +14245,14 @@ static void gc_weak_fixpoint_and_prune(gc_mark_mode mode){
       ts_gc_header* h = g_weak_work[wi];
       if (!h || h->kind != TS_KIND_MAP) continue;
       ts_map* m = (ts_map*)h;
-      if (!m->weak) continue;
+      if (!m->weak || !m->len) continue;
+      tsv* vals = ts_map_vals(m);
       for (uint32_t i = 0; i < m->len; i++){
         if (m->keys[i] == TS_MAPSET_HOLE ||
             !gc_weak_key_live(m->keys[i], young)) continue;
-        if (gc_weak_value_unmarked(m->vals[i], young)){
+        if (gc_weak_value_unmarked(vals[i], young)){
           changed = 1;
-          gc_mark_visit(m->vals[i], mode, 0);
+          gc_mark_visit(vals[i], mode, 0);
         }
       }
     }
@@ -14041,20 +14267,21 @@ static void gc_weak_fixpoint_and_prune(gc_mark_mode mode){
     if (!h) continue;
     if (h->kind == TS_KIND_MAP){
       ts_map* m = (ts_map*)h;
-      if (!m->weak) continue;
+      if (!m->weak || !m->len) continue;
+      tsv* vals = ts_map_vals(m);
       uint32_t dead = 0;
       for (uint32_t i = 0; i < m->len; i++){
         if (m->keys[i] == TS_MAPSET_HOLE) continue;
         if (!gc_weak_key_live(m->keys[i], young)){
           m->keys[i] = TS_MAPSET_HOLE;
-          m->vals[i] = TS_UNDEFINED;
+          vals[i] = TS_UNDEFINED;
           m->tombs++; dead++;
         }
       }
       if (dead) map_compact(m);
     } else if (h->kind == TS_KIND_SET){
       ts_set_t* s = (ts_set_t*)h;
-      if (!s->weak) continue;
+      if (!ts_set_is_weak(s) || !s->len) continue;
       uint32_t dead = 0;
       for (uint32_t i = 0; i < s->len; i++){
         if (s->elems[i] == TS_MAPSET_HOLE) continue;
@@ -17482,9 +17709,9 @@ static void map_copy_entries(tsv target, tsv source){
     tsv* nv = nk + src->cap;
     uint32_t* nh = (uint32_t*)(nv + src->cap);
     memcpy(nk, src->keys, sizeof(tsv) * n);
-    memcpy(nv, src->vals, sizeof(tsv) * n);
-    if (!src->is_direct) memcpy(nh, src->hashes, sizeof(uint32_t) * n);
-    dst->keys = nk; dst->vals = nv; dst->hashes = nh;
+    memcpy(nv, ts_map_vals(src), sizeof(tsv) * n);
+    if (!src->is_direct) memcpy(nh, ts_map_hashes(src), sizeof(uint32_t) * n);
+    dst->keys = nk;
     if (src->index) dst->index = map_copy_buffer(dst, src->index, sizeof(uint32_t), src->index_cap, src->index_cap);
     dst->cap = src->cap;
     dst->index_cap = src->index_cap;
@@ -17493,8 +17720,9 @@ static void map_copy_entries(tsv target, tsv source){
     dst->len = n;
     return;
   }
+  const tsv* svals = ts_map_vals(src);
   for (uint32_t i = 0; i < n; i++)
-    if (src->keys[i] != TS_MAPSET_HOLE) ts_map_set(target, src->keys[i], src->vals[i]);
+    if (src->keys[i] != TS_MAPSET_HOLE) ts_map_set(target, src->keys[i], svals[i]);
 }
 static tsv collection_seed(int kind, tsv target, tsv iterable){
   static const char* const names[4] = { "set", "add", "set", "add" };
@@ -20160,6 +20388,37 @@ static void array_push_code_points(tsv dst, tsv src, uint32_t max){
     i += clen;
   }
 }
+static void array_push_iter(tsv dst, tsv iter){
+  static ts_key kdone_s, kvalue_s, knext_s;
+#if TS_ISO_MODE
+  ts_key kdone = ts_cached_key_at(&kdone_s, "done", 4, 0u);
+  ts_key kvalue = ts_cached_key_at(&kvalue_s, "value", 5, 0u);
+  ts_key knext = ts_cached_key_at(&knext_s, "next", 4, 0u);
+#else
+  if (!knext_s){ kdone_s = ts_intern_field("done", 4); kvalue_s = ts_intern_field("value", 5); knext_s = ts_intern_field("next", 4); }
+  ts_key kdone = kdone_s, kvalue = kvalue_s, knext = knext_s;
+#endif
+  ts_gc_root(&dst); ts_gc_root(&iter);
+  if (!ts_object_like(iter)){ ts_gc_unroot(2); ts_throw_type_error_msg("Iterator is not an object"); }
+  /* GetIterator caches next once; its getter is observable user code. */
+  tsv nf = ts_get(iter, knext);
+  ts_gc_root(&nf);
+  for(;;){
+    tsv r;
+    if (ts_is_callable(nf)){
+      tsv a0 = iter;
+      r = ts_call_method(nf, &a0, 1);
+    }
+    else { r = ts_gen_next(iter, TS_UNDEFINED); }
+    ts_gc_root(&r);
+    if (!ts_object_like(r)) ts_throw_type_error_msg("Iterator result is not an object");
+    if (ts_truthy(ts_get(r, kdone))){ ts_gc_unroot(1); break; }
+    tsv value = ts_get(r, kvalue);
+    ts_array_push(dst, value);
+    ts_gc_unroot(1);
+  }
+  ts_gc_unroot(3);
+}
 void ts_array_push_all(tsv dst, tsv src){
   ts_gc_root(&dst); ts_gc_root(&src);
   ts_array* s=as_arr(src);
@@ -20208,7 +20467,7 @@ void ts_array_push_all(tsv dst, tsv src){
     for(uint32_t i=0;i<len;i++){
       m=ts_obj_ptr(src);
       tsv k = (i<m->len) ? m->keys[i] : TS_UNDEFINED;
-      tsv v = (i<m->len) ? m->vals[i] : TS_UNDEFINED;
+      tsv v = (i<m->len) ? ts_map_vals(m)[i] : TS_UNDEFINED;
       if (k == TS_MAPSET_HOLE) continue;
       tsv pair=ts_new_array(0);
       ts_gc_root(&pair);
@@ -20226,52 +20485,16 @@ void ts_array_push_all(tsv dst, tsv src){
   }
   if (ts_object_like(src) || (!ts_is_undef(src) && !ts_is_null(src))){
     /* (a number, a boolean, a Symbol, a BigInt: what its wrapper's prototype gives it, a program's iterator) */
-    /* An ITERABLE (object with [Symbol.iterator]) or an ITERATOR/generator. First
-       acquire the iterator: call src[Symbol.iterator]() if present (a user iterable
-       returns a SEPARATE iterator object); a generator is its own iterator (no such
-       property) so iter stays = src. Then drive .next(): a plain iterator object
-       has a callable `next` property; our generator coroutine has no common-header
-       property map, so ts_get returns undefined and we fall back to ts_gen_next. */
-    static ts_key kdone_s, kvalue_s, knext_s;
-#if TS_ISO_MODE
-    ts_key kdone = ts_cached_key_at(&kdone_s, "done", 4, 0u);
-    ts_key kvalue = ts_cached_key_at(&kvalue_s, "value", 5, 0u);
-    ts_key knext = ts_cached_key_at(&knext_s, "next", 4, 0u);
-#else
-    if (!knext_s){ kdone_s = ts_intern_field("done", 4); kvalue_s = ts_intern_field("value", 5); knext_s = ts_intern_field("next", 4); }
-    ts_key kdone = kdone_s, kvalue = kvalue_s, knext = knext_s;
-#endif
-    tsv iter = src;
+    /* ES2024 GetIterator(src, sync): acquire via [Symbol.iterator](); non-iterable objects throw TypeError. */
     tsv itf = ts_get(src, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
     if (itf != TS_UNDEFINED && itf != TS_NULL && !ts_is_callable(itf))
       ts_throw_type_error_msg("Symbol.iterator is not callable");
-    if (!ts_object_like(src) && !ts_is_callable(itf)){ ts_gc_unroot(2); ts_throw_type_error_msg("Value is not iterable"); }
-    if (ts_is_callable(itf)){
-      ts_gc_root(&itf);
-      tsv a0 = src;
-      iter = ts_call_method(itf, &a0, 1);
-      ts_gc_unroot(1);
-    }
-    ts_gc_root(&iter);
-    if (!ts_object_like(iter)) ts_throw_type_error_msg("Iterator is not an object");
-    /* GetIterator caches next once; its getter is observable user code. */
-    tsv nf = ts_get(iter, knext);
-    ts_gc_root(&nf);
-    for(;;){
-      tsv r;
-      if (ts_is_callable(nf)){
-        tsv a0 = iter;
-        r = ts_call_method(nf, &a0, 1);
-      }
-      else { r = ts_gen_next(iter, TS_UNDEFINED); }
-      ts_gc_root(&r);
-      if (!ts_object_like(r)) ts_throw_type_error_msg("Iterator result is not an object");
-      if (ts_truthy(ts_get(r, kdone))){ ts_gc_unroot(1); break; }
-      tsv value = ts_get(r, kvalue);
-      ts_array_push(dst, value);
-      ts_gc_unroot(1);
-    }
-    ts_gc_unroot(2);
+    if (!ts_is_callable(itf)){ ts_gc_unroot(2); ts_throw_type_error_msg("Value is not iterable"); }
+    ts_gc_root(&itf);
+    tsv a0 = src;
+    tsv iter = ts_call_method(itf, &a0, 1);
+    ts_gc_unroot(1);
+    array_push_iter(dst, iter);
     ts_gc_unroot(2);
     return;
   }
@@ -20513,18 +20736,18 @@ tsv ts_array_from(tsv src){
   ts_gc_root(&dst);
   if (as_arr(src) || ts_is_set(src) || ts_is_map(src) || ts_is_str(src)){
     ts_array_push_all(dst, src);
-  } else if (g_has_proxies && ts_is_proxy(src)){
-    /* a Proxy: its iteration protocol through the traps, without the probes below (a get trap would
-       observe the internal keys; vue's would track them) */
-    ts_array_push_all(dst, src);
   } else if (ts_object_like(src)){
-    /* Iterator if it is one of our generators (carries a `__coro` frame) or any
-       object exposing a callable `.next`; otherwise read positionally (array-like). */
-    tsv coro = ts_get(src, ts_coro_key());
-    tsv nextfn = ts_get(src, ts_intern_field("next", 4));
+    /* ES2024 Array.from: probe @@iterator once (also safe for Proxy traps),
+       falling back to array-like positional reads when absent/nullish. */
     tsv itf = ts_get(src, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
-    if (ts_is_obj(coro) || ts_is_func(nextfn) || ts_is_callable(itf)){
-      ts_array_push_all(dst, src);               /* iterable / iterator protocol */
+    if (itf != TS_UNDEFINED && itf != TS_NULL && !ts_is_callable(itf))
+      ts_throw_type_error_msg("Symbol.iterator is not callable");
+    if (ts_is_callable(itf)){
+      ts_gc_root(&itf);
+      tsv a0 = src;
+      tsv iter = ts_call_method(itf, &a0, 1);
+      ts_gc_unroot(1);
+      array_push_iter(dst, iter);
     } else {
       double len = arrlike_len(src);
       if (len > 4294967295.0) ts_throw_range_error_msg("Invalid array length");
@@ -26610,9 +26833,10 @@ tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
 #endif
     size_t size = sizeof(ts_object) + sizeof(tsv) * (size_t)n;
     if (sh - 1u < TS_SHAPE_MAX && n <= TS_INLINE_SLOTS_MAX && size <= 256u){
-      size_t csz = (size + 15u) & ~(size_t)15u;
+      size_t csz = ts_gc_small_csz(size);
+      unsigned cls = ts_gc_small_cls(size);
       if (!old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)){
-        gc_pclass* c = &g_cclass[csz / 16u - 1u];
+        gc_pclass* c = &g_cclass[cls];
         char* p = c->ptr;
         if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
           c->ptr = p + csz;
@@ -26630,7 +26854,7 @@ tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
           return ts_obj(o);
         }
       } else if (old){
-        gc_pclass* c = &g_cclass_old[csz / 16u - 1u];
+        gc_pclass* c = &g_cclass_old[cls];
         char* p = c->ptr;
         if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
           c->ptr = p + csz;
@@ -29025,6 +29249,7 @@ static int promise_materialize_inputs(tsv input, tsv* array_out, tsv* error_out)
   ts_gc_root(&input);
   tsv tmp=ts_new_array(0); ts_gc_root(&tmp);
   int valid=ts_is_set(input) || ts_is_map(input) || ts_is_str(input);
+  int from_iter=0;
   tsv iter=input; ts_gc_root(&iter);
   if (!valid && ts_object_like(input)){
     int threw=0;
@@ -29035,11 +29260,13 @@ static int promise_materialize_inputs(tsv input, tsv* array_out, tsv* error_out)
     if (threw){ *error_out=coro; ts_gc_unroot(4); return 0; }
     if (ts_is_coro_value(coro)){
       valid=1; /* Garnet generator objects implement @@iterator intrinsically. */
+      from_iter=1;
     } else if (ts_is_callable(itf)){
       tsv args[1]={input};
       iter=ts_call_method_catching(itf,args,1,&threw);
       if (threw){ *error_out=iter; ts_gc_unroot(4); return 0; }
       valid=ts_object_like(iter);
+      from_iter=1;
     }
     ts_gc_unroot(1);
   }
@@ -29057,7 +29284,8 @@ static int promise_materialize_inputs(tsv input, tsv* array_out, tsv* error_out)
     ts_gc_unroot(3);
     return 0;
   }
-  ts_array_push_all(tmp,iter);
+  if (from_iter) array_push_iter(tmp,iter);
+  else ts_array_push_all(tmp,iter);
   ts_eh_pop();
   *array_out=tmp;
   ts_gc_unroot(3);
@@ -30067,7 +30295,7 @@ static const char* publish_rejected_kind(const ts_gc_header* h){
     case TS_KIND_CORO: return "a generator";
     case TS_KIND_PROXY: return "a Proxy";
     case TS_KIND_MAP: return ((const ts_map*)h)->weak ? "a WeakMap" : NULL;
-    case TS_KIND_SET: return ((const ts_set_t*)h)->weak ? "a WeakSet" : NULL;
+    case TS_KIND_SET: return ts_set_is_weak((const ts_set_t*)h) ? "a WeakSet" : NULL;
     default: return NULL;
   }
 }
@@ -30130,7 +30358,10 @@ static void publish_children(publish_walk* w, ts_gc_header* h){
     publish_common_props(w, (ts_object*)a);
   } else if (h->kind == TS_KIND_MAP){
     ts_map* m = (ts_map*)h;
-    for (uint32_t i = 0; i < m->len; i++){ publish_push(w, m->keys[i]); publish_push(w, m->vals[i]); }
+    if (m->len){
+      tsv* keys = m->keys; tsv* vals = ts_map_vals(m);
+      for (uint32_t i = 0; i < m->len; i++){ publish_push(w, keys[i]); publish_push(w, vals[i]); }
+    }
     publish_common_props(w, (ts_object*)m);
   } else if (h->kind == TS_KIND_SET){
     ts_set_t* st = (ts_set_t*)h;
@@ -30186,11 +30417,19 @@ static void publish_mark_payloads(ts_gc_header* h){
   } else if (h->kind == TS_KIND_MAP){
     ts_map* m = (ts_map*)h;
     publish_mark_payload_one(m->keys);
-    publish_mark_payload_one(m->index); publish_mark_payload_one(m->iteration_order);
+    publish_mark_payload_one(m->index);
+    if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)){
+      ts_mapset_iter_entry* ie = mapset_iter_find(h);
+      if (ie && ie->order) publish_mark_payload_one(ie->order);
+    }
   } else if (h->kind == TS_KIND_SET){
     ts_set_t* st = (ts_set_t*)h;
     publish_mark_payload_one(st->elems);
-    publish_mark_payload_one(st->index); publish_mark_payload_one(st->iteration_order);
+    if (st->index_cap) publish_mark_payload_one(st->index);
+    if (TS_RT_UNLIKELY(ts_set_has_iter_table(st))){
+      ts_mapset_iter_entry* ie = mapset_iter_find(h);
+      if (ie && ie->order) publish_mark_payload_one(ie->order);
+    }
   }
 }
 static void prefork_frozen_push(uintptr_t a){
@@ -30531,7 +30770,10 @@ tsv ts_publish(tsv v){
 #else
   if (!g_region_mode) for (size_t i = 0; i < w.dlen; i++) publish_done_cell(w.done[i])->mark = 0;
 #endif
-  if (w.dlen) prop_add_epoch_bump();
+  if (w.dlen){
+    prop_add_epoch_bump();
+    memset(g_payload_freelist, 0, sizeof g_payload_freelist);
+  }
   if (pt0 && w.dlen >= 50000){
     unsigned long long pi1 = 0, pc1 = 0; fork_trace_self_counts(&pi1, &pc1);
     fprintf(stderr, "[publish] pid %d: %zu cells: %.2f ms, %.1f M instructions, %.1f M cycles, %d walker%s\n", (int)getpid(), w.dlen, fork_trace_now_ms() - pt0,
@@ -30605,10 +30847,13 @@ void ts_arena_begin(void){
   if (g_arena_depth++) return;
   if (TS_RT_UNLIKELY(g_gc_hold)) ts_abort_msg("an arena inside a collection hold");
   gc_old_count_all();
+  memset(g_payload_freelist, 0, sizeof g_payload_freelist);
   if (!g_runs_on){
-    /* the first arena of the process: no young cell from before the log */
+    /* the first arena of the process (or after a collection cleared g_runs_on): no young cell from before the log */
+    g_runs_on = 1;
     g_arena_depth = 0; ts_gc_collect_young(); g_arena_depth = 1;
     g_runs_on = 1;
+    memset(g_payload_freelist, 0, sizeof g_payload_freelist);
     gc_runs_restart();
     g_arena_runs_from = 0;
   } else {
@@ -30680,8 +30925,8 @@ void ts_arena_end(void){
         for (char* p = e->lo; p < hi; p += size) ts_proto_detach_for_publish((ts_gc_header*)p);
 #endif
     } else {
-      uint32_t g0 = (uint32_t)(in >> 4);
-      gc_mark_bits_fill_run(bi, e->cls, g0, g0 + (uint32_t)((hi - e->lo) >> 4));
+      uint32_t g0 = (uint32_t)(in >> GC_GRANULE_SHIFT);
+      gc_mark_bits_fill_run(bi, e->cls, g0, g0 + (uint32_t)((hi - e->lo) >> GC_GRANULE_SHIFT));
       if (e->fam == GC_RUN_PAYLOAD) continue;
       if (e->fam == GC_RUN_SIZED){
         /* Only sized class instances use the unzeroed runs. */
@@ -30830,7 +31075,13 @@ static void arena_check_graph(tsv root){
     }
     cells++;
     if (!(h->flags & TS_HDR_PUBLISHED)){
+#if TS_ISO_MODE
+      uintptr_t off = (uintptr_t)h - (uintptr_t)g_cage_base;
+      int in_pub = off < g_cage_bytes && __atomic_load_n(&g_cage_block_pub[off >> GC_BLOCK_SHIFT], __ATOMIC_ACQUIRE) != 0u;
+      if (h->kind == TS_KIND_STRING && h->gen != TS_GEN_YOUNG && in_pub) strings++;
+#else
       if (h->kind == TS_KIND_STRING && h->gen != TS_GEN_YOUNG) strings++;
+#endif
       else if (bad++ < 12){
         const char* rejected = publish_rejected_kind(h);
         fprintf(stderr, "tsaot: arena check: the published graph reaches %s the worker did not publish (kind %d, %s)\n",
@@ -31230,10 +31481,10 @@ static tsv msg_decode(msg_dec* d){
       uintptr_t a; msg_get(d, &a, 8);
       uintptr_t off = a - (uintptr_t)g_cage_base;
 #if TS_ISO_MODE
-      if (off >= g_cage_bytes || (a & 15u)) msg_bad();
+      if (off >= g_cage_bytes || (a & 7u)) msg_bad();
 #else
       uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
-      if (!d->region_hi || off >= g_cage_bytes || bi < d->region_lo || bi >= d->region_hi || (a & 15u)) msg_bad();
+      if (!d->region_hi || off >= g_cage_bytes || bi < d->region_lo || bi >= d->region_hi || (a & 7u)) msg_bad();
 #endif
       ts_gc_header* h = (ts_gc_header*)a;
       if (!(h->flags & TS_HDR_PUBLISHED) || !gc_kind_valid(h->kind)) msg_bad();
@@ -31905,8 +32156,8 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
     uintptr_t in = off & (GC_BLOCK_BYTES - 1u);
     __atomic_store_n(&g_cage_block_pub[bi], 2u, __ATOMIC_RELEASE);
     if (e->fam != GC_RUN_OLD && e->fam != GC_RUN_OLD_SIZED){
-      uint32_t g0 = (uint32_t)(in >> 4);
-      gc_mark_bits_fill_run(bi, e->cls, g0, g0 + (uint32_t)((hi - e->lo) >> 4));
+      uint32_t g0 = (uint32_t)(in >> GC_GRANULE_SHIFT);
+      gc_mark_bits_fill_run(bi, e->cls, g0, g0 + (uint32_t)((hi - e->lo) >> GC_GRANULE_SHIFT));
     }
     if (e->fam == GC_RUN_PAYLOAD) continue;
     for (char* p = e->lo; p < hi; p += size){
@@ -31946,7 +32197,7 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
             while (bits){
               uint32_t g = (w << 6) + (uint32_t)__builtin_ctzll(bits);
               bits &= bits - 1u;
-              ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << 4));
+              ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << GC_GRANULE_SHIFT));
               if (h->gen != GC_GEN_FREED && !(h->flags & TS_HDR_IS_PROTO))
                 ts_proto_detach_for_publish(h);
             }
@@ -32425,7 +32676,7 @@ static void watch_read(ts_watch* w){
       for (uint32_t i = 0; i < nfrozen; i++){
         uintptr_t a; msg_get(&d, &a, 8);
         uintptr_t off = a - (uintptr_t)g_cage_base;
-        if (off >= g_cage_bytes || (a & 15u)) msg_bad();
+        if (off >= g_cage_bytes || (a & 7u)) msg_bad();
         ts_gc_header* h = (ts_gc_header*)a;
         if (!gc_kind_valid(h->kind) || h->gen > TS_GEN_OLD) msg_bad();
         if (h->kind == TS_KIND_OBJECT || h->kind == TS_KIND_ARRAY || h->kind == TS_KIND_FUNC || h->kind == TS_KIND_MAP || h->kind == TS_KIND_SET)
@@ -32442,7 +32693,7 @@ static void watch_read(ts_watch* w){
         msg_get(&d, &proto, 8);
         msg_get(&d, &dyn, 8);
         uintptr_t off = cell - (uintptr_t)g_cage_base;
-        if (off >= g_cage_bytes || (cell & 15u)) msg_bad();
+        if (off >= g_cage_bytes || (cell & 7u)) msg_bad();
         compact_ext_install((const ts_object*)cell, has_proto, proto, (ts_propmap*)dyn);
       }
       if (nshapes) prop_add_epoch_bump();
@@ -33782,11 +34033,7 @@ static int ts_headers_init_is_sequence(tsv init){
   if (ts_is_indexed_array_fast(init) || ts_is_map(init) || ts_is_set(init) || ts_is_str(init)) return 1;
   if (!ts_object_like(init)) return 0;
   tsv itf = ts_get(init, TS_KEY_WKSYM(TS_WKSYM_ITERATOR));
-  if (ts_is_callable(itf)) return 1;
-  tsv nextfn = ts_get(init, ts_intern_field("next", 4));
-  if (ts_is_callable(nextfn)) return 1;
-  tsv coro = ts_get(init, ts_coro_key());
-  return ts_is_obj(coro);
+  return ts_is_callable(itf);
 }
 
 static void ts_headers_seed_from_pair_array(tsv headers, tsv pairs){
@@ -35117,7 +35364,7 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
             while (bits){
               uint32_t g = (w << 6) + (uint32_t)__builtin_ctzll(bits);
               bits &= bits - 1u;
-              ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << 4));
+              ts_gc_header* h = (ts_gc_header*)(base + ((size_t)g << GC_GRANULE_SHIFT));
               if (h->gen == GC_GEN_FREED || (h->flags & TS_HDR_PUBLISHED)) continue;
               gc_free_cell_payload(h);
               h->gen = GC_GEN_FREED;
@@ -35184,6 +35431,9 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
   free(iso->markstack);
   free(iso->marked_nonheap);
   free(iso->weak_work);
+  free(iso->mapset_iter_entries);
+  iso->mapset_iter_entries = NULL;
+  iso->mapset_iter_cap = iso->mapset_iter_len = iso->mapset_iter_tombs = 0;
   free(iso->cq);
   free(iso->alloc_sites);
   iso->alloc_sites = NULL;

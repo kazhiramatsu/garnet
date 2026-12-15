@@ -561,6 +561,10 @@ pub struct Local {
     /// In IR version 2, a declaration-wide type fact, including nullish values.
     #[serde(default)]
     pub ty_kind: Option<String>,
+    /// Under strict_type_optimizations, true when the declared TS type can never hold
+    /// a callable function or global freezer namespace.
+    #[serde(default)]
+    pub non_callable: bool,
 }
 
 /// One captured variable in a closure. `binding` is the source cell; `cell`

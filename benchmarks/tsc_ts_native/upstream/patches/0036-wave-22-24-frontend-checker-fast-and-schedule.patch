@@ -1,0 +1,2562 @@
+diff -ruN a/packages/tsc-ts/src/compiler/ast.ts b/packages/tsc-ts/src/compiler/ast.ts
+--- a/packages/tsc-ts/src/compiler/ast.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/ast.ts	2026-12-16 01:32:08
+@@ -10607,7 +10607,7 @@
+ }
+ 
+ export function getText(node: Node): string {
+-  if (node.kind === SyntaxKind.Identifier) return (node as Identifier).text;
++  if (node.kind === SyntaxKind.Identifier) return (node as Identifier).identifierName.text;
+   return getTextSlow(node);
+ }
+ 
+diff -ruN a/packages/tsc-ts/src/compiler/binder-utilities.ts b/packages/tsc-ts/src/compiler/binder-utilities.ts
+--- a/packages/tsc-ts/src/compiler/binder-utilities.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/binder-utilities.ts	2026-12-16 01:32:08
+@@ -320,16 +320,17 @@
+ 
+ /** The text of an identifier, literal, meta property or JSX namespaced name. */
+ export function nodeText(node: Node): string {
++  if (node.kind === SyntaxKind.Identifier) return (node as Identifier).identifierName.text;
+   if (node instanceof JsxNamespacedName) {
+     const namespaced = node as JsxNamespacedName;
+-    return namespaced.namespace.text + ':' + namespaced.name.text;
++    return namespaced.namespace.identifierName.text + ':' + namespaced.name.identifierName.text;
+   }
+-  if (node instanceof MetaProperty) return (node as MetaProperty).name.text;
++  if (node instanceof MetaProperty) return (node as MetaProperty).name.identifierName.text;
+   return getText(node);
+ }
+ 
+ export function isIdentifierNamed(node: Node, name: string): boolean {
+-  return node instanceof Identifier && (node as Identifier).text === name;
++  return node.kind === SyntaxKind.Identifier && (node as Identifier).identifierName.text === name;
+ }
+ 
+ // Expressions
+diff -ruN a/packages/tsc-ts/src/compiler/binder.ts b/packages/tsc-ts/src/compiler/binder.ts
+--- a/packages/tsc-ts/src/compiler/binder.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/binder.ts	2026-12-16 01:32:09
+@@ -406,12 +406,6 @@
+   blockScopeContainer: Node;
+   lastContainer: Node | undefined;
+   currentFlow: FlowNode;
+-  /**
+-   * `currentFlow` as an optional value, shared by the nodes that store it: natively, converting a
+-   * `FlowNode` to `FlowNode | undefined` allocates.
+-   */
+-  private storedFlow: FlowNode;
+-  private storedFlowValue: FlowNode | undefined;
+   currentBreakTarget: FlowNode | undefined;
+   currentContinueTarget: FlowNode | undefined;
+   currentReturnTarget: FlowNode | undefined;
+@@ -448,8 +442,6 @@
+     this.blockScopeContainer = file;
+     this.lastContainer = undefined;
+     this.currentFlow = this.unreachableFlow;
+-    this.storedFlow = this.unreachableFlow;
+-    this.storedFlowValue = this.unreachableFlow;
+     this.currentBreakTarget = undefined;
+     this.currentContinueTarget = undefined;
+     this.currentReturnTarget = undefined;
+@@ -475,15 +467,6 @@
+     return false;
+   }
+ 
+-  /** `currentFlow`, for storing in a node's `flowNode`. */
+-  currentFlowValue(): FlowNode | undefined {
+-    if (this.storedFlow !== this.currentFlow) {
+-      this.storedFlow = this.currentFlow;
+-      this.storedFlowValue = this.currentFlow;
+-    }
+-    return this.storedFlowValue;
+-  }
+-
+   newSymbol(flags: SymbolFlags, name: string): Symbol {
+     this.symbolCount++;
+     return new Symbol(flags, name);
+@@ -506,9 +489,14 @@
+   ): Symbol {
+     let name: string;
+     if (parent !== undefined) {
+-      const isDefaultExport =
+-        hasSyntacticModifier(node, ModifierFlags.Default) ||
+-        (node.kind === SyntaxKind.ExportSpecifier && moduleExportNameIsDefault(getName(node)!));
++      const k = node.kind;
++      let isDefaultExport = false;
++      if (k >= SyntaxKind.FunctionDeclaration && k <= SyntaxKind.MissingDeclaration) {
++        isDefaultExport =
++          k === SyntaxKind.ExportSpecifier
++            ? moduleExportNameIsDefault(getName(node)!)
++            : hasSyntacticModifier(node, ModifierFlags.Default);
++      }
+       name = isDefaultExport ? InternalSymbolName.Default : this.getDeclarationName(node);
+     } else {
+       name = this.getDeclarationName(node);
+@@ -668,10 +656,12 @@
+ 
+   /** The symbol name of a declaration. Computed names must be literals or well-known symbols. */
+   getDeclarationName(node: Node): string {
+-    if (node instanceof ExportAssignment)
++    if (node.kind === SyntaxKind.ExportAssignment)
+       return (node as ExportAssignment).isExportEquals ? InternalSymbolName.ExportEquals : InternalSymbolName.Default;
+     const name = getNameOfDeclaration(node);
+     if (name !== undefined) {
++      if (name.kind === SyntaxKind.Identifier && node.kind !== SyntaxKind.ModuleDeclaration)
++        return (name as Identifier).identifierName.text;
+       if (isAmbientModule(node)) {
+         if (isGlobalScopeAugmentation(node)) return InternalSymbolName.Global;
+         const moduleName = nodeText(name);
+@@ -914,27 +904,30 @@
+     // the container's locals; anonymous declarations like type literals go in no table.
+     switch (node.kind) {
+       case SyntaxKind.Identifier:
+-        if (node instanceof ReferenceIdentifier) node.flowNode = this.currentFlowValue();
+-        if ((node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) === 0)
++        if (node instanceof ReferenceIdentifier) node.flowNode = this.currentFlow;
++        if (
++          ((node as Identifier).identifierName.flags & 3) !== 0 &&
++          (node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) === 0
++        )
+           this.checkContextualIdentifier(node as Identifier);
+         break;
+       case SyntaxKind.ThisKeyword:
+       case SyntaxKind.SuperKeyword:
+         if (node.kind === SyntaxKind.ThisKeyword) this.seenThisKeyword = true;
+-        if (node instanceof KeywordExpression) (node as KeywordExpression).flowNode = this.currentFlowValue();
++        if (node instanceof KeywordExpression) (node as KeywordExpression).flowNode = this.currentFlow;
+         break;
+       case SyntaxKind.QualifiedName:
+-        if (isPartOfTypeQuery(node)) (node as QualifiedName).flowNode = this.currentFlowValue();
++        if (isPartOfTypeQuery(node)) (node as QualifiedName).flowNode = this.currentFlow;
+         break;
+       case SyntaxKind.MetaProperty:
+-        (node as MetaProperty).flowNode = this.currentFlowValue();
++        (node as MetaProperty).flowNode = this.currentFlow;
+         break;
+       case SyntaxKind.PrivateIdentifier:
+         this.checkPrivateIdentifier(node);
+         break;
+       case SyntaxKind.PropertyAccessExpression:
+       case SyntaxKind.ElementAccessExpression:
+-        if (isNarrowableReference(node)) setFlowNode(node, this.currentFlowValue());
++        if (isNarrowableReference(node)) setFlowNode(node, this.currentFlow);
+         break;
+       case SyntaxKind.BinaryExpression:
+         switch (getAssignmentDeclarationKind(node)) {
+@@ -993,7 +986,7 @@
+         this.bindVariableDeclarationOrBindingElement(node);
+         break;
+       case SyntaxKind.BindingElement:
+-        (node as BindingElement).flowNode = this.currentFlowValue();
++        (node as BindingElement).flowNode = this.currentFlow;
+         this.bindVariableDeclarationOrBindingElement(node);
+         break;
+       case SyntaxKind.PropertyDeclaration:
+@@ -1297,7 +1290,7 @@
+       return;
+     }
+     if (node.kind >= SyntaxKind.FirstStatement && node.kind <= SyntaxKind.LastStatement)
+-      setFlowNode(node, this.currentFlowValue());
++      setFlowNode(node, this.currentFlow);
+     switch (node.kind) {
+       case SyntaxKind.WhileStatement:
+         this.bindWhileStatement(node as WhileStatement);
+@@ -2273,7 +2266,7 @@
+   bindFunctionExpression(node: Node): void {
+     if (!this.file.isDeclarationFile && (node.flags & NodeFlags.Ambient) === 0 && isAsyncFunction(node))
+       this.emitFlags |= NodeFlags.HasAsyncFunctions;
+-    setFlowNode(node, this.currentFlowValue());
++    setFlowNode(node, this.currentFlow);
+     let bindingName: string = InternalSymbolName.Function;
+     if (node instanceof FunctionExpression) {
+       const name = (node as FunctionExpression).name;
+@@ -2312,7 +2305,7 @@
+   bindPropertyOrMethodOrAccessor(node: Node, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags): void {
+     if (!this.file.isDeclarationFile && (node.flags & NodeFlags.Ambient) === 0 && isAsyncFunction(node))
+       this.emitFlags |= NodeFlags.HasAsyncFunctions;
+-    if (isObjectLiteralOrClassExpressionMethodOrAccessor(node)) setFlowNode(node, this.currentFlowValue());
++    if (isObjectLiteralOrClassExpressionMethodOrAccessor(node)) setFlowNode(node, this.currentFlow);
+     if (hasDynamicName(node)) this.bindAnonymousDeclaration(node, symbolFlags, InternalSymbolName.Computed);
+     else this.declareSymbolAndAddToSymbolTable(node, symbolFlags, symbolExcludes);
+   }
+diff -ruN a/packages/tsc-ts/src/compiler/checker-contextual.ts b/packages/tsc-ts/src/compiler/checker-contextual.ts
+--- a/packages/tsc-ts/src/compiler/checker-contextual.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/checker-contextual.ts	2026-12-16 01:18:56
+@@ -252,6 +252,49 @@
+  * flow analysis revisits a `finally` block with the antecedents of one outgoing path: the flow
+  * state differs from the one the earlier check of the block saw.
+  */
++// Precomputed parent-kind classification for isCheckedWithoutContextualType:
++// 0 = always context-free (return true), 1 = always contextually typed (return false), 2 = inspect parent.
++const contextualParentKind = new Uint8Array(SyntaxKind.Count);
++{
++  const alwaysFalse = [
++    SyntaxKind.ArrowFunction,
++    SyntaxKind.ReturnStatement,
++    SyntaxKind.YieldExpression,
++    SyntaxKind.AwaitExpression,
++    SyntaxKind.Decorator,
++    SyntaxKind.AsExpression,
++    SyntaxKind.TypeAssertionExpression,
++    SyntaxKind.SatisfiesExpression,
++    SyntaxKind.ExportAssignment,
++    SyntaxKind.PropertyAssignment,
++    SyntaxKind.ShorthandPropertyAssignment,
++    SyntaxKind.SpreadAssignment,
++    SyntaxKind.ArrayLiteralExpression,
++    SyntaxKind.ParenthesizedExpression,
++    SyntaxKind.NonNullExpression,
++    SyntaxKind.JsxExpression,
++    SyntaxKind.JsxAttribute,
++    SyntaxKind.JsxSpreadAttribute,
++    SyntaxKind.JsxOpeningElement,
++    SyntaxKind.JsxSelfClosingElement,
++  ];
++  for (let i = 0; i < alwaysFalse.length; i++) contextualParentKind[alwaysFalse[i]!] = 1;
++  const checkParent = [
++    SyntaxKind.VariableDeclaration,
++    SyntaxKind.Parameter,
++    SyntaxKind.PropertyDeclaration,
++    SyntaxKind.PropertySignature,
++    SyntaxKind.BindingElement,
++    SyntaxKind.CallExpression,
++    SyntaxKind.NewExpression,
++    SyntaxKind.ObjectLiteralExpression,
++    SyntaxKind.BinaryExpression,
++    SyntaxKind.ConditionalExpression,
++    SyntaxKind.TemplateSpan,
++  ];
++  for (let i = 0; i < checkParent.length; i++) contextualParentKind[checkParent[i]!] = 2;
++}
++
+ export function isCheckedWithoutContextualType(c: Checker, node: Node): boolean {
+   if (c.flowLoopStack.length !== 0) return false;
+   if (c.flowReduceLabels.length !== 0) return false;
+@@ -260,6 +303,13 @@
+   if (caches.activeInferenceCount !== 0 && getInferenceContext(c, node) !== undefined) return false;
+   const parent = node.parent;
+   if (parent === undefined) return true;
++  const pk = contextualParentKind[parent.kind]! | 0;
++  if (pk === 0) return true;
++  if (pk === 1) return false;
++  return isCheckedWithoutContextualTypeSlow(node, parent);
++}
++
++function isCheckedWithoutContextualTypeSlow(node: Node, parent: Node): boolean {
+   switch (parent.kind) {
+     case SyntaxKind.VariableDeclaration:
+     case SyntaxKind.Parameter:
+@@ -313,27 +363,6 @@
+       const template = parent.parent!;
+       return template.parent === undefined || template.parent.kind !== SyntaxKind.TaggedTemplateExpression;
+     }
+-    case SyntaxKind.ArrowFunction:
+-    case SyntaxKind.ReturnStatement:
+-    case SyntaxKind.YieldExpression:
+-    case SyntaxKind.AwaitExpression:
+-    case SyntaxKind.Decorator:
+-    case SyntaxKind.AsExpression:
+-    case SyntaxKind.TypeAssertionExpression:
+-    case SyntaxKind.SatisfiesExpression:
+-    case SyntaxKind.ExportAssignment:
+-    case SyntaxKind.PropertyAssignment:
+-    case SyntaxKind.ShorthandPropertyAssignment:
+-    case SyntaxKind.SpreadAssignment:
+-    case SyntaxKind.ArrayLiteralExpression:
+-    case SyntaxKind.ParenthesizedExpression:
+-    case SyntaxKind.NonNullExpression:
+-    case SyntaxKind.JsxExpression:
+-    case SyntaxKind.JsxAttribute:
+-    case SyntaxKind.JsxSpreadAttribute:
+-    case SyntaxKind.JsxOpeningElement:
+-    case SyntaxKind.JsxSelfClosingElement:
+-      return false;
+   }
+   return true;
+ }
+@@ -940,6 +969,9 @@
+   return mapContextualPropertyUnion(c, t as UnionType, name, nameType);
+ }
+ 
++const emptyConstituentIndices = new Int32Array(0);
++const contextualPropCandidateFlags = TypeFlags.Object | TypeFlags.Intersection | TypeFlags.Union | TypeFlags.Never;
++
+ function mapContextualPropertyUnion(
+   c: Checker,
+   union: UnionType,
+@@ -949,16 +981,69 @@
+   const origin = union.origin;
+   const types =
+     origin !== undefined && (origin.flags & TypeFlags.Union) !== 0 ? (origin as UnionType).types : union.types;
+-  let mapped: Type[] | undefined;
+   const len = types.length;
++  const canCache = len >= 4 && nameType === undefined && c.resolutionDepth === 0;
++  let unionMap: Map<string, Int32Array> | undefined;
++  if (canCache) {
++    let cache = c.contextualUnionPropCache;
++    if (cache !== undefined) {
++      unionMap = cache.get(union);
++      if (unionMap !== undefined) {
++        const cached = unionMap.get(name);
++        if (cached !== undefined) {
++          const clen = cached.length;
++          if (clen === 0) return undefined;
++          const mapped = c.freeTypeLists.pop() ?? [];
++          for (let k = 0; k < clen; k++) {
++            const s = types[cached[k]!]!;
++            const m =
++              (s.flags & TypeFlags.Union) !== 0
++                ? mapContextualPropertyUnion(c, s as UnionType, name, undefined)
++                : (s.flags & TypeFlags.Never) !== 0
++                  ? s
++                  : getTypeOfPropertyOfContextualConstituent(c, s, name, undefined);
++            if (m !== undefined) mapped.push(m);
++          }
++          if (mapped.length === 0) {
++            recycleTypeList(c, mapped);
++            return undefined;
++          }
++          const res = getUnionTypeEx(c, mapped, UnionReduction.None, undefined, undefined);
++          recycleTypeList(c, mapped);
++          return res;
++        }
++      }
++    }
++  }
++  let mapped: Type[] | undefined;
++  let activeIndices: number[] | undefined;
+   for (let i = 0; i < len; i++) {
+     const s = types[i]!;
+-    const m =
+-      (s.flags & TypeFlags.Union) !== 0
+-        ? mapContextualPropertyUnion(c, s as UnionType, name, nameType)
+-        : (s.flags & TypeFlags.Never) !== 0
+-          ? s
+-          : getTypeOfPropertyOfContextualConstituent(c, s, name, nameType);
++    const sf = s.flags;
++    let m: Type | undefined;
++    if ((sf & contextualPropCandidateFlags) === 0) {
++      m = undefined;
++    } else if ((sf & TypeFlags.Union) !== 0) {
++      m = mapContextualPropertyUnion(c, s as UnionType, name, nameType);
++      if (canCache && (m !== undefined || c.resolutionDepth !== 0)) {
++        if (activeIndices === undefined) activeIndices = [];
++        activeIndices.push(i);
++      }
++    } else if ((sf & TypeFlags.Never) !== 0) {
++      m = s;
++      if (canCache) {
++        if (activeIndices === undefined) activeIndices = [];
++        activeIndices.push(i);
++      }
++    } else {
++      const saveTypes = canCache ? c.typeCount : 0;
++      const saveInst = canCache ? c.instantiationCount : 0;
++      m = getTypeOfPropertyOfContextualConstituent(c, s, name, nameType);
++      if (canCache && (m !== undefined || c.typeCount !== saveTypes || c.instantiationCount !== saveInst)) {
++        if (activeIndices === undefined) activeIndices = [];
++        activeIndices.push(i);
++      }
++    }
+     if (mapped !== undefined) {
+       if (m !== undefined) mapped.push(m);
+     } else if (m !== s) {
+@@ -967,6 +1052,24 @@
+       if (m !== undefined) mapped.push(m);
+     }
+   }
++  if (canCache && c.resolutionDepth === 0) {
++    let cache = c.contextualUnionPropCache;
++    if (cache === undefined) {
++      cache = new Map();
++      c.contextualUnionPropCache = cache;
++    }
++    if (unionMap === undefined) {
++      unionMap = new Map();
++      cache.set(union, unionMap);
++    }
++    if (activeIndices === undefined) {
++      unionMap.set(name, emptyConstituentIndices);
++    } else if (activeIndices.length < len) {
++      const packed = new Int32Array(activeIndices.length);
++      for (let k = 0; k < activeIndices.length; k++) packed[k] = activeIndices[k]!;
++      unionMap.set(name, packed);
++    }
++  }
+   if (mapped === undefined) return union;
+   if (mapped.length === 0) {
+     recycleTypeList(c, mapped);
+@@ -1101,11 +1204,13 @@
+     const restType = getElementTypeOfSliceOfTupleType(c, t, tupleTargetOf(t).fixedLength, 0, false, true);
+     if (restType !== undefined) return restType;
+   }
+-  const info = findApplicableIndexInfo(
+-    c,
+-    getIndexInfosOfStructuredType(c, t),
+-    nameType ?? getStringLiteralType(c, name),
+-  );
++  const indexInfos = getIndexInfosOfStructuredType(c, t);
++  if (c.fastMode) {
++    if (indexInfos.length === 0) return undefined;
++    if (nameType === undefined && indexInfos.length === 1 && indexInfos[0]!.keyType === c.stringType)
++      return indexInfos[0]!.valueType;
++  }
++  const info = findApplicableIndexInfo(c, indexInfos, nameType ?? getStringLiteralType(c, name));
+   return info !== undefined ? info.valueType : undefined;
+ }
+ 
+@@ -1431,7 +1536,13 @@
+ function getTypeOfPropertyOrIndexSignatureOfType(c: Checker, t: Type, name: string): Type | undefined {
+   const prop = getPropertyOfType(c, t, name);
+   if (prop !== undefined) return getTypeOfSymbol(c, prop);
+-  const info = findApplicableIndexInfo(c, getIndexInfosOfStructuredType(c, t), getStringLiteralType(c, name));
++  const indexInfos = getIndexInfosOfStructuredType(c, t);
++  if (c.fastMode) {
++    if (indexInfos.length === 0) return undefined;
++    if (indexInfos.length === 1 && indexInfos[0]!.keyType === c.stringType)
++      return getOptionalType(c, indexInfos[0]!.valueType, true);
++  }
++  const info = findApplicableIndexInfo(c, indexInfos, getStringLiteralType(c, name));
+   return info !== undefined ? getOptionalType(c, info.valueType, true) : undefined;
+ }
+ 
+diff -ruN a/packages/tsc-ts/src/compiler/checker-expressions.ts b/packages/tsc-ts/src/compiler/checker-expressions.ts
+--- a/packages/tsc-ts/src/compiler/checker-expressions.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/checker-expressions.ts	2026-12-16 00:19:12
+@@ -96,6 +96,7 @@
+   getWidenedLiteralType,
+   getWidenedUniqueESSymbolType,
+   isErrorType,
++  isFreshLiteralType,
+   isTupleType,
+   someType,
+   typesOf,
+@@ -395,6 +396,12 @@
+ 
+ export function checkExpressionForMutableLocationEx(c: Checker, node: Node, checkMode: CheckMode): Type {
+   const t = checkExpressionEx(c, node, checkMode);
++  if (c.fastMode) {
++    // Only fresh literals, unique symbols, or unions containing them can change under const/widening.
++    const f = t.flags;
++    if ((f & (TypeFlags.Freshable | TypeFlags.UniqueESSymbol | TypeFlags.Union)) === 0) return t;
++    if ((f & TypeFlags.Freshable) !== 0 && !isFreshLiteralType(t)) return t;
++  }
+   if (isConstContext(c, node)) return getRegularTypeOfLiteralType(c, t);
+   // An asserted type is kept as written.
+   if (isTypeAssertion(node)) return t;
+diff -ruN a/packages/tsc-ts/src/compiler/checker-jsx.ts b/packages/tsc-ts/src/compiler/checker-jsx.ts
+--- a/packages/tsc-ts/src/compiler/checker-jsx.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/checker-jsx.ts	2026-12-16 00:38:43
+@@ -624,10 +624,12 @@
+       links.resolvedSymbol = intrinsicProp;
+       return intrinsicProp;
+     }
+-    const info = getApplicableIndexInfo(c, intrinsicElementsType, getStringLiteralType(c, propName));
++    const info = c.fastMode
++      ? getApplicableIndexInfoForName(c, intrinsicElementsType, propName)
++      : getApplicableIndexInfo(c, intrinsicElementsType, getStringLiteralType(c, propName));
+     if (
+       (info !== undefined && info !== c.anyBaseTypeIndexInfo) ||
+-      getApplicableIndexInfoForName(c, intrinsicElementsType, propName) !== undefined
++      (!c.fastMode && getApplicableIndexInfoForName(c, intrinsicElementsType, propName) !== undefined)
+     ) {
+       links.jsxFlags |= JsxFlags.IntrinsicIndexedElement;
+       links.resolvedSymbol = intrinsicElementsType.symbol ?? c.unknownSymbol;
+diff -ruN a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+--- a/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-15 07:19:49
++++ b/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-16 01:02:50
+@@ -180,6 +180,7 @@
+   hasDeclaration,
+   InstantiatedSymbol,
+   InternalSymbolName,
++  internalSymbolNamePrefix,
+   setDeclarations,
+   Symbol,
+   SymbolFlags,
+@@ -532,18 +533,42 @@
+ 
+   /** The own member `name` as in tsgo's instantiated table, or undefined. */
+   ownMember(name: string): Symbol | undefined {
+-    if (this.sourceMembers.length === 0) return undefined;
++    const src = this.sourceMembers;
++    const srcLen = src.length | 0;
++    if (srcLen === 0) return undefined;
+     const first = this.firstInstantiated;
+     if (first !== undefined && first.name === name) return first;
+     const second = this.secondInstantiated;
+     if (second !== undefined && second.name === name) return second;
+-    const position = this.positions.get(name);
+-    if (position === undefined) return undefined;
+-    const pos = position | 0;
++    return this.ownMemberAfterCache(name, src, srcLen, first, second);
++  }
++
++  private ownMemberAfterCache(
++    name: string,
++    src: Symbol[],
++    srcLen: number,
++    first: Symbol | undefined,
++    second: Symbol | undefined,
++  ): Symbol | undefined {
++    srcLen = srcLen | 0;
++    let pos = -1;
++    if (srcLen <= 3) {
++      for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
++        if (src[i]!.name === name) {
++          pos = i;
++          break;
++        }
++      }
++      if (pos < 0) return undefined;
++    } else {
++      const position = this.positions.get(name);
++      if (position === undefined) return undefined;
++      pos = position | 0;
++    }
+     const word = (pos < 16 ? this.state0 : this.states[pos >> 4]!) | 0;
+     const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+     if (st === MemberState.Skipped) return undefined;
+-    const source = this.sourceMembers[pos]!;
++    const source = src[pos]!;
+     if (st === MemberState.Kept) {
+       if (first !== undefined && second !== undefined) return source;
+       return this.ownMemberCacheKept(pos, source, first === undefined);
+@@ -597,8 +622,12 @@
+     if (first !== undefined && first.name === name) return first;
+     const second = this.secondInstantiated;
+     if (second !== undefined && second.name === name) return second;
+-    if ((this.baseAndFlags >>> 8) === 0) return this.ownMember(name);
+-    return this.getSlow(name);
++    const src = this.sourceMembers;
++    const srcLen = src.length | 0;
++    if ((this.baseAndFlags >>> 8) === 0) {
++      return srcLen === 0 ? undefined : this.ownMemberAfterCache(name, src, srcLen, first, second);
++    }
++    return this.getSlow(name, src, srcLen, first, second);
+   }
+ 
+   /** Looks up `name` in inherited bases only, after the caller already proved no own member matches. */
+@@ -633,10 +662,18 @@
+     return existing;
+   }
+ 
+-  private getSlow(name: string): Symbol | undefined {
+-    const existing = this.ownMember(name);
+-    // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
+-    if (existing !== undefined) return existing;
++  private getSlow(
++    name: string,
++    src: Symbol[],
++    srcLen: number,
++    first: Symbol | undefined,
++    second: Symbol | undefined,
++  ): Symbol | undefined {
++    if (srcLen !== 0) {
++      const existing = this.ownMemberAfterCache(name, src, srcLen, first, second);
++      // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
++      if (existing !== undefined) return existing;
++    }
+     return this.getInheritedOnly(name);
+   }
+ 
+@@ -645,13 +682,24 @@
+    * Own members in `PendingInstantiatedMembers` are guaranteed to have `SymbolFlags.Value`.
+    */
+   hasMember(name: string): boolean {
+-    if (this.sourceMembers.length !== 0) {
++    const src = this.sourceMembers;
++    const srcLen = src.length | 0;
++    if (srcLen !== 0) {
+       const first = this.firstInstantiated;
+       if (first !== undefined && first.name === name) return true;
+       const second = this.secondInstantiated;
+       if (second !== undefined && second.name === name) return true;
+-      const position = this.positions.get(name);
+-      if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
++      if (srcLen <= 3) {
++        for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
++          if (src[i]!.name === name) {
++            if (this.state(i) !== MemberState.Skipped) return true;
++            break;
++          }
++        }
++      } else {
++        const position = this.positions.get(name);
++        if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
++      }
+     }
+     const count = this.baseAndFlags >>> 8;
+     if (count === 0) return false;
+@@ -1503,7 +1551,10 @@
+   return getIndexInfosOfIndexSymbol(c, indexSymbol, [...getMembersOfSymbol(c, symbol).values()]);
+ }
+ 
++const internalSymbolNamePrefixCode = internalSymbolNamePrefix.charCodeAt(0) | 0;
++
+ function isStaticPrivateIdentifierProperty(symbol: Symbol): boolean {
++  if (symbol.name.length === 0 || (symbol.name.charCodeAt(0) | 0) !== internalSymbolNamePrefixCode) return false;
+   const d = symbol.valueDeclaration;
+   if (d === undefined) return false;
+   const name = getName(d);
+@@ -2616,46 +2667,65 @@
+   skipObjectFunctionPropertyAugment: boolean,
+   includeTypeOnlyMembers: boolean,
+ ): Symbol | undefined {
+-  let hit = pending.firstInstantiated;
+-  if (hit === undefined || hit.name !== name) {
+-    const second = pending.secondInstantiated;
+-    hit = second !== undefined && second.name === name ? second : undefined;
+-  }
+-  if (hit === undefined) {
+-    const position = pending.positions.get(name);
+-    if (position === undefined) {
+-      if ((pending.baseAndFlags >>> 8) !== 0) {
+-        return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++  const src = pending.sourceMembers;
++  const srcLen = src.length | 0;
++  let hit: Symbol | undefined;
++  if (srcLen === 0) {
++    if ((pending.baseAndFlags >>> 8) !== 0) {
++      return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++    }
++  } else {
++    hit = pending.firstInstantiated;
++    if (hit === undefined || hit.name !== name) {
++      const second = pending.secondInstantiated;
++      hit = second !== undefined && second.name === name ? second : undefined;
++    }
++    if (hit === undefined) {
++      let pos = -1;
++      if (srcLen <= 3) {
++        for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
++          if (src[i]!.name === name) {
++            pos = i;
++            break;
++          }
++        }
++      } else {
++        const position = pending.positions.get(name);
++        if (position !== undefined) pos = position | 0;
+       }
+-    } else {
+-      const pos = position | 0;
+-      const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+-      const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+-      if (st === MemberState.Kept) {
+-        hit = pending.sourceMembers[pos]!;
+-        if (
+-          includeTypeOnlyMembers ||
+-          ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+-            (hit.flags & SymbolFlags.Value) !== 0)
+-        ) {
+-          if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
+-          return rememberPendingHit(pending, hit, pos);
++      if (pos < 0) {
++        if ((pending.baseAndFlags >>> 8) !== 0) {
++          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+         }
+-      } else if (st === MemberState.Instantiated) {
+-        const byPos = pending.instantiatedByPos;
+-        if (byPos !== undefined) hit = byPos[pos];
+-        if (hit === undefined)
+-          return finishPendingInstantiate(
+-            c,
+-            t,
+-            pending,
+-            name,
+-            pos,
+-            skipObjectFunctionPropertyAugment,
+-            includeTypeOnlyMembers,
+-          );
+-      } else if ((pending.baseAndFlags >>> 8) !== 0) {
+-        return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++      } else {
++        const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
++        const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
++        if (st === MemberState.Kept) {
++          hit = src[pos]!;
++          if (
++            includeTypeOnlyMembers ||
++            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++              (hit.flags & SymbolFlags.Value) !== 0)
++          ) {
++            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
++            return rememberPendingHit(pending, hit, pos);
++          }
++        } else if (st === MemberState.Instantiated) {
++          const byPos = pending.instantiatedByPos;
++          if (byPos !== undefined) hit = byPos[pos];
++          if (hit === undefined)
++            return finishPendingInstantiate(
++              c,
++              t,
++              pending,
++              name,
++              pos,
++              skipObjectFunctionPropertyAugment,
++              includeTypeOnlyMembers,
++            );
++        } else if ((pending.baseAndFlags >>> 8) !== 0) {
++          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++        }
+       }
+     }
+   }
+@@ -3205,13 +3275,40 @@
+   let mergedInstantiations = false;
+   for (const current of containingType.types) {
+     let t: Type;
++    let prop: Symbol | undefined;
+     if (current.flags === TypeFlags.Object && (current.objectFlags & ObjectFlags.Mapped) === 0) {
+       t = current;
++      if ((current.objectFlags & ObjectFlags.MembersResolved) !== 0) {
++        const resolved = current as StructuredType;
++        if (resolved.pendingMembers === undefined) {
++          const members = resolved.membersValue;
++          const sym = members !== undefined ? members.get(name) : undefined;
++          if (sym !== undefined) {
++            const tSym = current.symbol;
++            if (
++              (tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) &&
++              (sym.flags & SymbolFlags.Value) !== 0
++            ) {
++              prop = sym;
++            } else {
++              prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
++            }
++          } else if (skipObjectFunctionPropertyAugment) {
++            prop = undefined;
++          } else {
++            prop = getPropertyOfTypeEx(c, t, name, false, false);
++          }
++        } else {
++          prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
++        }
++      } else {
++        prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
++      }
+     } else {
+       t = getApparentType(c, current);
+       if (isErrorType(c, t) || (t.flags & TypeFlags.Never) !== 0) continue;
++      prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
+     }
+-    const prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
+     if (prop !== undefined) {
+       const modifiers = getDeclarationModifierFlagsFromSymbol(c, prop, false);
+       const writeModifiers =
+@@ -3507,6 +3604,13 @@
+ }
+ 
+ export function getApplicableIndexInfoForName(c: Checker, t: Type, name: string): IndexInfo | undefined {
++  if (c.fastMode) {
++    const indexInfos = getIndexInfosOfType(c, t);
++    if (indexInfos.length === 0) return undefined;
++    const late = isLateBoundName(name);
++    if (!late && indexInfos.length === 1 && indexInfos[0]!.keyType === c.stringType) return indexInfos[0];
++    return findApplicableIndexInfo(c, indexInfos, late ? c.esSymbolType : getStringLiteralType(c, name));
++  }
+   return getApplicableIndexInfo(c, t, isLateBoundName(name) ? c.esSymbolType : getStringLiteralType(c, name));
+ }
+ 
+@@ -3767,6 +3871,38 @@
+     return false;
+   }
+   const skipped = getCostliestConstituent(c, t);
++  let skippedType: Type | undefined;
++  if (skipped !== undefined) {
++    skippedType = getApparentType(c, skipped);
++    if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
++  }
++  // Common 2-constituent intersection: probe the costliest constituent directly without a Map.
++  if (t.types.length === 2 && skipped !== undefined && skippedType !== undefined) {
++    const other = t.types[0] === skipped ? t.types[1]! : t.types[0]!;
++    const skippedPlainMembers =
++      skippedType.flags === TypeFlags.Object &&
++      (skippedType.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved &&
++      (skippedType as StructuredType).pendingMembers === undefined &&
++      (skippedType.symbol === undefined || (skippedType.symbol.flags & SymbolFlags.ValueModule) === 0)
++        ? (skippedType as StructuredType).membersValue
++        : undefined;
++    for (const prop of getPropertiesOfType(c, other)) {
++      let skippedProp: Symbol | undefined;
++      if (skippedPlainMembers !== undefined) {
++        const hit = skippedPlainMembers.get(prop.name);
++        if (hit !== undefined) {
++          skippedProp = (hit.flags & SymbolFlags.Value) !== 0 ? hit : getPropertyOfTypeEx(c, skippedType, prop.name, true, false);
++        }
++      } else {
++        skippedProp = getPropertyOfTypeEx(c, skippedType, prop.name, true, false);
++      }
++      if (skippedProp === undefined || skippedProp === prop) continue;
++      if (!isLiteralOrPrivateProperty(c, prop) && !isLiteralOrPrivateProperty(c, skippedProp)) continue;
++      const combined = getPropertyOfUnionOrIntersectionType(c, t, prop.name, true);
++      if (combined !== undefined && isNeverReducedProperty(c, combined)) return true;
++    }
++    return false;
++  }
+   // The other constituents' properties by name, without repeating a symbol.
+   // Most names appear in a single constituent: keep a single Symbol directly to avoid 1-element arrays.
+   let byName = c.neverPropByName;
+@@ -3785,11 +3921,6 @@
+       }
+     }
+   }
+-  let skippedType: Type | undefined;
+-  if (skipped !== undefined) {
+-    skippedType = getApparentType(c, skipped);
+-    if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
+-  }
+   let foundNever = false;
+   for (const [name, entry] of byName) {
+     let hasLiteralOrPrivate = false;
+@@ -3818,7 +3949,12 @@
+ }
+ 
+ function isLiteralOrPrivateProperty(c: Checker, prop: Symbol): boolean {
+-  if ((getDeclarationModifierFlagsFromSymbol(c, prop, false) & ModifierFlags.Private) !== 0) return true;
++  if (
++    ((prop.checkFlags & CheckFlags.Synthetic) !== 0 ||
++      (prop.parent !== undefined && (prop.parent.flags & SymbolFlags.Class) !== 0)) &&
++    (getDeclarationModifierFlagsFromSymbol(c, prop, false) & ModifierFlags.Private) !== 0
++  )
++    return true;
+   const t = getTypeOfSymbol(c, prop);
+   return isLiteralType(t) || isPatternLiteralType(c, t);
+ }
+diff -ruN a/packages/tsc-ts/src/compiler/checker-narrowing.ts b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts	2026-12-15 05:52:02
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts	2026-12-16 01:32:08
+@@ -2985,21 +2985,22 @@
+   const tk = target.kind;
+   if (sk === SyntaxKind.Identifier) {
+     if (tk === SyntaxKind.Identifier) {
+-      const sText = (source as Identifier).text;
++      const sName = (source as Identifier).identifierName;
++      const sText = sName.text;
+       if (sText !== 'this') {
+         if (source === target) return true;
+-        const tText = (target as Identifier).text;
+-        if (sText !== tText) {
++        const tName = (target as Identifier).identifierName;
++        if (sName === tName || sText === tName.text) {
+           const sSym = c.resolvedSymbols.get(source.id);
+-          if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
+-          const tSym = c.resolvedSymbols.get(target.id);
+-          if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
+-        } else {
+-          const sSym = c.resolvedSymbols.get(source.id);
+           if (sSym !== undefined) {
+             const tSym = c.resolvedSymbols.get(target.id);
+             if (tSym !== undefined) return sSym === tSym;
+           }
++        } else {
++          const sSym = c.resolvedSymbols.get(source.id);
++          if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
++          const tSym = c.resolvedSymbols.get(target.id);
++          if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
+         }
+       }
+       return isMatchingReferenceSlow(c, source, target);
+@@ -3012,12 +3013,11 @@
+         tk === SyntaxKind.VariableDeclaration
+           ? (target as VariableDeclaration).name
+           : (target as BindingElement).name;
+-      if (
+-        name !== undefined &&
+-        name.kind === SyntaxKind.Identifier &&
+-        (name as Identifier).text !== (source as Identifier).text
+-      )
+-        return false;
++      if (name !== undefined && name.kind === SyntaxKind.Identifier) {
++        const nName = (name as Identifier).identifierName;
++        const sName = (source as Identifier).identifierName;
++        if (nName !== sName && nName.text !== sName.text) return false;
++      }
+       return isMatchingReferenceSlow(c, source, target);
+     }
+     if (
+diff -ruN a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-15 05:27:37
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-15 19:16:09
+@@ -62,7 +62,7 @@
+   TypeReference,
+   UnionOrIntersectionType,
+ } from './checker-types.js';
+-import { compareSymbols } from './checker-type-factory.js';
++import { compareSymbols, getNodeFileIndex } from './checker-type-factory.js';
+ import { getDeclaredTypeOfSymbol } from './checker-declared-types.js';
+ import { symbolToString } from './type-printer.js';
+ import { getTypeOfSymbol } from './checker-symbol-types.js';
+@@ -2202,7 +2202,39 @@
+     }
+     return;
+   }
+-  symbols.sort((a, b) => compareSymbols(c, a, b));
++  // Precompute (fileIndex, pos) once per symbol so the O(N log N) sort compares integers
++  // instead of walking parent chains / fileIndex on every comparison (`tsrs` Round 4).
++  const fileIdx = new Int32Array(len);
++  const declPos = new Int32Array(len);
++  const indices: number[] = new Array<number>(len);
++  let lastParent: Node | undefined;
++  let lastFile = 0;
++  for (let i = 0; i < len; i++) {
++    indices[i] = i;
++    const d = symbols[i]!.declaration;
++    if (d !== undefined) {
++      const p = d.parent;
++      if (p !== undefined && p === lastParent) {
++        fileIdx[i] = lastFile;
++      } else {
++        lastParent = p;
++        lastFile = getNodeFileIndex(c, d);
++        fileIdx[i] = lastFile;
++      }
++      declPos[i] = d.pos | 0;
++    } else {
++      fileIdx[i] = 0x7fffffff;
++      declPos[i] = 0x7fffffff;
++    }
++  }
++  indices.sort(
++    (a, b) =>
++      fileIdx[a]! - fileIdx[b]! ||
++      declPos[a]! - declPos[b]! ||
++      compareSymbols(c, symbols[a]!, symbols[b]!),
++  );
++  const copy = symbols.slice();
++  for (let i = 0; i < len; i++) symbols[i] = copy[indices[i]!]!;
+ }
+ 
+ // ---- Entity names
+diff -ruN a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-15 05:27:37
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 00:36:57
+@@ -45,6 +45,7 @@
+   ArrayTypeMapper,
+   ArrayToSingleTypeMapper,
+   MergedTypeMapper,
++  PrependTypeMapper,
+   SimpleTypeMapper,
+   type ConditionalType,
+   type StringMappingType,
+@@ -526,6 +527,11 @@
+   return slot;
+ }
+ 
++export function getNodeFileIndex(c: Checker, n: Node): number {
++  const slot = lookupNodeFileSlot(c, n);
++  return c.nodeFileCacheIdx![slot]!;
++}
++
+ export function compareNodes(c: Checker, n1: Node | undefined, n2: Node | undefined): number {
+   if (n1 === n2) return 0;
+   if (n1 === undefined) return 1;
+@@ -660,24 +666,24 @@
+   return 0;
+ }
+ 
++function normalizeMapperKind(r: TypeMapperKind): TypeMapperKind {
++  return r === TypeMapperKind.ArrayToSingle || r === TypeMapperKind.Composite
++    ? TypeMapperKind.Unknown
++    : r === TypeMapperKind.ThisArgument || r === TypeMapperKind.IndexedArray
++      ? TypeMapperKind.Array
++      : r === TypeMapperKind.Prepend
++        ? TypeMapperKind.Merged
++        : r;
++}
++
+ export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: TypeMapper | undefined): number {
+   if (m1 === m2) return 0;
+   if (m1 === undefined) return 1;
+   if (m2 === undefined) return -1;
+   const r1 = m1.mapperKind;
+   const r2 = m2.mapperKind;
+-  const k1 =
+-    r1 === TypeMapperKind.ArrayToSingle
+-      ? TypeMapperKind.Unknown
+-      : r1 === TypeMapperKind.ThisArgument || r1 === TypeMapperKind.IndexedArray
+-        ? TypeMapperKind.Array
+-        : r1;
+-  const k2 =
+-    r2 === TypeMapperKind.ArrayToSingle
+-      ? TypeMapperKind.Unknown
+-      : r2 === TypeMapperKind.ThisArgument || r2 === TypeMapperKind.IndexedArray
+-        ? TypeMapperKind.Array
+-        : r2;
++  const k1 = normalizeMapperKind(r1);
++  const k2 = normalizeMapperKind(r2);
+   if (k1 !== k2) return k1 - k2;
+   switch (k1) {
+     case TypeMapperKind.Simple: {
+@@ -693,6 +699,35 @@
+       return r !== 0 ? r : compareMapperTargets(c, a, b);
+     }
+     case TypeMapperKind.Merged: {
++      if (r1 === TypeMapperKind.Prepend) {
++        const a = m1 as PrependTypeMapper;
++        if (r2 === TypeMapperKind.Prepend) {
++          const b = m2 as PrependTypeMapper;
++          const rs = compareTypes(c, a.source, b.source);
++          if (rs !== 0) return rs;
++          const rt = compareTypes(c, a.target, b.target);
++          return rt !== 0 ? rt : compareTypeMappers(c, a.next, b.next);
++        }
++        const b = m2 as MergedTypeMapper;
++        const bk1 = normalizeMapperKind(b.m1.mapperKind);
++        if (bk1 !== TypeMapperKind.Simple) return TypeMapperKind.Simple - bk1;
++        const bs = b.m1 as SimpleTypeMapper;
++        const rs = compareTypes(c, a.source, bs.source);
++        if (rs !== 0) return rs;
++        const rt = compareTypes(c, a.target, bs.target);
++        return rt !== 0 ? rt : compareTypeMappers(c, a.next, b.m2);
++      }
++      if (r2 === TypeMapperKind.Prepend) {
++        const a = m1 as MergedTypeMapper;
++        const b = m2 as PrependTypeMapper;
++        const ak1 = normalizeMapperKind(a.m1.mapperKind);
++        if (ak1 !== TypeMapperKind.Simple) return ak1 - TypeMapperKind.Simple;
++        const as = a.m1 as SimpleTypeMapper;
++        const rs = compareTypes(c, as.source, b.source);
++        if (rs !== 0) return rs;
++        const rt = compareTypes(c, as.target, b.target);
++        return rt !== 0 ? rt : compareTypeMappers(c, a.m2, b.next);
++      }
+       const a = m1 as MergedTypeMapper;
+       const b = m2 as MergedTypeMapper;
+       const r = compareTypeMappers(c, a.m1, b.m1);
+@@ -750,7 +785,10 @@
+     if (m instanceof SimpleTypeMapper) queue.push(m.target);
+     else if (m instanceof ArrayTypeMapper) for (let i = 0; i < m.targetCount(); i++) queue.push(m.targetAt(i));
+     else if (m instanceof ArrayToSingleTypeMapper) queue.push(m.target);
+-    else if (m instanceof MergedTypeMapper || m instanceof CompositeTypeMapper) {
++    else if (m instanceof PrependTypeMapper) {
++      queue.push(m.target);
++      mapper(m.next);
++    } else if (m instanceof MergedTypeMapper || m instanceof CompositeTypeMapper) {
+       mapper(m.m1);
+       mapper(m.m2);
+     }
+@@ -1079,11 +1117,21 @@
+ }
+ 
+ /** Inserts `t` into the sorted `types`; returns false if already present. */
++function insertAt(types: Type[], index: number, t: Type): void {
++  let i = types.length;
++  types.push(t);
++  while (i > index) {
++    types[i] = types[i - 1]!;
++    i--;
++  }
++  types[index] = t;
++}
++
+ export function insertType(c: Checker, types: Type[], t: Type): boolean {
+   const index = binarySearchTypes(c, types, t);
+   if (index >= 0) return false;
+   if (~index === types.length) types.push(t);
+-  else types.splice(~index, 0, t);
++  else insertAt(types, ~index, t);
+   return true;
+ }
+ 
+@@ -1278,6 +1326,9 @@
+ const UnionFrontSlots = 1024;
+ const UnionFrontMask = UnionFrontSlots - 1;
+ const UnionFrontStride = 8; // [meta, w0..w6]
++const UnionFrontLongSlots = 512;
++const UnionFrontLongMask = UnionFrontLongSlots - 1;
++const UnionFrontLongMaxWords = 64;
+ 
+ export function getUnionType(c: Checker, types: Type[]): Type {
+   return getUnionTypeEx(c, types, UnionReduction.Literal, undefined, undefined);
+@@ -1345,6 +1396,9 @@
+     if (totalWords <= 7) {
+       return getUnionTypeExFront(c, types, len, unionReduction, alias, aliasArgs, totalWords);
+     }
++    if (totalWords <= UnionFrontLongMaxWords) {
++      return getUnionTypeExFrontLong(c, types, len, unionReduction, alias, aliasArgs, totalWords);
++    }
+     return getUnionTypeExMiss(c, types, unionReduction, alias);
+   }
+   return getUnionTypeWorker(c, types, unionReduction, alias, origin);
+@@ -1445,6 +1499,107 @@
+   return result;
+ }
+ 
++function getUnionTypeExFrontLong(
++  c: Checker,
++  types: Type[],
++  len: number,
++  unionReduction: UnionReduction,
++  alias: TypeAlias | undefined,
++  aliasArgs: Type[] | undefined,
++  totalWords: number,
++): Type {
++  const hasAlias = alias !== undefined;
++  const alen = hasAlias ? (aliasArgs!.length | 0) : 0;
++  const meta = (1 | (unionReduction << 1) | (len << 3) | (hasAlias ? 1 << 16 : 0) | (alen << 17)) | 0;
++  let h = meta;
++  for (let i = 0; i < len; i = (i + 1) | 0) {
++    h = Math.imul(h ^ (types[i]!.id | 0), 0x9e3779b1 | 0);
++  }
++  let aliasSymId = 0;
++  if (hasAlias) {
++    aliasSymId = getSymbolId(alias!.symbol) | 0;
++    h = Math.imul(h ^ aliasSymId, 0x9e3779b1 | 0);
++    for (let i = 0; i < alen; i = (i + 1) | 0) {
++      h = Math.imul(h ^ (aliasArgs![i]!.id | 0), 0x9e3779b1 | 0);
++    }
++  }
++  const slot = (h ^ (h >>> 16)) & UnionFrontLongMask;
++  let lmeta = c.unionFrontLongMeta;
++  let lhash = c.unionFrontLongHash;
++  let lids = c.unionFrontLongIds;
++  let lvals = c.unionFrontLongVals;
++  if (lmeta !== undefined && lmeta[slot] === meta && lhash![slot] === h) {
++    const keyIds = lids![slot];
++    if (keyIds !== undefined && keyIds.length === totalWords) {
++      let match = true;
++      for (let i = 0; i < len; i = (i + 1) | 0) {
++        if (keyIds[i] !== (types[i]!.id | 0)) {
++          match = false;
++          break;
++        }
++      }
++      if (match && hasAlias) {
++        let p = len;
++        if (keyIds[p] !== aliasSymId) {
++          match = false;
++        } else {
++          p = (p + 1) | 0;
++          for (let i = 0; i < alen; i = (i + 1) | 0) {
++            if (keyIds[p] !== (aliasArgs![i]!.id | 0)) {
++              match = false;
++              break;
++            }
++            p = (p + 1) | 0;
++          }
++        }
++      }
++      if (match) return lvals![slot]!;
++    }
++  }
++  const saveTypes = c.typeCount;
++  const saveInst = c.instantiationCount;
++  const saveTotalInst = c.totalInstantiations;
++  const saveImpure = c.unionImpureCount;
++  const result = getUnionTypeExMiss(c, types, unionReduction, alias);
++  if (
++    result !== c.errorType &&
++    (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
++    c.instantiationCount === saveInst &&
++    c.totalInstantiations === saveTotalInst &&
++    c.unionImpureCount === saveImpure
++  ) {
++    if (lmeta === undefined) {
++      lmeta = new Int32Array(UnionFrontLongSlots);
++      lhash = new Int32Array(UnionFrontLongSlots);
++      lids = new Array<Int32Array | undefined>(UnionFrontLongSlots);
++      lvals = new Array<Type | undefined>(UnionFrontLongSlots);
++      c.unionFrontLongMeta = lmeta;
++      c.unionFrontLongHash = lhash;
++      c.unionFrontLongIds = lids;
++      c.unionFrontLongVals = lvals;
++    }
++    let keyIds = lids![slot];
++    if (keyIds === undefined || keyIds.length !== totalWords) {
++      keyIds = new Int32Array(totalWords);
++      lids![slot] = keyIds;
++    }
++    for (let i = 0; i < len; i = (i + 1) | 0) keyIds[i] = types[i]!.id | 0;
++    if (hasAlias) {
++      let p = len;
++      keyIds[p] = aliasSymId;
++      p = (p + 1) | 0;
++      for (let i = 0; i < alen; i = (i + 1) | 0) {
++        keyIds[p] = aliasArgs![i]!.id | 0;
++        p = (p + 1) | 0;
++      }
++    }
++    lmeta[slot] = meta;
++    lhash![slot] = h;
++    lvals![slot] = result;
++  }
++  return result;
++}
++
+ function getUnionTypeExMiss(
+   c: Checker,
+   types: Type[],
+@@ -1593,7 +1748,7 @@
+     else high = middle - 1;
+   }
+   if (low === types.length) types.push(t);
+-  else types.splice(low, 0, t);
++  else insertAt(types, low, t);
+   set.last = low;
+ }
+ 
+@@ -1608,12 +1763,12 @@
+   const set = borrowTypeSet(buf);
+   addTypesToUnion(c, set, types);
+   let typeSet = set.types;
+-  let borrowed: Type[] | undefined = buf;
++  let borrowed: Type[] | undefined = typeSet;
+   const includes = set.includes;
+   releaseTypeSet(set);
+   if (unionReduction !== UnionReduction.None) {
+     if ((includes & TypeFlags.AnyOrUnknown) !== 0) {
+-      recycleTypeList(c, buf);
++      recycleTypeList(c, borrowed);
+       if ((includes & TypeFlags.Any) !== 0) {
+         if ((includes & TypeFlags.IncludesWildcard) !== 0) return c.wildcardType;
+         if ((includes & TypeFlags.IncludesError) !== 0) return c.errorType;
+@@ -1653,12 +1808,12 @@
+     if (unionReduction === UnionReduction.Subtype && typeSet.length >= 2) {
+       const reduced = removeSubtypes(c, typeSet, (includes & TypeFlags.Object) !== 0);
+       if (reduced === undefined) {
+-        recycleTypeList(c, buf);
++        recycleTypeList(c, borrowed);
+         return c.errorType;
+       }
+-      // On cache hit `reduced !== buf`, so `buf` is unused and can be recycled.
+-      // On cache miss `reduced === buf`, and `c.subtypeReductionCache` now owns `buf`.
+-      if (reduced !== buf) recycleTypeList(c, buf);
++      // On cache hit `reduced !== borrowed`, so `borrowed` is unused and can be recycled.
++      // On cache miss `reduced === borrowed`, and `c.subtypeReductionCache` now owns it.
++      if (reduced !== borrowed) recycleTypeList(c, borrowed);
+       borrowed = undefined;
+       typeSet = reduced;
+     }
+@@ -1678,14 +1833,39 @@
+       const namedUnions: Type[] = [];
+       addNamedUnions(namedUnions, types);
+       const reducedTypes: Type[] = [];
+-      for (const t of typeSet) {
+-        let inNamed = false;
+-        for (const u of namedUnions)
+-          if (unionContainsType(c, u as UnionType, t)) {
+-            inNamed = true;
+-            break;
+-          }
+-        if (!inNamed) reducedTypes.push(t);
++      if (namedUnions.length === 1) {
++        // Both `typeSet` and `uTypes` are sorted by `compareTypes`: linear two-pointer scan.
++        const uTypes = (namedUnions[0] as UnionType).types;
++        const uLen = uTypes.length;
++        const tLen = typeSet.length;
++        let ui = 0;
++        for (let ti = 0; ti < tLen; ti++) {
++          const t = typeSet[ti]!;
++          while (ui < uLen && uTypes[ui]! !== t && compareTypes(c, uTypes[ui]!, t) < 0) ui++;
++          if (ui < uLen && uTypes[ui]! === t) ui++;
++          else reducedTypes.push(t);
++        }
++      } else if (typeSet.length * namedUnions.length >= 24) {
++        // Pointer-set membership avoids O(|typeSet| * |namedUnions| * log |u|) binary searches.
++        const namedSet = new Set<Type>();
++        for (let i = 0; i < namedUnions.length; i++) {
++          const uTypes = (namedUnions[i] as UnionType).types;
++          for (let j = 0; j < uTypes.length; j++) namedSet.add(uTypes[j]!);
++        }
++        for (let ti = 0; ti < typeSet.length; ti++) {
++          const t = typeSet[ti]!;
++          if (!namedSet.has(t)) reducedTypes.push(t);
++        }
++      } else {
++        for (const t of typeSet) {
++          let inNamed = false;
++          for (const u of namedUnions)
++            if (unionContainsType(c, u as UnionType, t)) {
++              inNamed = true;
++              break;
++            }
++          if (!inNamed) reducedTypes.push(t);
++        }
+       }
+       if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) {
+         if (borrowed !== undefined) recycleTypeList(c, borrowed);
+@@ -1786,12 +1966,83 @@
+ 
+ function addTypesToUnion(c: Checker, set: TypeSet, types: readonly Type[]): void {
+   let lastType: Type | undefined;
+-  for (const t of types) {
++  const strictNull = c.strictNullChecks;
++  const wildcard = c.wildcardType;
++  for (let k = 0; k < types.length; k++) {
++    const t = types[k]!;
+     if (t === lastType) continue;
+     if ((t.flags & TypeFlags.Union) !== 0) {
+       const u = t as UnionType;
+       if (t.alias !== undefined || u.origin !== undefined) set.includes |= TypeFlags.Union;
+-      addTypesToUnion(c, set, u.types);
++      const uTypes = u.types;
++      const uLen = uTypes.length;
++      if (strictNull && uLen >= 2) {
++        let flat = true;
++        let inc = set.includes;
++        for (let i = 0; i < uLen; i++) {
++          const m = uTypes[i]!;
++          const mf = m.flags;
++          if ((mf & (TypeFlags.Union | TypeFlags.Never)) !== 0) {
++            flat = false;
++            break;
++          }
++          inc |= mf & TypeFlags.IncludesMask;
++          if ((mf & TypeFlags.Instantiable) !== 0) inc |= TypeFlags.IncludesInstantiable;
++          if ((mf & TypeFlags.Intersection) !== 0 && (m.objectFlags & ObjectFlags.IsConstrainedTypeVariable) !== 0)
++            inc |= TypeFlags.IncludesConstrainedTypeVariable;
++          if (m === wildcard) inc |= TypeFlags.IncludesWildcard;
++          if (isErrorType(c, m)) inc |= TypeFlags.IncludesError;
++        }
++        if (flat) {
++          set.includes = inc;
++          const dest = set.types;
++          const dLen = dest.length;
++          if (dLen === 0) {
++            for (let i = 0; i < uLen; i++) dest.push(uTypes[i]!);
++            set.last = uLen - 1;
++          } else if (compareTypes(c, dest[dLen - 1]!, uTypes[0]!) < 0) {
++            for (let i = 0; i < uLen; i++) dest.push(uTypes[i]!);
++            set.last = dest.length - 1;
++          } else if (uLen >= 4 && dLen >= 4) {
++            // Linear two-pointer merge of two sorted runs avoids O(N*M) array shifts.
++            const merged = c.freeTypeLists.pop() ?? [];
++            let di = 0;
++            let ui = 0;
++            while (di < dLen && ui < uLen) {
++              const a = dest[di]!;
++              const b = uTypes[ui]!;
++              if (a === b) {
++                merged.push(a);
++                di++;
++                ui++;
++              } else {
++                const cmp = compareTypes(c, a, b);
++                if (cmp < 0) {
++                  merged.push(a);
++                  di++;
++                } else if (cmp > 0) {
++                  merged.push(b);
++                  ui++;
++                } else {
++                  merged.push(a);
++                  di++;
++                  ui++;
++                }
++              }
++            }
++            while (di < dLen) merged.push(dest[di++]!);
++            while (ui < uLen) merged.push(uTypes[ui++]!);
++            recycleTypeList(c, dest);
++            set.types = merged;
++            set.last = merged.length - 1;
++          } else {
++            for (let i = 0; i < uLen; i++) insertTypeNearLast(c, set, uTypes[i]!);
++          }
++          lastType = t;
++          continue;
++        }
++      }
++      addTypesToUnion(c, set, uTypes);
+     } else addTypeToUnion(c, set, t);
+     lastType = t;
+   }
+@@ -1854,7 +2105,11 @@
+       ((flags & TypeFlags.UniqueESSymbol) !== 0 && (includes & TypeFlags.ESSymbol) !== 0) ||
+       (reduceVoidUndefined && (flags & TypeFlags.Undefined) !== 0 && (includes & TypeFlags.Void) !== 0) ||
+       (isFreshLiteralType(t) && containsType(c, types, (t as LiteralType).regularType));
+-    if (remove) types.splice(i, 1);
++    if (remove) {
++      const last = types.length - 1;
++      for (let k = i; k < last; k++) types[k] = types[k + 1]!;
++      types.length = last;
++    }
+   }
+ }
+ 
+@@ -1884,25 +2139,32 @@
+       minLengths.push(0);
+     }
+   }
+-  let i = types.length;
+-  while (i > 0) {
+-    i--;
++  let write = 0;
++  const n = types.length;
++  for (let i = 0; i < n; i++) {
+     const t = types[i]!;
+-    if ((t.flags & TypeFlags.StringLiteral) === 0) continue;
+-    const text = (t as LiteralType).stringValue;
+-    const length = text.length;
+-    for (let j = 0; j < templates.length; j++) {
+-      if (length < minLengths[j]!) continue;
+-      const start = starts[j]!;
+-      if (start.length !== 0 && !text.startsWith(start)) continue;
+-      const end = ends[j]!;
+-      if (end.length !== 0 && !text.endsWith(end)) continue;
+-      if (isTypeMatchedByTemplateLiteralOrStringMapping(c, t, templates[j]!)) {
+-        types.splice(i, 1);
+-        break;
++    let matched = false;
++    if ((t.flags & TypeFlags.StringLiteral) !== 0) {
++      const text = (t as LiteralType).stringValue;
++      const length = text.length;
++      for (let j = 0; j < templates.length; j++) {
++        if (length < minLengths[j]!) continue;
++        const start = starts[j]!;
++        if (start.length !== 0 && !text.startsWith(start)) continue;
++        const end = ends[j]!;
++        if (end.length !== 0 && !text.endsWith(end)) continue;
++        if (isTypeMatchedByTemplateLiteralOrStringMapping(c, t, templates[j]!)) {
++          matched = true;
++          break;
++        }
+       }
+     }
++    if (!matched) {
++      if (write !== i) types[write] = t;
++      write++;
++    }
+   }
++  if (write !== n) types.length = write;
+ }
+ 
+ function isTypeMatchedByTemplateLiteralOrStringMapping(c: Checker, t: Type, template: Type): boolean {
+@@ -1970,6 +2232,8 @@
+   const length = types.length;
+   let i = length;
+   let count = 0;
++  let cachedKeyName = '';
++  let keyPropCache: Map<Type, Type | undefined> | undefined = undefined;
+   while (i > 0) {
+     i--;
+     const source = types[i]!;
+@@ -1994,7 +2258,20 @@
+           break;
+         }
+     }
+-    if (keyProperty !== undefined) keyPropertyType = getRegularTypeOfLiteralType(c, getTypeOfSymbol(c, keyProperty));
++    let keyName = '';
++    if (keyProperty !== undefined) {
++      keyPropertyType = getRegularTypeOfLiteralType(c, getTypeOfSymbol(c, keyProperty));
++      keyName = keyProperty.name;
++      if (length >= 4) {
++        if (keyPropCache === undefined) {
++          keyPropCache = new Map<Type, Type | undefined>();
++          cachedKeyName = keyName;
++        } else if (cachedKeyName !== keyName) {
++          keyPropCache.clear();
++          cachedKeyName = keyName;
++        }
++      }
++    }
+     for (const target of types) {
+       if (source === target) continue;
+       if (count === 100000) {
+@@ -2009,8 +2286,19 @@
+         keyProperty !== undefined &&
+         (target.flags & (TypeFlags.Object | TypeFlags.Intersection | TypeFlags.InstantiableNonPrimitive)) !== 0
+       ) {
+-        const t = getTypeOfPropertyOfType(c, target, keyProperty.name);
+-        if (t !== undefined && isUnitType(t) && getRegularTypeOfLiteralType(c, t) !== keyPropertyType) continue;
++        let rt: Type | undefined;
++        if (keyPropCache !== undefined) {
++          rt = keyPropCache.get(target);
++          if (rt === undefined && !keyPropCache.has(target)) {
++            const t = getTypeOfPropertyOfType(c, target, keyName);
++            rt = t !== undefined && isUnitType(t) ? getRegularTypeOfLiteralType(c, t) : undefined;
++            keyPropCache.set(target, rt);
++          }
++        } else {
++          const t = getTypeOfPropertyOfType(c, target, keyName);
++          rt = t !== undefined && isUnitType(t) ? getRegularTypeOfLiteralType(c, t) : undefined;
++        }
++        if (rt !== undefined && rt !== keyPropertyType) continue;
+       }
+       if (
+         (source === c.emptyObjectType || source === c.unknownEmptyObjectType) &&
+diff -ruN a/packages/tsc-ts/src/compiler/checker-type-nodes.ts b/packages/tsc-ts/src/compiler/checker-type-nodes.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-nodes.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/checker-type-nodes.ts	2026-12-16 01:18:57
+@@ -125,39 +125,151 @@
+   return getConditionalFlowTypeOfType(c, getTypeFromTypeNodeWorker(c, node), node);
+ }
+ 
++// Precomputed per-SyntaxKind classification for getConditionalFlowTypeOfType:
++// 0 = skip, 1 = statement-like (stop), 2 = Parameter (flip variance), 3 = ConditionalType, 4 = MappedType.
++const conditionalFlowKind = new Uint8Array(SyntaxKind.Count);
++{
++  const stops = [
++    SyntaxKind.Block,
++    SyntaxKind.BreakStatement,
++    SyntaxKind.ContinueStatement,
++    SyntaxKind.DebuggerStatement,
++    SyntaxKind.DoStatement,
++    SyntaxKind.ExpressionStatement,
++    SyntaxKind.EmptyStatement,
++    SyntaxKind.ForInStatement,
++    SyntaxKind.ForOfStatement,
++    SyntaxKind.ForStatement,
++    SyntaxKind.IfStatement,
++    SyntaxKind.LabeledStatement,
++    SyntaxKind.ReturnStatement,
++    SyntaxKind.SwitchStatement,
++    SyntaxKind.ThrowStatement,
++    SyntaxKind.TryStatement,
++    SyntaxKind.VariableStatement,
++    SyntaxKind.WhileStatement,
++    SyntaxKind.WithStatement,
++    SyntaxKind.NotEmittedStatement,
++    SyntaxKind.JSDoc,
++    SyntaxKind.FunctionDeclaration,
++    SyntaxKind.MissingDeclaration,
++    SyntaxKind.ClassDeclaration,
++    SyntaxKind.InterfaceDeclaration,
++    SyntaxKind.TypeAliasDeclaration,
++    SyntaxKind.JSTypeAliasDeclaration,
++    SyntaxKind.EnumDeclaration,
++    SyntaxKind.ModuleDeclaration,
++    SyntaxKind.ImportDeclaration,
++    SyntaxKind.JSImportDeclaration,
++    SyntaxKind.ImportEqualsDeclaration,
++    SyntaxKind.ExportDeclaration,
++    SyntaxKind.ExportAssignment,
++    SyntaxKind.NamespaceExportDeclaration,
++  ];
++  for (let i = 0; i < stops.length; i++) conditionalFlowKind[stops[i]!] = 1;
++  conditionalFlowKind[SyntaxKind.Parameter] = 2;
++  conditionalFlowKind[SyntaxKind.ConditionalType] = 3;
++  conditionalFlowKind[SyntaxKind.MappedType] = 4;
++}
++
+ /**
+  * `t` with the constraints implied by enclosing conditional types, as a substitution type: in
+  * `T extends string ? X : Y`, references to T in X are known to be strings.
+  */
+ function getConditionalFlowTypeOfType(c: Checker, t: Type, start: Node): Type {
+-  let constraints: Type[] | undefined;
++  const table = conditionalFlowKind;
++  if ((table[start.kind]! | 0) === 1) return t;
++  // Unroll 2 parent hops in the frameless entry: most type nodes sit 1-2 hops inside a
++  // declaration/statement (PropertySignature, Parameter, VariableDeclaration, TypeAliasDeclaration).
++  const p0: Node | undefined = start.parent;
++  if (p0 === undefined) return t;
++  const f0 = table[p0.kind]! | 0;
++  if (f0 === 1) return t;
++  let node: Node = start;
+   let covariant = true;
+-  const tFlags = t.flags;
++  if (f0 === 0) {
++    const p1: Node | undefined = p0.parent;
++    if (p1 === undefined) return t;
++    const f1 = table[p1.kind]! | 0;
++    if (f1 === 1) return t;
++    node = p0;
++  } else if (f0 === 2) {
++    const p1: Node | undefined = p0.parent;
++    if (p1 === undefined) return t;
++    const f1 = table[p1.kind]! | 0;
++    if (f1 === 1) return t;
++    node = p0;
++    covariant = false;
++  }
++  return getConditionalFlowTypeOfTypeLoop(c, t, node, covariant);
++}
++
++function getConditionalFlowTypeOfTypeLoop(c: Checker, t: Type, startNode: Node, covariant: boolean): Type {
++  const table = conditionalFlowKind;
++  const tFlags = t.flags | 0;
+   const isTypeVar = (tFlags & TypeFlags.TypeVariable) !== 0;
+   const isTypeParam = (tFlags & TypeFlags.TypeParameter) !== 0;
+-  for (let node: Node | undefined = start; node !== undefined && !isStatementLike(node); node = node.parent) {
++  let node: Node = startNode;
++  while (true) {
+     const parent: Node | undefined = node.parent;
+-    if (parent === undefined) break;
+-    const pk = parent.kind;
+-    // Only parameter positions flip variance; `keyof` is mostly used invariantly in indexed accesses.
+-    if (pk === SyntaxKind.Parameter) {
++    if (parent === undefined) return t;
++    const pFlag = table[parent.kind]! | 0;
++    if (pFlag === 0) {
++      node = parent;
++      continue;
++    }
++    if (pFlag === 1) return t;
++    if (pFlag === 2) {
+       covariant = !covariant;
++      node = parent;
++      continue;
++    }
++    if (pFlag === 3) {
++      if ((covariant || isTypeVar) && node === (parent as ConditionalTypeNode).trueType)
++        return getConditionalFlowTypeOfTypeSlow(c, t, node, covariant, isTypeVar, isTypeParam);
+     } else if (
+-      pk === SyntaxKind.ConditionalType &&
+-      (covariant || isTypeVar) &&
+-      node === (parent as ConditionalTypeNode).trueType
++      isTypeParam &&
++      (parent as MappedTypeNode).nameType === undefined &&
++      node === (parent as MappedTypeNode).type
+     ) {
+-      // Type variables always substitute, as even contravariant positions may rely on their constraints.
++      return getConditionalFlowTypeOfTypeSlow(c, t, node, covariant, isTypeVar, isTypeParam);
++    }
++    node = parent;
++  }
++}
++
++function getConditionalFlowTypeOfTypeSlow(
++  c: Checker,
++  t: Type,
++  startNode: Node,
++  covariant: boolean,
++  isTypeVar: boolean,
++  isTypeParam: boolean,
++): Type {
++  const table = conditionalFlowKind;
++  let constraints: Type[] | undefined;
++  let node: Node | undefined = startNode;
++  while (node !== undefined) {
++    const parent: Node | undefined = node.parent;
++    if (parent === undefined) break;
++    const pFlag = table[parent.kind]! | 0;
++    if (pFlag === 0) {
++      node = parent;
++      continue;
++    }
++    if (pFlag === 1) break;
++    if (pFlag === 2) {
++      covariant = !covariant;
++    } else if (pFlag === 3 && (covariant || isTypeVar) && node === (parent as ConditionalTypeNode).trueType) {
+       const conditional = parent as ConditionalTypeNode;
+       const constraint = getImpliedConstraint(c, t, conditional.checkType, conditional.extendsType);
+       if (constraint !== undefined) (constraints ??= []).push(constraint);
+     } else if (
+-      pk === SyntaxKind.MappedType &&
++      pFlag === 4 &&
+       isTypeParam &&
+       (parent as MappedTypeNode).nameType === undefined &&
+       node === (parent as MappedTypeNode).type
+     ) {
+-      // Homomorphic mapped types over arrays and tuples map numeric keys only.
+       const mappedType = getTypeFromTypeNode(c, parent) as MappedType;
+       if (getTypeParameterFromMappedType(c, mappedType) === getActualTypeVariable(c, t)) {
+         const typeParameter = getHomomorphicTypeVariable(c, mappedType);
+@@ -170,6 +282,7 @@
+         }
+       }
+     }
++    node = parent;
+   }
+   return constraints !== undefined ? getSubstitutionType(c, t, getIntersectionType(c, constraints)) : t;
+ }
+@@ -189,35 +302,6 @@
+ 
+ function isUnaryTupleTypeNode(node: Node): boolean {
+   return node.kind === SyntaxKind.TupleType && (node as TupleTypeNode).elements.length === 1;
+-}
+-
+-/** A statement, declaration statement or block, which ends the search for enclosing conditional types. */
+-function isStatementLike(node: Node): boolean {
+-  switch (node.kind) {
+-    case SyntaxKind.Block:
+-    case SyntaxKind.BreakStatement:
+-    case SyntaxKind.ContinueStatement:
+-    case SyntaxKind.DebuggerStatement:
+-    case SyntaxKind.DoStatement:
+-    case SyntaxKind.ExpressionStatement:
+-    case SyntaxKind.EmptyStatement:
+-    case SyntaxKind.ForInStatement:
+-    case SyntaxKind.ForOfStatement:
+-    case SyntaxKind.ForStatement:
+-    case SyntaxKind.IfStatement:
+-    case SyntaxKind.LabeledStatement:
+-    case SyntaxKind.ReturnStatement:
+-    case SyntaxKind.SwitchStatement:
+-    case SyntaxKind.ThrowStatement:
+-    case SyntaxKind.TryStatement:
+-    case SyntaxKind.VariableStatement:
+-    case SyntaxKind.WhileStatement:
+-    case SyntaxKind.WithStatement:
+-    case SyntaxKind.NotEmittedStatement:
+-    case SyntaxKind.JSDoc:
+-      return true;
+-  }
+-  return isDeclarationStatementKind(node.kind);
+ }
+ 
+ function getTypeFromTypeNodeWorker(c: Checker, node: Node): Type {
+diff -ruN a/packages/tsc-ts/src/compiler/checker-types.ts b/packages/tsc-ts/src/compiler/checker-types.ts
+--- a/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-15 07:19:48
++++ b/packages/tsc-ts/src/compiler/checker-types.ts	2026-12-16 00:36:28
+@@ -2272,6 +2272,21 @@
+     const sm = mapper as SimpleTypeMapper;
+     return k === sm.source ? sm.target : k;
+   }
++  if (mk === TypeMapperKind.Prepend) {
++    const pm = mapper as PrependTypeMapper;
++    if (k === pm.source) {
++      const target = pm.target;
++      if ((target.flags & TypeFlags.TypeParameter) === 0) return target;
++      return getMappedTypeSlow(target, pm.next, pm.next.mapperKind);
++    }
++    const next = pm.next;
++    const nmk = next.mapperKind | 0;
++    if (nmk === TypeMapperKind.Simple) {
++      const sm = next as SimpleTypeMapper;
++      return k === sm.source ? sm.target : k;
++    }
++    return getMappedTypeSlow(k, next, nmk);
++  }
+   if (mk === TypeMapperKind.Array) {
+     const am = mapper as ArrayTypeMapper;
+     const sources = am.sources;
+@@ -2317,13 +2332,34 @@
+ function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
+   mk = mk | 0;
+   for (;;) {
++    if (mk === TypeMapperKind.Prepend) {
++      const pm = mapper as PrependTypeMapper;
++      if (k === pm.source) {
++        k = pm.target;
++        if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
++      }
++      mapper = pm.next;
++      mk = mapper.mapperKind | 0;
++      continue;
++    }
+     if (mk === TypeMapperKind.Merged) {
+       const mm = mapper as MergedTypeMapper;
+       const m1 = mm.m1;
+       const mk1 = m1.mapperKind | 0;
+       if (mk1 === TypeMapperKind.Simple) {
+         const sm = m1 as SimpleTypeMapper;
+-        if (k === sm.source) k = sm.target;
++        if (k === sm.source) {
++          k = sm.target;
++          if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
++        }
++      } else if (mk1 === TypeMapperKind.Prepend) {
++        const pm = m1 as PrependTypeMapper;
++        if (k === pm.source) {
++          k = pm.target;
++          if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
++        }
++        k = getMappedTypeSlow(k, pm.next, pm.next.mapperKind);
++        if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+       } else if (mk1 === TypeMapperKind.Array) {
+         const am = m1 as ArrayTypeMapper;
+         const sources = am.sources;
+@@ -2331,11 +2367,13 @@
+         for (let i = 0; i < len; i = (i + 1) | 0) {
+           if (k === sources[i]) {
+             k = am.targets[i]!;
++            if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+             break;
+           }
+         }
+       } else {
+         k = getMappedTypeSlow(k, m1, mk1);
++        if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+       }
+       mapper = mm.m2;
+       mk = mapper.mapperKind | 0;
+@@ -2782,6 +2820,8 @@
+   ArrayToSingle = 4,
+   ThisArgument = 5,
+   IndexedArray = 6,
++  Prepend = 7,
++  Composite = 8,
+ }
+ 
+ /** Maps type parameters to types. Subclasses replace tsgo's function mappers. */
+@@ -2984,6 +3024,27 @@
+   }
+ }
+ 
++/** Applies `source -> target`, then `next` (fused `MergedTypeMapper(SimpleTypeMapper(source, target), next)`). */
++export class PrependTypeMapper extends TypeMapper {
++  readonly source: Type;
++  readonly target: Type;
++  readonly next: TypeMapper;
++
++  constructor(source: Type, target: Type, next: TypeMapper) {
++    super();
++    this.mapperKind = TypeMapperKind.Prepend;
++    this.source = source;
++    this.target = target;
++    this.next = next;
++  }
++
++  map(type: Type): Type {
++    const k = type === this.source ? this.target : type;
++    if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
++    return getMappedTypeSlow(k, this.next, this.next.mapperKind);
++  }
++}
++
+ export function newTypeMapper(sources: Type[], targets: Type[]): TypeMapper {
+   if (sources.length === 1) return new SimpleTypeMapper(sources[0]!, targets[0]!);
+   return sources.length >= indexedTypeMapperThreshold
+@@ -3008,8 +3069,8 @@
+ }
+ 
+ export function prependTypeMapping(source: Type, target: Type, mapper: TypeMapper | undefined): TypeMapper {
+-  const simple = new SimpleTypeMapper(getNonDistributedTypeParameter(source), target);
+-  return mapper === undefined ? simple : new MergedTypeMapper(simple, mapper);
++  const k = getNonDistributedTypeParameter(source);
++  return mapper === undefined ? new SimpleTypeMapper(k, target) : new PrependTypeMapper(k, target, mapper);
+ }
+ 
+ export function appendTypeMapping(mapper: TypeMapper | undefined, source: Type, target: Type): TypeMapper {
+diff -ruN a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+--- a/packages/tsc-ts/src/compiler/checker.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/checker.ts	2026-12-15 19:16:53
+@@ -583,6 +583,13 @@
+   /** Direct-mapped 1024-slot front cache for `getUnionTypeEx` (ported from tsrs `unioncache.rs`). */
+   unionFrontKeys: Int32Array | undefined = undefined;
+   unionFrontVals: (Type | undefined)[] | undefined = undefined;
++  /** Direct-mapped 512-slot long-key front cache for `getUnionTypeEx` (`8..64` words). */
++  unionFrontLongMeta: Int32Array | undefined = undefined;
++  unionFrontLongHash: Int32Array | undefined = undefined;
++  unionFrontLongIds: (Int32Array | undefined)[] | undefined = undefined;
++  unionFrontLongVals: (Type | undefined)[] | undefined = undefined;
++  /** Per `(union, name)` active constituent index cache for `mapContextualPropertyUnion`. */
++  contextualUnionPropCache: Map<Type, Map<string, Int32Array>> | undefined = undefined;
+   /** Counter for impure union reductions (template-literal / constrained-type-var), matching tsrs `union_front_cache.impure`. */
+   unionImpureCount = 0;
+   readonly intersectionTypes = new TypeListCache<Type>();
+@@ -1437,6 +1444,11 @@
+   c.unionTypesByInputList.clear();
+   c.unionFrontKeys = undefined;
+   c.unionFrontVals = undefined;
++  c.unionFrontLongMeta = undefined;
++  c.unionFrontLongHash = undefined;
++  c.unionFrontLongIds = undefined;
++  c.unionFrontLongVals = undefined;
++  c.contextualUnionPropCache = undefined;
+   c.unionImpureCount = 0;
+   c.nodeFileCacheNodes = undefined;
+   c.nodeFileCacheFiles = undefined;
+diff -ruN a/packages/tsc-ts/src/compiler/file-loader.ts b/packages/tsc-ts/src/compiler/file-loader.ts
+--- a/packages/tsc-ts/src/compiler/file-loader.ts	2026-12-15 05:24:26
++++ b/packages/tsc-ts/src/compiler/file-loader.ts	2026-12-15 11:41:22
+@@ -689,7 +689,8 @@
+     this.lazyDefaultLibraries = lazyDefaultLibraries;
+     const options = config.options;
+     this.options = options;
+-    host.lazyDtsMembers = isFastMode() && options.skipLibCheck === true && process.env.TSC_TS_LAZY_DTS !== '0';
++    host.lazyDtsMembers =
++      isFastMode() && (options.skipLibCheck === true || options.noCheck === true) && process.env.TSC_TS_LAZY_DTS !== '0';
+     this.defaultLibraryPath = getNormalizedAbsolutePath(host.defaultLibraryPath, host.currentDirectory);
+     this.supportedExtensions = getSupportedExtensions(options);
+     this.supportedExtensionsWithJson = getSupportedExtensionsWithJsonIfResolveJsonModule(options);
+diff -ruN a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-15 07:19:48
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 01:02:50
+@@ -48,6 +48,7 @@
+   emptyTypes,
+   newTypeMapper,
+   SimpleTypeMapper,
++  PrependTypeMapper,
+   ArrayTypeMapper,
+   ThisArgumentTypeMapper,
+   IndexedArrayTypeMapper,
+@@ -126,6 +127,7 @@
+ 
+   constructor(c: Checker, m1: TypeMapper, m2: TypeMapper) {
+     super();
++    this.mapperKind = TypeMapperKind.Composite;
+     this.c = c;
+     this.m1 = m1;
+     this.m2 = m2;
+@@ -246,7 +248,10 @@
+       const sm = mapper as SimpleTypeMapper;
+       return tp === sm.source ? sm.target : tp;
+     }
+-    if (mk === TypeMapperKind.Array) {
++    if (mk === TypeMapperKind.Prepend) {
++      const pm = mapper as PrependTypeMapper;
++      if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
++    } else if (mk === TypeMapperKind.Array) {
+       const am = mapper as ArrayTypeMapper;
+       const sources = am.sources;
+       const targets = am.targets;
+diff -ruN a/packages/tsc-ts/src/compiler/name-resolver.ts b/packages/tsc-ts/src/compiler/name-resolver.ts
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-15 04:45:29
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-16 01:02:50
+@@ -188,8 +188,6 @@
+     let withinDeferredContext = false;
+     // For did-you-mean suggestions, which start at the original location.
+     const originalLocation = location;
+-    const nameIsConst = name === 'const';
+-    const nameIsArguments = (meaning & SymbolFlags.Variable) !== 0 && name === 'arguments';
+     const interceptsMisses = this.interceptsMisses;
+     const trackDeferred = nameNotFoundMessage !== undefined && (meaning & SymbolFlags.Value) === SymbolFlags.Value;
+     const stops = resolveStopsAt;
+@@ -204,7 +202,7 @@
+         stop = stops[current.kind]! | 0;
+       }
+       // `const` in `as const` is the expression's constant type, not a lookup.
+-      if (nameIsConst && (stop & StopFlags.ConstAssert) !== 0 && isConstAssertion(current)) return undefined;
++      if ((stop & StopFlags.ConstAssert) !== 0 && name === 'const' && isConstAssertion(current)) return undefined;
+       // From the name of a namespace or enum, skip its own scope: its locals could conflict.
+       if (
+         (stop & StopFlags.SkipOwnName) !== 0 &&
+@@ -218,11 +216,6 @@
+         if (stop === 0) continue;
+       }
+       const kind = current.kind | 0;
+-      // A module's import attributes type sees neither the module's locals nor its exports.
+-      const isModuleAttributes =
+-        kind === SyntaxKind.ModuleDeclaration &&
+-        (current as ModuleDeclaration).attributes !== undefined &&
+-        lastLocation === (current as ModuleDeclaration).attributes;
+       if ((stop & StopFlags.HasLocals) !== 0) {
+         const locals =
+           kind === SyntaxKind.Block
+@@ -262,7 +255,11 @@
+             let useResult = true;
+             if (kind === SyntaxKind.Block || kind === SyntaxKind.SourceFile) {
+               // Fast exit: Block and SourceFile have no signature/conditional/module-attributes filter.
+-            } else if (isModuleAttributes) {
++            } else if (
++              kind === SyntaxKind.ModuleDeclaration &&
++              (current as ModuleDeclaration).attributes !== undefined &&
++              lastLocation === (current as ModuleDeclaration).attributes
++            ) {
+               useResult = false;
+             } else if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
+               // Type parameters are in scope in the whole signature, but local types only in the
+@@ -300,7 +297,7 @@
+       if (trackDeferred && !withinDeferredContext && (stop & StopFlags.Deferred) !== 0) {
+         withinDeferredContext = isDeferredContext(current, lastLocation);
+       }
+-      if (nameIsArguments && (stop & StopFlags.Arguments) !== 0) {
++      if ((stop & StopFlags.Arguments) !== 0 && (meaning & SymbolFlags.Variable) !== 0 && name === 'arguments') {
+         result = this.getArgumentsSymbol();
+         break loop;
+       }
+@@ -308,7 +305,12 @@
+         case SyntaxKind.SourceFile:
+         case SyntaxKind.ModuleDeclaration: {
+           if (kind === SyntaxKind.SourceFile && !isExternalOrCommonJSModule(current as SourceFile)) break;
+-          if (isModuleAttributes) break;
++          if (
++            kind === SyntaxKind.ModuleDeclaration &&
++            (current as ModuleDeclaration).attributes !== undefined &&
++            lastLocation === (current as ModuleDeclaration).attributes
++          )
++            break;
+           result = this.resolveModuleExports(current, name, meaning, interceptsMisses);
+           if (result !== undefined) break loop;
+           break;
+diff -ruN a/packages/tsc-ts/src/compiler/parallel-check.ts b/packages/tsc-ts/src/compiler/parallel-check.ts
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-15 07:19:49
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-16 01:32:08
+@@ -2010,10 +2010,12 @@
+     totalW += w;
+     totalLen += fl;
+   }
+-  // Move truly heavy and tail-risk files (>= 2.0x avg cost or >= 2.0x avg own text length) ahead
+-  // of program order within each warm directory bucket without disturbing directory locality of normal files.
+-  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * 2.0) / checkedOrder.length);
+-  const heavyLenThreshold = (totalLen * 2.0) / checkedOrder.length;
++  // Move truly heavy and tail-risk files (>= 1.15x avg on large projects, >= 2.0x on small projects)
++  // ahead of program order within each warm directory bucket so dense test/type files start at t=0
++  // rather than creating straggler tails, while keeping warm locality on normal files.
++  const heavyFactor = smallProject ? 2.0 : 1.15;
++  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * heavyFactor) / checkedOrder.length);
++  const heavyLenThreshold = (totalLen * heavyFactor) / checkedOrder.length;
+   // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
+   // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
+   if (smallProject) {
+diff -ruN a/packages/tsc-ts/src/compiler/parser.ts b/packages/tsc-ts/src/compiler/parser.ts
+--- a/packages/tsc-ts/src/compiler/parser.ts	2026-12-15 04:25:49
++++ b/packages/tsc-ts/src/compiler/parser.ts	2026-12-15 11:48:02
+@@ -4289,7 +4289,7 @@
+    */
+   private trySkipObjectTypeMembers(rejectThisAndInfer = false): NodeList | undefined {
+     const chars = this.scanner.chars;
+-    const len = chars.length | 0;
++    const len = this.scanner.end | 0;
+     const openEnd = this.scanner.getTokenEnd() | 0;
+     const table = skipMemberCharKind;
+     let i = openEnd;
+@@ -4300,22 +4300,30 @@
+       const ch = chars[i]! | 0;
+       if (ch < 128) {
+         const k = table[ch]! | 0;
++        if (k === 9) {
++          hasContent = true;
++          i = (i + 1) | 0;
++          for (; i < len; i = (i + 1) | 0) {
++            const c2 = chars[i]! | 0;
++            if (c2 < 128 && (table[c2]! | 0) < 7) break;
++          }
++          continue;
++        }
+         if (k === 0) {
+           hasContent = true;
+           i = (i + 1) | 0;
+-          if (isDeferredIdentChar(ch)) {
+-            while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
+-          } else {
+-            while (i < len) {
+-              const c2 = chars[i]! | 0;
+-              if (c2 >= 128 || (table[c2]! | 0) > 1) break;
+-              i = (i + 1) | 0;
+-            }
++          for (; i < len; i = (i + 1) | 0) {
++            const c2 = chars[i]! | 0;
++            if (c2 >= 128 || (table[c2]! | 0) > 1) break;
+           }
+           continue;
+         }
+         if (k === 1) {
+           i = (i + 1) | 0;
++          for (; i < len; i = (i + 1) | 0) {
++            const c2 = chars[i]! | 0;
++            if (c2 >= 128 || (table[c2]! | 0) !== 1) break;
++          }
+           continue;
+         }
+         if (k === 3 /* } */) {
+@@ -4362,24 +4370,14 @@
+           const next = chars[(i + 1) | 0]! | 0;
+           if (next === 47 /* // */) {
+             i = (i + 2) | 0;
+-            while (i < len) {
++            for (; i < len; i = (i + 1) | 0) {
+               const c2 = chars[i]! | 0;
+               if (c2 === 10 || c2 === 13 || c2 === 0x2028 || c2 === 0x2029) break;
+-              i = (i + 1) | 0;
+             }
+           } else if (next === 42 /* /* */) {
+-            i = (i + 2) | 0;
+-            let closed = false;
+-            const lim = (len - 1) | 0;
+-            while (i < lim) {
+-              if ((chars[i]! | 0) === 42 && (chars[(i + 1) | 0]! | 0) === 47) {
+-                i = (i + 2) | 0;
+-                closed = true;
+-                break;
+-              }
+-              i = (i + 1) | 0;
+-            }
+-            if (!closed) return undefined;
++            const closeIdx = this.sourceText.indexOf('*/', (i + 2) | 0) | 0;
++            if (closeIdx < 0 || ((closeIdx + 1) | 0) >= len) return undefined;
++            i = (closeIdx + 2) | 0;
+           } else {
+             return undefined;
+           }
+@@ -4392,17 +4390,27 @@
+             ((i + 3) | 0) < len &&
+             (chars[(i + 1) | 0]! | 0) === 104 /* h */ &&
+             (chars[(i + 2) | 0]! | 0) === 105 /* i */ &&
+-            (chars[(i + 3) | 0]! | 0) === 115 /* s */ &&
+-            (i === openEnd || !isDeferredIdentChar(chars[(i - 1) | 0]! | 0)) &&
+-            (((i + 4) | 0) >= len || !isDeferredIdentChar(chars[(i + 4) | 0]! | 0))
++            (chars[(i + 3) | 0]! | 0) === 115 /* s */
+           ) {
+-            if (rejectThisAndInfer) return undefined;
+-            sawThis = true;
+-            i = (i + 4) | 0;
+-            continue;
++            const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
++            const after = ((i + 4) | 0) >= len ? 0 : chars[(i + 4) | 0]! | 0;
++            if (
++              prev < 128 &&
++              (table[prev]! | 0) < 7 &&
++              after < 128 &&
++              (table[after]! | 0) < 7
++            ) {
++              if (rejectThisAndInfer) return undefined;
++              sawThis = true;
++              i = (i + 4) | 0;
++              continue;
++            }
+           }
+           i = (i + 1) | 0;
+-          while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
++          for (; i < len; i = (i + 1) | 0) {
++            const c2 = chars[i]! | 0;
++            if (c2 < 128 && (table[c2]! | 0) < 7) break;
++          }
+           continue;
+         }
+         // k === 8: 'i' -> check 'infer' or 'import('
+@@ -4412,11 +4420,13 @@
+           (chars[(i + 1) | 0]! | 0) === 110 /* n */ &&
+           (chars[(i + 2) | 0]! | 0) === 102 /* f */ &&
+           (chars[(i + 3) | 0]! | 0) === 101 /* e */ &&
+-          (chars[(i + 4) | 0]! | 0) === 114 /* r */ &&
+-          (i === openEnd || !isDeferredIdentChar(chars[(i - 1) | 0]! | 0)) &&
+-          (((i + 5) | 0) >= len || !isDeferredIdentChar(chars[(i + 5) | 0]! | 0))
++          (chars[(i + 4) | 0]! | 0) === 114 /* r */
+         ) {
+-          return undefined;
++          const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
++          const after = ((i + 5) | 0) >= len ? 0 : chars[(i + 5) | 0]! | 0;
++          if (prev < 128 && (table[prev]! | 0) < 7 && after < 128 && (table[after]! | 0) < 7) {
++            return undefined;
++          }
+         }
+         if (
+           ((i + 5) | 0) < len &&
+@@ -4424,22 +4434,26 @@
+           (chars[(i + 2) | 0]! | 0) === 112 /* p */ &&
+           (chars[(i + 3) | 0]! | 0) === 111 /* o */ &&
+           (chars[(i + 4) | 0]! | 0) === 114 /* r */ &&
+-          (chars[(i + 5) | 0]! | 0) === 116 /* t */ &&
+-          (i === openEnd || !isDeferredIdentChar(chars[(i - 1) | 0]! | 0)) &&
+-          (((i + 6) | 0) >= len || !isDeferredIdentChar(chars[(i + 6) | 0]! | 0))
++          (chars[(i + 5) | 0]! | 0) === 116 /* t */
+         ) {
+-          let j = (i + 6) | 0;
+-          while (j < len) {
+-            const ws = chars[j]! | 0;
+-            if (ws === 32 || ws === 9 || ws === 10 || ws === 13) j = (j + 1) | 0;
+-            else break;
++          const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
++          const after = ((i + 6) | 0) >= len ? 0 : chars[(i + 6) | 0]! | 0;
++          if (prev < 128 && (table[prev]! | 0) < 7 && after < 128 && (table[after]! | 0) < 7) {
++            let j = (i + 6) | 0;
++            for (; j < len; j = (j + 1) | 0) {
++              const ws = chars[j]! | 0;
++              if (ws !== 32 && ws !== 9 && ws !== 10 && ws !== 13) break;
++            }
++            if (j < len && (chars[j]! | 0) === 40 /* ( */) return undefined;
++            i = (i + 6) | 0;
++            continue;
+           }
+-          if (j < len && (chars[j]! | 0) === 40 /* ( */) return undefined;
+-          i = (i + 6) | 0;
+-          continue;
+         }
+         i = (i + 1) | 0;
+-        while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
++        for (; i < len; i = (i + 1) | 0) {
++          const c2 = chars[i]! | 0;
++          if (c2 < 128 && (table[c2]! | 0) < 7) break;
++        }
+       } else {
+         if (ch !== 0xa0) hasContent = true;
+         i = (i + 1) | 0;
+@@ -7616,7 +7630,7 @@
+   return fileName.includes('/node_modules/');
+ }
+ 
+-/** 128-entry ASCII dispatch table for `Parser.trySkipObjectTypeMembers`: 0=plain, 1=ws, 2={, 3=}, 4="/', 5=`, 6=/, 7=t, 8=i. */
++/** 128-entry ASCII dispatch table for `Parser.trySkipObjectTypeMembers`: 0=punct, 1=ws, 2={, 3=}, 4="/', 5=`, 6=/, 7=t, 8=i, 9=ident. */
+ const skipMemberCharKind: Uint8Array = (() => {
+   const t = new Uint8Array(128);
+   t[9] = 1;
+@@ -7625,6 +7639,11 @@
+   t[12] = 1;
+   t[13] = 1;
+   t[32] = 1;
++  for (let c = 48; c <= 57; c++) t[c] = 9;
++  for (let c = 65; c <= 90; c++) t[c] = 9;
++  for (let c = 97; c <= 122; c++) t[c] = 9;
++  t[95] = 9;
++  t[36] = 9;
+   t[123] = 2;
+   t[125] = 3;
+   t[34] = 4;
+@@ -7635,17 +7654,6 @@
+   t[105] = 8;
+   return t;
+ })();
+-
+-function isDeferredIdentChar(ch: number): boolean {
+-  return (
+-    (ch >= 97 && ch <= 122) ||
+-    (ch >= 65 && ch <= 90) ||
+-    (ch >= 48 && ch <= 57) ||
+-    ch === 95 ||
+-    ch === 36 ||
+-    ch >= 128
+-  );
+-}
+ 
+ /** Parses the deferred `{ ... }` members of a `.d.ts` `InterfaceDeclaration` on demand from its exact text slice. */
+ export function parseDeferredObjectTypeMembers(file: SourceFile, decl: Node): readonly Node[] {
+diff -ruN a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+--- a/packages/tsc-ts/src/compiler/relations.ts	2026-12-15 07:19:49
++++ b/packages/tsc-ts/src/compiler/relations.ts	2026-12-16 01:18:57
+@@ -239,7 +239,7 @@
+   isNumericLiteralName,
+   maybeTypeOfKind,
+ } from './checker-utilities.js';
+-import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
++import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, internalSymbolNamePrefix, type Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
+ 
+ // ---- Results and caches
+ 
+@@ -314,15 +314,33 @@
+ 
+   /** Sets the result of `(hi, lo)`, and returns whether the key is new. */
+   set(hi: number, lo: number, result: number): boolean {
+-    if (this.mask === 0) this.init();
++    let mask = this.mask;
++    if (mask === 0) {
++      this.init();
++      mask = this.mask;
++    }
+     const kHi = hi | 0;
+     const kLo = lo | 0;
+     const r = result & 63;
+     const slots = this.slots;
+-    const mask = this.mask;
+     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+     let i = (h ^ (h >>> 15)) & mask;
++    const p0 = i << 1;
++    const sHi0 = slots[p0]! | 0;
++    if (sHi0 === 0) {
++      slots[p0] = kHi;
++      slots[p0 + 1] = kLo | r;
++      const count = (this.count + 1) | 0;
++      this.count = count;
++      if (count > this.growAt) this.grow();
++      return true;
++    }
++    if (sHi0 === kHi && ((slots[p0 + 1]! | 0) & ~63) === kLo) {
++      slots[p0 + 1] = kLo | r;
++      return false;
++    }
+     for (;;) {
++      i = (i + 1) & mask;
+       const p = i << 1;
+       const sHi = slots[p]! | 0;
+       if (sHi === 0) {
+@@ -337,7 +355,6 @@
+         slots[p + 1] = kLo | r;
+         return false;
+       }
+-      i = (i + 1) & mask;
+     }
+   }
+ 
+@@ -816,12 +833,14 @@
+       return isUnknownLikeUnionType(c, target);
+     }
+   } else if (s === t) {
+-    if (s === simpleNumberEnumMemberFlags) {
++    if (s === TypeFlags.StringLiteral || s === simpleStringEnumMemberFlags) {
++      if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
++    } else if (s === TypeFlags.NumberLiteral || s === simpleNumberEnumMemberFlags) {
+       const sn = (source as LiteralType).numberValue;
+       const tn = (target as LiteralType).numberValue;
+       if (sn !== tn && (sn === sn || tn === tn)) return false;
+-    } else if (s === simpleStringEnumMemberFlags) {
+-      if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
++    } else if (s === TypeFlags.BigIntLiteral) {
++      if (!sameLiteralValue(source, target)) return false;
+     }
+   }
+   return isSimpleTypeRelatedToWorker(c, source, target, relation, reporter);
+@@ -3525,6 +3544,10 @@
+           lazyRecorded = c.unmatchedFoundPool.length !== 0 ? c.unmatchedFoundPool.pop()! : [];
+           lazyRecorded.length = 0;
+         }
++        const plainMembers = lazyRecorded !== undefined ? getPlainResolvedMembers(source) : undefined;
++        const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
++        const augFirst = c.augmentFirstMask | 0;
++        const augLast = c.augmentLastMask | 0;
+         for (let i = 0; i < lazyTargetProps.length; i++) {
+           const tp = lazyTargetProps[i]!;
+           if (
+@@ -3539,7 +3562,30 @@
+             continue;
+           }
+           if (lazyRecorded !== undefined) {
+-            const sp = getPropertyOfType(c, source, tp.name);
++            const name = tp.name;
++            let sp: Symbol | undefined;
++            if (plainMembers !== undefined) {
++              const s = plainMembers.get(name);
++              if (s !== undefined) {
++                sp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
++              } else if (allAug !== undefined) {
++                const nlen = name.length | 0;
++                if (
++                  nlen !== 0 &&
++                  ((augFirst & (1 << (name.charCodeAt(0) & 31))) === 0 ||
++                    (augLast & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0 ||
++                    !allAug.has(name))
++                ) {
++                  sp = undefined;
++                } else {
++                  sp = getPropertyOfType(c, source, name);
++                }
++              } else {
++                sp = getPropertyOfType(c, source, name);
++              }
++            } else {
++              sp = getPropertyOfType(c, source, name);
++            }
+             if (sp === undefined) {
+               lazyRecorded.length = 0;
+               c.unmatchedFoundPool.push(lazyRecorded);
+@@ -3758,8 +3804,8 @@
+     skipOptional: boolean,
+   ): Ternary {
+     const c = this.c;
+-    const sourcePropFlags = getDeclarationModifierFlagsFromSymbol(c, sourceProp, false);
+-    const targetPropFlags = getDeclarationModifierFlagsFromSymbol(c, targetProp, false);
++    const sourcePropFlags = getPropertyAccessibilityFlags(c, sourceProp);
++    const targetPropFlags = getPropertyAccessibilityFlags(c, targetProp);
+     if ((sourcePropFlags & ModifierFlags.Private) !== 0 || (targetPropFlags & ModifierFlags.Private) !== 0) {
+       if (sourceProp.valueDeclaration !== targetProp.valueDeclaration) {
+         if (reportErrors) {
+@@ -5074,7 +5120,33 @@
+   return true;
+ }
+ 
++const internalSymbolNamePrefixCode = internalSymbolNamePrefix.charCodeAt(0) | 0;
++
++function getPropertyAccessibilityFlags(c: Checker, s: Symbol): ModifierFlags {
++  if (
++    (s.checkFlags & CheckFlags.Synthetic) === 0 &&
++    (s.parent === undefined || (s.parent.flags & SymbolFlags.Class) === 0)
++  )
++    return ModifierFlags.None;
++  return getDeclarationModifierFlagsFromSymbol(c, s, false) & ModifierFlags.NonPublicAccessibilityModifier;
++}
++
++function getPlainResolvedMembers(source: Type): SymbolTable | undefined {
++  if (
++    source.flags === TypeFlags.Object &&
++    (source.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved
++  ) {
++    const st = source as StructuredType;
++    if (st.pendingMembers === undefined) {
++      const sym = source.symbol;
++      if (sym === undefined || (sym.flags & SymbolFlags.ValueModule) === 0) return st.membersValue;
++    }
++  }
++  return undefined;
++}
++
+ function isStaticPrivateIdentifierProperty(prop: Symbol): boolean {
++  if (prop.name.length === 0 || (prop.name.charCodeAt(0) | 0) !== internalSymbolNamePrefixCode) return false;
+   const d = prop.valueDeclaration;
+   if (d === undefined) return false;
+   const name = getName(d);
+@@ -5096,6 +5168,10 @@
+   requireOptionalProperties: boolean,
+   recorded: (Symbol | undefined)[],
+ ): Symbol | undefined {
++  const plainMembers = getPlainResolvedMembers(source);
++  const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
++  const augFirst = c.augmentFirstMask | 0;
++  const augLast = c.augmentLastMask | 0;
+   for (let i = 0; i < targetProperties.length; i++) {
+     const targetProp = targetProperties[i]!;
+     if (
+@@ -5109,7 +5185,30 @@
+       recorded.push(undefined);
+       continue;
+     }
+-    const sourceProp = getPropertyOfType(c, source, targetProp.name);
++    const name = targetProp.name;
++    let sourceProp: Symbol | undefined;
++    if (plainMembers !== undefined) {
++      const s = plainMembers.get(name);
++      if (s !== undefined) {
++        sourceProp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
++      } else if (allAug !== undefined) {
++        const nlen = name.length | 0;
++        if (
++          nlen !== 0 &&
++          ((augFirst & (1 << (name.charCodeAt(0) & 31))) === 0 ||
++            (augLast & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0 ||
++            !allAug.has(name))
++        ) {
++          sourceProp = undefined;
++        } else {
++          sourceProp = getPropertyOfType(c, source, name);
++        }
++      } else {
++        sourceProp = getPropertyOfType(c, source, name);
++      }
++    } else {
++      sourceProp = getPropertyOfType(c, source, name);
++    }
+     if (sourceProp === undefined) return targetProp;
+     recorded.push(sourceProp);
+   }
+@@ -5908,10 +6007,8 @@
+ /** Public properties match on name, optionality and type; non-public ones must share a declaration. */
+ function comparePropertiesWith(c: Checker, sourceProp: Symbol, targetProp: Symbol, comparer: TypeComparer): Ternary {
+   if (sourceProp === targetProp) return Ternary.True;
+-  const sourceAccessibility =
+-    getDeclarationModifierFlagsFromSymbol(c, sourceProp, false) & ModifierFlags.NonPublicAccessibilityModifier;
+-  const targetAccessibility =
+-    getDeclarationModifierFlagsFromSymbol(c, targetProp, false) & ModifierFlags.NonPublicAccessibilityModifier;
++  const sourceAccessibility = getPropertyAccessibilityFlags(c, sourceProp);
++  const targetAccessibility = getPropertyAccessibilityFlags(c, targetProp);
+   if (sourceAccessibility !== targetAccessibility) return Ternary.False;
+   if (sourceAccessibility !== 0) {
+     if (getTargetSymbol(c, sourceProp) !== getTargetSymbol(c, targetProp)) return Ternary.False;
+diff -ruN a/packages/tsc-ts/src/compiler/scanner.ts b/packages/tsc-ts/src/compiler/scanner.ts
+--- a/packages/tsc-ts/src/compiler/scanner.ts	2026-12-15 04:43:16
++++ b/packages/tsc-ts/src/compiler/scanner.ts	2026-12-15 11:40:40
+@@ -786,7 +786,7 @@
+   private languageVariant: LanguageVariant;
+   private scriptTarget: ScriptTarget;
+   private onError: ScannerErrorReporter | undefined;
+-  private skipTrivia: boolean;
++  private skipTriviaFlag: number;
+ 
+   // Writes of the token offsets below are coerced with `| 0` where the compiler can't bound the
+   // value, so native builds store them as 32-bit integers. `pos` too: every write (also in the
+@@ -882,7 +882,7 @@
+     this.languageVariant = LanguageVariant.Standard;
+     this.scriptTarget = ScriptTarget.None;
+     this.onError = undefined;
+-    this.skipTrivia = true;
++    this.skipTriviaFlag = 1 | 0;
+     this.pos = 0;
+     this.fullStartPos = 0;
+     this.tokenStart = 0;
+@@ -1035,7 +1035,7 @@
+ 
+   /** When false, `scan` returns whitespace, newline and comment trivia tokens. */
+   setSkipTrivia(skip: boolean): void {
+-    this.skipTrivia = skip;
++    this.skipTriviaFlag = (skip ? 1 : 0) | 0;
+   }
+ 
+   /** Nests skipping of JSDoc leading `*` after line breaks; balance every `true` with a `false`. */
+@@ -1300,7 +1300,7 @@
+     this.fullStartPos = curPos;
+     let flags = TokenFlags.None;
+     let ch = CharacterCodes.EOF;
+-    if (this.skipTrivia) {
++    if (this.skipTriviaFlag !== 0) {
+       for (; curPos < end; curPos = (curPos + 1) | 0) {
+         const c = chars[curPos]! | 0;
+         if (c > CharacterCodes.space) {
+@@ -1437,7 +1437,7 @@
+         case CharacterCodes.verticalTab:
+         case CharacterCodes.formFeed:
+         case CharacterCodes.space:
+-          if (this.skipTrivia) {
++          if (this.skipTriviaFlag !== 0) {
+             let pos = (curPos + 1) | 0;
+             while (pos < end) {
+               const c = chars[pos] | 0;
+@@ -1454,7 +1454,7 @@
+         case CharacterCodes.lineFeed:
+         case CharacterCodes.carriageReturn:
+           this.tokenFlags |= TokenFlags.PrecedingLineBreak;
+-          if (this.skipTrivia) {
++          if (this.skipTriviaFlag !== 0) {
+             let pos = (curPos + 1) | 0;
+             while (pos < end) {
+               const c = chars[pos] | 0;
+@@ -1588,7 +1588,7 @@
+             const pos = this.lineCommentEnd((curPos + 2) | 0);
+             this.pos = pos;
+             this.processCommentDirective(curPos, pos, false);
+-            if (this.skipTrivia) break;
++            if (this.skipTriviaFlag !== 0) break;
+             return (this.token = SyntaxKind.SingleLineCommentTrivia);
+           }
+           if (next === CharacterCodes.asterisk) {
+@@ -1781,7 +1781,7 @@
+           if (isWhiteSpaceSingleLine(codePoint)) {
+             curPos = (curPos + 1) | 0;
+             this.pos = curPos;
+-            if (codePoint === CharacterCodes.nextLine || this.skipTrivia) break;
++            if (codePoint === CharacterCodes.nextLine || this.skipTriviaFlag !== 0) break;
+             while (curPos < end && isWhiteSpaceSingleLine(chars[curPos] | 0)) curPos = (curPos + 1) | 0;
+             this.pos = curPos;
+             return (this.token = SyntaxKind.WhitespaceTrivia);
+@@ -2007,7 +2007,7 @@
+     this.tokenFlags = flags;
+     this.processCommentDirective(lastLineStart, pos, true);
+     if (!closed) this.error(Diagnostics.Asterisk_Slash_expected);
+-    if (this.skipTrivia) return true;
++    if (this.skipTriviaFlag !== 0) return true;
+     if (!closed) this.tokenFlags |= TokenFlags.Unterminated;
+     return false;
+   }
+@@ -2015,7 +2015,7 @@
+   /** Scans a merge conflict marker; returns true if it is skipped as trivia. */
+   private scanConflictMarker(): boolean {
+     this.pos = scanConflictMarkerTrivia(this.text, this.pos, this) | 0;
+-    return this.skipTrivia;
++    return this.skipTriviaFlag !== 0;
+   }
+ 
+   private processCommentDirective(start: number, end: number, multiline: boolean): void {
+diff -ruN a/packages/tsc-ts/src/compiler/tsc-cli.ts b/packages/tsc-ts/src/compiler/tsc-cli.ts
+--- a/packages/tsc-ts/src/compiler/tsc-cli.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/tsc-cli.ts	2026-12-15 19:13:42
+@@ -545,9 +545,22 @@
+           session.onTail = () => {
+             if (parsedChars < 40_000 || estChecked < 4) return false;
+             // Live parse workers will be recycled into `warmCheckers` on `finish()`,
+-            // so only prewarm the remaining delta needed for checking.
++            // so only prewarm the remaining delta needed for checking. Respect the `--fast`
++            // small-project cap (`ceil(checked / 32)`, min 4) so small projects don't warm
++            // unused worker isolates.
++            let targetThreads = prewarmThreads;
++            if (
++              isFastMode() &&
++              targetThreads > 4 &&
++              config.options.checkers === undefined &&
++              process.env.TSC_TS_CHECKERS === undefined &&
++              maxCheckedChars < 200_000
++            ) {
++              const cap = Math.max(4, Math.ceil(Math.max(estChecked, config.fileNames.length) / 32));
++              if (cap < targetThreads) targetThreads = cap;
++            }
+             const liveParse = parallelParse.recycle !== undefined ? session.aliveCount() : 0;
+-            const need = prewarmThreads - liveParse;
++            const need = targetThreads - liveParse;
+             if (need <= 0) return true;
+             parallelCheck.prewarm!(need, parsedChars);
+             mark('checkers prewarmed in tail');
+diff -ruN a/packages/tsc-ts/src/compiler/tsc-compile.ts b/packages/tsc-ts/src/compiler/tsc-compile.ts
+--- a/packages/tsc-ts/src/compiler/tsc-compile.ts	2026-12-15 03:11:53
++++ b/packages/tsc-ts/src/compiler/tsc-compile.ts	2026-12-15 19:13:42
+@@ -398,8 +398,29 @@
+   // when the runtime shares published graphs across postMessage (OS threads).
+   if (sharesPublishedGraphs && !work.incremental && !program.options.noCheck && threads > 1 && parallelCheck.prewarm !== undefined) {
+     let totalChars = 0;
+-    for (const file of program.getSourceFiles()) totalChars += file.text.length;
+-    parallelCheck.prewarm(threads, totalChars);
++    let checkedCount = 0;
++    let maxCheckedChars = 0;
++    const skipLib = program.options.skipLibCheck === true;
++    for (const file of program.getSourceFiles()) {
++      const len = file.text.length;
++      totalChars += len;
++      if (!skipLib || !file.isDeclarationFile) {
++        checkedCount++;
++        if (len > maxCheckedChars) maxCheckedChars = len;
++      }
++    }
++    let warmTarget = threads;
++    if (
++      isFastMode() &&
++      warmTarget > 4 &&
++      program.options.checkers === undefined &&
++      process.env.TSC_TS_CHECKERS === undefined &&
++      maxCheckedChars < 200_000
++    ) {
++      const cap = Math.max(4, Math.ceil(checkedCount / 32));
++      if (cap < warmTarget) warmTarget = cap;
++    }
++    parallelCheck.prewarm(warmTarget, totalChars);
+     mark('checkers prewarmed');
+   }
+   // The checker threads format their diagnostics in the format the reporter writes them in.

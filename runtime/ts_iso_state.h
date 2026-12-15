@@ -9,7 +9,7 @@
 #ifndef TS_ISO_STATE_H
 #define TS_ISO_STATE_H
 
-#define GC_PAYLOAD_NCLASS 64
+#define GC_PAYLOAD_NCLASS 72
 enum { GC_RUN_YOUNG, GC_RUN_SIZED, GC_RUN_OLD, GC_RUN_OLD_SIZED, GC_RUN_PAYLOAD, GC_RUN_FAMILIES };
 #define TS_ISO_ERR_KINDS 8
 
@@ -197,6 +197,7 @@ typedef struct ts_iso_full {
   uint32_t large_cell_head;
   uint32_t payload_epoch;
   ts_gc_pclass pclass[GC_PAYLOAD_NCLASS];
+  void* payload_freelist[GC_PAYLOAD_NCLASS];
   ts_gc_pclass cclass[GC_PAYLOAD_NCLASS];
   ts_gc_pclass cclass_old[GC_PAYLOAD_NCLASS];
   ts_gc_pclass cclass_sized[GC_PAYLOAD_NCLASS];
@@ -428,6 +429,11 @@ typedef struct ts_iso_full {
   int worker_exit_code;
   int worker_exit_set;
   jmp_buf worker_exit_jmp;
+  /* Side table for lazily observed Map/Set iteration order (rare; keeps ts_map 64B, ts_set_t 48B) */
+  void* mapset_iter_entries;
+  uint32_t mapset_iter_cap;
+  uint32_t mapset_iter_len;
+  uint32_t mapset_iter_tombs;
 } ts_iso_full;
 
 #define ISO() ((ts_iso_full*)TS_ISO())
@@ -457,6 +463,7 @@ typedef struct ts_iso_full {
 #define g_large_cell_head (ISO()->large_cell_head)
 #define g_payload_epoch (ISO()->payload_epoch)
 #define g_pclass (ISO()->pclass)
+#define g_payload_freelist (ISO()->payload_freelist)
 #define g_run_classes (ISO()->run_classes)
 #define g_payload_runs (*(gc_prun**)&ISO()->payload_runs)
 #define g_payload_runs_len (ISO()->payload_runs_len)
@@ -468,6 +475,10 @@ typedef struct ts_iso_full {
 #define g_runs_on (ISO()->runs_on)
 #define g_arena_depth (ISO()->arena_depth)
 #define g_arena_runs_from (ISO()->arena_runs_from)
+#define g_mapset_iter_entries_raw (ISO()->mapset_iter_entries)
+#define g_mapset_iter_cap (ISO()->mapset_iter_cap)
+#define g_mapset_iter_len (ISO()->mapset_iter_len)
+#define g_mapset_iter_tombs (ISO()->mapset_iter_tombs)
 #define g_arena_large_cell_head (ISO()->arena_large_cell_head)
 #define g_arena_count (ISO()->arena_count)
 #define g_arena_cells (ISO()->arena_cells)

@@ -2431,6 +2431,10 @@ struct Ctx<'a> {
     /// True while emitting a pure-try `__epure` helper (`*_epure_out = val; return 1;` on return,
     /// `return 0;` on leave).
     entry_epure_ret: bool,
+    /// Dominated guard facts active while emitting a pure frameless entry (`entry_leave.is_some()`):
+    /// any guard failure exits via `return __full(...)` / `return 0;`, so subsequent reads of the
+    /// same local on dominated paths omit redundant `!ts_is_obj` and class-range checks.
+    entry_guards: std::cell::RefCell<EntryGuards>,
     /// label-id allocator for the plain finally lowering (interior mutability so
     /// emit_inst can allocate fresh labels through a shared &Ctx).
     label_ctr: std::cell::Cell<u32>,
@@ -3478,12 +3482,215 @@ fn collect_block_defs(block: &[Inst], out: &mut BTreeSet<u32>) {
 fn is_prim_local(l: u32, unboxed: &BTreeSet<u32>, int_local: &BTreeSet<u32>, prim_kind: &BTreeSet<u32>) -> bool {
     unboxed.contains(&l) || int_local.contains(&l) || prim_kind.contains(&l)
 }
-/// Locals proven by their definitions to hold only JS primitive values (number, string, boolean,
-/// null, undefined, bigint, symbol), never an object with user `toString`/`valueOf` hooks.
-fn known_prim_locals(body: &[Inst], params: &[LocalId]) -> BTreeSet<u32> {
+const CF_FREEZER: u32 = u32::MAX;
+const CF_GLOBAL_THIS: u32 = u32::MAX - 1;
+const CF_WILD_SRC: u32 = u32::MAX - 2;
+const CF_FREEZER_NS: u32 = u32::MAX - 3;
+const CF_PROMISE_RESOLVER: u32 = u32::MAX - 4;
+const CF_SPECIES_HOLDER: u32 = u32::MAX - 5;
+#[inline]
+fn cf_is_func(id: u32) -> bool {
+    id < CF_SPECIES_HOLDER
+}
+/// Whole-program 0-CFA callable flow used by `never_freezes` to prove that indirect calls,
+/// HOF callbacks (`array.map`/`sort`/`filter`/...), and dynamic method calls cannot invoke
+/// freezing builtins or functions outside `never_freezes`.
+#[derive(Default)]
+struct CallableFlow {
+    /// func_id -> (local_id -> set of FunctionId | CF_FREEZER | CF_GLOBAL_THIS | CF_WILD_SRC)
+    local_fn: BTreeMap<u32, BTreeMap<u32, BTreeSet<u32>>>,
+    /// field_id -> set of callables stored into untyped `StoreField` or `defineData` for that field
+    untyped_field_fn: BTreeMap<u32, BTreeSet<u32>>,
+    /// (root_class_id, field_id) -> set of callables stored into typed class `StoreField`
+    class_field_fn: BTreeMap<(u32, u32), BTreeSet<u32>>,
+    /// field_id -> set of callables stored via dynamic-key stores (`StoreFieldDynamic` / non-const `defineData` / `symbol.set`)
+    dyn_prop_fn: BTreeSet<u32>,
+    /// Functions (and `CF_FREEZER` / `CF_GLOBAL_THIS`) that escaped into arrays/maps/unknown sinks.
+    wild: BTreeSet<u32>,
+    /// field_id -> field name string (for freezer method-name checks)
+    field_names: BTreeMap<u32, String>,
+    /// method_name_id -> property name string
+    method_prop_names: BTreeMap<u32, String>,
+    /// Functions that may be invoked by JS primitive coercions (`toString`, `valueOf`, `[Symbol.toPrimitive]`).
+    coercion_fns: BTreeSet<u32>,
+    coercion_wild: bool,
+    /// Functions that may be invoked by JS sync iteration (`[Symbol.iterator]`, sync generators, sync `next`/`return`).
+    sync_iter_fns: BTreeSet<u32>,
+    sync_iter_wild: bool,
+    /// Functions that may be invoked by JS async iteration (`[Symbol.asyncIterator]`, sync fallback, async `next`/`return`).
+    async_iter_fns: BTreeSet<u32>,
+    async_iter_wild: bool,
+    /// Functions that may be invoked by `JSON.stringify` (`toJSON`).
+    tojson_fns: BTreeSet<u32>,
+    tojson_wild: bool,
+    /// Functions that may be invoked by `instanceof` (`[Symbol.hasInstance]`).
+    has_instance_fns: BTreeSet<u32>,
+    has_instance_wild: bool,
+    /// All sync-generator (`function*`) and async-generator (`async function*`) functions in the program.
+    syncgen_fns: Vec<u32>,
+    asyncgen_fns: Vec<u32>,
+    /// Dynamic getters installed via `object.defineAccessor` / `symbol.defineAccessor` / `object.definePropertyDyn`.
+    dyn_getters: BTreeSet<u32>,
+    /// Dynamic setters installed via `object.defineAccessor` / `symbol.defineAccessor` / `object.definePropertyDyn`.
+    dyn_setters: BTreeSet<u32>,
+    /// Class getters named `"then"` or `"constructor"` (invoked by `PromiseResolve` / `Await` / `ArraySpeciesCreate`).
+    then_ctor_getters: Vec<u32>,
+    /// For `LoadFieldDynamic`/`StoreFieldDynamic` keys resolved to a finite constant string set:
+    /// `(fn_id, key_local) -> matching field_ids`.
+    const_str_fields: BTreeMap<(u32, u32), Vec<u32>>,
+    /// True if the program may mutate an object's prototype via `setPrototypeOf` or `__proto__`.
+    has_proto_mutation: bool,
+    /// Locals proven to hold only a native `TextDecoder` / `TextEncoder` instance (`textdecoder.new` / `textencoder.new`).
+    text_decoder_locs: BTreeMap<u32, BTreeSet<u32>>,
+    text_encoder_locs: BTreeMap<u32, BTreeSet<u32>>,
+    textcodec_patched: bool,
+    /// Locals proven to hold only a `TypedArray` (including `Buffer`) instance.
+    typedarray_locs: BTreeMap<u32, BTreeSet<u32>>,
+    /// Methods installed onto a `TypedArray` instance or a `TypedArray`-derived prototype (e.g. `Buffer.prototype`), keyed by `field_id`.
+    ta_method_fn: BTreeMap<u32, BTreeSet<u32>>,
+    /// Field ids written on an unknown (`OID_TOP`) receiver (cannot be isolated per-receiver-OID).
+    field_written_on_top: BTreeSet<u32>,
+    /// True if `__garnet.arenaBegin` / `__garnet.arenaEnd` may have been overwritten or shadowed.
+    garnet_arena_patched: bool,
+    /// Locals proven to hold only the native `__garnet_node` host object (`OID_NODE_HOST`).
+    node_host_locs: BTreeMap<u32, BTreeSet<u32>>,
+    /// True if `__garnet_node` or its properties may have been overwritten or shadowed.
+    node_host_patched: bool,
+}
+impl CallableFlow {
+    const fn new() -> Self {
+        Self {
+            local_fn: BTreeMap::new(),
+            untyped_field_fn: BTreeMap::new(),
+            class_field_fn: BTreeMap::new(),
+            dyn_prop_fn: BTreeSet::new(),
+            wild: BTreeSet::new(),
+            field_names: BTreeMap::new(),
+            method_prop_names: BTreeMap::new(),
+            coercion_fns: BTreeSet::new(),
+            coercion_wild: false,
+            sync_iter_fns: BTreeSet::new(),
+            sync_iter_wild: false,
+            async_iter_fns: BTreeSet::new(),
+            async_iter_wild: false,
+            tojson_fns: BTreeSet::new(),
+            tojson_wild: false,
+            has_instance_fns: BTreeSet::new(),
+            has_instance_wild: false,
+            syncgen_fns: Vec::new(),
+            asyncgen_fns: Vec::new(),
+            dyn_getters: BTreeSet::new(),
+            dyn_setters: BTreeSet::new(),
+            then_ctor_getters: Vec::new(),
+            const_str_fields: BTreeMap::new(),
+            has_proto_mutation: false,
+            text_decoder_locs: BTreeMap::new(),
+            text_encoder_locs: BTreeMap::new(),
+            textcodec_patched: false,
+            typedarray_locs: BTreeMap::new(),
+            ta_method_fn: BTreeMap::new(),
+            field_written_on_top: BTreeSet::new(),
+            garnet_arena_patched: false,
+            node_host_locs: BTreeMap::new(),
+            node_host_patched: false,
+        }
+    }
+    fn set_nf(s: &BTreeSet<u32>, nf: &BTreeSet<u32>, wild_nf: bool, getters_nf: bool) -> bool {
+        if s.contains(&CF_FREEZER) {
+            return false;
+        }
+        if s.contains(&CF_WILD_SRC) && !wild_nf {
+            return false;
+        }
+        if s.contains(&CF_PROMISE_RESOLVER) && !getters_nf {
+            return false;
+        }
+        s.iter().all(|&x| !cf_is_func(x) || nf.contains(&x))
+    }
+    fn loc_nf(&self, fn_id: u32, loc: u32, nf: &BTreeSet<u32>, wild_nf: bool, getters_nf: bool) -> bool {
+        let Some(lf) = self.local_fn.get(&fn_id) else { return true };
+        let Some(s) = lf.get(&loc) else { return true };
+        Self::set_nf(s, nf, wild_nf, getters_nf)
+    }
+    fn wild_nf(&self, nf: &BTreeSet<u32>, getters_nf: bool) -> bool {
+        !self.wild.contains(&CF_FREEZER)
+            && (!self.wild.contains(&CF_PROMISE_RESOLVER) || getters_nf)
+            && self.wild.iter().all(|&w| !cf_is_func(w) || nf.contains(&w))
+    }
+    fn hook_nf(fns: &BTreeSet<u32>, has_wild: bool, nf: &BTreeSet<u32>, wild_nf: bool, getters_nf: bool) -> bool {
+        if has_wild && !wild_nf {
+            return false;
+        }
+        Self::set_nf(fns, nf, wild_nf, getters_nf)
+    }
+    fn field_name(&self, fid: u32) -> &str {
+        self.field_names.get(&fid).map(String::as_str).unwrap_or("")
+    }
+    fn method_name(&self, method_id: u32, method_field: Option<FieldId>) -> &str {
+        if let Some(mf) = method_field {
+            let s = self.field_name(mf.0);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        self.method_prop_names.get(&method_id).map(String::as_str).unwrap_or("")
+    }
+}
+
+struct NfEnv<'a> {
+    fn_id: u32,
+    local_class: &'a BTreeMap<u32, u32>,
+    classes: &'a BTreeMap<u32, &'a ClassDef>,
+    this_local: Option<u32>,
+    fresh: &'a BTreeSet<u32>,
+    unboxed: &'a BTreeSet<u32>,
+    int_local: &'a BTreeSet<u32>,
+    prim_kind: &'a BTreeSet<u32>,
+    known_prims: &'a BTreeSet<u32>,
+    known_arrays: &'a BTreeSet<u32>,
+    known_typedarrays: &'a BTreeMap<u32, u8>,
+    sync_acquired_iters: &'a BTreeSet<u32>,
+    plain_objs: &'a BTreeSet<u32>,
+    never_freezes: &'a BTreeSet<u32>,
+    by_name: &'a BTreeMap<u32, Vec<u32>>,
+    by_class: &'a BTreeMap<(u32, u32), Vec<u32>>,
+    getter_fields: &'a BTreeMap<u32, Vec<u32>>,
+    setter_fields: &'a BTreeMap<u32, Vec<u32>>,
+    dyn_acc_fields: &'a BTreeSet<u32>,
+    no_numeric_accessors: bool,
+    flow: &'a CallableFlow,
+    wild_nf: bool,
+    all_coercions_nf: bool,
+    all_sync_iterators_nf: bool,
+    all_async_iterators_nf: bool,
+    all_tojson_nf: bool,
+    all_has_instance_nf: bool,
+    all_syncgen_nf: bool,
+    all_asyncgen_nf: bool,
+    all_own_getters_nf: bool,
+    all_own_setters_nf: bool,
+    all_getters_nf: bool,
+    all_setters_nf: bool,
+}
+
+/// Locals proven by their definitions (or strict declared types) to hold only JS primitive values
+/// (number, string, boolean, null, undefined, bigint, symbol), never an object with user
+/// `toString`/`valueOf` hooks.
+#[allow(clippy::too_many_arguments)]
+fn known_prim_locals_ex(
+    f: &Function,
+    strict_type_opts: bool,
+    classes: &BTreeMap<u32, &ClassDef>,
+    local_class: &BTreeMap<u32, u32>,
+    this_local: Option<u32>,
+    fresh: &BTreeSet<u32>,
+    returns_non_obj: &BTreeSet<u32>,
+    by_name: &BTreeMap<u32, Vec<u32>>,
+    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+) -> BTreeSet<u32> {
     let mut flat = Vec::new();
-    flatten_inst(body, &mut flat);
-    let param_set: BTreeSet<u32> = params.iter().map(|p| p.0).collect();
+    flatten_inst(&f.body, &mut flat);
+    let param_set: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
     let mut catch_set: BTreeSet<u32> = BTreeSet::new();
     let mut defs: BTreeMap<u32, Vec<&Inst>> = BTreeMap::new();
     for inst in &flat {
@@ -3494,51 +3701,91 @@ fn known_prim_locals(body: &[Inst], params: &[LocalId]) -> BTreeSet<u32> {
             defs.entry(d).or_default().push(*inst);
         }
     }
+    let mut decl_prims: BTreeSet<u32> = BTreeSet::new();
+    if strict_type_opts {
+        for l in &f.locals {
+            if matches!(l.ty_kind.as_deref(), Some("string" | "boolean")) {
+                decl_prims.insert(l.id.0);
+            }
+        }
+    }
     let mut prims: BTreeSet<u32> = defs
         .keys()
         .copied()
         .filter(|d| !param_set.contains(d) && !catch_set.contains(d))
         .collect();
+    prims.extend(decl_prims.iter().copied());
     loop {
         let before = prims.len();
         let snap = prims.clone();
         prims.retain(|&d| {
-            defs[&d].iter().all(|inst| match inst {
-                Inst::Const { .. }
-                | Inst::ArrayLen { .. }
-                | Inst::StringLen { .. }
-                | Inst::GenericLen { .. }
-                | Inst::HasField { .. }
-                | Inst::HasFieldDynamic { .. } => true,
-                Inst::Copy { src, .. } => snap.contains(&src.0),
-                Inst::UnOp { op, .. } if matches!(op.as_str(), "!" | "typeof" | "void" | "~" | "nullish" | "isundef") => true,
-                Inst::BinOp { op, lhs, rhs, .. } => {
-                    matches!(op.as_str(), "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "^" | "<<" | ">>" | ">>>" | "-" | "*" | "/" | "%" | "**")
-                        || (op == "+" && snap.contains(&lhs.0) && snap.contains(&rhs.0))
-                }
-                Inst::CallBuiltin { builtin, recv, args, .. } => {
-                    matches!(
+            if decl_prims.contains(&d) {
+                return true;
+            }
+            defs.get(&d).is_some_and(|ds| {
+                ds.iter().all(|inst| match inst {
+                    Inst::Const { .. }
+                    | Inst::ArrayLen { .. }
+                    | Inst::StringLen { .. }
+                    | Inst::GenericLen { .. }
+                    | Inst::HasField { .. }
+                    | Inst::HasFieldDynamic { .. } => true,
+                    Inst::Copy { src, .. } => snap.contains(&src.0),
+                    Inst::UnOp { op, .. } if matches!(op.as_str(), "!" | "typeof" | "void" | "~" | "nullish" | "isundef") => true,
+                    Inst::BinOp { op, lhs, rhs, .. } => {
+                        matches!(op.as_str(), "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|" | "^" | "<<" | ">>" | ">>>" | "-" | "*" | "/" | "%" | "**")
+                            || (op == "+" && snap.contains(&lhs.0) && snap.contains(&rhs.0))
+                    }
+                    Inst::LoadField { obj, field, cls, .. } => {
+                        direct_only_class(local_class, classes, this_local, fresh, obj.0, *cls, field.0)
+                            .is_some_and(|c| field_kind(c, field.0, classes) != FieldKind::Boxed)
+                    }
+                    Inst::Call { callee, .. } => match callee {
+                        CalleeRef::Direct { func } => returns_non_obj.contains(&func.0),
+                        CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| returns_non_obj.contains(&g.0)),
+                        CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                            callee_method_targets(recv_class.0, method.0, true, by_name, by_class)
+                                .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| returns_non_obj.contains(g)))
+                        }
+                        _ => false,
+                    },
+                    Inst::CallBuiltin { builtin, recv, args, .. } => {
+                        if matches!(
+                            builtin.as_str(),
+                            "map.has" | "map.size" | "map.delete" | "set.has" | "set.size" | "set.delete"
+                                | "weakmap.has" | "weakmap.delete" | "weakset.has" | "weakset.delete"
+                                | "array.indexOf" | "array.includes" | "array.lastIndexOf" | "array.join"
+                        ) {
+                            return true;
+                        }
+                        matches!(
+                            builtin.as_str(),
+                            "string.charAt" | "string.charCodeAt" | "string.codePointAt" | "string.endsWith"
+                                | "string.includes" | "string.indexOf" | "string.lastIndexOf" | "string.padEnd"
+                                | "string.padStart" | "string.repeat" | "string.slice" | "string.startsWith"
+                                | "string.substring" | "string.toLowerCase" | "string.toUpperCase" | "string.trim"
+                                | "string.trimEnd" | "string.trimStart" | "string.replace" | "string.replaceAll"
+                                | "number.toFixed" | "number.toString" | "number.toExponential"
+                        ) && snap.contains(&recv.0)
+                            && args.iter().all(|a| snap.contains(&a.0))
+                    }
+                    Inst::CallBuiltinStatic { builtin, .. } => matches!(
                         builtin.as_str(),
-                        "string.charAt" | "string.charCodeAt" | "string.codePointAt" | "string.endsWith"
-                            | "string.includes" | "string.indexOf" | "string.lastIndexOf" | "string.padEnd"
-                            | "string.padStart" | "string.repeat" | "string.slice" | "string.startsWith"
-                            | "string.substring" | "string.toLowerCase" | "string.toUpperCase" | "string.trim"
-                            | "string.trimEnd" | "string.trimStart" | "number.toFixed" | "number.toString"
-                            | "map.has" | "map.size" | "map.delete" | "set.has" | "set.size" | "set.delete"
-                            | "array.indexOf" | "array.includes"
-                    ) && snap.contains(&recv.0)
-                        && args.iter().all(|a| snap.contains(&a.0))
-                }
-                Inst::CallBuiltinStatic { builtin, .. } => matches!(
-                    builtin.as_str(),
-                    "number.isNaN" | "number.isFinite" | "number.isInteger" | "array.isArray"
-                        | "arraybuffer.isView" | "bigint.toNumber" | "string.fromCharCode"
-                        | "string.fromCodePoint" | "string.concatMany" | "string.coerce"
-                        | "string.coerceTemplate" | "number.coerce" | "symbol.new" | "symbol.for"
-                ) || builtin.starts_with("math.")
-                    || builtin.starts_with("instanceof.class:")
-                    || builtin.starts_with("symbol.wksym:"),
-                _ => false,
+                        "number.isNaN" | "number.isFinite" | "number.isInteger" | "array.isArray"
+                            | "arraybuffer.isView" | "bigint.toNumber" | "string.fromCharCode"
+                            | "string.fromCodePoint" | "string.concatMany" | "string.coerce"
+                            | "string.coerceTemplate" | "string.template" | "number.coerce"
+                            | "boolean.coerce" | "symbol.new" | "symbol.for" | "symbol.toString"
+                            | "global.parseInt" | "global.parseFloat" | "global.isNaN" | "global.isFinite"
+                            | "global.decodeURIComponent" | "global.encodeURIComponent"
+                            | "date.now" | "date.value_ms" | "date.component" | "performance.now"
+                            | "object.is" | "map.cursorNext" | "map.cursorOrder"
+                    ) || builtin.starts_with("math.")
+                        || builtin.starts_with("instanceof.class:")
+                        || builtin.starts_with("symbol.wksym:")
+                        || builtin == "instanceof",
+                    _ => false,
+                })
             })
         });
         if prims.len() == before {
@@ -3549,28 +3796,11 @@ fn known_prim_locals(body: &[Inst], params: &[LocalId]) -> BTreeSet<u32> {
 }
 /// True when `inst` cannot transitively invoke `Object.freeze`, `garnet:shared` `publish`,
 /// `garnet:arena` `arena.end`, or any user JS code that could do so.
-#[allow(clippy::too_many_arguments)]
-fn inst_never_freezes(
-    inst: &Inst,
-    local_class: &BTreeMap<u32, u32>,
-    classes: &BTreeMap<u32, &ClassDef>,
-    this_local: Option<u32>,
-    fresh: &BTreeSet<u32>,
-    unboxed: &BTreeSet<u32>,
-    int_local: &BTreeSet<u32>,
-    prim_kind: &BTreeSet<u32>,
-    known_prims: &BTreeSet<u32>,
-    known_arrays: &BTreeSet<u32>,
-    known_typedarrays: &BTreeMap<u32, u8>,
-    never_freezes: &BTreeSet<u32>,
-    by_name: &BTreeMap<u32, Vec<u32>>,
-    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
-    getter_fields: &BTreeMap<u32, Vec<u32>>,
-    setter_fields: &BTreeMap<u32, Vec<u32>>,
-    dyn_acc_fields: &BTreeSet<u32>,
-    no_numeric_accessors: bool,
-) -> bool {
-    let is_ps = |l: u32| is_prim_local(l, unboxed, int_local, prim_kind) || known_prims.contains(&l);
+fn inst_never_freezes(inst: &Inst, env: &NfEnv<'_>) -> bool {
+    let is_ps = |l: u32| {
+        is_prim_local(l, env.unboxed, env.int_local, env.prim_kind) || env.known_prims.contains(&l)
+    };
+    let prim_or_coerce = |l: u32| is_ps(l) || env.all_coercions_nf;
     match inst {
         Inst::Const { .. }
         | Inst::Copy { .. }
@@ -3582,6 +3812,7 @@ fn inst_never_freezes(
         | Inst::AllocArray { .. }
         | Inst::AllocClosure { .. }
         | Inst::AllocClassValue { .. }
+        | Inst::AllocObject { .. }
         | Inst::ConstructResult { .. }
         | Inst::NewMap { .. }
         | Inst::NewSet { .. }
@@ -3591,109 +3822,361 @@ fn inst_never_freezes(
         | Inst::Break { .. }
         | Inst::Continue { .. }
         | Inst::Return { .. }
-        | Inst::Throw { .. } => true,
-        Inst::HasFieldDynamic { key, .. } => closed_receivers() && no_numeric_accessors && is_ps(key.0),
-        Inst::AllocObject { proto: None, .. } | Inst::AllocObject { class_id: Some(_), .. } => true,
+        | Inst::Throw { .. }
+        | Inst::Yield { .. } => true,
+        Inst::SetProto { .. } => closed_receivers(),
+        Inst::DeleteField { .. } => closed_receivers() && env.no_numeric_accessors,
+        Inst::HasFieldDynamic { key, .. } => closed_receivers() && env.no_numeric_accessors && prim_or_coerce(key.0),
+        Inst::ObjectRest { .. } | Inst::ObjectCopyProps { .. } => {
+            closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf
+        }
+        Inst::LoadFieldDynamic { obj, key, .. } => {
+            if !closed_receivers() || !env.no_numeric_accessors || !prim_or_coerce(key.0) {
+                return false;
+            }
+            if let Some(fids) = env.flow.const_str_fields.get(&(env.fn_id, key.0)) {
+                fids.iter().all(|fid| {
+                    (!env.dyn_acc_fields.contains(fid) || env.all_own_getters_nf)
+                        && env.getter_fields.get(fid).map_or(true, |gs| gs.iter().all(|g| env.never_freezes.contains(g)))
+                })
+            } else if !env.flow.has_proto_mutation && env.plain_objs.contains(&obj.0) {
+                env.all_own_getters_nf
+            } else {
+                env.all_getters_nf
+            }
+        }
+        Inst::StoreFieldDynamic { obj, key, .. } => {
+            if !closed_receivers() || !env.no_numeric_accessors || !prim_or_coerce(key.0) {
+                return false;
+            }
+            if let Some(fids) = env.flow.const_str_fields.get(&(env.fn_id, key.0)) {
+                fids.iter().all(|fid| {
+                    (!env.dyn_acc_fields.contains(fid) || env.all_own_setters_nf)
+                        && env.setter_fields.get(fid).map_or(true, |ss| ss.iter().all(|g| env.never_freezes.contains(g)))
+                })
+            } else if !env.flow.has_proto_mutation && env.plain_objs.contains(&obj.0) {
+                env.all_own_setters_nf
+            } else {
+                env.all_setters_nf
+            }
+        }
+        Inst::Await { .. } => closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf,
         Inst::BinOp { op, lhs, rhs, .. } => {
             matches!(op.as_str(), "===" | "!==")
-                || (is_prim_local(lhs.0, unboxed, int_local, prim_kind)
-                    && is_prim_local(rhs.0, unboxed, int_local, prim_kind))
-                || (matches!(op.as_str(), "+" | "==" | "!=") && is_ps(lhs.0) && is_ps(rhs.0))
+                || env.all_coercions_nf
+                || (is_prim_local(lhs.0, env.unboxed, env.int_local, env.prim_kind)
+                    && is_prim_local(rhs.0, env.unboxed, env.int_local, env.prim_kind))
+                || (matches!(op.as_str(), "+" | "==" | "!=" | "<" | "<=" | ">" | ">=")
+                    && is_ps(lhs.0)
+                    && is_ps(rhs.0))
         }
         Inst::UnOp { op, operand, .. } => {
             matches!(op.as_str(), "!" | "typeof" | "void" | "nullish" | "isundef")
-                || is_prim_local(operand.0, unboxed, int_local, prim_kind)
+                || env.all_coercions_nf
+                || is_ps(operand.0)
         }
         Inst::LoadField { obj, field, cls, .. } => {
             if !closed_receivers() {
                 return false;
             }
-            if direct_only_class(local_class, classes, this_local, fresh, obj.0, *cls, field.0).is_some() {
+            if direct_only_class(env.local_class, env.classes, env.this_local, env.fresh, obj.0, *cls, field.0).is_some() {
                 return true;
             }
-            no_numeric_accessors
-                && !dyn_acc_fields.contains(&field.0)
-                && getter_fields
+            env.no_numeric_accessors
+                && (!env.dyn_acc_fields.contains(&field.0) || env.all_own_getters_nf)
+                && env.getter_fields
                     .get(&field.0)
-                    .map_or(true, |gs| gs.iter().all(|g| never_freezes.contains(g)))
+                    .map_or(true, |gs| gs.iter().all(|g| env.never_freezes.contains(g)))
         }
         Inst::StoreField { obj, field, cls, .. } => {
             if !closed_receivers() {
                 return false;
             }
-            if direct_only_class(local_class, classes, this_local, fresh, obj.0, *cls, field.0).is_some() {
+            if direct_only_class(env.local_class, env.classes, env.this_local, env.fresh, obj.0, *cls, field.0).is_some() {
                 return true;
             }
-            no_numeric_accessors
-                && !dyn_acc_fields.contains(&field.0)
-                && setter_fields
+            env.no_numeric_accessors
+                && (!env.dyn_acc_fields.contains(&field.0) || env.all_own_setters_nf)
+                && env.setter_fields
                     .get(&field.0)
-                    .map_or(true, |ss| ss.iter().all(|g| never_freezes.contains(g)))
+                    .map_or(true, |ss| ss.iter().all(|g| env.never_freezes.contains(g)))
         }
         Inst::ArrayLen { arr, .. } => {
-            closed_receivers() && (known_arrays.contains(&arr.0) || no_numeric_accessors)
+            closed_receivers() && (env.known_arrays.contains(&arr.0) || env.no_numeric_accessors)
         }
         Inst::GenericLen { .. } => {
-            closed_receivers() && no_numeric_accessors
+            closed_receivers() && env.no_numeric_accessors
         }
-        Inst::ArrayPush { arr, .. } => {
-            closed_receivers() && no_numeric_accessors && known_arrays.contains(&arr.0)
+        Inst::ArrayPush { .. } => closed_receivers() && env.no_numeric_accessors,
+        Inst::ArraySlice { start, .. } => {
+            closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf && prim_or_coerce(start.0)
         }
-        Inst::ArraySlice { arr, start, .. } => {
+        Inst::ArrayPushAll { src, .. } => {
             closed_receivers()
-                && no_numeric_accessors
-                && known_arrays.contains(&arr.0)
-                && is_prim_local(start.0, unboxed, int_local, prim_kind)
-        }
-        Inst::ArrayPushAll { arr, src } => {
-            closed_receivers()
-                && no_numeric_accessors
-                && known_arrays.contains(&arr.0)
-                && known_arrays.contains(&src.0)
+                && env.no_numeric_accessors
+                && (env.known_arrays.contains(&src.0) || env.all_sync_iterators_nf)
         }
         Inst::LoadIndex { arr, index, elem, .. } => {
-            if !closed_receivers() || !is_prim_local(index.0, unboxed, int_local, prim_kind) {
+            if !closed_receivers() || !prim_or_coerce(index.0) {
                 return false;
             }
-            if known_typedarrays.get(&arr.0).is_some_and(|&e| *elem == 0 || *elem - 1 == e) {
+            if env.known_typedarrays.get(&arr.0).is_some_and(|&e| *elem == 0 || *elem - 1 == e) {
                 return true;
             }
-            no_numeric_accessors && *elem == 0 && known_arrays.contains(&arr.0)
+            env.no_numeric_accessors
         }
         Inst::StoreIndex { arr, index, src, elem, .. } => {
-            if !closed_receivers() || !is_prim_local(index.0, unboxed, int_local, prim_kind) {
+            if !closed_receivers() || !prim_or_coerce(index.0) {
                 return false;
             }
-            if known_typedarrays.get(&arr.0).is_some_and(|&e| *elem == 0 || *elem - 1 == e) {
-                return is_prim_local(src.0, unboxed, int_local, prim_kind);
+            if env.known_typedarrays.get(&arr.0).is_some_and(|&e| *elem == 0 || *elem - 1 == e) {
+                return prim_or_coerce(src.0);
             }
-            no_numeric_accessors && *elem == 0 && known_arrays.contains(&arr.0)
+            env.no_numeric_accessors && (*elem == 0 || prim_or_coerce(src.0))
         }
-        Inst::Call { callee, .. } => match callee {
-            CalleeRef::Direct { func } => never_freezes.contains(&func.0),
-            CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| never_freezes.contains(&g.0)),
-            CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
-                callee_method_targets(recv_class.0, method.0, true, by_name, by_class)
-                    .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| never_freezes.contains(g)))
+        Inst::NewDynamic { callee, .. } => {
+            closed_receivers() && env.flow.loc_nf(env.fn_id, callee.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf)
+        }
+        Inst::Call { callee, recv, .. } | Inst::CallSpread { callee, recv, .. } => {
+            // `CallSpread` reads spread arguments from pre-materialized arrays via `ts_array_len_fast` + `ts_array_get`.
+            let spread_ok = !matches!(inst, Inst::CallSpread { .. })
+                || (closed_receivers() && env.no_numeric_accessors);
+            if !spread_ok {
+                return false;
             }
-            _ => false,
-        },
+            match callee {
+                CalleeRef::Direct { func } => env.never_freezes.contains(&func.0),
+                CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| env.never_freezes.contains(&g.0)),
+                CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                    callee_method_targets(recv_class.0, method.0, true, env.by_name, env.by_class)
+                        .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| env.never_freezes.contains(g)))
+                }
+                CalleeRef::Method { method, recv_stable: false, method_field, .. }
+                    if closed_receivers() && env.no_numeric_accessors =>
+                {
+                    let mname = env.flow.method_name(method.0, *method_field);
+                    if !env.flow.node_host_patched {
+                        if let Some(r) = recv {
+                            if env.flow.node_host_locs.get(&env.fn_id).is_some_and(|s| s.contains(&r.0))
+                                && matches!(
+                                    mname,
+                                    "readFile" | "readFileUtf8" | "writeFile" | "open" | "close" | "read" | "write"
+                                        | "stat" | "statKind" | "fileSize" | "fstat" | "readdir" | "readdirEntries"
+                                        | "enableVfsCache" | "disableVfsCache" | "prefetchDirs"
+                                        | "mkdir" | "rmdir" | "unlink" | "rename" | "link" | "symlink" | "readlink"
+                                        | "realpath" | "chmod" | "utimes" | "truncate" | "access" | "copyFile" | "fsync"
+                                        | "isatty" | "ttySize" | "lastError" | "lastErrno" | "argv" | "env" | "cwd"
+                                        | "chdir" | "execPath" | "pid" | "ppid" | "kill" | "umask" | "hrtime" | "now"
+                                        | "timeOrigin" | "rss" | "cpuUsage" | "hostname" | "homedir" | "tmpdir" | "cpus"
+                                        | "totalmem" | "freemem" | "loadavg" | "uptime" | "uname" | "userInfo"
+                                        | "utf8Length" | "randomBytes" | "hash" | "createObject" | "writeString"
+                                        | "relink" | "atExit" | "timerAdd" | "timerClear" | "timerRef" | "timerHasRef"
+                                        | "timerRefresh" | "immediate" | "immediateClear" | "immediateRef"
+                                        | "immediateHasRef" | "nextTick" | "asyncContext" | "setAsyncContext"
+                                        | "queueMicrotask" | "spawnSync" | "spawn" | "onChildExit" | "watchFd"
+                                        | "unwatchFd" | "setWorkerStart" | "isWorker" | "threadId" | "workerData"
+                                        | "workerHandlers" | "killWorker" | "workerRef" | "onParentMessage"
+                                        | "closeParentPort"
+                                )
+                            {
+                                return env.all_coercions_nf && env.all_own_getters_nf;
+                            }
+                        }
+                    }
+                    if !env.flow.textcodec_patched {
+                        if let Some(r) = recv {
+                            if mname == "decode"
+                                && env.flow.text_decoder_locs.get(&env.fn_id).is_some_and(|s| s.contains(&r.0))
+                                && matches!(inst, Inst::Call { args, .. } if args.len() <= 1)
+                            {
+                                return true;
+                            }
+                            if mname == "encode"
+                                && env.flow.text_encoder_locs.get(&env.fn_id).is_some_and(|s| s.contains(&r.0))
+                            {
+                                return match inst {
+                                    Inst::Call { args, .. } => args.iter().all(|a| prim_or_coerce(a.0)),
+                                    _ => false,
+                                };
+                            }
+                        }
+                    }
+                    if let Some(r) = recv {
+                        if !env.flow.has_proto_mutation
+                            && env.flow.dyn_prop_fn.is_empty()
+                            && (env.known_typedarrays.contains_key(&r.0)
+                                || env.flow.typedarray_locs.get(&env.fn_id).is_some_and(|s| s.contains(&r.0)))
+                        {
+                            if let Some(mf) = method_field {
+                                if !env.flow.field_written_on_top.contains(&mf.0)
+                                    && !env.dyn_acc_fields.contains(&mf.0)
+                                    && !matches!(mname, "freeze" | "seal" | "preventExtensions" | "publish" | "arenaBegin" | "arenaEnd" | "call" | "apply" | "next" | "return" | "throw")
+                                {
+                                    let hof_ok = !matches!(
+                                        mname,
+                                        "map" | "flatMap" | "filter" | "forEach" | "some" | "every" | "find" | "findIndex"
+                                            | "findLast" | "findLastIndex" | "reduce" | "reduceRight" | "sort" | "toSorted"
+                                    ) || match inst {
+                                        Inst::Call { args, .. } => args.iter().all(|a| {
+                                            env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf)
+                                        }),
+                                        _ => false,
+                                    };
+                                    let getter_ok = env
+                                        .getter_fields
+                                        .get(&mf.0)
+                                        .map_or(true, |gs| gs.iter().all(|g| env.never_freezes.contains(g)));
+                                    let ta_fn_ok = env.flow.ta_method_fn.get(&mf.0).map_or(true, |fs| {
+                                        CallableFlow::set_nf(fs, env.never_freezes, env.wild_nf, env.all_own_getters_nf)
+                                    });
+                                    return hof_ok
+                                        && getter_ok
+                                        && ta_fn_ok
+                                        && env.all_coercions_nf
+                                        && env.all_own_getters_nf;
+                                }
+                            }
+                        }
+                    }
+                    if matches!(mname, "freeze" | "seal" | "preventExtensions" | "publish" | "arenaBegin" | "arenaEnd") {
+                        return false;
+                    }
+                    if matches!(mname, "next" | "return" | "throw") && (!env.all_syncgen_nf || !env.all_asyncgen_nf) {
+                        return false;
+                    }
+                    if matches!(mname, "call" | "apply") {
+                        if !recv.is_some_and(|r| env.flow.loc_nf(env.fn_id, r.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf)) {
+                            return false;
+                        }
+                        if mname == "apply" && !env.all_coercions_nf {
+                            return false;
+                        }
+                    }
+                    // Higher-order builtin methods invoked dynamically on an untyped receiver could invoke args[0]
+                    // (or args[1] for replace/replaceAll) synchronously. Native `Promise.prototype.{then,catch,finally}`
+                    // only enqueue microtasks and never invoke callbacks synchronously (custom `.then`/`.catch`/`.finally`
+                    // methods are still checked below via `by_name` / `untyped_field_fn` / `class_field_fn` / `dyn_prop_fn`).
+                    if matches!(
+                        mname,
+                        "map" | "flatMap" | "filter" | "forEach" | "some" | "every" | "find" | "findIndex"
+                            | "findLast" | "findLastIndex" | "reduce" | "reduceRight" | "sort" | "toSorted"
+                            | "replace" | "replaceAll"
+                    ) {
+                        let args_ok = match inst {
+                            Inst::Call { args, .. } => args
+                                .iter()
+                                .all(|a| env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf)),
+                            _ => false,
+                        };
+                        if !args_ok {
+                            return false;
+                        }
+                    }
+                    if let Some(mf) = method_field {
+                        if env.dyn_acc_fields.contains(&mf.0) && !env.all_own_getters_nf {
+                            return false;
+                        }
+                        if !env.getter_fields.get(&mf.0).map_or(true, |gs| gs.iter().all(|g| env.never_freezes.contains(g))) {
+                            return false;
+                        }
+                        if let Some(fs) = env.flow.untyped_field_fn.get(&mf.0) {
+                            if !CallableFlow::set_nf(fs, env.never_freezes, env.wild_nf, env.all_own_getters_nf) {
+                                return false;
+                            }
+                        }
+                        for (&(_, fid), cs) in &env.flow.class_field_fn {
+                            if fid == mf.0 && !CallableFlow::set_nf(cs, env.never_freezes, env.wild_nf, env.all_own_getters_nf) {
+                                return false;
+                            }
+                        }
+                    }
+                    if !CallableFlow::set_nf(&env.flow.dyn_prop_fn, env.never_freezes, env.wild_nf, env.all_own_getters_nf) {
+                        return false;
+                    }
+                    env.by_name
+                        .get(&method.0)
+                        .map_or(true, |ts| ts.iter().all(|g| env.never_freezes.contains(g)))
+                }
+                CalleeRef::Value { local } if closed_receivers() => {
+                    env.flow.loc_nf(env.fn_id, local.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf)
+                }
+                _ => false,
+            }
+        }
         Inst::CallBuiltinStatic { builtin, args, .. } => {
             let b = builtin.as_str();
             if matches!(
                 b,
                 "number.isNaN" | "number.isFinite" | "number.isInteger" | "array.isArray"
                     | "arraybuffer.isView" | "tdz.hole" | "regexp.newLiteral"
-                    | "map.cursorKey" | "map.cursorVal" | "map.cursorOrder"
-                    | "map.seed" | "set.seed" | "bigint.toNumber"
-                    | "object.is" | "performance.now"
+                    | "map.cursorKey" | "map.cursorVal" | "map.cursorOrder" | "map.cursorNext"
+                    | "bigint.toNumber"
+                    | "object.is" | "performance.now" | "date.now" | "date.link" | "date.value_ms"
+                    | "date.component" | "boolean.coerce" | "function.prototype"
+                    | "class.proto" | "class.ownStatics" | "textdecoder.new" | "textencoder.new"
+                    | "object.markNamespace" | "abortcontroller.new" | "symbol.toString"
+                    | "iter.acquiredSync"
             ) || b.starts_with("binding.check:")
                 || b.starts_with("tdz.check:")
                 || b.starts_with("instanceof.class:")
                 || b.starts_with("map.cursorSource:")
                 || b.starts_with("symbol.wksym:")
+                || b.starts_with("method.receiver:")
+                || b.starts_with("dynclass.")
             {
                 return true;
+            }
+            if b == "map.seed" || b == "set.seed" {
+                return closed_receivers()
+                    && env.no_numeric_accessors
+                    && (args.get(1).is_some_and(|a| env.known_arrays.contains(&a.0)) || env.all_sync_iterators_nf);
+            }
+            if b == "promise.new" {
+                return closed_receivers()
+                    && args.first().map_or(true, |a| env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf));
+            }
+            if b == "key.normalize" || b.starts_with("function.nameFromKey") {
+                return args.iter().all(|a| prim_or_coerce(a.0));
+            }
+            if b == "object.getOwnPropertyDescriptor" {
+                return args.get(1).map_or(true, |a| prim_or_coerce(a.0));
+            }
+            if let Some(rest) = b.strip_prefix("object.methodValue:") {
+                let fid: u32 = rest.split(':').next().and_then(|x| x.parse().ok()).unwrap_or(u32::MAX);
+                return closed_receivers()
+                    && env.no_numeric_accessors
+                    && (!env.dyn_acc_fields.contains(&fid) || env.all_own_getters_nf)
+                    && env.getter_fields.get(&fid).map_or(true, |gs| gs.iter().all(|g| env.never_freezes.contains(g)));
+            }
+            if b.starts_with("object.defineData") || b.starts_with("object.defineAccessor") {
+                return closed_receivers() && args.get(1).map_or(true, |k| prim_or_coerce(k.0));
+            }
+            if b == "object.create" {
+                return closed_receivers() && args.len() <= 1;
+            }
+            if b == "object.keys" {
+                return closed_receivers() && env.no_numeric_accessors;
+            }
+            if b == "object.assign" {
+                return closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf && env.all_setters_nf;
+            }
+            if b == "object.fromEntries" {
+                return closed_receivers() && env.no_numeric_accessors && env.all_sync_iterators_nf && env.all_coercions_nf;
+            }
+            if b == "instanceof" || b == "instanceof.dyn" {
+                return closed_receivers() && env.all_has_instance_nf;
+            }
+            if b == "symbol.get" {
+                return closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf;
+            }
+            if b == "symbol.set" {
+                return closed_receivers() && env.no_numeric_accessors && env.all_own_setters_nf;
+            }
+            if b == "regexp.quickReplace" {
+                let rep_ok = args.get(3).map_or(true, |a| {
+                    is_ps(a.0) || (closed_receivers() && env.all_coercions_nf && env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf))
+                });
+                return rep_ok && args.iter().enumerate().all(|(i, a)| i == 3 || prim_or_coerce(a.0));
             }
             if b.starts_with("math.")
                 || b.starts_with("typedarray.new:")
@@ -3704,24 +4187,73 @@ fn inst_never_freezes(
                 || b == "global.isNaN"
                 || b == "global.isFinite"
             {
-                return args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+                return args.iter().all(|a| prim_or_coerce(a.0));
             }
-            if matches!(
-                b,
-                "string.concatMany" | "string.coerce" | "string.coerceTemplate"
-                    | "number.coerce" | "symbol.new" | "symbol.for"
-                    | "global.parseInt" | "global.parseFloat"
-            ) {
-                return args.iter().all(|a| is_ps(a.0));
+            if b.starts_with("error.new:")
+                || b.starts_with("error.init:")
+                || matches!(
+                    b,
+                    "string.concatMany" | "string.coerce" | "string.coerceTemplate" | "string.template"
+                        | "number.coerce" | "symbol.new" | "symbol.for"
+                        | "global.parseInt" | "global.parseFloat"
+                        | "global.decodeURIComponent" | "global.encodeURIComponent"
+                        | "regexp.quickTest" | "regexp.quickExec" | "regexp.quickSplit"
+                        | "regexp.objectTest" | "regexp.objectExec" | "regexp.quickMatchAll" | "regexp.construct"
+                )
+            {
+                return args.iter().all(|a| prim_or_coerce(a.0));
+            }
+            if b == "json.dom.parse" || (b == "json.parse" && args.len() <= 1) {
+                return args.iter().all(|a| prim_or_coerce(a.0));
+            }
+            if b == "json.stringify" && args.len() <= 1 {
+                return closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf && env.all_tojson_nf;
+            }
+            if b == "json.stringify.indent" && args.len() <= 2 {
+                return closed_receivers()
+                    && env.no_numeric_accessors
+                    && env.all_own_getters_nf
+                    && env.all_tojson_nf
+                    && args.get(1).map_or(true, |a| prim_or_coerce(a.0));
+            }
+            if b == "global.fetch" {
+                return closed_receivers()
+                    && env.no_numeric_accessors
+                    && env.all_coercions_nf
+                    && env.all_getters_nf;
             }
             if b == "forof.arraySource" {
                 return closed_receivers()
-                    && no_numeric_accessors
-                    && args.first().is_some_and(|a| known_arrays.contains(&a.0));
+                    && env.no_numeric_accessors
+                    && (args.first().is_some_and(|a| env.known_arrays.contains(&a.0)) || env.all_sync_iterators_nf);
+            }
+            if b == "iter.acquire:0" {
+                return closed_receivers() && env.no_numeric_accessors && env.all_sync_iterators_nf;
+            }
+            if b.starts_with("iter.acquire:") {
+                return closed_receivers() && env.no_numeric_accessors && env.all_async_iterators_nf;
+            }
+            if b == "array.from" || b.starts_with("typedarray.from:") {
+                let map_ok = args.get(1).map_or(true, |a| {
+                    env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf)
+                });
+                return closed_receivers()
+                    && env.no_numeric_accessors
+                    && args.len() <= 3
+                    && map_ok
+                    && env.all_sync_iterators_nf
+                    && env.all_coercions_nf;
+            }
+            if b == "function.call" || b == "function.apply" {
+                return closed_receivers()
+                    && args.first().is_some_and(|a| env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf))
+                    && (b == "function.call" || (env.no_numeric_accessors && env.all_coercions_nf));
             }
             if b.starts_with("atomics.") {
-                return args.first().is_some_and(|a| known_typedarrays.contains_key(&a.0))
-                    && args[1..].iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+                if b == "atomics.isLockFree" || b == "atomics.pause" {
+                    return args.iter().all(|a| prim_or_coerce(a.0));
+                }
+                return args.iter().skip(1).all(|a| prim_or_coerce(a.0));
             }
             false
         }
@@ -3729,8 +4261,12 @@ fn inst_never_freezes(
             let b = builtin.as_str();
             if matches!(
                 b,
-                "map.clear" | "map.delete" | "map.get" | "map.has" | "map.keys" | "map.set" | "map.size" | "map.values"
+                "map.clear" | "map.delete" | "map.get" | "map.has" | "map.keys" | "map.set" | "map.size"
+                    | "map.values" | "map.entries"
                     | "set.add" | "set.clear" | "set.delete" | "set.has" | "set.size"
+                    | "set.values" | "set.keys" | "set.entries"
+                    | "weakmap.get" | "weakmap.has" | "weakmap.set" | "weakmap.delete"
+                    | "weakset.add" | "weakset.has" | "weakset.delete"
             ) {
                 return true;
             }
@@ -3738,24 +4274,47 @@ fn inst_never_freezes(
                 b,
                 "array.pop" | "array.push" | "array.shift" | "array.unshift"
                     | "array.indexOf" | "array.includes" | "array.reverse" | "array.fill"
-                    | "array.spliceDrop" | "array.spliceEnd" | "array.lastIndexOf"
+                    | "array.lastIndexOf"
             ) {
-                return closed_receivers() && no_numeric_accessors && known_arrays.contains(&recv.0);
+                return closed_receivers() && env.no_numeric_accessors;
             }
-            if matches!(b, "array.slice") {
+            if matches!(b, "array.spliceDrop" | "array.spliceEnd" | "array.spliceInsert1" | "array.concat") {
+                return closed_receivers() && env.no_numeric_accessors && env.all_own_getters_nf;
+            }
+            if b == "array.join" {
+                return closed_receivers() && env.no_numeric_accessors && env.all_coercions_nf;
+            }
+            if b == "array.slice" {
                 return closed_receivers()
-                    && no_numeric_accessors
-                    && known_arrays.contains(&recv.0)
-                    && args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+                    && env.no_numeric_accessors
+                    && env.all_own_getters_nf
+                    && args.iter().all(|a| prim_or_coerce(a.0));
+            }
+            if matches!(
+                b,
+                "array.map" | "array.filter" | "array.sort" | "array.toSorted"
+                    | "array.some" | "array.every" | "array.find" | "array.findIndex"
+                    | "array.forEach" | "array.flatMap" | "array.reduce" | "array.reduceRight"
+                    | "map.forEach" | "set.forEach"
+            ) {
+                let recv_ok = b.starts_with("map.")
+                    || b.starts_with("set.")
+                    || (env.no_numeric_accessors
+                        && (!matches!(b, "array.map" | "array.filter" | "array.flatMap") || env.all_own_getters_nf));
+                let cb_ok = match args.first() {
+                    Some(cb) => env.flow.loc_nf(env.fn_id, cb.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf),
+                    None => env.all_coercions_nf, // default lexicographic sort coerces elements
+                };
+                return closed_receivers() && recv_ok && cb_ok;
             }
             if matches!(b, "typedarray.fill" | "typedarray.subarray" | "typedarray.slice") {
-                return known_typedarrays.contains_key(&recv.0)
-                    && args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+                return env.known_typedarrays.contains_key(&recv.0)
+                    && args.iter().all(|a| prim_or_coerce(a.0));
             }
             if b == "typedarray.set" {
-                return known_typedarrays.contains_key(&recv.0)
-                    && args.first().is_some_and(|a| known_typedarrays.contains_key(&a.0))
-                    && args[1..].iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+                return env.known_typedarrays.contains_key(&recv.0)
+                    && args.first().is_some_and(|a| env.known_typedarrays.contains_key(&a.0))
+                    && args[1..].iter().all(|a| prim_or_coerce(a.0));
             }
             if matches!(
                 b,
@@ -3765,58 +4324,242 @@ fn inst_never_freezes(
                     | "string.startsWith" | "string.substring" | "string.toLowerCase" | "string.toUpperCase"
                     | "string.trim" | "string.trimEnd" | "string.trimStart"
             ) {
-                return is_ps(recv.0) && args.iter().all(|a| is_ps(a.0));
+                return prim_or_coerce(recv.0) && args.iter().all(|a| prim_or_coerce(a.0));
             }
-            if matches!(b, "number.toFixed" | "number.toString") {
-                return is_prim_local(recv.0, unboxed, int_local, prim_kind)
-                    && args.iter().all(|a| is_prim_local(a.0, unboxed, int_local, prim_kind));
+            if matches!(b, "string.replace" | "string.replaceAll") {
+                let rep_ok = args.get(1).map_or(true, |a| {
+                    is_ps(a.0) || (closed_receivers() && env.all_coercions_nf && env.flow.loc_nf(env.fn_id, a.0, env.never_freezes, env.wild_nf, env.all_own_getters_nf))
+                });
+                return prim_or_coerce(recv.0)
+                    && args.first().map_or(true, |a| prim_or_coerce(a.0))
+                    && rep_ok;
+            }
+            if matches!(b, "number.toFixed" | "number.toString" | "number.toExponential") {
+                return prim_or_coerce(recv.0) && args.iter().all(|a| prim_or_coerce(a.0));
+            }
+            if b == "forof.isDone" {
+                return true;
+            }
+            if matches!(b, "forof.next" | "forof.skip" | "forof.open")
+                || b.starts_with("forof.open:")
+                || b.starts_with("forof.method:")
+                || b.starts_with("forof.close:")
+            {
+                return closed_receivers() && env.no_numeric_accessors && env.all_sync_iterators_nf;
+            }
+            if matches!(b, "iter.stepWith" | "iter.stepFresh")
+                || b.starts_with("iter.close:")
+                || b.starts_with("iter.method:")
+            {
+                let iter_ok = if env.sync_acquired_iters.contains(&recv.0) {
+                    env.all_sync_iterators_nf
+                } else {
+                    env.all_async_iterators_nf
+                };
+                return closed_receivers() && env.no_numeric_accessors && iter_ok;
+            }
+            if matches!(b, "asyncgen.next" | "asyncgen.return" | "asyncgen.throw") {
+                return closed_receivers() && env.all_asyncgen_nf;
             }
             false
         }
         Inst::If { then_body, else_body, .. } => {
-            block_never_freezes(then_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
-                && block_never_freezes(else_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+            block_never_freezes(then_body, env) && block_never_freezes(else_body, env)
         }
         Inst::Loop { cond_body, body, .. } => {
-            block_never_freezes(cond_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
-                && block_never_freezes(body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+            block_never_freezes(cond_body, env) && block_never_freezes(body, env)
         }
         Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
-            block_never_freezes(try_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
-                && block_never_freezes(catch_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
-                && block_never_freezes(finally_body, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind, known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors)
+            block_never_freezes(try_body, env)
+                && block_never_freezes(catch_body, env)
+                && block_never_freezes(finally_body, env)
         }
         _ => false,
     }
 }
-#[allow(clippy::too_many_arguments)]
-fn block_never_freezes(
+fn block_never_freezes(block: &[Inst], env: &NfEnv<'_>) -> bool {
+    block.iter().all(|inst| inst_never_freezes(inst, env))
+}
+/// True if no path through `block` that reaches either fallthrough or `Continue { up == depth }`
+/// (or `Break { up == depth }` when `include_loop_break` is true) can execute a freezing instruction.
+/// Branches that always exit the function (`Return` / `Throw`, or `Break { up >= depth }` when
+/// `!include_loop_break`) cannot freeze an object before the next loop iteration (or after-loop code).
+fn block_loop_nf(
     block: &[Inst],
-    local_class: &BTreeMap<u32, u32>,
-    classes: &BTreeMap<u32, &ClassDef>,
-    this_local: Option<u32>,
-    fresh: &BTreeSet<u32>,
-    unboxed: &BTreeSet<u32>,
-    int_local: &BTreeSet<u32>,
-    prim_kind: &BTreeSet<u32>,
-    known_prims: &BTreeSet<u32>,
-    known_arrays: &BTreeSet<u32>,
-    known_typedarrays: &BTreeMap<u32, u8>,
-    never_freezes: &BTreeSet<u32>,
-    by_name: &BTreeMap<u32, Vec<u32>>,
-    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
-    getter_fields: &BTreeMap<u32, Vec<u32>>,
-    setter_fields: &BTreeMap<u32, Vec<u32>>,
-    dyn_acc_fields: &BTreeSet<u32>,
-    no_numeric_accessors: bool,
+    depth: u32,
+    include_loop_break: bool,
+    nf: &dyn Fn(&Inst) -> bool,
 ) -> bool {
-    block.iter().all(|inst| {
-        inst_never_freezes(
-            inst, local_class, classes, this_local, fresh, unboxed, int_local, prim_kind,
-            known_prims, known_arrays, known_typedarrays, never_freezes, by_name, by_class,
-            getter_fields, setter_fields, dyn_acc_fields, no_numeric_accessors,
-        )
-    })
+    fn exits_past(block: &[Inst], depth: u32, allow_break_at_depth: bool) -> bool {
+        if loop_has_continue(block, depth) {
+            return false;
+        }
+        for inst in block {
+            match inst {
+                Inst::Return { .. } | Inst::Throw { .. } => return true,
+                Inst::Break { up } if if allow_break_at_depth { *up >= depth } else { *up > depth } => return true,
+                Inst::If { then_body, else_body, .. } => {
+                    if exits_past(then_body, depth, allow_break_at_depth)
+                        && exits_past(else_body, depth, allow_break_at_depth)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let allow_break = !include_loop_break;
+    for inst in block {
+        match inst {
+            Inst::Return { .. } | Inst::Throw { .. } => return true,
+            Inst::Break { up } if if allow_break { *up >= depth } else { *up > depth } => return true,
+            Inst::If { then_body, else_body, .. } => {
+                let then_exits = exits_past(then_body, depth, allow_break);
+                let else_exits = exits_past(else_body, depth, allow_break);
+                if !then_exits && !block_loop_nf(then_body, depth, include_loop_break, nf) {
+                    return false;
+                }
+                if !else_exits && !block_loop_nf(else_body, depth, include_loop_break, nf) {
+                    return false;
+                }
+                if then_exits && else_exits {
+                    return true;
+                }
+            }
+            Inst::Loop { cond_body, body, .. } => {
+                if !block_loop_nf(cond_body, depth + 1, include_loop_break, nf)
+                    || !block_loop_nf(body, depth + 1, include_loop_break, nf)
+                {
+                    return false;
+                }
+            }
+            _ => {
+                if !nf(inst) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+fn is_fresh_unfrozen_builtin_static(builtin: &str) -> bool {
+    matches!(builtin, "object.keys" | "object.create" | "array.newLength" | "array.from")
+        || ta_ctor_elem(builtin).is_some()
+        || builtin.starts_with("error.new:")
+        || builtin.starts_with("arraybuffer.new:")
+        || builtin.starts_with("typedarray.from:")
+}
+fn is_fresh_unfrozen_builtin(builtin: &str) -> bool {
+    matches!(
+        builtin,
+        "array.slice" | "array.map" | "array.filter" | "array.concat"
+            | "array.toSorted" | "array.flatMap" | "typedarray.subarray" | "typedarray.slice"
+    )
+}
+
+/// Locals proven to hold only a plain object (`AllocObject { class_id: None }` or `Object.create(null)`)
+/// whose prototype is never mutated via `SetProto`, so dynamic property lookups on them can never
+/// reach a class prototype getter/setter.
+fn plain_obj_locals(f: &Function) -> BTreeSet<u32> {
+    let mut flat = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let param_set: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    let mut def_cnt: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut has_set_proto: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        if let Some(d) = inst_def(inst) {
+            *def_cnt.entry(d).or_insert(0) += 1;
+        }
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            *def_cnt.entry(v.0).or_insert(0) += 1;
+        }
+        if let Inst::SetProto { obj, .. } = inst {
+            has_set_proto.insert(obj.0);
+        }
+    }
+    let single = |l: u32| !param_set.contains(&l) && def_cnt.get(&l) == Some(&1) && !has_set_proto.contains(&l);
+    let mut null_locs: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        if let Inst::Const { dst, value: ConstVal::Null } = inst {
+            if !param_set.contains(&dst.0) && def_cnt.get(&dst.0) == Some(&1) {
+                null_locs.insert(dst.0);
+            }
+        }
+    }
+    let mut out: BTreeSet<u32> = BTreeSet::new();
+    for inst in &flat {
+        match inst {
+            Inst::AllocObject { dst, class_id: None, .. } if single(dst.0) => {
+                out.insert(dst.0);
+            }
+            Inst::CallBuiltinStatic { dst: Some(d), builtin, args }
+                if builtin == "object.create"
+                    && single(d.0)
+                    && (args.is_empty() || (args.len() == 1 && null_locs.contains(&args[0].0))) =>
+            {
+                out.insert(d.0);
+            }
+            _ => {}
+        }
+    }
+    if !out.is_empty() {
+        loop {
+            let before = out.len();
+            for inst in &flat {
+                if let Inst::Copy { dst, src } = inst {
+                    if out.contains(&src.0) && single(dst.0) {
+                        out.insert(dst.0);
+                    }
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn sync_acquired_iter_locals(f: &Function) -> BTreeSet<u32> {
+    let mut flat = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let param_set: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    let mut def_cnt: BTreeMap<u32, u32> = BTreeMap::new();
+    for inst in &flat {
+        if let Some(d) = inst_def(inst) {
+            *def_cnt.entry(d).or_insert(0) += 1;
+        }
+        if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+            *def_cnt.entry(v.0).or_insert(0) += 1;
+        }
+    }
+    let single = |l: u32| !param_set.contains(&l) && def_cnt.get(&l) == Some(&1);
+    let mut out = BTreeSet::new();
+    for inst in &flat {
+        if let Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } = inst {
+            if builtin == "iter.acquire:0" && single(d.0) {
+                out.insert(d.0);
+            }
+        }
+    }
+    if !out.is_empty() {
+        loop {
+            let before = out.len();
+            for inst in &flat {
+                if let Inst::Copy { dst, src } = inst {
+                    if out.contains(&src.0) && single(dst.0) {
+                        out.insert(dst.0);
+                    }
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn loop_has_continue(block: &[Inst], depth: u32) -> bool {
@@ -3936,7 +4679,17 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
         return out;
     }
     let facts = PARAM_OBJECTS.read().unwrap();
-    let known_prims = known_prim_locals(&f.body, &f.params);
+    let known_prims = known_prim_locals_ex(
+        f,
+        facts.strict_type_opts,
+        ctx.classes,
+        &ctx.local_class,
+        ctx.this_local,
+        &ctx.fresh_objects,
+        &facts.returns_non_obj,
+        &facts.by_name,
+        &facts.by_class,
+    );
     let mut seed: BTreeSet<u32> = BTreeSet::new();
     if use_param_unfrozen {
         if let Some(up) = facts.unfrozen_params.get(&f.id.0) {
@@ -3946,34 +4699,82 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
     let nf_arrays: BTreeSet<u32> = ctx.known_arrays.union(&ctx.maybe_arrays).copied().collect();
     let mut nf_typedarrays: BTreeMap<u32, u8> = ctx.maybe_typedarrays.clone();
     nf_typedarrays.extend(ctx.known_typedarrays.iter().map(|(&k, &v)| (k, v)));
+    let sync_acquired_iters = sync_acquired_iter_locals(f);
+    let plain_objs = plain_obj_locals(f);
+    let nf_env = NfEnv {
+        fn_id: f.id.0,
+        local_class: &ctx.local_class,
+        classes: ctx.classes,
+        this_local: ctx.this_local,
+        fresh: &ctx.fresh_objects,
+        unboxed: &ctx.unboxed,
+        int_local: &ctx.int_local,
+        prim_kind: &ctx.prim_kind,
+        known_prims: &known_prims,
+        known_arrays: &nf_arrays,
+        known_typedarrays: &nf_typedarrays,
+        sync_acquired_iters: &sync_acquired_iters,
+        plain_objs: &plain_objs,
+        never_freezes: &facts.never_freezes,
+        by_name: &facts.by_name,
+        by_class: &facts.by_class,
+        getter_fields: &facts.getter_fields,
+        setter_fields: &facts.setter_fields,
+        dyn_acc_fields: &facts.dyn_acc_fields,
+        no_numeric_accessors: facts.no_numeric_accessors,
+        flow: &facts.callable_flow,
+        wild_nf: facts.wild_nf,
+        all_coercions_nf: facts.all_coercions_nf,
+        all_sync_iterators_nf: facts.all_sync_iterators_nf,
+        all_async_iterators_nf: facts.all_async_iterators_nf,
+        all_tojson_nf: facts.all_tojson_nf,
+        all_has_instance_nf: facts.all_has_instance_nf,
+        all_syncgen_nf: facts.all_syncgen_nf,
+        all_asyncgen_nf: facts.all_asyncgen_nf,
+        all_own_getters_nf: facts.all_own_getters_nf,
+        all_own_setters_nf: facts.all_own_setters_nf,
+        all_getters_nf: facts.all_getters_nf,
+        all_setters_nf: facts.all_setters_nf,
+    };
     fn walk_v2(
         block: &[Inst],
         ctx: &Ctx,
         facts: &ParamObjectFacts,
-        known_prims: &BTreeSet<u32>,
-        nf_arrays: &BTreeSet<u32>,
-        nf_typedarrays: &BTreeMap<u32, u8>,
+        nf_env: &NfEnv<'_>,
         checked: &mut BTreeSet<u32>,
         non_obj: &mut BTreeSet<u32>,
         out: &mut BTreeSet<usize>,
-    ) {
-        let nf = |inst: &Inst| {
-            inst_never_freezes(
-                inst, &ctx.local_class, ctx.classes, ctx.this_local, &ctx.fresh_objects,
-                &ctx.unboxed, &ctx.int_local, &ctx.prim_kind, known_prims, nf_arrays,
-                nf_typedarrays, &facts.never_freezes, &facts.by_name, &facts.by_class,
-                &facts.getter_fields, &facts.setter_fields, &facts.dyn_acc_fields,
-                facts.no_numeric_accessors,
-            )
+    ) -> bool {
+        let nf_local = |inst: &Inst| {
+            !matches!(inst, Inst::Await { .. } | Inst::Yield { .. }) && inst_never_freezes(inst, nf_env)
         };
         let is_non_obj = |l: u32, non_obj: &BTreeSet<u32>| {
             non_obj.contains(&l)
                 || is_prim_local(l, &ctx.unboxed, &ctx.int_local, &ctx.prim_kind)
-                || known_prims.contains(&l)
+                || nf_env.known_prims.contains(&l)
         };
         for inst in block {
             match inst {
-                Inst::AllocObject { dst, proto: None, .. } | Inst::AllocObject { dst, class_id: Some(_), .. } => {
+                Inst::Return { .. } | Inst::Throw { .. } | Inst::Break { .. } | Inst::Continue { .. } => {
+                    return false;
+                }
+                Inst::Await { dst, .. } | Inst::Yield { dst, .. } => {
+                    checked.clear();
+                    if let Some(d) = dst {
+                        non_obj.remove(&d.0);
+                    }
+                }
+                Inst::AllocObject { dst, .. }
+                | Inst::AllocArray { dst, .. }
+                | Inst::NewMap { dst }
+                | Inst::NewSet { dst } => {
+                    checked.insert(dst.0);
+                    non_obj.remove(&dst.0);
+                }
+                Inst::ArraySlice { dst, .. } | Inst::ObjectRest { dst, .. } => {
+                    if !nf_local(inst) {
+                        checked.clear();
+                    }
                     checked.insert(dst.0);
                     non_obj.remove(&dst.0);
                 }
@@ -3998,22 +4799,65 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                     non_obj.remove(&dst.0);
                 }
                 Inst::StoreField { obj, field, cls, .. } if direct(ctx, obj.0, *cls, field.0) => {
-                    if !checked.insert(obj.0) {
+                    let was_checked = checked.contains(&obj.0);
+                    if !nf_local(inst) {
+                        checked.clear();
+                    }
+                    if was_checked {
                         out.insert(inst as *const Inst as usize);
+                    }
+                    checked.insert(obj.0);
+                }
+                Inst::CallBuiltinStatic { dst, builtin, .. } => {
+                    let fresh_ret = is_fresh_unfrozen_builtin_static(builtin);
+                    if !nf_local(inst) {
+                        checked.clear();
+                    }
+                    if let Some(d) = dst {
+                        if fresh_ret {
+                            checked.insert(d.0);
+                            non_obj.remove(&d.0);
+                        } else {
+                            checked.remove(&d.0);
+                            non_obj.remove(&d.0);
+                        }
+                    }
+                }
+                Inst::CallBuiltin { dst, builtin, .. } => {
+                    let fresh_ret = is_fresh_unfrozen_builtin(builtin);
+                    if !nf_local(inst) {
+                        checked.clear();
+                    }
+                    if let Some(d) = dst {
+                        if fresh_ret {
+                            checked.insert(d.0);
+                            non_obj.remove(&d.0);
+                        } else {
+                            checked.remove(&d.0);
+                            non_obj.remove(&d.0);
+                        }
                     }
                 }
                 Inst::Call { dst, callee, .. } => {
                     let ret_uf = match callee {
                         CalleeRef::Direct { func } => facts.unfrozen_returns.contains(&func.0),
                         CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| facts.unfrozen_returns.contains(&g.0)),
+                        CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                            callee_method_targets(recv_class.0, method.0, true, &facts.by_name, &facts.by_class)
+                                .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| facts.unfrozen_returns.contains(g)))
+                        }
                         _ => false,
                     };
                     let ret_no = match callee {
                         CalleeRef::Direct { func } => facts.returns_non_obj.contains(&func.0),
                         CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| facts.returns_non_obj.contains(&g.0)),
+                        CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                            callee_method_targets(recv_class.0, method.0, true, &facts.by_name, &facts.by_class)
+                                .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| facts.returns_non_obj.contains(g)))
+                        }
                         _ => false,
                     };
-                    if nf(inst) {
+                    if nf_local(inst) {
                         if let Some(d) = dst {
                             if ret_uf {
                                 checked.insert(d.0);
@@ -4045,13 +4889,29 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                     let mut e = checked.clone();
                     let mut tn = non_obj.clone();
                     let mut en = non_obj.clone();
-                    walk_v2(then_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut t, &mut tn, out);
-                    walk_v2(else_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut e, &mut en, out);
-                    *checked = t.intersection(&e).copied().collect();
-                    *non_obj = tn.intersection(&en).copied().collect();
+                    let t_live = walk_v2(then_body, ctx, facts, nf_env, &mut t, &mut tn, out);
+                    let e_live = walk_v2(else_body, ctx, facts, nf_env, &mut e, &mut en, out);
+                    match (t_live, e_live) {
+                        (true, true) => {
+                            *checked = t.intersection(&e).copied().collect();
+                            *non_obj = tn.intersection(&en).copied().collect();
+                        }
+                        (true, false) => {
+                            *checked = t;
+                            *non_obj = tn;
+                        }
+                        (false, true) => {
+                            *checked = e;
+                            *non_obj = en;
+                        }
+                        (false, false) => return false,
+                    }
                 }
                 Inst::Loop { cond_body, body, .. } => {
-                    let loop_nf = cond_body.iter().all(&nf) && body.iter().all(&nf);
+                    let backedge_nf = block_loop_nf(cond_body, 0, false, &nf_local)
+                        && block_loop_nf(body, 0, false, &nf_local);
+                    let after_nf = block_loop_nf(cond_body, 0, true, &nf_local)
+                        && block_loop_nf(body, 0, true, &nf_local);
                     let one_shot = is_one_shot_loop(cond_body, body);
                     let mut defs = BTreeSet::new();
                     collect_block_defs(cond_body, &mut defs);
@@ -4059,28 +4919,32 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                     if one_shot {
                         let mut b_chk = checked.clone();
                         let mut b_no = non_obj.clone();
-                        walk_v2(body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut b_chk, &mut b_no, out);
+                        walk_v2(body, ctx, facts, nf_env, &mut b_chk, &mut b_no, out);
                         for d in &defs {
                             non_obj.remove(d);
                         }
-                        if loop_nf {
+                        if after_nf {
                             for d in &defs {
                                 checked.remove(d);
                             }
                         } else {
                             checked.clear();
                         }
-                    } else if loop_nf {
+                    } else if backedge_nf {
                         for d in &defs {
                             non_obj.remove(d);
                             checked.remove(d);
                         }
                         let mut c_chk = checked.clone();
                         let mut c_no = non_obj.clone();
-                        walk_v2(cond_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut c_chk, &mut c_no, out);
-                        let mut b_chk = c_chk.clone();
-                        let mut b_no = c_no.clone();
-                        walk_v2(body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut b_chk, &mut b_no, out);
+                        if walk_v2(cond_body, ctx, facts, nf_env, &mut c_chk, &mut c_no, out) {
+                            let mut b_chk = c_chk.clone();
+                            let mut b_no = c_no.clone();
+                            walk_v2(body, ctx, facts, nf_env, &mut b_chk, &mut b_no, out);
+                        }
+                        if !after_nf {
+                            checked.clear();
+                        }
                     } else {
                         for d in &defs {
                             non_obj.remove(d);
@@ -4088,19 +4952,20 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                         checked.clear();
                         let mut c_chk = BTreeSet::new();
                         let mut c_no = non_obj.clone();
-                        walk_v2(cond_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut c_chk, &mut c_no, out);
-                        let mut b_chk = BTreeSet::new();
-                        let mut b_no = c_no.clone();
-                        walk_v2(body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut b_chk, &mut b_no, out);
+                        if walk_v2(cond_body, ctx, facts, nf_env, &mut c_chk, &mut c_no, out) {
+                            let mut b_chk = BTreeSet::new();
+                            let mut b_no = c_no.clone();
+                            walk_v2(body, ctx, facts, nf_env, &mut b_chk, &mut b_no, out);
+                        }
                     }
                 }
                 Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
-                    let try_nf = try_body.iter().all(&nf);
+                    let try_nf = try_body.iter().all(&nf_local);
                     let mut try_defs = BTreeSet::new();
                     collect_block_defs(try_body, &mut try_defs);
                     let mut t_chk = checked.clone();
                     let mut t_no = non_obj.clone();
-                    walk_v2(try_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut t_chk, &mut t_no, out);
+                    walk_v2(try_body, ctx, facts, nf_env, &mut t_chk, &mut t_no, out);
 
                     let mut c_chk = if try_nf {
                         let mut c = checked.clone();
@@ -4113,10 +4978,10 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                     let mut c_no = non_obj.clone();
                     for d in &try_defs { c_no.remove(d); }
                     if let Some(v) = catch_var { c_no.remove(&v.0); }
-                    let catch_nf = catch_body.iter().all(&nf);
+                    let catch_nf = catch_body.iter().all(&nf_local);
                     let mut catch_defs = BTreeSet::new();
                     collect_block_defs(catch_body, &mut catch_defs);
-                    walk_v2(catch_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut c_chk, &mut c_no, out);
+                    walk_v2(catch_body, ctx, facts, nf_env, &mut c_chk, &mut c_no, out);
 
                     let mut f_chk = if try_nf && catch_nf {
                         let mut f = checked.clone();
@@ -4131,12 +4996,15 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                     for d in &try_defs { f_no.remove(d); }
                     for d in &catch_defs { f_no.remove(d); }
                     if let Some(v) = catch_var { f_no.remove(&v.0); }
-                    walk_v2(finally_body, ctx, facts, known_prims, nf_arrays, nf_typedarrays, &mut f_chk, &mut f_no, out);
+                    let fin_live = walk_v2(finally_body, ctx, facts, nf_env, &mut f_chk, &mut f_no, out);
+                    if !fin_live {
+                        return false;
+                    }
                     *checked = f_chk;
                     *non_obj = f_no;
                 }
                 _ => {
-                    if nf(inst) {
+                    if nf_local(inst) {
                         if let Some(d) = inst_def(inst) {
                             checked.remove(&d);
                             non_obj.remove(&d);
@@ -4150,9 +5018,10 @@ fn frozen_elision_for(f: &Function, ctx: &Ctx, use_param_unfrozen: bool) -> BTre
                 }
             }
         }
+        true
     }
     let mut non_obj = BTreeSet::new();
-    walk_v2(&f.body, ctx, &facts, &known_prims, &nf_arrays, &nf_typedarrays, &mut seed, &mut non_obj, &mut out);
+    walk_v2(&f.body, ctx, &facts, &nf_env, &mut seed, &mut non_obj, &mut out);
     out
 }
 thread_local! {
@@ -4553,10 +5422,31 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                         || arr_facts.returns.get(&g.0).copied().is_some_and(|v| v == ARR_ALWAYS || v == ARR_MAYBE)
                         || matches!(ta_facts.returns.get(&g.0), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
                 }),
+                CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                    callee_method_targets(recv_class.0, method.0, true, &facts.by_name, &facts.by_class)
+                        .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| {
+                            facts.returns.contains(g)
+                                || facts.maybe_undef_object_returns.contains(g)
+                                || arr_facts.returns.get(g).copied().is_some_and(|v| v == ARR_ALWAYS || v == ARR_MAYBE)
+                                || matches!(ta_facts.returns.get(g), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                        }))
+                }
                 _ => false,
             },
             Inst::CallBuiltinStatic { builtin, .. } => {
-                builtin == "forof.arraySource" || ta_ctor_elem(builtin).is_some()
+                builtin == "forof.arraySource"
+                    || ta_ctor_elem(builtin).is_some()
+                    || matches!(builtin.as_str(), "object.keys" | "object.create" | "array.newLength" | "array.from")
+                    || builtin.starts_with("error.new:")
+                    || builtin.starts_with("arraybuffer.new:")
+                    || builtin.starts_with("typedarray.from:")
+            }
+            Inst::CallBuiltin { builtin, .. } => {
+                matches!(
+                    builtin.as_str(),
+                    "array.slice" | "array.map" | "array.filter" | "array.concat"
+                        | "array.toSorted" | "array.flatMap" | "typedarray.subarray" | "typedarray.slice"
+                )
             }
             _ => false,
         }
@@ -4579,6 +5469,9 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                     let branch = st.pending.get(&cond.0).copied();
                     let obj_branch = st.pending_obj.get(&cond.0).cloned();
                     let mut else_st = st.clone();
+                    if st.mu.contains(&cond.0) {
+                        st.proven.insert(cond.0);
+                    }
                     if let Some((x, is_ne)) = branch {
                         if is_ne {
                             if st.mu.contains(&x) {
@@ -4661,6 +5554,9 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                     st.mu.extend(inv_mu);
                     let mut iter_st = st.clone();
                     if walk(cond_body, ctx, facts, arr_facts, ta_facts, empty_fresh, &mut iter_st, out) {
+                        if iter_st.mu.contains(&cond.0) {
+                            iter_st.proven.insert(cond.0);
+                        }
                         if let Some((x, true)) = iter_st.pending.get(&cond.0).copied() {
                             if iter_st.mu.contains(&x) {
                                 iter_st.proven.insert(x);
@@ -4758,11 +5654,14 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                 Inst::UnOp { dst, op, operand } if op == "!" => {
                     let pend = st.pending.get(&operand.0).copied();
                     let pend_obj = st.pending_obj.get(&operand.0).cloned();
+                    let op_mu = st.mu.contains(&operand.0);
                     st.kill(dst.0);
                     if let Some((x, is_ne)) = pend {
                         if x != dst.0 {
                             st.pending.insert(dst.0, (x, !is_ne));
                         }
+                    } else if op_mu && operand.0 != dst.0 {
+                        st.pending.insert(dst.0, (operand.0, false));
                     }
                     if let Some((mut xs, is_obj)) = pend_obj {
                         xs.retain(|&x| x != dst.0);
@@ -4782,7 +5681,12 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                     if st.proven.contains(&obj.0) {
                         out.insert(addr);
                     }
-                    let (class, hinted) = receiver_class(ctx, obj.0, *cls, field.0);
+                    let eff_cls = if *cls == 0 {
+                        ctx.narrowed_fields.get(&addr).map(|&nc| nc + 1).unwrap_or(0)
+                    } else {
+                        *cls
+                    };
+                    let (class, hinted) = receiver_class(ctx, obj.0, eff_cls, field.0);
                     if let Some(c) = class {
                         if struct_offset_for(ctx, obj.0, c, field.0, &hinted).is_some()
                             && guard_noreturn(&hinted, &format!("v{}", obj.0), c)
@@ -4791,7 +5695,7 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                             st.mu.insert(obj.0);
                         }
                     }
-                    let dc_opt = direct_only_class(&ctx.local_class, ctx.classes, ctx.this_local, empty_fresh, obj.0, *cls, field.0);
+                    let dc_opt = direct_only_class(&ctx.local_class, ctx.classes, ctx.this_local, empty_fresh, obj.0, eff_cls, field.0);
                     let is_obj = dc_opt.is_some_and(|dc| {
                         facts.is_object_field(dc, field.0, ctx.classes)
                             || arr_facts.field_level(dc, field.0, ctx.classes) == ARR_ALWAYS
@@ -4810,7 +5714,12 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                     if st.proven.contains(&obj.0) {
                         out.insert(addr);
                     }
-                    let (class, hinted) = receiver_class(ctx, obj.0, *cls, field.0);
+                    let eff_cls = if *cls == 0 {
+                        ctx.narrowed_fields.get(&addr).map(|&nc| nc + 1).unwrap_or(0)
+                    } else {
+                        *cls
+                    };
+                    let (class, hinted) = receiver_class(ctx, obj.0, eff_cls, field.0);
                     if let Some(c) = class {
                         if struct_offset_for(ctx, obj.0, c, field.0, &hinted).is_some()
                             && guard_noreturn(&hinted, &format!("v{}", obj.0), c)
@@ -4876,6 +5785,27 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                                     });
                                 (ro, rmu)
                             }
+                            CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                                match callee_method_targets(recv_class.0, method.0, true, &facts.by_name, &facts.by_class) {
+                                    Some(ts) if !ts.is_empty() => {
+                                        let ro = ts.iter().all(|g| {
+                                            facts.returns.contains(g)
+                                                || arr_facts.returns.get(g).copied() == Some(ARR_ALWAYS)
+                                                || matches!(ta_facts.returns.get(g), Some(TaLevel::Always(_)))
+                                        });
+                                        let rmu = ro
+                                            || ts.iter().all(|g| {
+                                                facts.returns.contains(g)
+                                                    || facts.maybe_undef_object_returns.contains(g)
+                                                    || arr_facts.returns.get(g).copied() == Some(ARR_ALWAYS)
+                                                    || arr_facts.returns.get(g).copied() == Some(ARR_MAYBE)
+                                                    || matches!(ta_facts.returns.get(g), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                                            });
+                                        (ro, rmu)
+                                    }
+                                    _ => (false, false),
+                                }
+                            }
                             _ => (false, false),
                         };
                         st.kill(d.0);
@@ -4887,8 +5817,25 @@ fn non_nullish_narrowing_for(f: &Function, ctx: &Ctx, use_param_facts: bool) -> 
                         }
                     }
                 }
+                Inst::CallBuiltin { dst: Some(d), builtin, .. } => {
+                    let is_obj = matches!(
+                        builtin.as_str(),
+                        "array.slice" | "array.map" | "array.filter" | "array.concat"
+                            | "array.toSorted" | "array.flatMap" | "typedarray.subarray" | "typedarray.slice"
+                    );
+                    st.kill(d.0);
+                    if is_obj {
+                        st.proven.insert(d.0);
+                        st.mu.insert(d.0);
+                    }
+                }
                 Inst::CallBuiltinStatic { dst: Some(d), builtin, args } => {
-                    let is_obj = builtin == "forof.arraySource" || ta_ctor_elem(builtin).is_some();
+                    let is_obj = builtin == "forof.arraySource"
+                        || ta_ctor_elem(builtin).is_some()
+                        || matches!(builtin.as_str(), "object.keys" | "object.create" | "array.newLength" | "array.from")
+                        || builtin.starts_with("error.new:")
+                        || builtin.starts_with("arraybuffer.new:")
+                        || builtin.starts_with("typedarray.from:");
                     let inst_arg = if builtin.starts_with("instanceof.class:") && !args.is_empty() && args[0].0 != d.0 {
                         Some(args[0].0)
                     } else {
@@ -9076,7 +10023,9 @@ fn direct_field_guard(inst: &Inst, ctx: &Ctx) -> Option<(u32, String)> {
     let (class, hint) = receiver_class(ctx, obj.0, *cls, field.0);
     let c = class?;
     struct_offset_for(ctx, obj.0, c, field.0, &hint)?;
-    let guard = receiver_guard(&ctx.val(obj.0), &hint, c, ctx.classes);
+    let addr = inst as *const Inst as usize;
+    let obj_proven = ctx.narrowed_obj_fields.contains(&addr) || ctx.fresh_objects.contains(&obj.0);
+    let guard = receiver_guard_ex(&ctx.val(obj.0), &hint, c, ctx.classes, obj_proven);
     // (a parameter's object test whose failing side does not return needs no region: the first test stands
     // for the ones behind it, and a region would write every instruction twice)
     if matches!(hint, Some(HintGuard::Object)) && guard_noreturn(&hint, &ctx.val(obj.0), c) {
@@ -9449,6 +10398,73 @@ fn collect_epure_refs(text: &str) -> Vec<String> {
     out
 }
 
+/// Dominated receiver guard facts tracked inside pure frameless entries (`emit_entry_seq`).
+/// Because every guard failure leaves the entry immediately and no stores/prototype mutations
+/// occur in entry mode, `ts_is_obj(v)` and `(v->cls - lo) < span` remain valid until `v` is redefined.
+#[derive(Clone, Default)]
+struct EntryGuards {
+    objs: BTreeSet<u32>,
+    ranges: BTreeMap<u32, (u32, u32)>,
+}
+impl EntryGuards {
+    fn clear(&mut self) {
+        self.objs.clear();
+        self.ranges.clear();
+    }
+    fn kill(&mut self, d: u32) {
+        self.objs.remove(&d);
+        self.ranges.remove(&d);
+    }
+    fn copy_from(&mut self, dst: u32, src: u32) {
+        let is_obj = self.objs.contains(&src);
+        let rng = self.ranges.get(&src).copied();
+        self.kill(dst);
+        if is_obj {
+            self.objs.insert(dst);
+        }
+        if let Some(r) = rng {
+            self.ranges.insert(dst, r);
+        }
+    }
+    fn record_obj(&mut self, obj: u32) {
+        self.objs.insert(obj);
+    }
+    fn record_range(&mut self, obj: u32, lo: u32, span: u32) {
+        self.objs.insert(obj);
+        match self.ranges.get(&obj).copied() {
+            Some((lo0, span0)) => {
+                let nlo = lo0.max(lo);
+                let nhi = (lo0.saturating_add(span0)).min(lo.saturating_add(span));
+                if nhi > nlo {
+                    self.ranges.insert(obj, (nlo, nhi - nlo));
+                }
+            }
+            None => {
+                self.ranges.insert(obj, (lo, span));
+            }
+        }
+    }
+    fn covers_range(&self, obj: u32, lo: u32, span: u32) -> bool {
+        self.ranges
+            .get(&obj)
+            .is_some_and(|&(lo0, span0)| lo0 >= lo && lo0.saturating_add(span0) <= lo.saturating_add(span))
+    }
+    fn intersect_with(&mut self, other: &EntryGuards) {
+        self.objs.retain(|k| other.objs.contains(k));
+        let mut next = BTreeMap::new();
+        for (&k, &(lo1, sp1)) in &self.ranges {
+            if let Some(&(lo2, sp2)) = other.ranges.get(&k) {
+                let lo = lo1.min(lo2);
+                let hi = (lo1.saturating_add(sp1)).max(lo2.saturating_add(sp2));
+                if hi > lo {
+                    next.insert(k, (lo, hi - lo));
+                }
+            }
+        }
+        self.ranges = next;
+    }
+}
+
 /// What the entry emission counted: the instructions it holds, its pure returns, its direct tail
 /// calls, and its leaves to `__full`.
 #[derive(Default)]
@@ -9517,9 +10533,12 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     return true;
                 }
                 let exits_before = n.returns + n.tail_calls;
+                let before_guards = ctx.entry_guards.borrow().clone();
                 ctx.emit_path.borrow_mut().push(PathSegment { edge, index });
                 let _ = writeln!(s, "  if ({}) {{", c);
                 let t = emit_entry_seq(s, then_body, ctx, PathEdge::IfThen, full, n);
+                let then_guards = ctx.entry_guards.borrow().clone();
+                *ctx.entry_guards.borrow_mut() = before_guards;
                 let e = if else_body.is_empty() {
                     s.push_str("  }\n");
                     false
@@ -9530,6 +10549,11 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     e
                 };
                 ctx.emit_path.borrow_mut().pop();
+                match (t, e) {
+                    (false, true) => *ctx.entry_guards.borrow_mut() = then_guards,
+                    (false, false) => ctx.entry_guards.borrow_mut().intersect_with(&then_guards),
+                    _ => {}
+                }
                 let exits_after = n.returns + n.tail_calls;
                 if exits_after > exits_before {
                     last_ret_s = s.len();
@@ -9584,6 +10608,13 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     n.returns += 1;
                     return true;
                 }
+                if matches!(inst, Inst::Copy { .. }) {
+                    if let Inst::Copy { dst, src } = inst {
+                        ctx.entry_guards.borrow_mut().copy_from(dst.0, src.0);
+                    }
+                } else if let Some(d) = inst_def(inst) {
+                    ctx.entry_guards.borrow_mut().kill(d);
+                }
                 s.push_str(&t);
             }
             Inst::CallBuiltin { builtin, .. }
@@ -9597,6 +10628,9 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                     n.leaves = last_ret_leaves;
                     leave(s, n, inst, "(text)");
                     return true;
+                }
+                if let Some(d) = inst_def(inst) {
+                    ctx.entry_guards.borrow_mut().kill(d);
                 }
                 s.push_str(&t);
             }
@@ -9645,6 +10679,9 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                                     ret_ty, epure_call, leave_stmt, assign_stmt
                                 );
                                 n.insts += epure_insts;
+                                if let Some(d) = dst {
+                                    ctx.entry_guards.borrow_mut().kill(d.0);
+                                }
                                 continue;
                             }
                         }
@@ -11338,10 +12375,12 @@ fn entry_clean_and_wrap(f: &Function, head: &str, mut prefix: String, trailer: &
 }
 /// Pure-try `__epure` helper body for a small direct function `f`, returning `(body, insts, deps)`.
 fn entry_text_epure(f: &Function, ctx: &Ctx, head: &str, base_name: &str, default_ret: &str) -> Option<(String, u32, Vec<String>)> {
+    ctx.entry_guards.borrow_mut().clear();
     let mut n = EntryCount::default();
     let mut prefix = String::new();
     let full = format!("{}__full", base_name);
     let all_exited = emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, &full, &mut n);
+    ctx.entry_guards.borrow_mut().clear();
     if !all_exited {
         let _ = writeln!(prefix, "  {{ *_epure_out = {}; return 1; }}", default_ret);
         n.returns += 1;
@@ -11354,9 +12393,11 @@ fn entry_text_epure(f: &Function, ctx: &Ctx, head: &str, base_name: &str, defaul
     Some((out, n.insts.max(1), deps))
 }
 fn entry_text(f: &Function, ctx: &Ctx, head: &str, full: &str, default_ret: &str) -> Option<String> {
+    ctx.entry_guards.borrow_mut().clear();
     let mut n = EntryCount::default();
     let mut prefix = String::new();
     emit_entry_seq(&mut prefix, &f.body, ctx, PathEdge::Function, full, &mut n);
+    ctx.entry_guards.borrow_mut().clear();
     if n.returns == 0 || (n.leaves == 0 && !prefix.contains(full)) || n.insts > entry_split_max() {
         if entry_log() {
             let why = if n.returns == 0 { "no return before a call or a store" } else if n.leaves == 0 && !prefix.contains(full) { "nothing leaves" } else { "too long" };
@@ -11697,6 +12738,23 @@ struct ParamObjectFacts {
     dyn_acc_fields: BTreeSet<u32>,
     /// True if no numeric-index or `"length"` accessor can exist in the program.
     no_numeric_accessors: bool,
+    /// Whole-program 0-CFA callable flow for `inst_never_freezes`.
+    callable_flow: CallableFlow,
+    /// Cached program-wide `never_freezes` flags from the final fixpoint round.
+    wild_nf: bool,
+    all_coercions_nf: bool,
+    all_sync_iterators_nf: bool,
+    all_async_iterators_nf: bool,
+    all_tojson_nf: bool,
+    all_has_instance_nf: bool,
+    all_syncgen_nf: bool,
+    all_asyncgen_nf: bool,
+    all_own_getters_nf: bool,
+    all_own_setters_nf: bool,
+    all_getters_nf: bool,
+    all_setters_nf: bool,
+    /// Whether `program.strict_type_optimizations.enabled` was active (IR >= 2).
+    strict_type_opts: bool,
 }
 impl ParamObjectFacts {
     fn is_object_field(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
@@ -11734,6 +12792,20 @@ static PARAM_OBJECTS: std::sync::RwLock<ParamObjectFacts> = std::sync::RwLock::n
     setter_fields: BTreeMap::new(),
     dyn_acc_fields: BTreeSet::new(),
     no_numeric_accessors: false,
+    callable_flow: CallableFlow::new(),
+    wild_nf: false,
+    all_coercions_nf: false,
+    all_sync_iterators_nf: false,
+    all_async_iterators_nf: false,
+    all_tojson_nf: false,
+    all_has_instance_nf: false,
+    all_syncgen_nf: false,
+    all_asyncgen_nf: false,
+    all_own_getters_nf: false,
+    all_own_setters_nf: false,
+    all_getters_nf: false,
+    all_setters_nf: false,
+    strict_type_opts: false,
 });
 fn param_objects_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11748,10 +12820,19 @@ fn is_numeric_or_length_units(u: &[u16]) -> bool {
     if u.is_empty() {
         return false;
     }
-    if u.len() == 6 && u.iter().copied().eq("length".encode_utf16()) {
+    if u.iter().copied().eq("length".encode_utf16())
+        || u.iter().copied().eq("NaN".encode_utf16())
+        || u.iter().copied().eq("Infinity".encode_utf16())
+        || u.iter().copied().eq("-Infinity".encode_utf16())
+    {
         return true;
     }
-    u.iter().all(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
+    let first = u[0];
+    ((b'0' as u16..=b'9' as u16).contains(&first) || first == b'-' as u16)
+        && u.iter().all(|&c| {
+            (b'0' as u16..=b'9' as u16).contains(&c)
+                || matches!(c, 0x2d | 0x2b | 0x2e | 0x65 | 0x45) // '-', '+', '.', 'e', 'E'
+        })
 }
 fn program_numeric_accessors(program: &Program) -> Option<(Vec<u32>, BTreeSet<u32>)> {
     if !closed_receivers() {
@@ -12311,6 +13392,4363 @@ fn call_named_method(
         _ => None,
     }
 }
+fn resolve_wksym_id(block: &[Inst], idx: usize, key: u32) -> Option<u32> {
+    let mut cur_idx = idx;
+    let mut cur_local = key;
+    for _ in 0..4 {
+        let found = block[..cur_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, j)| !matches!(j, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+            .find(|(_, j)| inst_def(j) == Some(cur_local));
+        match found {
+            Some((j_idx, Inst::Copy { src, .. })) => {
+                cur_idx = j_idx;
+                cur_local = src.0;
+            }
+            Some((j_idx, Inst::CallBuiltinStatic { builtin: kb, args: kargs, .. }))
+                if kb == "key.normalize" && !kargs.is_empty() =>
+            {
+                cur_idx = j_idx;
+                cur_local = kargs[0].0;
+            }
+            Some((_, Inst::CallBuiltinStatic { builtin, .. })) => {
+                return builtin.strip_prefix("symbol.wksym:").and_then(|s| s.parse::<u32>().ok());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolve_local_desc_in_block(
+    block: &[Inst],
+    idx: usize,
+    desc: u32,
+    field_names: &BTreeMap<u32, String>,
+) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>, bool)> {
+    // Recognize a descriptor object allocated in the same straight-line prefix of `block`
+    // (`AllocObject { dst: desc, class_id: None }`), mutated only by `StoreField` and
+    // optionally `ObjectCopyProps` from `object.getOwnPropertyDescriptor`.
+    let alloc_idx = block[..idx]
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, j)| !matches!(j, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+        .find_map(|(j_idx, j)| match j {
+            Inst::AllocObject { dst, class_id: None, .. } if dst.0 == desc => Some(j_idx),
+            _ => None,
+        })?;
+    let mut gets = Vec::new();
+    let mut sets = Vec::new();
+    let mut vals = Vec::new();
+    let mut copied_gopd = false;
+    for k in (alloc_idx + 1)..idx {
+        let inst = &block[k];
+        match inst {
+            Inst::StoreField { obj, field, src, .. } if obj.0 == desc => {
+                match field_names.get(&field.0).map(String::as_str) {
+                    Some("get") => gets.push(src.0),
+                    Some("set") => sets.push(src.0),
+                    Some("value") => vals.push(src.0),
+                    Some("enumerable" | "configurable" | "writable") => {}
+                    _ => return None,
+                }
+            }
+            Inst::ObjectCopyProps { dst, src } if dst.0 == desc => {
+                let is_gopd = block[alloc_idx..k].iter().rev().find(|j| inst_def(j) == Some(src.0)).is_some_and(|j| {
+                    matches!(j, Inst::CallBuiltinStatic { builtin, .. } if builtin == "object.getOwnPropertyDescriptor")
+                });
+                if !is_gopd {
+                    return None;
+                }
+                copied_gopd = true;
+            }
+            _ => {
+                if inst_def(inst) == Some(desc) || inst_refs(inst).contains(&desc) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((gets, sets, vals, copied_gopd))
+}
+
+fn resolve_const_key_units(block: &[Inst], idx: usize, key: u32) -> Option<Vec<u16>> {
+    let mut cur_idx = idx;
+    let mut cur_local = key;
+    for _ in 0..4 {
+        let found = block[..cur_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, j)| !matches!(j, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+            .find(|(_, j)| inst_def(j) == Some(cur_local));
+        match found {
+            Some((j_idx, Inst::Copy { src, .. })) => {
+                cur_idx = j_idx;
+                cur_local = src.0;
+            }
+            Some((j_idx, Inst::CallBuiltinStatic { builtin: kb, args: kargs, .. }))
+                if kb == "key.normalize" && !kargs.is_empty() =>
+            {
+                cur_idx = j_idx;
+                cur_local = kargs[0].0;
+            }
+            Some((_, Inst::Const { value: ConstVal::Str { value }, .. })) => {
+                return Some(value.encode_utf16().collect());
+            }
+            Some((_, Inst::Const { value: ConstVal::Str16 { units }, .. })) => {
+                return Some(units.clone());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+struct CfFnInfo<'a> {
+    local_class: &'a BTreeMap<u32, u32>,
+    this_local: Option<u32>,
+    fresh: &'a BTreeSet<u32>,
+    known_prims: &'a BTreeSet<u32>,
+    known_arrays: &'a BTreeSet<u32>,
+    known_typedarrays: &'a BTreeMap<u32, u8>,
+    plain_literals: &'a BTreeSet<u32>,
+}
+
+const OID_BOT: u32 = 0;
+const OID_NODE_HOST: u32 = 1;
+const OID_NODE_ENV: u32 = 2;
+const OID_MAP: u32 = 3;
+const OID_USER_SYM: u32 = 4;
+const OID_TEXT_DECODER: u32 = 5;
+const OID_TEXT_ENCODER: u32 = 6;
+const OID_TYPED_ARRAY: u32 = 7;
+const OID_BUILTIN_CTOR_BASE: u32 = 16; // 16..48
+const OID_BUILTIN_PROTO_BASE: u32 = 48; // 48..80
+const OID_SITE_BASE: u32 = 96;
+const OID_CLOSURE_BASE: u32 = 0x2000_0000;
+const OID_CREATE_BASE: u32 = 0x4000_0000;
+const OID_TOP: u32 = u32::MAX;
+
+fn builtin_ctor_slot(b: &str) -> Option<u32> {
+    let nm = b.strip_prefix("globalobj.").or_else(|| b.strip_prefix("globalref."))?;
+    match nm {
+        "Uint8Array" => Some(0),
+        "Int8Array" => Some(1),
+        "Uint16Array" => Some(2),
+        "Int16Array" => Some(3),
+        "Uint32Array" => Some(4),
+        "Int32Array" => Some(5),
+        "Float32Array" => Some(6),
+        "Float64Array" => Some(7),
+        "Uint8ClampedArray" => Some(8),
+        "Array" => Some(9),
+        "String" => Some(10),
+        "Number" => Some(11),
+        "Boolean" => Some(12),
+        "Map" => Some(13),
+        "Set" => Some(14),
+        "RegExp" => Some(15),
+        "Error" => Some(16),
+        "Promise" => Some(17),
+        _ => None,
+    }
+}
+
+/// Property names that, when read dynamically from an arbitrary object, could evaluate to a
+/// native HOF, coercion-invoking builtin, `Function.prototype.{call,apply,bind}`, freezer,
+/// meta-operation, or numeric array index.
+fn is_dangerous_dyn_key(u: &[u16]) -> bool {
+    let Some(s) = String::from_utf16(u).ok() else {
+        return true;
+    };
+    if s.starts_with("__") || s.parse::<u32>().is_ok() {
+        return true;
+    }
+    matches!(
+        s.as_str(),
+        "call" | "apply" | "bind"
+            | "map" | "flatMap" | "filter" | "forEach" | "some" | "every"
+            | "find" | "findIndex" | "findLast" | "findLastIndex"
+            | "reduce" | "reduceRight" | "sort" | "toSorted"
+            | "replace" | "replaceAll" | "then" | "catch" | "finally"
+            | "toString" | "toLocaleString" | "valueOf" | "join" | "concat" | "flat" | "toJSON"
+            | "slice" | "splice" | "toSpliced" | "exec" | "test" | "match" | "matchAll" | "search" | "split"
+            | "freeze" | "seal" | "preventExtensions" | "publish" | "arenaBegin" | "arenaEnd"
+            | "Object" | "Reflect" | "globalThis" | "eval" | "Function" | "Proxy"
+            | "defineProperty" | "defineProperties" | "setPrototypeOf" | "assign" | "create"
+            | "constructor" | "prototype" | "parse" | "stringify" | "from" | "fromAsync"
+            | "all" | "race" | "allSettled" | "any" | "resolve" | "reject"
+            | "revocable" | "construct" | "get" | "set"
+    )
+}
+
+/// Compute finite sets of constant UTF-16 string values for locals in `f`, tracking literal
+/// string constants, copies, `key.normalize`, and 1D/2D non-escaping literal string arrays
+/// (including `forof.arraySource` iteration over them).
+fn compute_const_string_sets(
+    f: &Function,
+    flat: &[&Inst],
+    def_cnt: &BTreeMap<u32, u32>,
+    field_names: &BTreeMap<u32, String>,
+) -> BTreeMap<u32, Vec<Vec<u16>>> {
+    let has_dyn = flat.iter().any(|inst| match inst {
+        Inst::LoadFieldDynamic { .. } | Inst::StoreFieldDynamic { .. } => true,
+        Inst::CallBuiltinStatic { builtin, .. } => {
+            builtin.starts_with("object.defineData")
+                || builtin.starts_with("object.defineAccessor")
+                || builtin.starts_with("symbol.defineAccessor")
+                || builtin == "object.definePropertyDyn"
+        }
+        _ => false,
+    });
+    if !has_dyn {
+        return BTreeMap::new();
+    }
+
+    let mut arr_bad: BTreeSet<u32> = BTreeSet::new();
+    let mut obj_bad: BTreeSet<u32> = BTreeSet::new();
+    let mut str_top: BTreeSet<u32> = BTreeSet::new();
+    for p in &f.params {
+        arr_bad.insert(p.0);
+        obj_bad.insert(p.0);
+        str_top.insert(p.0);
+    }
+    let mut catch_vars: BTreeSet<u32> = BTreeSet::new();
+    fn collect_catch(body: &[Inst], out: &mut BTreeSet<u32>) {
+        for inst in body {
+            match inst {
+                Inst::If { then_body, else_body, .. } => {
+                    collect_catch(then_body, out);
+                    collect_catch(else_body, out);
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    collect_catch(cond_body, out);
+                    collect_catch(body, out);
+                }
+                Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                    if let Some(v) = catch_var {
+                        out.insert(v.0);
+                    }
+                    collect_catch(try_body, out);
+                    collect_catch(catch_body, out);
+                    collect_catch(finally_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_catch(&f.body, &mut catch_vars);
+    for &cv in &catch_vars {
+        arr_bad.insert(cv);
+        obj_bad.insert(cv);
+        str_top.insert(cv);
+    }
+
+    // Track locals that could hold a non-escaping 1D/2D array of constant strings,
+    // or a non-escaping plain object literal passed to `object.keys`.
+    let mut arr_defs: BTreeSet<u32> = BTreeSet::new();
+    let mut obj_defs: BTreeSet<u32> = BTreeSet::new();
+    for &inst in flat {
+        if matches!(inst, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }) {
+            continue;
+        }
+        match inst {
+            Inst::AllocArray { dst, .. } => {
+                arr_defs.insert(dst.0);
+                obj_bad.insert(dst.0);
+                str_top.insert(dst.0);
+            }
+            Inst::AllocObject { dst, class_id: None, proto: None, .. } => {
+                obj_defs.insert(dst.0);
+                arr_bad.insert(dst.0);
+                str_top.insert(dst.0);
+            }
+            Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                if (builtin == "forof.arraySource" || builtin == "object.keys") && args.len() == 1 =>
+            {
+                arr_defs.insert(dst.0);
+                obj_bad.insert(dst.0);
+                str_top.insert(dst.0);
+            }
+            Inst::Copy { dst, .. } => {
+                arr_defs.insert(dst.0);
+                obj_defs.insert(dst.0);
+            }
+            Inst::LoadIndex { dst, .. } => {
+                arr_defs.insert(dst.0);
+                obj_bad.insert(dst.0);
+            }
+            Inst::Const { dst, value: ConstVal::Str { .. } | ConstVal::Str16 { .. } } => {
+                arr_bad.insert(dst.0);
+                obj_bad.insert(dst.0);
+            }
+            Inst::CallBuiltinStatic { dst: Some(dst), builtin, args } if builtin == "key.normalize" && args.len() == 1 => {
+                arr_bad.insert(dst.0);
+                obj_bad.insert(dst.0);
+            }
+            _ => {
+                if let Some(d) = inst_def(inst) {
+                    arr_bad.insert(d);
+                    obj_bad.insert(d);
+                    str_top.insert(d);
+                }
+            }
+        }
+        // Any operand used outside the closed array-literal/iteration operations escapes as an array.
+        let safe_refs: [Option<u32>; 3] = match inst {
+            Inst::AllocArray { dst, .. } => [Some(dst.0), None, None],
+            Inst::StoreIndex { arr, index, src, .. } => [Some(arr.0), Some(index.0), Some(src.0)],
+            Inst::ArrayPush { arr, src } => [Some(arr.0), Some(src.0), None],
+            Inst::LoadIndex { dst, arr, index, .. } => [Some(dst.0), Some(arr.0), Some(index.0)],
+            Inst::ArrayLen { dst, arr } => [Some(dst.0), Some(arr.0), None],
+            Inst::Copy { dst, src } => [Some(dst.0), Some(src.0), None],
+            Inst::CallBuiltinStatic { dst, builtin, args }
+                if builtin == "forof.arraySource" && args.len() == 1 =>
+            {
+                [dst.map(|d| d.0), Some(args[0].0), None]
+            }
+            Inst::CallBuiltinStatic { dst, builtin, args }
+                if builtin == "object.keys" && args.len() == 1 =>
+            {
+                [dst.map(|d| d.0), None, None]
+            }
+            _ => [None, None, None],
+        };
+        let safe_obj_refs: [Option<u32>; 2] = match inst {
+            Inst::AllocObject { dst, class_id: None, proto: None, .. } => [Some(dst.0), None],
+            Inst::Copy { dst, src } => [Some(dst.0), Some(src.0)],
+            Inst::StoreField { obj, .. } => [Some(obj.0), None],
+            Inst::LoadField { obj, .. } => [Some(obj.0), None],
+            Inst::LoadFieldDynamic { obj, .. } => [Some(obj.0), None],
+            Inst::CallBuiltinStatic { builtin, args, .. } if builtin == "object.keys" && args.len() == 1 => {
+                [Some(args[0].0), None]
+            }
+            _ => [None, None],
+        };
+        for r in inst_refs(inst) {
+            if !safe_refs.contains(&Some(r)) {
+                arr_bad.insert(r);
+            }
+            if !safe_obj_refs.contains(&Some(r)) {
+                obj_bad.insert(r);
+            }
+        }
+        // Index operands are not safe array containers.
+        match inst {
+            Inst::StoreIndex { index, .. } | Inst::LoadIndex { index, .. } => {
+                arr_bad.insert(index.0);
+            }
+            Inst::ArrayLen { dst, .. } => {
+                arr_bad.insert(dst.0);
+            }
+            _ => {}
+        }
+    }
+    for (&loc, &cnt) in def_cnt {
+        if cnt > 1 && arr_defs.contains(&loc) {
+            arr_bad.insert(loc);
+        }
+        if cnt > 1 && obj_defs.contains(&loc) {
+            obj_bad.insert(loc);
+        }
+    }
+    // Propagate `arr_bad` and `obj_bad` across aliasing/containment edges.
+    loop {
+        let before = arr_bad.len() + obj_bad.len();
+        for &inst in flat {
+            match inst {
+                Inst::Copy { dst, src } => {
+                    if arr_bad.contains(&dst.0) { arr_bad.insert(src.0); }
+                    if arr_bad.contains(&src.0) { arr_bad.insert(dst.0); }
+                    if obj_bad.contains(&dst.0) { obj_bad.insert(src.0); }
+                    if obj_bad.contains(&src.0) { obj_bad.insert(dst.0); }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "forof.arraySource" && args.len() == 1 =>
+                {
+                    if arr_bad.contains(&dst.0) { arr_bad.insert(args[0].0); }
+                    if arr_bad.contains(&args[0].0) { arr_bad.insert(dst.0); }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "object.keys" && args.len() == 1 =>
+                {
+                    if obj_bad.contains(&args[0].0) { arr_bad.insert(dst.0); }
+                }
+                Inst::StoreIndex { arr, src, .. } | Inst::ArrayPush { arr, src } => {
+                    if arr_bad.contains(&arr.0) {
+                        arr_bad.insert(src.0);
+                    }
+                }
+                Inst::LoadIndex { dst, arr, .. } => {
+                    if arr_bad.contains(&arr.0) {
+                        arr_bad.insert(dst.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if arr_bad.len() + obj_bad.len() == before {
+            break;
+        }
+    }
+
+    let mut obj_keys: BTreeMap<u32, BTreeSet<Vec<u16>>> = BTreeMap::new();
+    let mut str_set: BTreeMap<u32, BTreeSet<Vec<u16>>> = BTreeMap::new();
+    let mut arr1_str: BTreeMap<u32, BTreeSet<Vec<u16>>> = BTreeMap::new();
+    let mut arr2_str: BTreeMap<u32, BTreeSet<Vec<u16>>> = BTreeMap::new();
+    let undef_u: Vec<u16> = "undefined".encode_utf16().collect();
+
+    const MAX_CONST_KEYS: usize = 64;
+    for _ in 0..4 {
+        let mut changed = false;
+        for &inst in flat {
+            match inst {
+                Inst::StoreField { obj, field, .. } => {
+                    if !obj_bad.contains(&obj.0) {
+                        if let Some(nm) = field_names.get(&field.0).filter(|s| !s.is_empty()) {
+                            let e = obj_keys.entry(obj.0).or_default();
+                            if e.insert(nm.encode_utf16().collect()) {
+                                changed = true;
+                            }
+                            if e.len() > MAX_CONST_KEYS {
+                                obj_bad.insert(obj.0);
+                                changed = true;
+                            }
+                        } else {
+                            obj_bad.insert(obj.0);
+                            changed = true;
+                        }
+                    }
+                }
+                Inst::Copy { dst, src } => {
+                    if !obj_bad.contains(&dst.0) && !obj_bad.contains(&src.0) {
+                        if let Some(ks) = obj_keys.get(&src.0).cloned() {
+                            let e = obj_keys.entry(dst.0).or_default();
+                            for u in ks {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let Some(ks) = obj_keys.get(&dst.0).cloned() {
+                            let e = obj_keys.entry(src.0).or_default();
+                            for u in ks {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for &inst in flat {
+            match inst {
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "object.keys" && args.len() == 1 =>
+                {
+                    let src = args[0].0;
+                    if obj_bad.contains(&src) {
+                        if arr_bad.insert(dst.0) {
+                            changed = true;
+                        }
+                    } else if !arr_bad.contains(&dst.0) {
+                        if let Some(ks) = obj_keys.get(&src).cloned() {
+                            let e = arr1_str.entry(dst.0).or_default();
+                            for u in ks {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Inst::Const { dst, value: ConstVal::Str { value } } => {
+                    if !str_top.contains(&dst.0) {
+                        let e = str_set.entry(dst.0).or_default();
+                        if e.insert(value.encode_utf16().collect()) {
+                            changed = true;
+                        }
+                        if e.len() > MAX_CONST_KEYS {
+                            str_top.insert(dst.0);
+                            changed = true;
+                        }
+                    }
+                }
+                Inst::Const { dst, value: ConstVal::Str16 { units } } => {
+                    if !str_top.contains(&dst.0) {
+                        let e = str_set.entry(dst.0).or_default();
+                        if e.insert(units.clone()) {
+                            changed = true;
+                        }
+                        if e.len() > MAX_CONST_KEYS {
+                            str_top.insert(dst.0);
+                            changed = true;
+                        }
+                    }
+                }
+                Inst::Copy { dst, src } => {
+                    if str_top.contains(&src.0) {
+                        if str_top.insert(dst.0) {
+                            changed = true;
+                        }
+                    } else if let Some(sv) = str_set.get(&src.0).cloned() {
+                        let e = str_set.entry(dst.0).or_default();
+                        for u in sv {
+                            if e.insert(u) {
+                                changed = true;
+                            }
+                        }
+                        if e.len() > MAX_CONST_KEYS {
+                            str_top.insert(dst.0);
+                            changed = true;
+                        }
+                    }
+                    if !arr_bad.contains(&dst.0) && !arr_bad.contains(&src.0) {
+                        if let Some(sv) = arr1_str.get(&src.0).cloned() {
+                            let e = arr1_str.entry(dst.0).or_default();
+                            for u in sv {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                            if e.len() > MAX_CONST_KEYS {
+                                arr_bad.insert(dst.0);
+                                changed = true;
+                            }
+                        }
+                        if let Some(sv) = arr2_str.get(&src.0).cloned() {
+                            let e = arr2_str.entry(dst.0).or_default();
+                            for u in sv {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                            if e.len() > MAX_CONST_KEYS {
+                                arr_bad.insert(dst.0);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "key.normalize" && args.len() == 1 =>
+                {
+                    let src = args[0].0;
+                    if str_top.contains(&src) {
+                        if str_top.insert(dst.0) {
+                            changed = true;
+                        }
+                    } else if let Some(sv) = str_set.get(&src).cloned() {
+                        let e = str_set.entry(dst.0).or_default();
+                        for u in sv {
+                            if e.insert(u) {
+                                changed = true;
+                            }
+                        }
+                        if e.len() > MAX_CONST_KEYS {
+                            str_top.insert(dst.0);
+                            changed = true;
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "forof.arraySource" && args.len() == 1 =>
+                {
+                    let src = args[0].0;
+                    if !arr_bad.contains(&dst.0) && !arr_bad.contains(&src) {
+                        if let Some(sv) = arr1_str.get(&src).cloned() {
+                            let e = arr1_str.entry(dst.0).or_default();
+                            for u in sv {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let Some(sv) = arr2_str.get(&src).cloned() {
+                            let e = arr2_str.entry(dst.0).or_default();
+                            for u in sv {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Inst::StoreIndex { arr, src, .. } | Inst::ArrayPush { arr, src } => {
+                    if !arr_bad.contains(&arr.0) {
+                        let s_is_top = str_top.contains(&src.0);
+                        let a_is_bad = arr_bad.contains(&src.0);
+                        if s_is_top && a_is_bad {
+                            if arr_bad.insert(arr.0) {
+                                changed = true;
+                            }
+                        } else if !s_is_top {
+                            if let Some(sv) = str_set.get(&src.0).cloned() {
+                                if arr2_str.contains_key(&arr.0) {
+                                    if arr_bad.insert(arr.0) {
+                                        changed = true;
+                                    }
+                                } else {
+                                    let e = arr1_str.entry(arr.0).or_default();
+                                    for u in sv {
+                                        if e.insert(u) {
+                                            changed = true;
+                                        }
+                                    }
+                                    if e.len() > MAX_CONST_KEYS {
+                                        arr_bad.insert(arr.0);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        } else if !a_is_bad {
+                            if let Some(sv) = arr1_str.get(&src.0).cloned() {
+                                if arr1_str.contains_key(&arr.0) {
+                                    if arr_bad.insert(arr.0) {
+                                        changed = true;
+                                    }
+                                } else {
+                                    let e = arr2_str.entry(arr.0).or_default();
+                                    for u in sv {
+                                        if e.insert(u) {
+                                            changed = true;
+                                        }
+                                    }
+                                    if e.len() > MAX_CONST_KEYS {
+                                        arr_bad.insert(arr.0);
+                                        changed = true;
+                                    }
+                                }
+                            } else if arr2_str.contains_key(&src.0) {
+                                if arr_bad.insert(arr.0) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Inst::LoadIndex { dst, arr, .. } => {
+                    if arr_bad.contains(&arr.0) {
+                        if str_top.insert(dst.0) {
+                            changed = true;
+                        }
+                    } else if let Some(sv) = arr1_str.get(&arr.0).cloned() {
+                        if !str_top.contains(&dst.0) {
+                            let e = str_set.entry(dst.0).or_default();
+                            if e.insert(undef_u.clone()) {
+                                changed = true;
+                            }
+                            for u in sv {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                            if e.len() > MAX_CONST_KEYS {
+                                str_top.insert(dst.0);
+                                changed = true;
+                            }
+                        }
+                    } else if let Some(sv) = arr2_str.get(&arr.0).cloned() {
+                        if str_top.insert(dst.0) {
+                            changed = true;
+                        }
+                        if !arr_bad.contains(&dst.0) {
+                            let e = arr1_str.entry(dst.0).or_default();
+                            for u in sv {
+                                if e.insert(u) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Verification pass: reject any array that received a store whose value never resolved,
+    // and propagate `str_top` to any local reading from a bad or empty array.
+    let mut bad_changed = true;
+    while bad_changed {
+        bad_changed = false;
+        for &inst in flat {
+            match inst {
+                Inst::StoreIndex { arr, src, .. } | Inst::ArrayPush { arr, src } => {
+                    if !arr_bad.contains(&arr.0) {
+                        let valid_s = !str_top.contains(&src.0) && str_set.get(&src.0).is_some_and(|s| !s.is_empty());
+                        let valid_a1 = !arr_bad.contains(&src.0) && arr1_str.get(&src.0).is_some_and(|s| !s.is_empty());
+                        if !(valid_s || valid_a1) {
+                            arr_bad.insert(arr.0);
+                            bad_changed = true;
+                        }
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "forof.arraySource" && args.len() == 1 =>
+                {
+                    if arr_bad.contains(&args[0].0) && arr_bad.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "object.keys" && args.len() == 1 =>
+                {
+                    let bad_obj = obj_bad.contains(&args[0].0)
+                        || obj_keys.get(&args[0].0).is_none_or(|s| s.is_empty());
+                    if bad_obj && arr_bad.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                }
+                Inst::LoadIndex { dst, arr, .. } => {
+                    let has_a1 = !arr_bad.contains(&arr.0) && arr1_str.get(&arr.0).is_some_and(|s| !s.is_empty());
+                    let has_a2 = !arr_bad.contains(&arr.0) && arr2_str.get(&arr.0).is_some_and(|s| !s.is_empty());
+                    if has_a2 && arr_bad.contains(&dst.0) {
+                        // Inner array element escaped: conservative invalidation of outer array.
+                        if arr_bad.insert(arr.0) {
+                            bad_changed = true;
+                        }
+                    }
+                    if !has_a1 && str_top.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                    if !has_a2 && arr_bad.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                }
+                Inst::Copy { dst, src } => {
+                    if str_top.contains(&src.0) && str_top.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                    if arr_bad.contains(&src.0) && arr_bad.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
+                    if builtin == "key.normalize" && args.len() == 1 =>
+                {
+                    if str_top.contains(&args[0].0) && str_top.insert(dst.0) {
+                        bad_changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out: BTreeMap<u32, Vec<Vec<u16>>> = BTreeMap::new();
+    for (loc, set) in str_set {
+        if !str_top.contains(&loc) && !set.is_empty() && set.len() <= MAX_CONST_KEYS {
+            out.insert(loc, set.into_iter().collect());
+        }
+    }
+    out
+}
+
+#[inline]
+fn oid_join(cur: u32, add: u32) -> u32 {
+    if add == OID_BOT {
+        cur
+    } else if cur == OID_BOT || cur == add {
+        add
+    } else {
+        OID_TOP
+    }
+}
+
+/// True when `src` in `map.seed(m, src)` is built in the straight-line prefix of `block`
+/// such that no callable can ever be installed as a Map value (index 1 of pair tuples).
+fn map_seed_val_is_non_callable(
+    block: &[Inst],
+    idx: usize,
+    src: u32,
+    program: &Program,
+    fn_id_to_idx: &BTreeMap<u32, usize>,
+    non_call: &[BTreeSet<u32>],
+    lf: &[BTreeMap<u32, BTreeSet<u32>>],
+    fidx: usize,
+) -> bool {
+    // Unwrap simple copies backwards in the straight-line prefix.
+    let mut cur_idx = idx;
+    let mut cur = src;
+    for _ in 0..4 {
+        let Some((j_idx, j)) = block[..cur_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, x)| !matches!(x, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+            .find(|(_, x)| inst_def(x) == Some(cur))
+        else {
+            return false;
+        };
+        match j {
+            Inst::Copy { src: s, .. } => {
+                cur_idx = j_idx;
+                cur = s.0;
+            }
+            Inst::AllocArray { dst, .. } => {
+                // Inline literal array of `[k, v]` pairs: check every element pushed/stored into `dst`.
+                let arr_loc = dst.0;
+                for k in (j_idx + 1)..idx {
+                    match &block[k] {
+                        Inst::ArrayPush { arr, src: pair } | Inst::StoreIndex { arr, src: pair, .. } if arr.0 == arr_loc => {
+                            // `pair` should be an inline `AllocArray` whose index-1 store is non-callable.
+                            let Some(p_alloc) = block[j_idx..k].iter().enumerate().rev().find_map(|(pi, pi_inst)| {
+                                match pi_inst {
+                                    Inst::AllocArray { dst: pd, .. } if pd.0 == pair.0 => Some(j_idx + pi),
+                                    _ => None,
+                                }
+                            }) else {
+                                return false;
+                            };
+                            for m in (p_alloc + 1)..k {
+                                match &block[m] {
+                                    Inst::StoreIndex { arr: pa, src: ev, .. }
+                                    | Inst::ArrayPush { arr: pa, src: ev } if pa.0 == pair.0 => {
+                                        if !non_call[fidx].contains(&ev.0)
+                                            && lf[fidx].get(&ev.0).is_some_and(|s| !s.is_empty())
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    Inst::ArrayPushAll { arr: pa, .. } if pa.0 == pair.0 => return false,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Inst::ArrayPushAll { arr, .. } if arr.0 == arr_loc => return false,
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+            Inst::CallBuiltin { builtin, args, .. } if builtin == "array.map" => {
+                let Some(cb) = args.first() else { return false };
+                let Some(cbs) = lf[fidx].get(&cb.0) else { return false };
+                if cbs.is_empty() || !cbs.iter().all(|&t| cf_is_func(t)) {
+                    return false;
+                }
+                // Check every callback target returns a fresh 2-tuple whose index-1 element is in `non_call`.
+                for &t in cbs {
+                    let Some(&tidx) = fn_id_to_idx.get(&t) else { return false };
+                    let tf = &program.functions[tidx];
+                    let mut ok_fn = true;
+                    let mut ret_arrs: BTreeSet<u32> = BTreeSet::new();
+                    for inst in &tf.body {
+                        match inst {
+                            Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. } => {
+                                ok_fn = false;
+                                break;
+                            }
+                            Inst::Return { src: Some(rs) } => {
+                                ret_arrs.insert(rs.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !ok_fn || ret_arrs.len() != 1 {
+                        return false;
+                    }
+                    let ra = *ret_arrs.iter().next().unwrap();
+                    let mut saw_alloc = false;
+                    let mut const_num: BTreeMap<u32, i64> = BTreeMap::new();
+                    for inst in &tf.body {
+                        match inst {
+                            Inst::AllocArray { dst: ad, .. } if ad.0 == ra => saw_alloc = true,
+                            Inst::Const { dst: cd, value: ConstVal::Num { value } } => {
+                                if value.fract() == 0.0 {
+                                    const_num.insert(cd.0, *value as i64);
+                                }
+                            }
+                            Inst::StoreIndex { arr, index, src: ev, .. } if arr.0 == ra => {
+                                if const_num.get(&index.0) == Some(&0) {
+                                    continue; // key slot (index 0)
+                                }
+                                if !non_call[tidx].contains(&ev.0) {
+                                    return false;
+                                }
+                            }
+                            Inst::ArrayPush { arr, .. } | Inst::ArrayPushAll { arr, .. } if arr.0 == ra => {
+                                return false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !saw_alloc {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_callable_flow(
+    program: &Program,
+    indirect: &BTreeSet<u32>,
+    classes: &BTreeMap<u32, &ClassDef>,
+    by_name: &BTreeMap<u32, Vec<u32>>,
+    by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+    getter_fields: &BTreeMap<u32, Vec<u32>>,
+    setter_fields: &BTreeMap<u32, Vec<u32>>,
+    dyn_acc_fields: &BTreeSet<u32>,
+    fn_infos: &[CfFnInfo<'_>],
+    strict_type_opts: bool,
+) -> CallableFlow {
+    let mut field_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut fields_by_units: BTreeMap<Vec<u16>, Vec<u32>> = BTreeMap::new();
+    for fi in &program.fields {
+        if let Some(ref n) = fi.name {
+            field_names.insert(fi.id.0, n.clone());
+        }
+        let u = field_name_units(fi);
+        if !u.is_empty() {
+            fields_by_units.entry(u).or_default().push(fi.id.0);
+        }
+    }
+    let mut method_prop_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut method_ids_by_units: BTreeMap<Vec<u16>, Vec<u32>> = BTreeMap::new();
+    let mut obj_family: BTreeMap<u32, u32> = BTreeMap::new();
+    for c in &program.classes {
+        if let Some(g) = c.specialization_of {
+            obj_family.insert(c.id.0, g.0);
+        }
+        for m in &c.own_methods {
+            if let Some(ref pn) = m.prop_name {
+                method_prop_names.entry(m.name.0).or_insert_with(|| pn.clone());
+                let u: Vec<u16> = pn.encode_utf16().collect();
+                let list = method_ids_by_units.entry(u).or_default();
+                if !list.contains(&m.name.0) {
+                    list.push(m.name.0);
+                }
+            }
+        }
+    }
+    let wksym_by_name: BTreeMap<u32, u32> = program
+        .well_known_symbols
+        .iter()
+        .map(|w| (w.name_id.0, w.wksym_id))
+        .collect();
+    let mut class_wksym_fn: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for c in &program.classes {
+        for m in &c.own_methods {
+            if let Some(&wk) = wksym_by_name.get(&m.name.0) {
+                class_wksym_fn.entry(wk).or_default().insert(m.func.0);
+            }
+        }
+    }
+
+    let n_fns = program.functions.len();
+    let mut fn_id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut syncgen_fns: Vec<u32> = Vec::new();
+    let mut asyncgen_fns: Vec<u32> = Vec::new();
+    let mut non_call: Vec<BTreeSet<u32>> = Vec::with_capacity(n_fns);
+    let mut known_str: Vec<BTreeSet<u32>> = Vec::with_capacity(n_fns);
+    let mut pure_gt: Vec<BTreeSet<u32>> = Vec::with_capacity(n_fns);
+    let mut const_str_sets: Vec<BTreeMap<u32, Vec<Vec<u16>>>> = Vec::with_capacity(n_fns);
+    // If every `Return` in `f` returns unmodified `params[k]`, record `Some(k)` for
+    // call-site-precise return propagation (avoids 0-CFA pollution through wrapper helpers).
+    let mut id_param_ret: Vec<Option<usize>> = Vec::with_capacity(n_fns);
+
+    for (idx, f) in program.functions.iter().enumerate() {
+        fn_id_to_idx.insert(f.id.0, idx);
+        if f.is_generator {
+            if f.is_async {
+                asyncgen_fns.push(f.id.0);
+            } else {
+                syncgen_fns.push(f.id.0);
+            }
+        }
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let mut def_cnt: BTreeMap<u32, u32> = BTreeMap::new();
+        for p in &f.params {
+            *def_cnt.entry(p.0).or_insert(0) += 1;
+        }
+        for inst in &flat {
+            if let Some(d) = inst_def(inst) {
+                *def_cnt.entry(d).or_insert(0) += 1;
+            }
+            if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+                *def_cnt.entry(v.0).or_insert(0) += 1;
+            }
+        }
+        let mut nc: BTreeSet<u32> = BTreeSet::new();
+        let mut ks: BTreeSet<u32> = BTreeSet::new();
+        for l in &f.locals {
+            if strict_type_opts && l.ty_kind.as_deref() == Some("string") {
+                ks.insert(l.id.0);
+            }
+            if l.ref_kind == RefKind::Primitive
+                || (strict_type_opts && (l.non_callable || matches!(l.ty_kind.as_deref(), Some("string" | "boolean"))))
+                || fn_infos[idx].fresh.contains(&l.id.0)
+                || fn_infos[idx].this_local == Some(l.id.0)
+                || (strict_type_opts && fn_infos[idx].local_class.contains_key(&l.id.0))
+                || fn_infos[idx].known_prims.contains(&l.id.0)
+                || fn_infos[idx].known_arrays.contains(&l.id.0)
+                || fn_infos[idx].known_typedarrays.contains_key(&l.id.0)
+            {
+                nc.insert(l.id.0);
+            }
+        }
+        for inst in &flat {
+            if let Inst::NewMap { dst } | Inst::NewSet { dst } = inst {
+                if def_cnt.get(&dst.0) == Some(&1) {
+                    nc.insert(dst.0);
+                }
+            }
+            if let Inst::Const { dst, value: ConstVal::Str { .. } | ConstVal::Str16 { .. } } = inst {
+                if def_cnt.get(&dst.0) == Some(&1) {
+                    ks.insert(dst.0);
+                }
+            }
+        }
+        non_call.push(nc);
+        known_str.push(ks);
+
+        // Single-def `LoadBuiltinFn("globalThis")` and `Copy` chains of them.
+        let mut pgt: BTreeSet<u32> = BTreeSet::new();
+        for inst in &flat {
+            if let Inst::LoadBuiltinFn { dst, builtin } = inst {
+                if builtin == "globalThis" && def_cnt.get(&dst.0) == Some(&1) {
+                    pgt.insert(dst.0);
+                }
+            }
+        }
+        if !pgt.is_empty() {
+            loop {
+                let before = pgt.len();
+                for inst in &flat {
+                    if let Inst::Copy { dst, src } = inst {
+                        if pgt.contains(&src.0) && def_cnt.get(&dst.0) == Some(&1) {
+                            pgt.insert(dst.0);
+                        }
+                    }
+                }
+                if pgt.len() == before {
+                    break;
+                }
+            }
+        }
+        pure_gt.push(pgt);
+        const_str_sets.push(compute_const_string_sets(f, &flat, &def_cnt, &field_names));
+        let mut ret_param: Option<usize> = None;
+        let mut ret_ok = !f.is_async && !f.is_generator && f.capture_count == 0 && f.rest_param.is_none();
+        let mut saw_ret = false;
+        if ret_ok {
+            for &inst in &flat {
+                if let Inst::Return { src } = inst {
+                    saw_ret = true;
+                    let Some(s) = src else {
+                        ret_ok = false;
+                        break;
+                    };
+                    if let Some(pi) = f.params.iter().position(|p| p.0 == s.0) {
+                        if def_cnt.get(&s.0) == Some(&1) {
+                            match ret_param {
+                                None => ret_param = Some(pi),
+                                Some(prev) if prev == pi => {}
+                                _ => {
+                                    ret_ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            ret_ok = false;
+                            break;
+                        }
+                    } else {
+                        ret_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        id_param_ret.push(if ret_ok && saw_ret { ret_param } else { None });
+    }
+
+    // Interprocedural direct-only constant-string parameter propagation:
+    // if a direct-only helper (not in `indirect`, no `this`/captures/rest, never called via
+    // `CallSpread` or `Method`) receives a known finite string set for parameter `k` at every
+    // call site, propagate that union into `const_str_sets[callee][param_k]` (and single-def `Copy`s).
+    // Also record `(pi_k, pi_v)` pairs for direct-only `StoreFieldDynamic(obj, param[pi_k], param[pi_v])`
+    // helpers so each call site correlates its own key with its own value (avoiding 0-CFA Cartesian merges).
+    let mut corr_sfd_params: BTreeMap<usize, Vec<(u32, usize, usize)>> = BTreeMap::new();
+    let mut corr_sfd_locals: BTreeMap<usize, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    {
+        let mut eligible_direct: BTreeSet<usize> = BTreeSet::new();
+        let mut param_single_def: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_fns];
+        let mut flat_bodies: Vec<Vec<&Inst>> = Vec::with_capacity(n_fns);
+        for (idx, f) in program.functions.iter().enumerate() {
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            if !indirect.contains(&f.id.0)
+                && !f.is_exported
+                && !f.takes_this
+                && f.capture_count == 0
+                && f.rest_param.is_none()
+                && !f.is_async
+                && !f.is_generator
+                && !f.params.is_empty()
+            {
+                let mut defs: BTreeMap<u32, u32> = BTreeMap::new();
+                for p in &f.params {
+                    *defs.entry(p.0).or_insert(0) += 1;
+                }
+                for &inst in &flat {
+                    if let Some(d) = inst_def(inst) {
+                        *defs.entry(d).or_insert(0) += 1;
+                    }
+                    if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+                        *defs.entry(v.0).or_insert(0) += 1;
+                    }
+                }
+                for (&loc, &cnt) in &defs {
+                    if cnt == 1 {
+                        param_single_def[idx].insert(loc);
+                    }
+                }
+                eligible_direct.insert(idx);
+            }
+            flat_bodies.push(flat);
+        }
+        // Disqualify any function reachable via CallSpread or Method dispatch.
+        for flat in &flat_bodies {
+            for &inst in flat {
+                match inst {
+                    Inst::CallSpread { callee, .. } => match callee {
+                        CalleeRef::Direct { func } => {
+                            if let Some(&tidx) = fn_id_to_idx.get(&func.0) {
+                                eligible_direct.remove(&tidx);
+                            }
+                        }
+                        CalleeRef::Set { funcs } => {
+                            for f in funcs {
+                                if let Some(&tidx) = fn_id_to_idx.get(&f.0) {
+                                    eligible_direct.remove(&tidx);
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Inst::Call { callee: CalleeRef::Method { method, .. }, .. } => {
+                        if let Some(ts) = by_name.get(&method.0) {
+                            for &t in ts {
+                                if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                    eligible_direct.remove(&tidx);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut call_sites: BTreeMap<usize, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
+        let mut set_called: BTreeSet<usize> = BTreeSet::new();
+        for (cidx, flat) in flat_bodies.iter().enumerate() {
+            for &inst in flat {
+                if let Inst::Call { callee, args, .. } = inst {
+                    let arg_ids: Vec<u32> = args.iter().map(|a| a.0).collect();
+                    match callee {
+                        CalleeRef::Direct { func } => {
+                            if let Some(&tidx) = fn_id_to_idx.get(&func.0) {
+                                if eligible_direct.contains(&tidx) {
+                                    call_sites.entry(tidx).or_default().push((cidx, arg_ids));
+                                }
+                            }
+                        }
+                        CalleeRef::Set { funcs } => {
+                            for f in funcs {
+                                if let Some(&tidx) = fn_id_to_idx.get(&f.0) {
+                                    set_called.insert(tidx);
+                                    if eligible_direct.contains(&tidx) {
+                                        call_sites.entry(tidx).or_default().push((cidx, arg_ids.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut progressed = false;
+            for (&tidx, sites) in &call_sites {
+                if sites.is_empty() {
+                    continue;
+                }
+                let tf = &program.functions[tidx];
+                let mut added_any = false;
+                for (pi, p) in tf.params.iter().enumerate() {
+                    if !param_single_def[tidx].contains(&p.0) || const_str_sets[tidx].contains_key(&p.0) {
+                        continue;
+                    }
+                    let mut union: BTreeSet<Vec<u16>> = BTreeSet::new();
+                    let mut all_const = true;
+                    for (cidx, cargs) in sites {
+                        let Some(&aloc) = cargs.get(pi) else {
+                            all_const = false;
+                            break;
+                        };
+                        let Some(aset) = const_str_sets[*cidx].get(&aloc) else {
+                            all_const = false;
+                            break;
+                        };
+                        for u in aset {
+                            union.insert(u.clone());
+                            if union.len() > 256 {
+                                all_const = false;
+                                break;
+                            }
+                        }
+                        if !all_const {
+                            break;
+                        }
+                    }
+                    if all_const && !union.is_empty() {
+                        const_str_sets[tidx].insert(p.0, union.into_iter().collect());
+                        added_any = true;
+                        progressed = true;
+                    }
+                }
+                if added_any {
+                    loop {
+                        let before = const_str_sets[tidx].len();
+                        for &inst in &flat_bodies[tidx] {
+                            if let Inst::Copy { dst, src } = inst {
+                                if param_single_def[tidx].contains(&dst.0)
+                                    && !const_str_sets[tidx].contains_key(&dst.0)
+                                {
+                                    if let Some(sv) = const_str_sets[tidx].get(&src.0).cloned() {
+                                        const_str_sets[tidx].insert(dst.0, sv);
+                                    }
+                                }
+                            }
+                        }
+                        if const_str_sets[tidx].len() == before {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        // Record direct-only `StoreFieldDynamic(_, param[pi_k], param[pi_v])` helpers whose key
+        // parameter has a finite constant string set from every call site.
+        for (&tidx, sites) in &call_sites {
+            if sites.is_empty() || set_called.contains(&tidx) {
+                continue;
+            }
+            let tf = &program.functions[tidx];
+            for &inst in &flat_bodies[tidx] {
+                if let Inst::StoreFieldDynamic { obj, key, src } = inst {
+                    if let (Some(pi_k), Some(pi_v)) = (
+                        tf.params.iter().position(|p| p.0 == key.0),
+                        tf.params.iter().position(|p| p.0 == src.0),
+                    ) {
+                        if param_single_def[tidx].contains(&key.0)
+                            && param_single_def[tidx].contains(&src.0)
+                            && const_str_sets[tidx].contains_key(&key.0)
+                            && sites.iter().all(|(cidx, cargs)| {
+                                cargs
+                                    .get(pi_k)
+                                    .is_some_and(|kl| const_str_sets[*cidx].contains_key(kl))
+                            })
+                        {
+                            let ps = corr_sfd_params.entry(tidx).or_default();
+                            if !ps.contains(&(obj.0, pi_k, pi_v)) {
+                                ps.push((obj.0, pi_k, pi_v));
+                            }
+                            corr_sfd_locals.entry(tidx).or_default().insert((key.0, src.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct CfAux {
+        map_val_fn: BTreeSet<u32>,
+        map_key_fn: BTreeSet<u32>,
+        dyn_sym_prop_fn: BTreeSet<u32>,
+        non_plain_next_ret_fn: BTreeSet<u32>,
+        has_proto_mutation: bool,
+        textcodec_patched: bool,
+        garnet_arena_patched: bool,
+        node_host_patched: bool,
+        corr_sfd_params: BTreeMap<usize, Vec<(u32, usize, usize)>>,
+        corr_sfd_locals: BTreeMap<usize, BTreeSet<(u32, u32)>>,
+        global_prop_oid: BTreeMap<String, u32>,
+        global_oid: BTreeMap<u32, u32>,
+        field_written_on_top: BTreeSet<u32>,
+        ta_method_fn: BTreeMap<u32, BTreeSet<u32>>,
+        has_unknown_assign_to_top: bool,
+        wksym_loc: Vec<BTreeSet<u32>>,
+        wksym_ns_loc: Vec<BTreeSet<u32>>,
+        wksym_field: BTreeSet<u32>,
+        wksym_global: BTreeSet<u32>,
+        wksym_ret: Vec<bool>,
+        wksym_wild: bool,
+        wksym_getters: BTreeMap<u32, BTreeSet<u32>>,
+        has_unknown_wksym_get: bool,
+        has_callable_species_proto: bool,
+        obj_tag: Vec<BTreeMap<u32, u32>>,
+        site_field_obj: BTreeMap<(u32, u32), u32>,
+        site_field_vals: BTreeMap<u32, Vec<u32>>,
+        site_field_fn: BTreeMap<u32, BTreeMap<u32, BTreeSet<u32>>>,
+        obj_dyn_written: BTreeSet<u32>,
+        class_field_obj: BTreeMap<(u32, u32), u32>,
+        fn_ret_obj: Vec<u32>,
+        obj_prop_fn: BTreeMap<u32, BTreeSet<u32>>,
+        obj_escaped: BTreeSet<u32>,
+        obj_proto: BTreeMap<u32, u32>,
+        create_oids: BTreeMap<(usize, u32), u32>,
+        next_create_oid: u32,
+    }
+    impl CfAux {
+        fn is_wksym(&self, fidx: usize, loc: u32) -> bool {
+            self.wksym_wild || self.wksym_loc[fidx].contains(&loc)
+        }
+        fn mark_wksym(&mut self, fidx: usize, loc: u32, changed: &mut bool) {
+            if self.wksym_loc[fidx].insert(loc) {
+                *changed = true;
+            }
+        }
+        fn mark_wksym_ns(&mut self, fidx: usize, loc: u32, changed: &mut bool) {
+            if self.wksym_ns_loc[fidx].insert(loc) {
+                *changed = true;
+            }
+        }
+        fn escape_wksym(&mut self, fidx: usize, loc: u32, changed: &mut bool) {
+            if (self.wksym_loc[fidx].contains(&loc) || self.wksym_ns_loc[fidx].contains(&loc)) && !self.wksym_wild {
+                self.wksym_wild = true;
+                *changed = true;
+            }
+        }
+        fn get_oid(&self, fidx: usize, loc: u32) -> u32 {
+            self.obj_tag[fidx].get(&loc).copied().unwrap_or(OID_BOT)
+        }
+        fn alloc_create_oid(&mut self, fidx: usize, key: u32) -> u32 {
+            let next = &mut self.next_create_oid;
+            *self.create_oids.entry((fidx, key)).or_insert_with(|| {
+                let id = *next;
+                *next += 1;
+                id
+            })
+        }
+        fn escape_oid(&mut self, oid: u32, changed: &mut bool) {
+            if oid <= OID_BOT || oid == OID_TOP || !self.obj_escaped.insert(oid) {
+                return;
+            }
+            *changed = true;
+            let mut work = vec![oid];
+            while let Some(cur) = work.pop() {
+                if let Some(vals) = self.site_field_vals.get(&cur).cloned() {
+                    for v in vals {
+                        if v > OID_BOT && v < OID_TOP && self.obj_escaped.insert(v) {
+                            work.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        fn join_cell_ex(&mut self, cur_val: u32, add: u32, changed: &mut bool) -> u32 {
+            if add == OID_BOT || cur_val == add {
+                return cur_val;
+            }
+            let next = oid_join(cur_val, add);
+            if next != cur_val {
+                *changed = true;
+                if next == OID_TOP {
+                    self.escape_oid(cur_val, changed);
+                    self.escape_oid(add, changed);
+                }
+            }
+            next
+        }
+        fn set_oid(&mut self, fidx: usize, loc: u32, add: u32, changed: &mut bool) {
+            if add == OID_BOT {
+                return;
+            }
+            let cur_val = self.obj_tag[fidx].get(&loc).copied().unwrap_or(OID_BOT);
+            let next = self.join_cell_ex(cur_val, add, changed);
+            if next != cur_val {
+                self.obj_tag[fidx].insert(loc, next);
+            }
+        }
+        fn escape_loc(&mut self, fidx: usize, loc: u32, changed: &mut bool) {
+            let oid = self.get_oid(fidx, loc);
+            self.escape_oid(oid, changed);
+        }
+        fn note_dyn_write(&mut self, fidx: usize, obj_loc: u32, changed: &mut bool) {
+            let oid = self.get_oid(fidx, obj_loc);
+            if oid > OID_BOT && oid < OID_TOP && self.obj_dyn_written.insert(oid) {
+                *changed = true;
+            }
+        }
+        fn note_site_field_fn(&mut self, fidx: usize, obj_loc: u32, fid: u32, vals: &BTreeSet<u32>, changed: &mut bool) {
+            if vals.is_empty() {
+                return;
+            }
+            let oid = self.get_oid(fidx, obj_loc);
+            if oid > OID_BOT && oid < OID_TOP {
+                let entry = self.site_field_fn.entry(oid).or_default().entry(fid).or_default();
+                for &v in vals {
+                    if entry.insert(v) {
+                        *changed = true;
+                    }
+                }
+            }
+        }
+        fn is_ta_or_ta_proto(&self, mut oid: u32) -> bool {
+            for _ in 0..8 {
+                if oid == OID_TYPED_ARRAY
+                    || (oid >= OID_BUILTIN_PROTO_BASE && oid <= OID_BUILTIN_PROTO_BASE + 8)
+                {
+                    return true;
+                }
+                match self.obj_proto.get(&oid).copied() {
+                    Some(p) if p != oid && p > OID_BOT && p < OID_TOP => oid = p,
+                    _ => break,
+                }
+            }
+            false
+        }
+        fn note_ta_or_top_field_write(&mut self, oid: u32, fid: u32, vals: &BTreeSet<u32>, allow_bot: bool, changed: &mut bool) {
+            if vals.is_empty() {
+                return;
+            }
+            let is_non_ta_builtin_proto =
+                oid >= OID_BUILTIN_PROTO_BASE && oid < OID_SITE_BASE && !self.is_ta_or_ta_proto(oid);
+            if oid == OID_TOP || (oid == OID_BOT && allow_bot) || is_non_ta_builtin_proto {
+                if self.field_written_on_top.insert(fid) {
+                    *changed = true;
+                }
+            }
+            if oid == OID_TOP || (oid == OID_BOT && allow_bot) || self.is_ta_or_ta_proto(oid) {
+                let entry = self.ta_method_fn.entry(fid).or_default();
+                for &v in vals {
+                    if entry.insert(v) {
+                        *changed = true;
+                    }
+                }
+            }
+        }
+        fn note_prop_store(&mut self, fidx: usize, obj_loc: u32, vals: &BTreeSet<u32>, changed: &mut bool) {
+            if vals.is_empty() {
+                return;
+            }
+            let oid = self.get_oid(fidx, obj_loc);
+            if oid > OID_BOT && oid < OID_TOP {
+                let entry = self.obj_prop_fn.entry(oid).or_default();
+                for &v in vals {
+                    if entry.insert(v) {
+                        *changed = true;
+                    }
+                }
+            }
+        }
+        fn join_proto(&mut self, oid: u32, proto_oid: u32, changed: &mut bool) {
+            if oid <= OID_BOT || oid == OID_TOP || proto_oid == OID_BOT {
+                return;
+            }
+            let cur_val = self.obj_proto.get(&oid).copied().unwrap_or(OID_BOT);
+            let next = self.join_cell_ex(cur_val, proto_oid, changed);
+            if next != cur_val {
+                self.obj_proto.insert(oid, next);
+            }
+        }
+        fn read_dyn_props(&self, fidx: usize, obj_loc: u32, allow_bot_fallback: bool) -> Option<BTreeSet<u32>> {
+            let mut cur = self.get_oid(fidx, obj_loc);
+            if cur == OID_BOT {
+                return if allow_bot_fallback { None } else { Some(BTreeSet::new()) };
+            }
+            if cur == OID_TOP || self.obj_escaped.contains(&cur) {
+                return None;
+            }
+            let mut out = BTreeSet::new();
+            for _ in 0..4 {
+                if let Some(ps) = self.obj_prop_fn.get(&cur) {
+                    out.extend(ps.iter().copied());
+                }
+                match self.obj_proto.get(&cur).copied() {
+                    Some(OID_BOT) | None => break,
+                    Some(p) if p == OID_TOP || self.obj_escaped.contains(&p) => return None,
+                    Some(p) => cur = p,
+                }
+            }
+            Some(out)
+        }
+    }
+    let mut aux = CfAux {
+        map_val_fn: BTreeSet::new(),
+        map_key_fn: BTreeSet::new(),
+        dyn_sym_prop_fn: BTreeSet::new(),
+        non_plain_next_ret_fn: BTreeSet::new(),
+        has_proto_mutation: false,
+        textcodec_patched: false,
+        garnet_arena_patched: false,
+        node_host_patched: false,
+        corr_sfd_params,
+        corr_sfd_locals,
+        global_prop_oid: BTreeMap::new(),
+        global_oid: BTreeMap::new(),
+        field_written_on_top: BTreeSet::new(),
+        ta_method_fn: BTreeMap::new(),
+        has_unknown_assign_to_top: false,
+        wksym_loc: vec![BTreeSet::new(); n_fns],
+        wksym_ns_loc: vec![BTreeSet::new(); n_fns],
+        wksym_field: BTreeSet::new(),
+        wksym_global: BTreeSet::new(),
+        wksym_ret: vec![false; n_fns],
+        wksym_wild: false,
+        wksym_getters: BTreeMap::new(),
+        has_unknown_wksym_get: false,
+        has_callable_species_proto: false,
+        obj_tag: vec![BTreeMap::new(); n_fns],
+        site_field_obj: BTreeMap::new(),
+        site_field_vals: BTreeMap::new(),
+        site_field_fn: BTreeMap::new(),
+        obj_dyn_written: BTreeSet::new(),
+        class_field_obj: BTreeMap::new(),
+        fn_ret_obj: vec![OID_BOT; n_fns],
+        obj_prop_fn: BTreeMap::new(),
+        obj_escaped: BTreeSet::new(),
+        obj_proto: BTreeMap::new(),
+        create_oids: BTreeMap::new(),
+        next_create_oid: OID_CREATE_BASE,
+    };
+    for (idx, f) in program.functions.iter().enumerate() {
+        if indirect.contains(&f.id.0) {
+            for p in f.params.iter().skip(f.capture_count as usize) {
+                aux.obj_tag[idx].insert(p.0, OID_TOP);
+            }
+        }
+    }
+
+    let mut lf: Vec<BTreeMap<u32, BTreeSet<u32>>> = vec![BTreeMap::new(); n_fns];
+    let mut fn_ret: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_fns];
+    let mut global_fn: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut untyped_field_fn: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut class_field_fn: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
+    let mut class_field_any: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut dyn_prop_fn: BTreeSet<u32> = BTreeSet::new();
+    let mut wksym_fn: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut extra_coercion_fn: BTreeSet<u32> = BTreeSet::new();
+    let mut extra_iter_fn: BTreeSet<u32> = BTreeSet::new();
+    let mut extra_tojson_fn: BTreeSet<u32> = BTreeSet::new();
+    let mut dyn_getters: BTreeSet<u32> = BTreeSet::new();
+    let mut dyn_setters: BTreeSet<u32> = BTreeSet::new();
+    let mut wild: BTreeSet<u32> = BTreeSet::new();
+    let mut gt_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut has_define_prop_dyn = false;
+    let mut has_object_assign = false;
+
+    let root_owner = |c: u32, fid: u32| -> Option<u32> {
+        let cd = classes.get(&c)?;
+        if !cd.stable {
+            return None;
+        }
+        let d = declaring_class(c, fid, classes)?;
+        Some(obj_family.get(&d).copied().unwrap_or(d))
+    };
+
+    #[inline]
+    fn cf_is_ns_sentinel(v: u32) -> bool {
+        matches!(v, CF_GLOBAL_THIS | CF_FREEZER_NS | CF_SPECIES_HOLDER)
+    }
+
+    #[inline]
+    fn add_one(
+        lf: &mut [BTreeMap<u32, BTreeSet<u32>>],
+        non_call: &[BTreeSet<u32>],
+        fidx: usize,
+        loc: u32,
+        val: u32,
+        changed: &mut bool,
+    ) {
+        if !cf_is_ns_sentinel(val) && non_call[fidx].contains(&loc) {
+            return;
+        }
+        if lf[fidx].entry(loc).or_default().insert(val) {
+            *changed = true;
+        }
+    }
+
+    #[inline]
+    fn add_set(
+        lf: &mut [BTreeMap<u32, BTreeSet<u32>>],
+        non_call: &[BTreeSet<u32>],
+        fidx: usize,
+        loc: u32,
+        vals: &BTreeSet<u32>,
+        changed: &mut bool,
+    ) {
+        if vals.is_empty() {
+            return;
+        }
+        let is_nc = non_call[fidx].contains(&loc);
+        let entry = lf[fidx].entry(loc).or_default();
+        for &v in vals {
+            if is_nc && !cf_is_ns_sentinel(v) {
+                continue;
+            }
+            if entry.insert(v) {
+                *changed = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_to_set(dst: &mut BTreeSet<u32>, vals: &BTreeSet<u32>, changed: &mut bool) {
+        for &v in vals {
+            if dst.insert(v) {
+                *changed = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_to_wild(wild: &mut BTreeSet<u32>, vals: &BTreeSet<u32>, changed: &mut bool) {
+        for &v in vals {
+            if v != CF_WILD_SRC && wild.insert(v) {
+                *changed = true;
+            }
+        }
+    }
+
+    let get_loc = |lf: &[BTreeMap<u32, BTreeSet<u32>>], fidx: usize, loc: u32| -> BTreeSet<u32> {
+        lf[fidx].get(&loc).cloned().unwrap_or_default()
+    };
+
+    // Helper: mark all non-capture params of a callee `t_id` as receiving `CF_WILD_SRC`.
+    let mark_params_wild = |lf: &mut [BTreeMap<u32, BTreeSet<u32>>],
+                            non_call: &[BTreeSet<u32>],
+                            t_id: u32,
+                            changed: &mut bool| {
+        if let Some(&tidx) = fn_id_to_idx.get(&t_id) {
+            let tf = &program.functions[tidx];
+            for p in tf.params.iter().skip(tf.capture_count as usize) {
+                add_one(lf, non_call, tidx, p.0, CF_WILD_SRC, changed);
+            }
+        }
+    };
+
+    let mut allow_bot_fallback = false;
+    for _round in 0..30 {
+        let mut changed = false;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_block(
+            block: &[Inst],
+            fidx: usize,
+            program: &Program,
+            classes: &BTreeMap<u32, &ClassDef>,
+            by_name: &BTreeMap<u32, Vec<u32>>,
+            by_class: &BTreeMap<(u32, u32), Vec<u32>>,
+            getter_fields: &BTreeMap<u32, Vec<u32>>,
+            setter_fields: &BTreeMap<u32, Vec<u32>>,
+            dyn_acc_fields: &BTreeSet<u32>,
+            fn_infos: &[CfFnInfo<'_>],
+            fn_id_to_idx: &BTreeMap<u32, usize>,
+            field_names: &BTreeMap<u32, String>,
+            fields_by_units: &BTreeMap<Vec<u16>, Vec<u32>>,
+            method_prop_names: &BTreeMap<u32, String>,
+            method_ids_by_units: &BTreeMap<Vec<u16>, Vec<u32>>,
+            class_wksym_fn: &BTreeMap<u32, BTreeSet<u32>>,
+            non_call: &[BTreeSet<u32>],
+            known_str: &[BTreeSet<u32>],
+            pure_gt: &[BTreeSet<u32>],
+            const_str_sets: &[BTreeMap<u32, Vec<Vec<u16>>>],
+            id_param_ret: &[Option<usize>],
+            root_owner: &dyn Fn(u32, u32) -> Option<u32>,
+            lf: &mut [BTreeMap<u32, BTreeSet<u32>>],
+            fn_ret: &mut [BTreeSet<u32>],
+            global_fn: &mut BTreeMap<u32, BTreeSet<u32>>,
+            untyped_field_fn: &mut BTreeMap<u32, BTreeSet<u32>>,
+            class_field_fn: &mut BTreeMap<(u32, u32), BTreeSet<u32>>,
+            class_field_any: &mut BTreeMap<u32, BTreeSet<u32>>,
+            dyn_prop_fn: &mut BTreeSet<u32>,
+            wksym_fn: &mut BTreeMap<u32, BTreeSet<u32>>,
+            extra_coercion_fn: &mut BTreeSet<u32>,
+            extra_iter_fn: &mut BTreeSet<u32>,
+            extra_tojson_fn: &mut BTreeSet<u32>,
+            dyn_getters: &mut BTreeSet<u32>,
+            dyn_setters: &mut BTreeSet<u32>,
+            wild: &mut BTreeSet<u32>,
+            gt_aliases: &mut BTreeSet<String>,
+            has_define_prop_dyn: &mut bool,
+            has_object_assign: &mut bool,
+            aux: &mut CfAux,
+            allow_bot_fallback: bool,
+            changed: &mut bool,
+        ) {
+            let get = |lf: &[BTreeMap<u32, BTreeSet<u32>>], loc: u32| -> BTreeSet<u32> {
+                lf[fidx].get(&loc).cloned().unwrap_or_default()
+            };
+            let mark_wild_fn = |lf: &mut [BTreeMap<u32, BTreeSet<u32>>], t_id: u32, changed: &mut bool| {
+                if let Some(&tidx) = fn_id_to_idx.get(&t_id) {
+                    let tf = &program.functions[tidx];
+                    for p in tf.params.iter().skip(tf.capture_count as usize) {
+                        add_one(lf, non_call, tidx, p.0, CF_WILD_SRC, changed);
+                    }
+                }
+            };
+
+            for (i, inst) in block.iter().enumerate() {
+                match inst {
+                    Inst::If { then_body, else_body, .. } => {
+                        walk_block(
+                            then_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                        walk_block(
+                            else_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                    }
+                    Inst::Loop { cond_body, body, .. } => {
+                        walk_block(
+                            cond_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                        walk_block(
+                            body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                    }
+                    Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
+                        walk_block(
+                            try_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                        if let Some(v) = catch_var {
+                            add_one(lf, non_call, fidx, v.0, CF_WILD_SRC, changed);
+                        }
+                        walk_block(
+                            catch_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                        walk_block(
+                            finally_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                        );
+                    }
+                    Inst::AllocObject { dst, class_id, proto, site, .. } => {
+                        if class_id.is_none() {
+                            let oid = OID_SITE_BASE + site.0;
+                            aux.set_oid(fidx, dst.0, oid, changed);
+                            if let Some(p) = proto {
+                                let poid = aux.get_oid(fidx, p.0);
+                                aux.join_proto(oid, poid, changed);
+                            }
+                        } else {
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        }
+                    }
+                    Inst::NewMap { dst } => {
+                        aux.set_oid(fidx, dst.0, OID_MAP, changed);
+                    }
+                    Inst::SetProto { dst, obj, proto } => {
+                        let o_oid = aux.get_oid(fidx, obj.0);
+                        let p_oid = aux.get_oid(fidx, proto.0);
+                        aux.join_proto(o_oid, p_oid, changed);
+                        let ps = get(lf, proto.0);
+                        if ps.contains(&CF_SPECIES_HOLDER)
+                            || (ps.contains(&CF_WILD_SRC) && wild.contains(&CF_SPECIES_HOLDER))
+                        {
+                            if !aux.has_callable_species_proto {
+                                aux.has_callable_species_proto = true;
+                                *changed = true;
+                            }
+                        }
+                        if let Some(d) = dst {
+                            aux.set_oid(fidx, d.0, o_oid, changed);
+                        }
+                    }
+                    Inst::ObjectCopyProps { dst, src } => {
+                        aux.note_dyn_write(fidx, dst.0, changed);
+                        if let Some(props) = aux.read_dyn_props(fidx, src.0, allow_bot_fallback) {
+                            aux.note_prop_store(fidx, dst.0, &props, changed);
+                        } else {
+                            aux.escape_loc(fidx, dst.0, changed);
+                        }
+                    }
+                    Inst::Const { dst, value } => {
+                        if !matches!(value, ConstVal::Undef | ConstVal::Null) {
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        }
+                    }
+                    Inst::AllocClosure { dst, func, captures, site, .. } => {
+                        add_one(lf, non_call, fidx, dst.0, func.0, changed);
+                        let oid = OID_CLOSURE_BASE + site.0;
+                        aux.set_oid(fidx, dst.0, oid, changed);
+                        if let Some(&tidx) = fn_id_to_idx.get(&func.0) {
+                            let tf = &program.functions[tidx];
+                            for (ci, cap) in captures.iter().enumerate() {
+                                if let Some(p) = tf.params.get(ci) {
+                                    let s = get(lf, cap.cell.0);
+                                    add_set(lf, non_call, tidx, p.0, &s, changed);
+                                    let coid = aux.get_oid(fidx, cap.cell.0);
+                                    aux.set_oid(tidx, p.0, coid, changed);
+                                }
+                                aux.escape_wksym(fidx, cap.cell.0, changed);
+                            }
+                        }
+                    }
+                    Inst::AllocClassValue { dst, ctor, captures, .. } => {
+                        add_one(lf, non_call, fidx, dst.0, ctor.0, changed);
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        if let Some(&tidx) = fn_id_to_idx.get(&ctor.0) {
+                            let tf = &program.functions[tidx];
+                            for (ci, cap) in captures.iter().enumerate() {
+                                if let Some(p) = tf.params.get(ci) {
+                                    let s = get(lf, cap.cell.0);
+                                    add_set(lf, non_call, tidx, p.0, &s, changed);
+                                    let coid = aux.get_oid(fidx, cap.cell.0);
+                                    aux.set_oid(tidx, p.0, coid, changed);
+                                }
+                                aux.escape_wksym(fidx, cap.cell.0, changed);
+                            }
+                        }
+                    }
+                    Inst::LoadBuiltinFn { dst, builtin } => {
+                        let b = builtin.as_str();
+                        if b.contains("TextDecoder")
+                            || b.contains("TextEncoder")
+                            || b.contains("textdecoder")
+                            || b.contains("textencoder")
+                        {
+                            if !aux.textcodec_patched {
+                                aux.textcodec_patched = true;
+                                *changed = true;
+                            }
+                        }
+                        if matches!(b, "globalobj.Symbol" | "globalref.Symbol") {
+                            aux.mark_wksym_ns(fidx, dst.0, changed);
+                        }
+                        if matches!(b, "globalThis" | "globalobj.globalThis" | "globalref.globalThis") {
+                            add_one(lf, non_call, fidx, dst.0, CF_GLOBAL_THIS, changed);
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        } else if matches!(
+                            b,
+                            "globalobj.Object" | "globalref.Object"
+                                | "globalobj.Reflect" | "globalref.Reflect"
+                                | "globalobj.__garnet" | "globalref.__garnet"
+                        ) {
+                            add_one(lf, non_call, fidx, dst.0, CF_FREEZER_NS, changed);
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        } else if matches!(
+                            b,
+                            "object.freeze" | "object.seal" | "object.preventExtensions"
+                                | "reflect.preventExtensions"
+                        ) || b.starts_with("garnet.shared.publish")
+                            || b.starts_with("garnet.arena.")
+                        {
+                            add_one(lf, non_call, fidx, dst.0, CF_FREEZER, changed);
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        } else if matches!(b, "globalobj.__garnet_node" | "globalref.__garnet_node") {
+                            aux.set_oid(fidx, dst.0, OID_NODE_HOST, changed);
+                        } else if let Some(slot) = builtin_ctor_slot(b) {
+                            aux.set_oid(fidx, dst.0, OID_BUILTIN_CTOR_BASE + slot, changed);
+                            if matches!(slot, 0..=9 | 13..=15 | 17) {
+                                add_one(lf, non_call, fidx, dst.0, CF_SPECIES_HOLDER, changed);
+                            }
+                        } else if matches!(
+                            b,
+                            "globalobj.ArrayBuffer" | "globalref.ArrayBuffer"
+                                | "globalobj.SharedArrayBuffer" | "globalref.SharedArrayBuffer"
+                        ) {
+                            add_one(lf, non_call, fidx, dst.0, CF_SPECIES_HOLDER, changed);
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        } else {
+                            let mut set_global_oid = false;
+                            if let Some(aname) = b.strip_prefix("globalobj.").or_else(|| b.strip_prefix("globalref.")) {
+                                if let Some(&goid) = aux.global_prop_oid.get(aname) {
+                                    aux.set_oid(fidx, dst.0, goid, changed);
+                                    set_global_oid = true;
+                                }
+                                if gt_aliases.contains(aname) {
+                                    add_one(lf, non_call, fidx, dst.0, CF_GLOBAL_THIS, changed);
+                                }
+                                let u: Vec<u16> = aname.encode_utf16().collect();
+                                if let Some(fids) = fields_by_units.get(&u) {
+                                    for &fid in fids {
+                                        if let Some(s) = untyped_field_fn.get(&fid) {
+                                            add_set(lf, non_call, fidx, dst.0, s, changed);
+                                        }
+                                    }
+                                }
+                            }
+                            if !set_global_oid && allow_bot_fallback {
+                                aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                            }
+                        }
+                    }
+                    Inst::Copy { dst, src } => {
+                        let s = get(lf, src.0);
+                        add_set(lf, non_call, fidx, dst.0, &s, changed);
+                        let soid = aux.get_oid(fidx, src.0);
+                        aux.set_oid(fidx, dst.0, soid, changed);
+                        if aux.wksym_loc[fidx].contains(&src.0) {
+                            aux.mark_wksym(fidx, dst.0, changed);
+                        }
+                        if aux.wksym_ns_loc[fidx].contains(&src.0) {
+                            aux.mark_wksym_ns(fidx, dst.0, changed);
+                        }
+                    }
+                    Inst::ConstructResult { dst, ret, .. } => {
+                        let s = get(lf, ret.0);
+                        add_set(lf, non_call, fidx, dst.0, &s, changed);
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                    }
+                    Inst::StoreGlobal { gref, src } => {
+                        let s = get(lf, src.0);
+                        if !s.is_empty() {
+                            add_to_set(global_fn.entry(gref.0).or_default(), &s, changed);
+                        }
+                        let soid = aux.get_oid(fidx, src.0);
+                        if soid != OID_BOT {
+                            let cur = aux.global_oid.get(&gref.0).copied().unwrap_or(OID_BOT);
+                            let next = aux.join_cell_ex(cur, soid, changed);
+                            if next != cur {
+                                aux.global_oid.insert(gref.0, next);
+                            }
+                        }
+                        aux.escape_loc(fidx, src.0, changed);
+                        if aux.wksym_loc[fidx].contains(&src.0) && aux.wksym_global.insert(gref.0) {
+                            *changed = true;
+                        }
+                        if aux.wksym_ns_loc[fidx].contains(&src.0) {
+                            aux.escape_wksym(fidx, src.0, changed);
+                        }
+                    }
+                    Inst::LoadGlobal { dst, gref } => {
+                        if let Some(s) = global_fn.get(&gref.0) {
+                            add_set(lf, non_call, fidx, dst.0, s, changed);
+                        }
+                        if aux.wksym_global.contains(&gref.0) {
+                            aux.mark_wksym(fidx, dst.0, changed);
+                        }
+                        if let Some(&goid) = aux.global_oid.get(&gref.0) {
+                            aux.set_oid(fidx, dst.0, goid, changed);
+                        } else if allow_bot_fallback {
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        }
+                    }
+                    Inst::StoreField { obj, field, src, cls, .. } => {
+                        let fid = field.0;
+                        let o_oid_proto = aux.get_oid(fidx, obj.0);
+                        if matches!(o_oid_proto, OID_TEXT_DECODER | OID_TEXT_ENCODER) && !aux.textcodec_patched {
+                            aux.textcodec_patched = true;
+                            *changed = true;
+                        }
+                        let is_plain_proto_recv = fn_infos[fidx].plain_literals.contains(&obj.0)
+                            || (o_oid_proto >= OID_SITE_BASE && o_oid_proto < OID_CLOSURE_BASE)
+                            || (o_oid_proto >= OID_CREATE_BASE && o_oid_proto < OID_TOP)
+                            || (o_oid_proto == OID_BOT && !allow_bot_fallback);
+                        if o_oid_proto == OID_NODE_HOST && !aux.node_host_patched {
+                            aux.node_host_patched = true;
+                            *changed = true;
+                        }
+                        if field_names.get(&fid).map(String::as_str) == Some("__garnet_node") && !aux.node_host_patched {
+                            aux.node_host_patched = true;
+                            *changed = true;
+                        }
+                        if matches!(field_names.get(&fid).map(String::as_str), Some("__garnet" | "arenaBegin" | "arenaEnd"))
+                            && !aux.garnet_arena_patched
+                        {
+                            aux.garnet_arena_patched = true;
+                            *changed = true;
+                        }
+                        if field_names.get(&fid).map(String::as_str) == Some("__proto__")
+                            && !is_plain_proto_recv
+                            && !fn_infos[fidx].known_prims.contains(&src.0)
+                            && !aux.has_proto_mutation
+                        {
+                            aux.has_proto_mutation = true;
+                            *changed = true;
+                        }
+                        if pure_gt[fidx].contains(&obj.0) && pure_gt[fidx].contains(&src.0) {
+                            if let Some(nm) = field_names.get(&fid) {
+                                if gt_aliases.insert(nm.clone()) {
+                                    *changed = true;
+                                }
+                            }
+                        } else {
+                            let s = get(lf, src.0);
+                            if aux.wksym_loc[fidx].contains(&src.0) && aux.wksym_field.insert(fid) {
+                                *changed = true;
+                            }
+                            if aux.wksym_ns_loc[fidx].contains(&src.0) {
+                                aux.escape_wksym(fidx, src.0, changed);
+                            }
+                            aux.note_prop_store(fidx, obj.0, &s, changed);
+                            aux.note_site_field_fn(fidx, obj.0, fid, &s, changed);
+                            aux.note_ta_or_top_field_write(o_oid_proto, fid, &s, allow_bot_fallback, changed);
+                            let obj_s_gt = get(lf, obj.0);
+                            if obj_s_gt.contains(&CF_GLOBAL_THIS) {
+                                if let Some(nm) = field_names.get(&fid) {
+                                    let soid_gt = aux.get_oid(fidx, src.0);
+                                    if soid_gt != OID_BOT {
+                                        let cur = aux.global_prop_oid.get(nm).copied().unwrap_or(OID_BOT);
+                                        let next = aux.join_cell_ex(cur, soid_gt, changed);
+                                        if next != cur {
+                                            aux.global_prop_oid.insert(nm.clone(), next);
+                                        }
+                                    }
+                                }
+                            }
+                            let eff_cls = if *cls != 0 {
+                                Some(*cls - 1)
+                            } else {
+                                fn_infos[fidx].local_class.get(&obj.0).copied()
+                            };
+                            let soid = aux.get_oid(fidx, src.0);
+                            if soid != OID_BOT {
+                                if let Some(owner) = eff_cls.and_then(|c| root_owner(c, fid)) {
+                                    let cur_val = aux.class_field_obj.get(&(owner, fid)).copied().unwrap_or(OID_BOT);
+                                    let next = aux.join_cell_ex(cur_val, soid, changed);
+                                    if next != cur_val {
+                                        aux.class_field_obj.insert((owner, fid), next);
+                                    }
+                                } else {
+                                    let o_oid = aux.get_oid(fidx, obj.0);
+                                    if o_oid > OID_BOT && o_oid < OID_TOP && !aux.obj_escaped.contains(&o_oid) {
+                                        let cur_val = aux.site_field_obj.get(&(o_oid, fid)).copied().unwrap_or(OID_BOT);
+                                        let next = aux.join_cell_ex(cur_val, soid, changed);
+                                        if next != cur_val {
+                                            aux.site_field_obj.insert((o_oid, fid), next);
+                                        }
+                                        if soid > OID_BOT && soid < OID_TOP {
+                                            let vals = aux.site_field_vals.entry(o_oid).or_default();
+                                            if !vals.contains(&soid) {
+                                                vals.push(soid);
+                                            }
+                                        }
+                                    } else if o_oid == OID_TOP || aux.obj_escaped.contains(&o_oid) {
+                                        aux.escape_oid(soid, changed);
+                                    }
+                                }
+                            }
+                            if !s.is_empty() {
+                                if matches!(field_names.get(&fid).map(String::as_str), Some("next" | "return"))
+                                    && !fn_infos[fidx].plain_literals.contains(&obj.0)
+                                {
+                                    add_to_set(&mut aux.non_plain_next_ret_fn, &s, changed);
+                                }
+                                if let Some(owner) = eff_cls.and_then(|c| root_owner(c, fid)) {
+                                    add_to_set(class_field_fn.entry((owner, fid)).or_default(), &s, changed);
+                                    add_to_set(class_field_any.entry(fid).or_default(), &s, changed);
+                                } else {
+                                    add_to_set(untyped_field_fn.entry(fid).or_default(), &s, changed);
+                                }
+                                if let Some(setters) = setter_fields.get(&fid) {
+                                    for &sfid in setters {
+                                        if let Some(&tidx) = fn_id_to_idx.get(&sfid) {
+                                            let tf = &program.functions[tidx];
+                                            let val_idx = tf.capture_count as usize + usize::from(tf.takes_this);
+                                            if let Some(p) = tf.params.get(val_idx) {
+                                                add_set(lf, non_call, tidx, p.0, &s, changed);
+                                            }
+                                        }
+                                    }
+                                }
+                                if dyn_acc_fields.contains(&fid) {
+                                    add_to_wild(wild, &s, changed);
+                                }
+                            }
+                        }
+                    }
+                    Inst::LoadField { dst, obj, field, cls, .. } => {
+                        let fid = field.0;
+                        let eff_cls = if *cls != 0 {
+                            Some(*cls - 1)
+                        } else {
+                            fn_infos[fidx].local_class.get(&obj.0).copied()
+                        };
+                        let is_int_ctx = eff_cls
+                            .and_then(|c| classes.get(&c))
+                            .is_some_and(|cd| cd.is_internal_ctx);
+                        if let Some(owner) = eff_cls.and_then(|c| root_owner(c, fid)) {
+                            if let Some(s) = class_field_fn.get(&(owner, fid)) {
+                                add_set(lf, non_call, fidx, dst.0, s, changed);
+                            }
+                        } else if let Some(s) = class_field_any.get(&fid) {
+                            add_set(lf, non_call, fidx, dst.0, s, changed);
+                        }
+                        if let Some(s) = untyped_field_fn.get(&fid) {
+                            add_set(lf, non_call, fidx, dst.0, s, changed);
+                        }
+                        if !is_int_ctx {
+                            if !dyn_prop_fn.is_empty() {
+                                add_set(lf, non_call, fidx, dst.0, dyn_prop_fn, changed);
+                            }
+                            if let Some(getters) = getter_fields.get(&fid) {
+                                for &gfid in getters {
+                                    if let Some(&tidx) = fn_id_to_idx.get(&gfid) {
+                                        let r = fn_ret[tidx].clone();
+                                        add_set(lf, non_call, fidx, dst.0, &r, changed);
+                                    }
+                                }
+                            }
+                            if dyn_acc_fields.contains(&fid) {
+                                add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                            }
+                        }
+                        if aux.wksym_field.contains(&fid) || aux.wksym_ns_loc[fidx].contains(&obj.0) {
+                            aux.mark_wksym(fidx, dst.0, changed);
+                        }
+                        let obj_s = get(lf, obj.0);
+                        let nm = field_names.get(&fid).map(String::as_str).unwrap_or("");
+                        if (obj_s.contains(&CF_GLOBAL_THIS)
+                            || (obj_s.contains(&CF_WILD_SRC) && wild.contains(&CF_GLOBAL_THIS)))
+                            && matches!(nm, "TextDecoder" | "TextEncoder")
+                            && !aux.textcodec_patched
+                        {
+                            aux.textcodec_patched = true;
+                            *changed = true;
+                        }
+                        if (obj_s.contains(&CF_GLOBAL_THIS)
+                            || (obj_s.contains(&CF_WILD_SRC) && wild.contains(&CF_GLOBAL_THIS)))
+                            && nm == "Symbol"
+                        {
+                            aux.mark_wksym_ns(fidx, dst.0, changed);
+                        }
+                        if obj_s.contains(&CF_GLOBAL_THIS)
+                            || (obj_s.contains(&CF_WILD_SRC) && wild.contains(&CF_GLOBAL_THIS))
+                        {
+                            if gt_aliases.contains(nm) {
+                                add_one(lf, non_call, fidx, dst.0, CF_GLOBAL_THIS, changed);
+                            } else if matches!(nm, "Object" | "Reflect" | "__garnet") {
+                                add_one(lf, non_call, fidx, dst.0, CF_FREEZER_NS, changed);
+                            } else if matches!(
+                                nm,
+                                "Array" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array"
+                                    | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array"
+                                    | "Uint8ClampedArray" | "Map" | "Set" | "RegExp"
+                                    | "ArrayBuffer" | "SharedArrayBuffer" | "Promise"
+                            ) {
+                                add_one(lf, non_call, fidx, dst.0, CF_SPECIES_HOLDER, changed);
+                            }
+                        }
+                        if obj_s.contains(&CF_FREEZER_NS)
+                            || (obj_s.contains(&CF_WILD_SRC) && wild.contains(&CF_FREEZER_NS))
+                        {
+                            if matches!(nm, "freeze" | "seal" | "preventExtensions" | "publish" | "arenaBegin" | "arenaEnd") {
+                                add_one(lf, non_call, fidx, dst.0, CF_FREEZER, changed);
+                            }
+                        }
+                        // Propagate `obj_tag` across `LoadField`.
+                        let o_oid = aux.get_oid(fidx, obj.0);
+                        if o_oid >= OID_BUILTIN_CTOR_BASE && o_oid < OID_BUILTIN_PROTO_BASE && nm == "prototype" {
+                            aux.set_oid(fidx, dst.0, OID_BUILTIN_PROTO_BASE + (o_oid - OID_BUILTIN_CTOR_BASE), changed);
+                        } else if obj_s.contains(&CF_GLOBAL_THIS) && nm == "__garnet_node" {
+                            aux.set_oid(fidx, dst.0, OID_NODE_HOST, changed);
+                        } else if getter_fields.contains_key(&fid) || dyn_acc_fields.contains(&fid) {
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        } else if let Some(owner) = eff_cls.and_then(|c| root_owner(c, fid)) {
+                            if let Some(&coid) = aux.class_field_obj.get(&(owner, fid)) {
+                                aux.set_oid(fidx, dst.0, coid, changed);
+                            }
+                        } else if o_oid > OID_BOT && o_oid < OID_TOP && !aux.obj_escaped.contains(&o_oid) {
+                            if let Some(&soid) = aux.site_field_obj.get(&(o_oid, fid)) {
+                                aux.set_oid(fidx, dst.0, soid, changed);
+                            }
+                        } else if o_oid == OID_TOP || aux.obj_escaped.contains(&o_oid) {
+                            aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        }
+                    }
+                    Inst::LoadMethodValue { dst, recv, method } => {
+                        if let Some(ts) = by_name.get(method) {
+                            for &t in ts {
+                                add_one(lf, non_call, fidx, dst.0, t, changed);
+                            }
+                        }
+                        if !dyn_prop_fn.is_empty() {
+                            add_set(lf, non_call, fidx, dst.0, dyn_prop_fn, changed);
+                        }
+                        let mname = method_prop_names.get(method).map(String::as_str).unwrap_or("");
+                        let recv_s = get(lf, recv.0);
+                        if (recv_s.contains(&CF_FREEZER_NS)
+                            || recv_s.contains(&CF_GLOBAL_THIS)
+                            || (recv_s.contains(&CF_WILD_SRC) && wild.contains(&CF_FREEZER_NS)))
+                            && matches!(mname, "freeze" | "seal" | "preventExtensions" | "publish" | "arenaBegin" | "arenaEnd")
+                        {
+                            add_one(lf, non_call, fidx, dst.0, CF_FREEZER, changed);
+                        }
+                        if matches!(mname, "call" | "apply" | "bind") {
+                            add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                        }
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                    }
+                    Inst::Return { src: Some(s) } => {
+                        let vals = get(lf, s.0);
+                        if !vals.is_empty() {
+                            add_to_set(&mut fn_ret[fidx], &vals, changed);
+                        }
+                        if aux.wksym_loc[fidx].contains(&s.0) && !aux.wksym_ret[fidx] {
+                            aux.wksym_ret[fidx] = true;
+                            *changed = true;
+                        }
+                        if aux.wksym_ns_loc[fidx].contains(&s.0) {
+                            aux.escape_wksym(fidx, s.0, changed);
+                        }
+                        let roid = aux.get_oid(fidx, s.0);
+                        let cur_val = aux.fn_ret_obj[fidx];
+                        let next = aux.join_cell_ex(cur_val, roid, changed);
+                        if next != cur_val {
+                            aux.fn_ret_obj[fidx] = next;
+                        }
+                    }
+                    Inst::StoreIndex { src, .. }
+                    | Inst::StoreElem { src, .. }
+                    | Inst::ArrayPush { src, .. }
+                    | Inst::Throw { src } => {
+                        let s = get(lf, src.0);
+                        add_to_wild(wild, &s, changed);
+                        aux.escape_loc(fidx, src.0, changed);
+                        aux.escape_wksym(fidx, src.0, changed);
+                    }
+                    Inst::Yield { dst, operand } | Inst::Await { dst, operand } => {
+                        let s = get(lf, operand.0);
+                        add_to_wild(wild, &s, changed);
+                        aux.escape_loc(fidx, operand.0, changed);
+                        aux.escape_wksym(fidx, operand.0, changed);
+                        if let Some(d) = dst {
+                            add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                            aux.set_oid(fidx, d.0, OID_TOP, changed);
+                        }
+                    }
+                    Inst::LoadIndex { dst, arr, .. } => {
+                        if !fn_infos[fidx].known_typedarrays.contains_key(&arr.0) {
+                            add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                        }
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                    }
+                    Inst::LoadElem { dst, .. } => {
+                        add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                    }
+                    Inst::LoadFieldDynamic { dst, obj, key } => {
+                        if let Some(props) = aux.read_dyn_props(fidx, obj.0, allow_bot_fallback) {
+                            add_set(lf, non_call, fidx, dst.0, &props, changed);
+                        } else if let Some(keys) = const_str_sets[fidx].get(&key.0) {
+                            let obj_s = get(lf, obj.0);
+                            let maybe_gt_or_ns = obj_s.contains(&CF_GLOBAL_THIS)
+                                || obj_s.contains(&CF_FREEZER_NS)
+                                || (obj_s.contains(&CF_WILD_SRC)
+                                    && (wild.contains(&CF_GLOBAL_THIS) || wild.contains(&CF_FREEZER_NS)));
+                            if maybe_gt_or_ns || keys.iter().any(|u| is_dangerous_dyn_key(u)) {
+                                add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                            } else {
+                                if !dyn_prop_fn.is_empty() {
+                                    add_set(lf, non_call, fidx, dst.0, dyn_prop_fn, changed);
+                                }
+                                for u in keys {
+                                    if let Some(fids) = fields_by_units.get(u) {
+                                        for &fid in fids {
+                                            if let Some(s) = untyped_field_fn.get(&fid) {
+                                                add_set(lf, non_call, fidx, dst.0, s, changed);
+                                            }
+                                            if let Some(s) = class_field_any.get(&fid) {
+                                                add_set(lf, non_call, fidx, dst.0, s, changed);
+                                            }
+                                            if let Some(getters) = getter_fields.get(&fid) {
+                                                for &gfid in getters {
+                                                    if let Some(&tidx) = fn_id_to_idx.get(&gfid) {
+                                                        let r = fn_ret[tidx].clone();
+                                                        add_set(lf, non_call, fidx, dst.0, &r, changed);
+                                                    }
+                                                }
+                                            }
+                                            if dyn_acc_fields.contains(&fid) {
+                                                add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                                            }
+                                        }
+                                    }
+                                    if let Some(mids) = method_ids_by_units.get(u) {
+                                        for &mid in mids {
+                                            if let Some(ts) = by_name.get(&mid) {
+                                                for &t in ts {
+                                                    add_one(lf, non_call, fidx, dst.0, t, changed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                        }
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                    }
+                    Inst::StoreFieldDynamic { obj, key, src } => {
+                        let s = get(lf, src.0);
+                        aux.note_dyn_write(fidx, obj.0, changed);
+                        aux.note_prop_store(fidx, obj.0, &s, changed);
+                        aux.escape_loc(fidx, src.0, changed);
+                        aux.escape_wksym(fidx, src.0, changed);
+                        let may_write_proto = const_str_sets[fidx].get(&key.0).map_or(true, |keys| {
+                            keys.iter().any(|u| u.iter().copied().eq("__proto__".encode_utf16()))
+                        });
+                        let o_oid_proto = aux.get_oid(fidx, obj.0);
+                        if matches!(o_oid_proto, OID_TEXT_DECODER | OID_TEXT_ENCODER) && !aux.textcodec_patched {
+                            aux.textcodec_patched = true;
+                            *changed = true;
+                        }
+                        let is_plain_proto_recv = fn_infos[fidx].plain_literals.contains(&obj.0)
+                            || (o_oid_proto >= OID_SITE_BASE && o_oid_proto < OID_CLOSURE_BASE)
+                            || (o_oid_proto >= OID_CREATE_BASE && o_oid_proto < OID_TOP)
+                            || (o_oid_proto == OID_BOT && !allow_bot_fallback);
+                        let obj_s_g = get(lf, obj.0);
+                        let may_be_garnet_or_gt = obj_s_g.contains(&CF_GLOBAL_THIS)
+                            || obj_s_g.contains(&CF_FREEZER_NS)
+                            || (obj_s_g.contains(&CF_WILD_SRC)
+                                && (wild.contains(&CF_GLOBAL_THIS) || wild.contains(&CF_FREEZER_NS)));
+                        let may_write_garnet_arena = const_str_sets[fidx].get(&key.0).map_or(true, |keys| {
+                            keys.iter().any(|u| {
+                                u.iter().copied().eq("__garnet".encode_utf16())
+                                    || u.iter().copied().eq("arenaBegin".encode_utf16())
+                                    || u.iter().copied().eq("arenaEnd".encode_utf16())
+                            })
+                        });
+                        if o_oid_proto == OID_NODE_HOST && !aux.node_host_patched {
+                            aux.node_host_patched = true;
+                            *changed = true;
+                        }
+                        if may_write_garnet_arena && may_be_garnet_or_gt && !aux.garnet_arena_patched {
+                            aux.garnet_arena_patched = true;
+                            *changed = true;
+                        }
+                        if may_write_proto
+                            && !is_plain_proto_recv
+                            && !fn_infos[fidx].known_prims.contains(&src.0)
+                            && !aux.has_proto_mutation
+                        {
+                            aux.has_proto_mutation = true;
+                            *changed = true;
+                        }
+                        let is_corr_sfd = aux
+                            .corr_sfd_locals
+                            .get(&fidx)
+                            .is_some_and(|set| set.contains(&(key.0, src.0)));
+                        if !s.is_empty() {
+                            if is_corr_sfd {
+                                // Key-value pairs are propagated per call site to avoid Cartesian merges.
+                            } else if let Some(keys) = const_str_sets[fidx].get(&key.0) {
+                                for u in keys {
+                                    if let Some(fids) = fields_by_units.get(u) {
+                                        for &fid in fids {
+                                            add_to_set(untyped_field_fn.entry(fid).or_default(), &s, changed);
+                                            aux.note_ta_or_top_field_write(o_oid_proto, fid, &s, allow_bot_fallback, changed);
+                                            if let Some(setters) = setter_fields.get(&fid) {
+                                                for &sfid in setters {
+                                                    if let Some(&tidx) = fn_id_to_idx.get(&sfid) {
+                                                        let tf = &program.functions[tidx];
+                                                        let val_idx = tf.capture_count as usize + usize::from(tf.takes_this);
+                                                        if let Some(p) = tf.params.get(val_idx) {
+                                                            add_set(lf, non_call, tidx, p.0, &s, changed);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if dyn_acc_fields.contains(&fid) {
+                                                add_to_wild(wild, &s, changed);
+                                            }
+                                        }
+                                    }
+                                    if u.iter().copied().eq("toString".encode_utf16())
+                                        || u.iter().copied().eq("valueOf".encode_utf16())
+                                    {
+                                        add_to_set(extra_coercion_fn, &s, changed);
+                                    } else if u.iter().copied().eq("next".encode_utf16())
+                                        || u.iter().copied().eq("return".encode_utf16())
+                                    {
+                                        add_to_set(extra_iter_fn, &s, changed);
+                                    } else if u.iter().copied().eq("toJSON".encode_utf16()) {
+                                        add_to_set(extra_tojson_fn, &s, changed);
+                                    }
+                                }
+                            } else {
+                                add_to_set(dyn_prop_fn, &s, changed);
+                                if !known_str[fidx].contains(&key.0) {
+                                    add_to_set(&mut aux.dyn_sym_prop_fn, &s, changed);
+                                }
+                            }
+                            add_to_wild(wild, &s, changed);
+                        }
+                    }
+                    Inst::StoreProtoMethod { src, .. }
+                    | Inst::StoreMethod { src, .. } => {
+                        let s = get(lf, src.0);
+                        aux.escape_loc(fidx, src.0, changed);
+                        add_to_set(dyn_prop_fn, &s, changed);
+                        add_to_wild(wild, &s, changed);
+                    }
+                    Inst::NewDynamic { dst, callee, args, .. } => {
+                        aux.set_oid(fidx, dst.0, OID_TOP, changed);
+                        for a in args {
+                            aux.escape_loc(fidx, a.0, changed);
+                            aux.escape_wksym(fidx, a.0, changed);
+                        }
+                        let cs = get(lf, callee.0);
+                        if cs.contains(&CF_WILD_SRC) || cs.contains(&CF_FREEZER) {
+                            for a in args {
+                                let av = get(lf, a.0);
+                                add_to_wild(wild, &av, changed);
+                            }
+                            add_one(lf, non_call, fidx, dst.0, CF_WILD_SRC, changed);
+                        } else if let Some(a0) = args.first() {
+                            // Builtin `new Promise(exec)` calls `exec(resolve, reject)` with native resolvers.
+                            let a0s = get(lf, a0.0);
+                            for &t in &a0s {
+                                if cf_is_func(t) {
+                                    if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                        let tf = &program.functions[tidx];
+                                        for p in tf.params.iter().skip(tf.capture_count as usize) {
+                                            add_one(lf, non_call, tidx, p.0, CF_PROMISE_RESOLVER, changed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for &t in &cs {
+                            if !cf_is_func(t) {
+                                continue;
+                            }
+                            if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                let tf = &program.functions[tidx];
+                                let base = tf.capture_count as usize + usize::from(tf.takes_this);
+                                for (ai, a) in args.iter().enumerate() {
+                                    let av = get(lf, a.0);
+                                    if av.is_empty() {
+                                        continue;
+                                    }
+                                    if tf.rest_param.is_some_and(|rp| base + ai >= rp as usize) {
+                                        add_to_wild(wild, &av, changed);
+                                    } else if let Some(p) = tf.params.get(base + ai) {
+                                        add_set(lf, non_call, tidx, p.0, &av, changed);
+                                    }
+                                }
+                                let r = fn_ret[tidx].clone();
+                                add_set(lf, non_call, fidx, dst.0, &r, changed);
+                            }
+                        }
+                    }
+                    Inst::CallSpread { dst, callee, recv, arg_specs } => {
+                        if let Some(d) = dst {
+                            aux.set_oid(fidx, d.0, OID_TOP, changed);
+                        }
+                        for spec in arg_specs {
+                            let loc = match spec {
+                                ArgSpec::Single { local } | ArgSpec::Spread { local } => local.0,
+                            };
+                            let av = get(lf, loc);
+                            add_to_wild(wild, &av, changed);
+                            aux.escape_loc(fidx, loc, changed);
+                            aux.escape_wksym(fidx, loc, changed);
+                        }
+                        if let Some(r) = recv {
+                            let rv = get(lf, r.0);
+                            add_to_wild(wild, &rv, changed);
+                            aux.escape_loc(fidx, r.0, changed);
+                            aux.escape_wksym(fidx, r.0, changed);
+                        }
+                        match callee {
+                            CalleeRef::Direct { func } => {
+                                mark_wild_fn(lf, func.0, changed);
+                                if let (Some(d), Some(&tidx)) = (dst, fn_id_to_idx.get(&func.0)) {
+                                    let r = fn_ret[tidx].clone();
+                                    add_set(lf, non_call, fidx, d.0, &r, changed);
+                                }
+                            }
+                            CalleeRef::Set { funcs } => {
+                                for g in funcs {
+                                    mark_wild_fn(lf, g.0, changed);
+                                    if let (Some(d), Some(&tidx)) = (dst, fn_id_to_idx.get(&g.0)) {
+                                        let r = fn_ret[tidx].clone();
+                                        add_set(lf, non_call, fidx, d.0, &r, changed);
+                                    }
+                                }
+                            }
+                            CalleeRef::Method { recv_class, method, recv_stable: true, .. } => {
+                                if let Some(ts) = callee_method_targets(recv_class.0, method.0, true, by_name, by_class) {
+                                    for &t in ts {
+                                        mark_wild_fn(lf, t, changed);
+                                        if let (Some(d), Some(&tidx)) = (dst, fn_id_to_idx.get(&t)) {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                        }
+                                    }
+                                } else if let Some(d) = dst {
+                                    add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                }
+                            }
+                            CalleeRef::Method { method, method_field, .. } => {
+                                if let Some(ts) = by_name.get(&method.0) {
+                                    for &t in ts {
+                                        mark_wild_fn(lf, t, changed);
+                                    }
+                                }
+                                if let Some(mf) = method_field {
+                                    if let Some(fs) = untyped_field_fn.get(&mf.0) {
+                                        for &t in fs {
+                                            if cf_is_func(t) { mark_wild_fn(lf, t, changed); }
+                                        }
+                                    }
+                                    if let Some(fs) = class_field_any.get(&mf.0) {
+                                        for &t in fs {
+                                            if cf_is_func(t) { mark_wild_fn(lf, t, changed); }
+                                        }
+                                    }
+                                }
+                                for &t in dyn_prop_fn.iter() {
+                                    if cf_is_func(t) { mark_wild_fn(lf, t, changed); }
+                                }
+                                if let Some(d) = dst {
+                                    add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                }
+                            }
+                            CalleeRef::Value { local } => {
+                                let cs = get(lf, local.0);
+                                for &t in &cs {
+                                    if cf_is_func(t) {
+                                        mark_wild_fn(lf, t, changed);
+                                        if let (Some(d), Some(&tidx)) = (dst, fn_id_to_idx.get(&t)) {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                        }
+                                    }
+                                }
+                                if (cs.contains(&CF_WILD_SRC) || cs.contains(&CF_FREEZER) || cs.contains(&CF_GLOBAL_THIS))
+                                    && dst.is_some()
+                                {
+                                    add_one(lf, non_call, fidx, dst.unwrap().0, CF_WILD_SRC, changed);
+                                }
+                            }
+                            CalleeRef::Unknown => {
+                                if let Some(d) = dst {
+                                    add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                }
+                            }
+                        }
+                    }
+                    Inst::Call { dst, callee, recv, args, .. } => {
+                        if let Some(r) = recv { aux.escape_wksym(fidx, r.0, changed); }
+                        for a in args { aux.escape_wksym(fidx, a.0, changed); }
+                        match callee {
+                            CalleeRef::Direct { func } => {
+                                let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                                if let Some(r) = recv { argv.push(r.0); }
+                                argv.extend(args.iter().map(|a| a.0));
+                                if let Some(&tidx) = fn_id_to_idx.get(&func.0) {
+                                    let tf = &program.functions[tidx];
+                                    for (ai, &a) in argv.iter().enumerate() {
+                                        let aoid = aux.get_oid(fidx, a);
+                                        if tf.rest_param.is_some_and(|rp| ai >= rp as usize) {
+                                            aux.escape_oid(aoid, changed);
+                                        } else if let Some(p) = tf.params.get(ai) {
+                                            aux.set_oid(tidx, p.0, aoid, changed);
+                                        }
+                                        let av = get(lf, a);
+                                        if av.is_empty() { continue; }
+                                        if tf.rest_param.is_some_and(|rp| ai >= rp as usize) {
+                                            add_to_wild(wild, &av, changed);
+                                        } else if let Some(p) = tf.params.get(ai) {
+                                            add_set(lf, non_call, tidx, p.0, &av, changed);
+                                        }
+                                    }
+                                    if let Some(pairs) = aux.corr_sfd_params.get(&tidx).cloned() {
+                                        for (obj_loc, pi_k, pi_v) in pairs {
+                                            let sfd_oid = aux.get_oid(tidx, obj_loc);
+                                            if let (Some(&kl), Some(&vl)) = (argv.get(pi_k), argv.get(pi_v)) {
+                                                let vs = get(lf, vl);
+                                                if !vs.is_empty() {
+                                                    if let Some(keys) = const_str_sets[fidx].get(&kl) {
+                                                        for u in keys {
+                                                            if let Some(fids) = fields_by_units.get(u) {
+                                                                for &fid in fids {
+                                                                    add_to_set(untyped_field_fn.entry(fid).or_default(), &vs, changed);
+                                                                    aux.note_ta_or_top_field_write(sfd_oid, fid, &vs, allow_bot_fallback, changed);
+                                                                    if let Some(setters) = setter_fields.get(&fid) {
+                                                                        for &sfid in setters {
+                                                                            if let Some(&stidx) = fn_id_to_idx.get(&sfid) {
+                                                                                let stf = &program.functions[stidx];
+                                                                                let val_idx = stf.capture_count as usize + usize::from(stf.takes_this);
+                                                                                if let Some(p) = stf.params.get(val_idx) {
+                                                                                    add_set(lf, non_call, stidx, p.0, &vs, changed);
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if dyn_acc_fields.contains(&fid) {
+                                                                        add_to_wild(wild, &vs, changed);
+                                                                    }
+                                                                }
+                                                            }
+                                                            if u.iter().copied().eq("toString".encode_utf16())
+                                                                || u.iter().copied().eq("valueOf".encode_utf16())
+                                                            {
+                                                                add_to_set(extra_coercion_fn, &vs, changed);
+                                                            } else if u.iter().copied().eq("next".encode_utf16())
+                                                                || u.iter().copied().eq("return".encode_utf16())
+                                                            {
+                                                                add_to_set(extra_iter_fn, &vs, changed);
+                                                            } else if u.iter().copied().eq("toJSON".encode_utf16()) {
+                                                                add_to_set(extra_tojson_fn, &vs, changed);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(d) = dst {
+                                        if let Some(pi) = id_param_ret[tidx] {
+                                            if let Some(&arg_loc) = argv.get(pi) {
+                                                let av = get(lf, arg_loc);
+                                                add_set(lf, non_call, fidx, d.0, &av, changed);
+                                                let aoid = aux.get_oid(fidx, arg_loc);
+                                                aux.set_oid(fidx, d.0, aoid, changed);
+                                            }
+                                        } else {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                            let roid = aux.fn_ret_obj[tidx];
+                                            aux.set_oid(fidx, d.0, roid, changed);
+                                        }
+                                    }
+                                }
+                            }
+                            CalleeRef::Set { funcs } => {
+                                let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                                if let Some(r) = recv { argv.push(r.0); }
+                                argv.extend(args.iter().map(|a| a.0));
+                                for g in funcs {
+                                    if let Some(&tidx) = fn_id_to_idx.get(&g.0) {
+                                        let tf = &program.functions[tidx];
+                                        for (ai, &a) in argv.iter().enumerate() {
+                                            let aoid = aux.get_oid(fidx, a);
+                                            if tf.rest_param.is_some_and(|rp| ai >= rp as usize) {
+                                                aux.escape_oid(aoid, changed);
+                                            } else if let Some(p) = tf.params.get(ai) {
+                                                aux.set_oid(tidx, p.0, aoid, changed);
+                                            }
+                                            let av = get(lf, a);
+                                            if av.is_empty() { continue; }
+                                            if tf.rest_param.is_some_and(|rp| ai >= rp as usize) {
+                                                add_to_wild(wild, &av, changed);
+                                            } else if let Some(p) = tf.params.get(ai) {
+                                                add_set(lf, non_call, tidx, p.0, &av, changed);
+                                            }
+                                        }
+                                        if let Some(d) = dst {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                            let roid = aux.fn_ret_obj[tidx];
+                                            aux.set_oid(fidx, d.0, roid, changed);
+                                        }
+                                    }
+                                }
+                            }
+                            CalleeRef::Method { recv_class, method, recv_stable: true, .. } => {
+                                let mut argv: Vec<u32> = Vec::with_capacity(args.len() + 1);
+                                if let Some(r) = recv { argv.push(r.0); }
+                                argv.extend(args.iter().map(|a| a.0));
+                                if let Some(ts) = callee_method_targets(recv_class.0, method.0, true, by_name, by_class) {
+                                    for &t in ts {
+                                        if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                            let tf = &program.functions[tidx];
+                                            for (ai, &a) in argv.iter().enumerate() {
+                                                let aoid = aux.get_oid(fidx, a);
+                                                if tf.rest_param.is_some_and(|rp| ai >= rp as usize) {
+                                                    aux.escape_oid(aoid, changed);
+                                                } else if let Some(p) = tf.params.get(ai) {
+                                                    aux.set_oid(tidx, p.0, aoid, changed);
+                                                }
+                                                let av = get(lf, a);
+                                                if av.is_empty() { continue; }
+                                                if tf.rest_param.is_some_and(|rp| ai >= rp as usize) {
+                                                    add_to_wild(wild, &av, changed);
+                                                } else if let Some(p) = tf.params.get(ai) {
+                                                    add_set(lf, non_call, tidx, p.0, &av, changed);
+                                                }
+                                            }
+                                            if let Some(d) = dst {
+                                                let r = fn_ret[tidx].clone();
+                                                add_set(lf, non_call, fidx, d.0, &r, changed);
+                                                let roid = aux.fn_ret_obj[tidx];
+                                                aux.set_oid(fidx, d.0, roid, changed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            CalleeRef::Method { method, recv_stable: false, method_field, .. } => {
+                                let mname = method_field
+                                    .and_then(|mf| field_names.get(&mf.0))
+                                    .map(String::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| method_prop_names.get(&method.0).map(String::as_str))
+                                    .unwrap_or("");
+                                let recv_oid = recv.map(|r| aux.get_oid(fidx, r.0)).unwrap_or(OID_BOT);
+                                if recv_oid == OID_NODE_HOST && mname == "env" {
+                                    if let Some(d) = dst {
+                                        aux.set_oid(fidx, d.0, OID_NODE_ENV, changed);
+                                    }
+                                } else if recv_oid == OID_NODE_HOST && mname == "createObject" {
+                                    let cid = aux.alloc_create_oid(fidx, dst.map(|d| d.0).unwrap_or(u32::MAX - (i as u32)));
+                                    if let Some(d) = dst {
+                                        aux.set_oid(fidx, d.0, cid, changed);
+                                    }
+                                    if let Some(a0) = args.first() {
+                                        let poid = aux.get_oid(fidx, a0.0);
+                                        aux.join_proto(cid, poid, changed);
+                                    }
+                                } else if recv_oid == OID_NODE_HOST && mname == "relink" {
+                                    let o_oid = args.first().map(|a| aux.get_oid(fidx, a.0)).unwrap_or(OID_BOT);
+                                    let p_oid = args.get(1).map(|a| aux.get_oid(fidx, a.0)).unwrap_or(OID_BOT);
+                                    aux.join_proto(o_oid, p_oid, changed);
+                                    if let Some(a1) = args.get(1) {
+                                        let ps = get(lf, a1.0);
+                                        if ps.contains(&CF_SPECIES_HOLDER)
+                                            || (ps.contains(&CF_WILD_SRC) && wild.contains(&CF_SPECIES_HOLDER))
+                                        {
+                                            if !aux.has_callable_species_proto {
+                                                aux.has_callable_species_proto = true;
+                                                *changed = true;
+                                            }
+                                        }
+                                    }
+                                    if let Some(d) = dst {
+                                        aux.set_oid(fidx, d.0, o_oid, changed);
+                                    }
+                                } else if recv_oid == OID_TEXT_ENCODER && mname == "encode" && !aux.textcodec_patched {
+                                    if let Some(d) = dst {
+                                        aux.set_oid(fidx, d.0, OID_TYPED_ARRAY, changed);
+                                    }
+                                } else if recv_oid == OID_TYPED_ARRAY
+                                    && matches!(mname, "subarray" | "slice")
+                                    && !aux.has_proto_mutation
+                                    && dyn_prop_fn.is_empty()
+                                {
+                                    if let Some(d) = dst {
+                                        aux.set_oid(fidx, d.0, OID_TYPED_ARRAY, changed);
+                                    }
+                                } else {
+                                    if recv_oid != OID_NODE_HOST
+                                        && !matches!(mname, "isPrototypeOf" | "hasOwnProperty" | "keys" | "getOwnPropertyDescriptor")
+                                    {
+                                        if let Some(r) = recv {
+                                            aux.escape_loc(fidx, r.0, changed);
+                                        }
+                                        for a in args {
+                                            aux.escape_loc(fidx, a.0, changed);
+                                        }
+                                    } else if recv_oid == OID_NODE_HOST {
+                                        for a in args {
+                                            aux.escape_loc(fidx, a.0, changed);
+                                        }
+                                    }
+                                    if let Some(d) = dst {
+                                        let precise_ret_oid = method_field.and_then(|mf| {
+                                            if recv_oid >= OID_SITE_BASE
+                                                && recv_oid < OID_TOP
+                                                && !aux.has_unknown_assign_to_top
+                                                && !aux.field_written_on_top.contains(&mf.0)
+                                                && !aux.obj_dyn_written.contains(&recv_oid)
+                                                && dyn_prop_fn.is_empty()
+                                                && !aux.has_proto_mutation
+                                                && !dyn_acc_fields.contains(&mf.0)
+                                                && getter_fields.get(&mf.0).map_or(true, |gs| gs.is_empty())
+                                            {
+                                                let ts = aux.site_field_fn.get(&recv_oid)?.get(&mf.0)?;
+                                                if !ts.is_empty() && ts.iter().all(|&t| cf_is_func(t)) {
+                                                    let mut ro = OID_BOT;
+                                                    for &t in ts {
+                                                        let tidx = *fn_id_to_idx.get(&t)?;
+                                                        ro = oid_join(ro, aux.fn_ret_obj[tidx]);
+                                                    }
+                                                    return Some(ro);
+                                                }
+                                            }
+                                            None
+                                        });
+                                        if let Some(ro) = precise_ret_oid {
+                                            aux.set_oid(fidx, d.0, ro, changed);
+                                        } else if recv_oid != OID_BOT || allow_bot_fallback {
+                                            aux.set_oid(fidx, d.0, OID_TOP, changed);
+                                        }
+                                    }
+                                }
+                                let recv_s = recv.map(|r| get(lf, r.0)).unwrap_or_default();
+                                if mname == "bind" {
+                                    if let Some(d) = dst {
+                                        add_set(lf, non_call, fidx, d.0, &recv_s, changed);
+                                    }
+                                } else if mname == "call" || mname == "apply" {
+                                    if recv_s.contains(&CF_WILD_SRC) || recv_s.contains(&CF_FREEZER) {
+                                        for a in args {
+                                            let av = get(lf, a.0);
+                                            add_to_wild(wild, &av, changed);
+                                        }
+                                        if let Some(d) = dst {
+                                            add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                        }
+                                    }
+                                    for &t in &recv_s {
+                                        if !cf_is_func(t) { continue; }
+                                        if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                            let tf = &program.functions[tidx];
+                                            if mname == "apply" {
+                                                mark_wild_fn(lf, t, changed);
+                                                for a in args {
+                                                    let av = get(lf, a.0);
+                                                    add_to_wild(wild, &av, changed);
+                                                }
+                                            } else {
+                                                let base = tf.capture_count as usize;
+                                                if tf.takes_this {
+                                                    if let (Some(a0), Some(p0)) = (args.first(), tf.params.get(base)) {
+                                                        let av = get(lf, a0.0);
+                                                        add_set(lf, non_call, tidx, p0.0, &av, changed);
+                                                    }
+                                                }
+                                                let pbase = base + usize::from(tf.takes_this);
+                                                for (ai, a) in args.iter().skip(1).enumerate() {
+                                                    let av = get(lf, a.0);
+                                                    if av.is_empty() { continue; }
+                                                    if tf.rest_param.is_some_and(|rp| pbase + ai >= rp as usize) {
+                                                        add_to_wild(wild, &av, changed);
+                                                    } else if let Some(p) = tf.params.get(pbase + ai) {
+                                                        add_set(lf, non_call, tidx, p.0, &av, changed);
+                                                    }
+                                                }
+                                            }
+                                            if let Some(d) = dst {
+                                                let r = fn_ret[tidx].clone();
+                                                add_set(lf, non_call, fidx, d.0, &r, changed);
+                                            }
+                                        }
+                                    }
+                                }
+                                let is_hof = matches!(
+                                    mname,
+                                    "map" | "flatMap" | "filter" | "forEach" | "some" | "every" | "find" | "findIndex"
+                                        | "findLast" | "findLastIndex" | "reduce" | "reduceRight" | "sort" | "toSorted"
+                                        | "replace" | "replaceAll" | "then" | "catch" | "finally"
+                                );
+                                if is_hof {
+                                    let passes_undef_this = matches!(
+                                        mname,
+                                        "then" | "catch" | "finally" | "sort" | "toSorted"
+                                            | "reduce" | "reduceRight" | "replace" | "replaceAll"
+                                    );
+                                    for a in args {
+                                        let av = get(lf, a.0);
+                                        for &t in &av {
+                                            if cf_is_func(t) {
+                                                if passes_undef_this {
+                                                    if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                                        let tf = &program.functions[tidx];
+                                                        let pbase = tf.capture_count as usize + usize::from(tf.takes_this);
+                                                        for p in tf.params.iter().skip(pbase) {
+                                                            add_one(lf, non_call, tidx, p.0, CF_WILD_SRC, changed);
+                                                        }
+                                                    }
+                                                } else {
+                                                    mark_wild_fn(lf, t, changed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Collect all user-defined targets for this method/field name.
+                                let mut targets: Vec<u32> = Vec::new();
+                                let mut target_wild = false;
+                                if let Some(ts) = by_name.get(&method.0) {
+                                    targets.extend(ts.iter().copied());
+                                }
+                                if let Some(mf) = method_field {
+                                    if dyn_acc_fields.contains(&mf.0) {
+                                        target_wild = true;
+                                    }
+                                    if let Some(fs) = untyped_field_fn.get(&mf.0) {
+                                        for &t in fs {
+                                            if cf_is_func(t) { targets.push(t); } else if t == CF_WILD_SRC || t == CF_FREEZER { target_wild = true; }
+                                        }
+                                    }
+                                    if let Some(fs) = class_field_any.get(&mf.0) {
+                                        for &t in fs {
+                                            if cf_is_func(t) { targets.push(t); } else if t == CF_WILD_SRC || t == CF_FREEZER { target_wild = true; }
+                                        }
+                                    }
+                                    if let Some(gs) = getter_fields.get(&mf.0) {
+                                        for &g in gs {
+                                            if let Some(&gidx) = fn_id_to_idx.get(&g) {
+                                                for &t in &fn_ret[gidx] {
+                                                    if cf_is_func(t) { targets.push(t); } else if t == CF_WILD_SRC || t == CF_FREEZER { target_wild = true; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for &t in dyn_prop_fn.iter() {
+                                    if cf_is_func(t) { targets.push(t); } else if t == CF_WILD_SRC || t == CF_FREEZER { target_wild = true; }
+                                }
+                                for t in targets {
+                                    if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                        let tf = &program.functions[tidx];
+                                        let base = tf.capture_count as usize;
+                                        if tf.takes_this && !recv_s.is_empty() {
+                                            if let Some(p0) = tf.params.get(base) {
+                                                add_set(lf, non_call, tidx, p0.0, &recv_s, changed);
+                                            }
+                                        }
+                                        let pbase = base + usize::from(tf.takes_this);
+                                        for (ai, a) in args.iter().enumerate() {
+                                            let av = get(lf, a.0);
+                                            if av.is_empty() { continue; }
+                                            if tf.rest_param.is_some_and(|rp| pbase + ai >= rp as usize) {
+                                                add_to_wild(wild, &av, changed);
+                                            } else if let Some(p) = tf.params.get(pbase + ai) {
+                                                add_set(lf, non_call, tidx, p.0, &av, changed);
+                                            }
+                                        }
+                                        if let Some(d) = dst {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                        }
+                                    }
+                                }
+                                if target_wild {
+                                    for a in args {
+                                        let av = get(lf, a.0);
+                                        add_to_wild(wild, &av, changed);
+                                    }
+                                    if let Some(d) = dst {
+                                        add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                    }
+                                } else if !matches!(mname, "bind" | "call" | "apply") {
+                                    if mname == "set" {
+                                        if let Some(a0) = args.first() {
+                                            let av = get(lf, a0.0);
+                                            add_to_set(&mut aux.map_key_fn, &av, changed);
+                                        }
+                                        if let Some(a1) = args.get(1) {
+                                            let av = get(lf, a1.0);
+                                            add_to_set(&mut aux.map_val_fn, &av, changed);
+                                        }
+                                        for a in args {
+                                            let av = get(lf, a.0);
+                                            add_to_wild(wild, &av, changed);
+                                        }
+                                    } else if matches!(mname, "add" | "push" | "unshift" | "splice" | "fill" | "concat") {
+                                        for a in args {
+                                            let av = get(lf, a.0);
+                                            add_to_wild(wild, &av, changed);
+                                        }
+                                    }
+                                    if matches!(mname, "get" | "pop" | "shift" | "find" | "reduce" | "reduceRight" | "at" | "next" | "values" | "entries") {
+                                        if let Some(d) = dst {
+                                            add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                        }
+                                    }
+                                }
+                            }
+                            CalleeRef::Value { local } => {
+                                if let Some(r) = recv { aux.escape_loc(fidx, r.0, changed); }
+                                for a in args { aux.escape_loc(fidx, a.0, changed); }
+                                if let Some(d) = dst { aux.set_oid(fidx, d.0, OID_TOP, changed); }
+                                let cs = get(lf, local.0);
+                                if cs.contains(&CF_WILD_SRC) || cs.contains(&CF_FREEZER) {
+                                    if let Some(r) = recv {
+                                        let rv = get(lf, r.0);
+                                        add_to_wild(wild, &rv, changed);
+                                    }
+                                    for a in args {
+                                        let av = get(lf, a.0);
+                                        add_to_wild(wild, &av, changed);
+                                    }
+                                    if let Some(d) = dst {
+                                        add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                    }
+                                }
+                                for &t in &cs {
+                                    if !cf_is_func(t) { continue; }
+                                    if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                        let tf = &program.functions[tidx];
+                                        let base = tf.capture_count as usize;
+                                        if tf.takes_this {
+                                            if let (Some(r), Some(p0)) = (recv, tf.params.get(base)) {
+                                                let rv = get(lf, r.0);
+                                                add_set(lf, non_call, tidx, p0.0, &rv, changed);
+                                            }
+                                        }
+                                        let pbase = base + usize::from(tf.takes_this);
+                                        for (ai, a) in args.iter().enumerate() {
+                                            let av = get(lf, a.0);
+                                            if av.is_empty() { continue; }
+                                            if tf.rest_param.is_some_and(|rp| pbase + ai >= rp as usize) {
+                                                add_to_wild(wild, &av, changed);
+                                            } else if let Some(p) = tf.params.get(pbase + ai) {
+                                                add_set(lf, non_call, tidx, p.0, &av, changed);
+                                            }
+                                        }
+                                        if let Some(d) = dst {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                        }
+                                    }
+                                }
+                            }
+                            CalleeRef::Unknown => {
+                                if let Some(r) = recv {
+                                    let rv = get(lf, r.0);
+                                    add_to_wild(wild, &rv, changed);
+                                    aux.escape_loc(fidx, r.0, changed);
+                                }
+                                for a in args {
+                                    let av = get(lf, a.0);
+                                    add_to_wild(wild, &av, changed);
+                                    aux.escape_loc(fidx, a.0, changed);
+                                }
+                                if let Some(d) = dst {
+                                    add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                    aux.set_oid(fidx, d.0, OID_TOP, changed);
+                                }
+                            }
+                        }
+                    }
+                    Inst::CallBuiltin { dst, builtin, args, .. } => {
+                        let b = builtin.as_str();
+                        if let Some(d) = dst {
+                            aux.set_oid(fidx, d.0, OID_TOP, changed);
+                        }
+                        if matches!(
+                            b,
+                            "array.map" | "array.filter" | "array.sort" | "array.toSorted"
+                                | "array.some" | "array.every" | "array.find" | "array.findIndex"
+                                | "array.forEach" | "array.flatMap" | "array.reduce" | "array.reduceRight"
+                                | "map.forEach" | "set.forEach"
+                        ) {
+                            if let Some(cb) = args.first() {
+                                let cbs = get(lf, cb.0);
+                                for &t in &cbs {
+                                    if cf_is_func(t) {
+                                        mark_wild_fn(lf, t, changed);
+                                    }
+                                }
+                            }
+                            if let Some(d) = dst {
+                                if matches!(b, "array.find" | "array.reduce" | "array.reduceRight") {
+                                    add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                }
+                            }
+                        } else if matches!(b, "string.replace" | "string.replaceAll") {
+                            if let Some(rep) = args.get(1) {
+                                let reps = get(lf, rep.0);
+                                for &t in &reps {
+                                    if cf_is_func(t) {
+                                        mark_wild_fn(lf, t, changed);
+                                    }
+                                }
+                            }
+                        } else if matches!(b, "map.set" | "weakmap.set") {
+                            if let Some(a0) = args.first() {
+                                let av = get(lf, a0.0);
+                                add_to_set(&mut aux.map_key_fn, &av, changed);
+                                aux.escape_loc(fidx, a0.0, changed);
+                            }
+                            if let Some(a1) = args.get(1) {
+                                let av = get(lf, a1.0);
+                                add_to_set(&mut aux.map_val_fn, &av, changed);
+                                aux.escape_loc(fidx, a1.0, changed);
+                            }
+                        } else if matches!(b, "map.get" | "weakmap.get") {
+                            if let Some(d) = dst {
+                                add_set(lf, non_call, fidx, d.0, &aux.map_val_fn, changed);
+                            }
+                        } else if matches!(
+                            b,
+                            "set.add" | "weakset.add"
+                                | "array.push" | "array.unshift" | "array.fill"
+                                | "array.spliceDrop" | "array.spliceEnd" | "array.spliceInsert1"
+                                | "array.concat"
+                        ) {
+                            for a in args {
+                                let av = get(lf, a.0);
+                                add_to_wild(wild, &av, changed);
+                                aux.escape_loc(fidx, a.0, changed);
+                            }
+                        } else if matches!(
+                            b,
+                            "array.pop" | "array.shift"
+                                | "iter.stepWith" | "iter.stepFresh" | "forof.next"
+                                | "asyncgen.next" | "asyncgen.return" | "asyncgen.throw"
+                        ) {
+                            if let Some(d) = dst {
+                                add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                            }
+                        } else if !(b.starts_with("string.")
+                            || b.starts_with("number.")
+                            || b.starts_with("typedarray.")
+                            || matches!(
+                                b,
+                                "map.has" | "map.delete" | "map.clear" | "map.size" | "map.keys" | "map.values" | "map.entries"
+                                    | "set.has" | "set.delete" | "set.clear" | "set.size" | "set.keys" | "set.values" | "set.entries"
+                                    | "weakmap.has" | "weakmap.delete" | "weakset.has" | "weakset.delete"
+                                    | "array.indexOf" | "array.lastIndexOf" | "array.includes"
+                                    | "array.join" | "array.slice" | "array.reverse"
+                                    | "forof.isDone" | "forof.open"
+                            )
+                            || b.starts_with("iter.close:")
+                            || b.starts_with("iter.method:")
+                            || b.starts_with("forof.method:")
+                            || b.starts_with("forof.close:"))
+                        {
+                            for a in args {
+                                let av = get(lf, a.0);
+                                add_to_wild(wild, &av, changed);
+                                aux.escape_loc(fidx, a.0, changed);
+                            }
+                            if let Some(d) = dst {
+                                add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                            }
+                        }
+                    }
+                    Inst::CallBuiltinStatic { dst, builtin, args } => {
+                        let b = builtin.as_str();
+                        if b == "object.create" {
+                            let cid = aux.alloc_create_oid(fidx, dst.map(|d| d.0).unwrap_or(u32::MAX - (i as u32)));
+                            if let Some(d) = dst {
+                                aux.set_oid(fidx, d.0, cid, changed);
+                            }
+                            if let Some(a0) = args.first() {
+                                let poid = aux.get_oid(fidx, a0.0);
+                                aux.join_proto(cid, poid, changed);
+                            }
+                        } else if b == "textdecoder.new" {
+                            if let Some(d) = dst {
+                                aux.set_oid(fidx, d.0, OID_TEXT_DECODER, changed);
+                            }
+                        } else if b == "textencoder.new" {
+                            if let Some(d) = dst {
+                                aux.set_oid(fidx, d.0, OID_TEXT_ENCODER, changed);
+                            }
+                        } else if b.starts_with("typedarray.new:") || b.starts_with("typedarray.from:") {
+                            if let Some(d) = dst {
+                                aux.set_oid(fidx, d.0, OID_TYPED_ARRAY, changed);
+                            }
+                        } else if b == "object.assign" {
+                            let t_oid = args.first().map(|a| aux.get_oid(fidx, a.0)).unwrap_or(OID_TOP);
+                            if t_oid >= OID_SITE_BASE && t_oid < OID_TOP {
+                                for src_a in args.iter().skip(1) {
+                                    let soid = aux.get_oid(fidx, src_a.0);
+                                    if soid >= OID_SITE_BASE && soid < OID_TOP && !aux.obj_dyn_written.contains(&soid) {
+                                        if let Some(fmap) = aux.site_field_fn.get(&soid).cloned() {
+                                            let dst_map = aux.site_field_fn.entry(t_oid).or_default();
+                                            for (fid, fns) in fmap {
+                                                let entry = dst_map.entry(fid).or_default();
+                                                for v in fns {
+                                                    if entry.insert(v) {
+                                                        *changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if soid != OID_BOT || allow_bot_fallback {
+                                        if aux.obj_dyn_written.insert(t_oid) {
+                                            *changed = true;
+                                        }
+                                    }
+                                }
+                                if let Some(d) = dst {
+                                    aux.set_oid(fidx, d.0, t_oid, changed);
+                                }
+                            } else {
+                                let tgt_is_top_or_ta = t_oid == OID_TOP
+                                    || (t_oid == OID_BOT && allow_bot_fallback)
+                                    || aux.is_ta_or_ta_proto(t_oid);
+                                if tgt_is_top_or_ta {
+                                    for src_a in args.iter().skip(1) {
+                                        let soid = aux.get_oid(fidx, src_a.0);
+                                        if soid >= OID_SITE_BASE && soid < OID_TOP && !aux.obj_dyn_written.contains(&soid) {
+                                            if let Some(fmap) = aux.site_field_fn.get(&soid).cloned() {
+                                                for (fid, fns) in fmap {
+                                                    aux.note_ta_or_top_field_write(t_oid, fid, &fns, allow_bot_fallback, changed);
+                                                }
+                                            }
+                                        } else if soid != OID_BOT || allow_bot_fallback {
+                                            if !aux.has_unknown_assign_to_top {
+                                                aux.has_unknown_assign_to_top = true;
+                                                *changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(d) = dst {
+                                    if t_oid != OID_BOT || allow_bot_fallback {
+                                        aux.set_oid(fidx, d.0, if t_oid == OID_BOT { OID_TOP } else { t_oid }, changed);
+                                    }
+                                }
+                            }
+                        } else if b == "symbol.for" || b == "symbol.new" {
+                            if let Some(d) = dst {
+                                aux.set_oid(fidx, d.0, OID_USER_SYM, changed);
+                            }
+                        } else if b.starts_with("symbol.wksym:") {
+                            if let Some(d) = dst {
+                                aux.mark_wksym(fidx, d.0, changed);
+                                aux.set_oid(fidx, d.0, OID_TOP, changed);
+                            }
+                        } else if b == "key.normalize" {
+                            if let (Some(d), Some(a0)) = (dst, args.first()) {
+                                if aux.wksym_loc[fidx].contains(&a0.0) {
+                                    aux.mark_wksym(fidx, d.0, changed);
+                                }
+                                aux.set_oid(fidx, d.0, OID_TOP, changed);
+                            }
+                        } else if let Some(d) = dst {
+                            aux.set_oid(fidx, d.0, OID_TOP, changed);
+                        }
+                        let resolve_key_units = |k: u32| -> Option<Vec<Vec<u16>>> {
+                            if let Some(u) = resolve_const_key_units(block, i, k) {
+                                Some(vec![u])
+                            } else {
+                                const_str_sets[fidx].get(&k).cloned()
+                            }
+                        };
+                        let dd_oid = args.first().map(|o0| aux.get_oid(fidx, o0.0)).unwrap_or(OID_TOP);
+                        if b.starts_with("object.defineData")
+                            || b.starts_with("object.defineAccessor")
+                            || b.starts_with("symbol.defineAccessor")
+                            || b == "object.definePropertyDyn"
+                        {
+                            if matches!(dd_oid, OID_TEXT_DECODER | OID_TEXT_ENCODER)
+                                && !aux.textcodec_patched
+                            {
+                                aux.textcodec_patched = true;
+                                *changed = true;
+                            }
+                            let dd_obj_s = args.first().map(|o0| get(lf, o0.0)).unwrap_or_default();
+                            let dd_may_be_garnet_or_gt = dd_obj_s.contains(&CF_GLOBAL_THIS)
+                                || dd_obj_s.contains(&CF_FREEZER_NS)
+                                || (dd_obj_s.contains(&CF_WILD_SRC)
+                                    && (wild.contains(&CF_GLOBAL_THIS) || wild.contains(&CF_FREEZER_NS)));
+                            let dd_is_wksym = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0)).is_some();
+                            let dd_garnet = !dd_is_wksym
+                                && args.get(1).and_then(|k| resolve_key_units(k.0)).map_or(true, |keys| {
+                                    keys.iter().any(|u| {
+                                        u.iter().copied().eq("__garnet".encode_utf16())
+                                            || u.iter().copied().eq("arenaBegin".encode_utf16())
+                                            || u.iter().copied().eq("arenaEnd".encode_utf16())
+                                    })
+                                });
+                            if dd_oid == OID_NODE_HOST && !aux.node_host_patched {
+                                aux.node_host_patched = true;
+                                *changed = true;
+                            }
+                            if dd_garnet && dd_may_be_garnet_or_gt && !aux.garnet_arena_patched {
+                                aux.garnet_arena_patched = true;
+                                *changed = true;
+                            }
+                        }
+                        if b.starts_with("object.defineData") {
+                            let wk_dd = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0));
+                            if wk_dd.is_none() {
+                                if let Some(o0) = args.first() {
+                                    aux.note_dyn_write(fidx, o0.0, changed);
+                                }
+                            }
+                            if let Some(val) = args.get(2) {
+                                let vs = get(lf, val.0);
+                                if let Some(o0) = args.first() {
+                                    aux.note_prop_store(fidx, o0.0, &vs, changed);
+                                }
+                                // Key-correlated copy: `object.defineData(dst, k, src_obj[k])` where
+                                // `src_obj` is a non-escaped plain object written only via static `StoreField`s.
+                                let correlated_src_oid: Option<u32> = args.get(1).and_then(|k| {
+                                    let mut cur_loc = val.0;
+                                    let mut cur_idx = i;
+                                    for _ in 0..4 {
+                                        let (j_idx, j) = block[..cur_idx]
+                                            .iter()
+                                            .enumerate()
+                                            .rev()
+                                            .take_while(|(_, x)| !matches!(x, Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. }))
+                                            .find(|(_, x)| inst_def(x) == Some(cur_loc))?;
+                                        match j {
+                                            Inst::Copy { src, .. } => {
+                                                cur_idx = j_idx;
+                                                cur_loc = src.0;
+                                            }
+                                            Inst::LoadFieldDynamic { obj: src_obj, key: k2, .. } if k2.0 == k.0 => {
+                                                let soid = aux.get_oid(fidx, src_obj.0);
+                                                if soid > OID_BOT
+                                                    && soid < OID_TOP
+                                                    && !aux.obj_escaped.contains(&soid)
+                                                    && !aux.obj_dyn_written.contains(&soid)
+                                                    && aux.obj_proto.get(&soid).copied().unwrap_or(OID_BOT) == OID_BOT
+                                                {
+                                                    return Some(soid);
+                                                }
+                                                return None;
+                                            }
+                                            _ => return None,
+                                        }
+                                    }
+                                    None
+                                });
+                                if let Some(soid) = correlated_src_oid {
+                                    if let Some(fmap) = aux.site_field_fn.get(&soid).cloned() {
+                                        for (fid, fns) in fmap {
+                                            if fns.is_empty() {
+                                                continue;
+                                            }
+                                            add_to_set(untyped_field_fn.entry(fid).or_default(), &fns, changed);
+                                            aux.note_ta_or_top_field_write(dd_oid, fid, &fns, allow_bot_fallback, changed);
+                                            if let Some(nm) = field_names.get(&fid) {
+                                                if nm == "toString" || nm == "valueOf" {
+                                                    add_to_set(extra_coercion_fn, &fns, changed);
+                                                } else if nm == "next" || nm == "return" {
+                                                    add_to_set(extra_iter_fn, &fns, changed);
+                                                } else if nm == "toJSON" {
+                                                    add_to_set(extra_tojson_fn, &fns, changed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if !vs.is_empty() {
+                                    if let Some(keys) = args.get(1).and_then(|k| resolve_key_units(k.0)) {
+                                        for u in &keys {
+                                            if let Some(fids) = fields_by_units.get(u) {
+                                                for &fid in fids {
+                                                    add_to_set(untyped_field_fn.entry(fid).or_default(), &vs, changed);
+                                                    aux.note_ta_or_top_field_write(dd_oid, fid, &vs, allow_bot_fallback, changed);
+                                                }
+                                            }
+                                            if u.iter().copied().eq("toString".encode_utf16())
+                                                || u.iter().copied().eq("valueOf".encode_utf16())
+                                            {
+                                                add_to_set(extra_coercion_fn, &vs, changed);
+                                            } else if u.iter().copied().eq("next".encode_utf16())
+                                                || u.iter().copied().eq("return".encode_utf16())
+                                            {
+                                                add_to_set(extra_iter_fn, &vs, changed);
+                                            } else if u.iter().copied().eq("toJSON".encode_utf16()) {
+                                                add_to_set(extra_tojson_fn, &vs, changed);
+                                            }
+                                        }
+                                    } else if let Some(wk) = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0)) {
+                                        add_to_set(wksym_fn.entry(wk).or_default(), &vs, changed);
+                                    } else {
+                                        add_to_set(dyn_prop_fn, &vs, changed);
+                                        if !args.get(1).is_some_and(|k| known_str[fidx].contains(&k.0)) {
+                                            add_to_set(&mut aux.dyn_sym_prop_fn, &vs, changed);
+                                        }
+                                        add_to_wild(wild, &vs, changed);
+                                    }
+                                }
+                            }
+                        } else if b.starts_with("object.defineAccessor") || b.starts_with("symbol.defineAccessor") {
+                            if let Some(o0) = args.first() {
+                                aux.note_dyn_write(fidx, o0.0, changed);
+                            }
+                            let const_keys = args.get(1).and_then(|k| resolve_key_units(k.0));
+                            let wk_id = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0));
+                            if wk_id == Some(10) {
+                                if let Some(o0) = args.first() {
+                                    add_one(lf, non_call, fidx, o0.0, CF_SPECIES_HOLDER, changed);
+                                    let o_oid = aux.get_oid(fidx, o0.0);
+                                    let safe_holder = (o_oid >= OID_BUILTIN_CTOR_BASE && o_oid < OID_BUILTIN_PROTO_BASE)
+                                        || (o_oid > OID_BOT && o_oid < OID_TOP && !aux.obj_escaped.contains(&o_oid))
+                                        || (o_oid == OID_BOT && !allow_bot_fallback);
+                                    if !safe_holder {
+                                        if !aux.has_callable_species_proto {
+                                            aux.has_callable_species_proto = true;
+                                            *changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(g) = args.get(2) {
+                                let gs = get(lf, g.0);
+                                add_to_set(dyn_getters, &gs, changed);
+                                for &t in &gs {
+                                    if cf_is_func(t) {
+                                        if let Some(wk) = wk_id {
+                                            if aux.wksym_getters.entry(wk).or_default().insert(t) {
+                                                *changed = true;
+                                            }
+                                        } else {
+                                            mark_wild_fn(lf, t, changed);
+                                        }
+                                        if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                            let r = fn_ret[tidx].clone();
+                                            if let Some(o0) = args.first() {
+                                                aux.note_prop_store(fidx, o0.0, &r, changed);
+                                            }
+                                            if let Some(ref keys) = const_keys {
+                                                for u in keys {
+                                                    if let Some(fids) = fields_by_units.get(u) {
+                                                        for &fid in fids {
+                                                            add_to_set(untyped_field_fn.entry(fid).or_default(), &r, changed);
+                                                        }
+                                                    }
+                                                    if u.iter().copied().eq("toString".encode_utf16())
+                                                        || u.iter().copied().eq("valueOf".encode_utf16())
+                                                    {
+                                                        add_to_set(extra_coercion_fn, &r, changed);
+                                                    } else if u.iter().copied().eq("next".encode_utf16())
+                                                        || u.iter().copied().eq("return".encode_utf16())
+                                                    {
+                                                        add_to_set(extra_iter_fn, &r, changed);
+                                                    } else if u.iter().copied().eq("toJSON".encode_utf16()) {
+                                                        add_to_set(extra_tojson_fn, &r, changed);
+                                                    }
+                                                }
+                                            } else if let Some(wk) = wk_id {
+                                                add_to_set(wksym_fn.entry(wk).or_default(), &r, changed);
+                                            } else {
+                                                add_to_set(dyn_prop_fn, &r, changed);
+                                                if !args.get(1).is_some_and(|k| known_str[fidx].contains(&k.0)) {
+                                                    add_to_set(&mut aux.dyn_sym_prop_fn, &r, changed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(sv) = args.get(3) {
+                                let ss = get(lf, sv.0);
+                                add_to_set(dyn_setters, &ss, changed);
+                                for &t in &ss {
+                                    if cf_is_func(t) {
+                                        mark_wild_fn(lf, t, changed);
+                                    }
+                                }
+                            }
+                        } else if b == "object.definePropertyDyn" {
+                            if let Some(o0) = args.first() {
+                                aux.note_dyn_write(fidx, o0.0, changed);
+                            }
+                            let wk_id = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0));
+                            let const_keys = args.get(1).and_then(|k| resolve_key_units(k.0));
+                            if wk_id == Some(10) {
+                                if let Some(o0) = args.first() {
+                                    add_one(lf, non_call, fidx, o0.0, CF_SPECIES_HOLDER, changed);
+                                    let o_oid = aux.get_oid(fidx, o0.0);
+                                    let safe_holder = (o_oid >= OID_BUILTIN_CTOR_BASE && o_oid < OID_BUILTIN_PROTO_BASE)
+                                        || (o_oid > OID_BOT && o_oid < OID_TOP && !aux.obj_escaped.contains(&o_oid))
+                                        || (o_oid == OID_BOT && !allow_bot_fallback);
+                                    if !safe_holder {
+                                        if !aux.has_callable_species_proto {
+                                            aux.has_callable_species_proto = true;
+                                            *changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((gets, sets, vals, copied_gopd)) =
+                                args.get(2).and_then(|d| resolve_local_desc_in_block(block, i, d.0, field_names))
+                            {
+                                for g in gets {
+                                    let gs = get(lf, g);
+                                    add_to_set(dyn_getters, &gs, changed);
+                                    for &t in &gs {
+                                        if cf_is_func(t) {
+                                            if let Some(wk) = wk_id {
+                                                if aux.wksym_getters.entry(wk).or_default().insert(t) {
+                                                    *changed = true;
+                                                }
+                                            } else {
+                                                mark_wild_fn(lf, t, changed);
+                                            }
+                                            if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                                let r = fn_ret[tidx].clone();
+                                                if let Some(o0) = args.first() {
+                                                    aux.note_prop_store(fidx, o0.0, &r, changed);
+                                                }
+                                                if let Some(ref keys) = const_keys {
+                                                    for u in keys {
+                                                        if let Some(fids) = fields_by_units.get(u) {
+                                                            for &fid in fids {
+                                                                add_to_set(untyped_field_fn.entry(fid).or_default(), &r, changed);
+                                                            }
+                                                        }
+                                                        if u.iter().copied().eq("toString".encode_utf16())
+                                                            || u.iter().copied().eq("valueOf".encode_utf16())
+                                                        {
+                                                            add_to_set(extra_coercion_fn, &r, changed);
+                                                        } else if u.iter().copied().eq("next".encode_utf16())
+                                                            || u.iter().copied().eq("return".encode_utf16())
+                                                        {
+                                                            add_to_set(extra_iter_fn, &r, changed);
+                                                        } else if u.iter().copied().eq("toJSON".encode_utf16()) {
+                                                            add_to_set(extra_tojson_fn, &r, changed);
+                                                        }
+                                                    }
+                                                } else if let Some(wk) = wk_id {
+                                                    add_to_set(wksym_fn.entry(wk).or_default(), &r, changed);
+                                                } else {
+                                                    add_to_set(dyn_prop_fn, &r, changed);
+                                                    if !args.get(1).is_some_and(|k| known_str[fidx].contains(&k.0)) {
+                                                        add_to_set(&mut aux.dyn_sym_prop_fn, &r, changed);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for sv in sets {
+                                    let ss = get(lf, sv);
+                                    add_to_set(dyn_setters, &ss, changed);
+                                    for &t in &ss {
+                                        if cf_is_func(t) { mark_wild_fn(lf, t, changed); }
+                                    }
+                                }
+                                for vl in vals {
+                                    let vs = get(lf, vl);
+                                    if let Some(o0) = args.first() {
+                                        aux.note_prop_store(fidx, o0.0, &vs, changed);
+                                    }
+                                    if let Some(ref keys) = const_keys {
+                                        for u in keys {
+                                            if let Some(fids) = fields_by_units.get(u) {
+                                                for &fid in fids {
+                                                    add_to_set(untyped_field_fn.entry(fid).or_default(), &vs, changed);
+                                                    aux.note_ta_or_top_field_write(dd_oid, fid, &vs, allow_bot_fallback, changed);
+                                                }
+                                            }
+                                            if u.iter().copied().eq("toString".encode_utf16())
+                                                || u.iter().copied().eq("valueOf".encode_utf16())
+                                            {
+                                                add_to_set(extra_coercion_fn, &vs, changed);
+                                            } else if u.iter().copied().eq("next".encode_utf16())
+                                                || u.iter().copied().eq("return".encode_utf16())
+                                            {
+                                                add_to_set(extra_iter_fn, &vs, changed);
+                                            } else if u.iter().copied().eq("toJSON".encode_utf16()) {
+                                                add_to_set(extra_tojson_fn, &vs, changed);
+                                            }
+                                        }
+                                    } else if let Some(wk) = wk_id {
+                                        add_to_set(wksym_fn.entry(wk).or_default(), &vs, changed);
+                                    } else {
+                                        add_to_set(dyn_prop_fn, &vs, changed);
+                                        if !args.get(1).is_some_and(|k| known_str[fidx].contains(&k.0)) {
+                                            add_to_set(&mut aux.dyn_sym_prop_fn, &vs, changed);
+                                        }
+                                    }
+                                }
+                                if copied_gopd && !matches!(wk_id, Some(4 | 10)) {
+                                    *has_define_prop_dyn = true;
+                                }
+                            } else {
+                                *has_define_prop_dyn = true;
+                            }
+                        } else if b == "object.definePropertiesDyn" || b == "object.createProperties" {
+                            if dyn_getters.insert(CF_WILD_SRC) { *changed = true; }
+                            if dyn_setters.insert(CF_WILD_SRC) { *changed = true; }
+                            if dyn_prop_fn.insert(CF_WILD_SRC) { *changed = true; }
+                            if aux.dyn_sym_prop_fn.insert(CF_WILD_SRC) { *changed = true; }
+                        } else if b == "object.assign" {
+                            *has_object_assign = true;
+                            for a in args {
+                                aux.escape_loc(fidx, a.0, changed);
+                            }
+                        } else if b == "symbol.set" {
+                            if let Some(o0) = args.first() {
+                                aux.note_dyn_write(fidx, o0.0, changed);
+                            }
+                            if let Some(val) = args.get(2) {
+                                let vs = get(lf, val.0);
+                                if let Some(o0) = args.first() {
+                                    aux.note_prop_store(fidx, o0.0, &vs, changed);
+                                }
+                                if let Some(wk) = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0)) {
+                                    add_to_set(wksym_fn.entry(wk).or_default(), &vs, changed);
+                                } else if args.get(1).is_some_and(|k| aux.is_wksym(fidx, k.0)) {
+                                    add_to_set(&mut aux.dyn_sym_prop_fn, &vs, changed);
+                                }
+                                add_to_wild(wild, &vs, changed);
+                            }
+                        } else if b == "map.seed" || b == "weakmap.seed" {
+                            if let Some(a1) = args.get(1) {
+                                let a1_oid = aux.get_oid(fidx, a1.0);
+                                let is_safe_map = a1_oid == OID_MAP
+                                    || (a1_oid == OID_BOT && !allow_bot_fallback)
+                                    || map_seed_val_is_non_callable(
+                                        block, i, a1.0, program, fn_id_to_idx, non_call, lf, fidx,
+                                    );
+                                if !is_safe_map {
+                                    if aux.map_val_fn.insert(CF_WILD_SRC) { *changed = true; }
+                                    if aux.map_key_fn.insert(CF_WILD_SRC) { *changed = true; }
+                                }
+                            }
+                        } else if b == "map.cursorVal" {
+                            if let Some(d) = dst {
+                                add_set(lf, non_call, fidx, d.0, &aux.map_val_fn, changed);
+                            }
+                        } else if b == "map.cursorKey" {
+                            if let Some(d) = dst {
+                                add_set(lf, non_call, fidx, d.0, &aux.map_key_fn, changed);
+                            }
+                        } else if b == "symbol.get" {
+                            if let Some(d) = dst {
+                                if let Some(wk) = args.get(1).and_then(|k| resolve_wksym_id(block, i, k.0)) {
+                                    if let Some(s) = wksym_fn.get(&wk) {
+                                        add_set(lf, non_call, fidx, d.0, s, changed);
+                                    }
+                                    if let Some(ms) = class_wksym_fn.get(&wk) {
+                                        add_set(lf, non_call, fidx, d.0, ms, changed);
+                                    }
+                                    if !aux.dyn_sym_prop_fn.is_empty() {
+                                        add_set(lf, non_call, fidx, d.0, &aux.dyn_sym_prop_fn, changed);
+                                    }
+                                    if wk == 10 && aux.has_callable_species_proto {
+                                        if let Some(o0) = args.first() {
+                                            let os = get(lf, o0.0);
+                                            add_set(lf, non_call, fidx, d.0, &os, changed);
+                                        }
+                                    }
+                                    if let Some(gs) = aux.wksym_getters.get(&wk).cloned() {
+                                        let os = if wk == 10 && !aux.has_callable_species_proto {
+                                            BTreeSet::new()
+                                        } else {
+                                            args.first().map(|o0| get(lf, o0.0)).unwrap_or_default()
+                                        };
+                                        for g in gs {
+                                            if let Some(&gidx) = fn_id_to_idx.get(&g) {
+                                                let tf = &program.functions[gidx];
+                                                if tf.takes_this && !os.is_empty() {
+                                                    if let Some(p0) = tf.params.get(tf.capture_count as usize) {
+                                                        add_set(lf, non_call, gidx, p0.0, &os, changed);
+                                                    }
+                                                }
+                                                let r = fn_ret[gidx].clone();
+                                                add_set(lf, non_call, fidx, d.0, &r, changed);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if args.get(1).is_some_and(|k| aux.is_wksym(fidx, k.0)) {
+                                        if !aux.has_unknown_wksym_get {
+                                            aux.has_unknown_wksym_get = true;
+                                            *changed = true;
+                                        }
+                                    }
+                                    add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                }
+                            }
+                        } else if let Some(rest) = b.strip_prefix("object.methodValue:") {
+                            if let Some(d) = dst {
+                                let mut it = rest.split(':');
+                                if let Some(fid) = it.next().and_then(|x| x.parse::<u32>().ok()) {
+                                    if let Some(s) = untyped_field_fn.get(&fid) {
+                                        add_set(lf, non_call, fidx, d.0, s, changed);
+                                    }
+                                    if let Some(s) = class_field_any.get(&fid) {
+                                        add_set(lf, non_call, fidx, d.0, s, changed);
+                                    }
+                                }
+                                if let Some(mid) = it.next().and_then(|x| x.parse::<u32>().ok()) {
+                                    if let Some(ts) = by_name.get(&mid) {
+                                        for &t in ts {
+                                            add_one(lf, non_call, fidx, d.0, t, changed);
+                                        }
+                                    }
+                                }
+                                if !dyn_prop_fn.is_empty() {
+                                    add_set(lf, non_call, fidx, d.0, dyn_prop_fn, changed);
+                                }
+                            }
+                        } else if b == "function.call" || b == "function.apply" {
+                            if let Some(farg) = args.first() {
+                                let fs = get(lf, farg.0);
+                                if fs.contains(&CF_WILD_SRC) || fs.contains(&CF_FREEZER) || fs.contains(&CF_GLOBAL_THIS) {
+                                    for a in args.iter().skip(1) {
+                                        let av = get(lf, a.0);
+                                        add_to_wild(wild, &av, changed);
+                                    }
+                                    if let Some(d) = dst {
+                                        add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                                    }
+                                }
+                                for &t in &fs {
+                                    if !cf_is_func(t) { continue; }
+                                    if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                        let tf = &program.functions[tidx];
+                                        if b == "function.apply" {
+                                            mark_wild_fn(lf, t, changed);
+                                            for a in args.iter().skip(1) {
+                                                let av = get(lf, a.0);
+                                                add_to_wild(wild, &av, changed);
+                                            }
+                                        } else {
+                                            let base = tf.capture_count as usize;
+                                            if tf.takes_this {
+                                                if let (Some(a1), Some(p0)) = (args.get(1), tf.params.get(base)) {
+                                                    let av = get(lf, a1.0);
+                                                    add_set(lf, non_call, tidx, p0.0, &av, changed);
+                                                }
+                                            }
+                                            let pbase = base + usize::from(tf.takes_this);
+                                            for (ai, a) in args.iter().skip(2).enumerate() {
+                                                let av = get(lf, a.0);
+                                                if av.is_empty() { continue; }
+                                                if tf.rest_param.is_some_and(|rp| pbase + ai >= rp as usize) {
+                                                    add_to_wild(wild, &av, changed);
+                                                } else if let Some(p) = tf.params.get(pbase + ai) {
+                                                    add_set(lf, non_call, tidx, p.0, &av, changed);
+                                                }
+                                            }
+                                        }
+                                        if let Some(d) = dst {
+                                            let r = fn_ret[tidx].clone();
+                                            add_set(lf, non_call, fidx, d.0, &r, changed);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if b == "object.setPrototypeOf" || b == "reflect.setPrototypeOf" {
+                            if !aux.has_proto_mutation {
+                                aux.has_proto_mutation = true;
+                                *changed = true;
+                            }
+                            for a in args {
+                                let av = get(lf, a.0);
+                                add_to_wild(wild, &av, changed);
+                                aux.escape_loc(fidx, a.0, changed);
+                            }
+                            if let Some(d) = dst {
+                                add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                            }
+                        } else if b == "promise.new" {
+                            if let Some(exec) = args.first() {
+                                let es = get(lf, exec.0);
+                                for &t in &es {
+                                    if cf_is_func(t) {
+                                        if let Some(&tidx) = fn_id_to_idx.get(&t) {
+                                            let tf = &program.functions[tidx];
+                                            for p in tf.params.iter().skip(tf.capture_count as usize) {
+                                                add_one(lf, non_call, tidx, p.0, CF_PROMISE_RESOLVER, changed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if b == "array.from" || b.starts_with("typedarray.from:") {
+                            if let Some(map_fn) = args.get(1) {
+                                let ms = get(lf, map_fn.0);
+                                for &t in &ms {
+                                    if cf_is_func(t) {
+                                        mark_wild_fn(lf, t, changed);
+                                    }
+                                }
+                            }
+                        } else if b == "regexp.quickReplace" {
+                            if let Some(rep) = args.get(3) {
+                                let reps = get(lf, rep.0);
+                                for &t in &reps {
+                                    if cf_is_func(t) {
+                                        mark_wild_fn(lf, t, changed);
+                                    }
+                                }
+                            }
+                        } else if let Some(name) = b.strip_prefix("global.assignRef:") {
+                            if name == "__garnet" && !aux.garnet_arena_patched {
+                                aux.garnet_arena_patched = true;
+                                *changed = true;
+                            }
+                            if name == "__garnet_node" && !aux.node_host_patched {
+                                aux.node_host_patched = true;
+                                *changed = true;
+                            }
+                            if let Some(val) = args.first() {
+                                let vs = get(lf, val.0);
+                                if !vs.is_empty() {
+                                    let u: Vec<u16> = name.encode_utf16().collect();
+                                    if let Some(fids) = fields_by_units.get(&u) {
+                                        for &fid in fids {
+                                            add_to_set(untyped_field_fn.entry(fid).or_default(), &vs, changed);
+                                        }
+                                    }
+                                    if vs.contains(&CF_FREEZER) || vs.contains(&CF_GLOBAL_THIS) {
+                                        add_to_wild(wild, &vs, changed);
+                                    }
+                                }
+                            }
+                        } else if !(b.starts_with("math.")
+                            || b.starts_with("number.")
+                            || b.starts_with("string.")
+                            || b.starts_with("error.")
+                            || b.starts_with("regexp.")
+                            || b.starts_with("typedarray.")
+                            || b.starts_with("array.")
+                            || b.starts_with("arraybuffer.")
+                            || b.starts_with("date.")
+                            || b.starts_with("performance.")
+                            || b.starts_with("boolean.")
+                            || b.starts_with("key.")
+                            || b.starts_with("tdz.")
+                            || b.starts_with("binding.")
+                            || b.starts_with("instanceof")
+                            || b.starts_with("symbol.")
+                            || b.starts_with("map.")
+                            || b.starts_with("set.")
+                            || b.starts_with("bigint.")
+                            || b.starts_with("class.")
+                            || b.starts_with("dynclass.")
+                            || b.starts_with("method.receiver:")
+                            || b.starts_with("function.")
+                            || b.starts_with("forof.")
+                            || b.starts_with("iter.")
+                            || b.starts_with("json.")
+                            || b.starts_with("atomics.")
+                            || b.starts_with("textdecoder.")
+                            || b.starts_with("textencoder.")
+                            || b.starts_with("abortcontroller.")
+                            || matches!(
+                                b,
+                                "object.is" | "object.keys" | "object.create" | "object.markNamespace"
+                                    | "object.getOwnPropertyDescriptor" | "object.fromEntries"
+                                    | "global.isNaN" | "global.isFinite" | "global.parseInt" | "global.parseFloat"
+                                    | "global.decodeURIComponent" | "global.encodeURIComponent"
+                                    | "global.encodeURI" | "global.decodeURI"
+                            ))
+                        {
+                            for a in args {
+                                let av = get(lf, a.0);
+                                add_to_wild(wild, &av, changed);
+                                aux.escape_loc(fidx, a.0, changed);
+                            }
+                            if let Some(d) = dst {
+                                add_one(lf, non_call, fidx, d.0, CF_WILD_SRC, changed);
+                            }
+                        }
+                    }
+                    Inst::DeleteField { dst, obj, field, .. } => {
+                        aux.note_dyn_write(fidx, obj.0, changed);
+                        if aux.get_oid(fidx, obj.0) == OID_NODE_HOST && !aux.node_host_patched {
+                            aux.node_host_patched = true;
+                            *changed = true;
+                        }
+                        if matches!(field_names.get(&field.0).map(String::as_str), Some("__garnet" | "arenaBegin" | "arenaEnd"))
+                            && !aux.garnet_arena_patched
+                        {
+                            aux.garnet_arena_patched = true;
+                            *changed = true;
+                        }
+                        if let Some(d) = dst {
+                            aux.set_oid(fidx, d.0, OID_TOP, changed);
+                        }
+                    }
+                    _ => {
+                        if let Some(d) = inst_def(inst) {
+                            aux.set_oid(fidx, d, OID_TOP, changed);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (fidx, f) in program.functions.iter().enumerate() {
+            walk_block(
+                &f.body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                dyn_acc_fields, fn_infos, &fn_id_to_idx, &field_names, &fields_by_units, &method_prop_names, &method_ids_by_units, &class_wksym_fn,
+                &non_call, &known_str, &pure_gt, &const_str_sets, &id_param_ret, &root_owner, &mut lf, &mut fn_ret, &mut global_fn,
+                &mut untyped_field_fn, &mut class_field_fn, &mut class_field_any, &mut dyn_prop_fn,
+                &mut wksym_fn, &mut extra_coercion_fn, &mut extra_iter_fn, &mut extra_tojson_fn,
+                &mut dyn_getters, &mut dyn_setters, &mut wild, &mut gt_aliases,
+                &mut has_define_prop_dyn, &mut has_object_assign, &mut aux, allow_bot_fallback, &mut changed,
+            );
+        }
+        if aux.has_unknown_wksym_get {
+            for gs in aux.wksym_getters.values() {
+                for &g in gs {
+                    mark_params_wild(&mut lf, &non_call, g, &mut changed);
+                }
+            }
+        }
+        if has_object_assign {
+            for (&fid, vals) in &class_field_any {
+                add_to_set(untyped_field_fn.entry(fid).or_default(), vals, &mut changed);
+            }
+        }
+        if has_define_prop_dyn {
+            if std::env::var("TSAOT_PARAM_OBJECTS_LOG").as_deref() == Ok("2") {
+                eprintln!("[cf-dyn] has_define_prop_dyn=true!");
+            }
+            for (nm, target) in [("get", &mut dyn_getters), ("set", &mut dyn_setters), ("value", &mut dyn_prop_fn)] {
+                let u: Vec<u16> = nm.encode_utf16().collect();
+                if let Some(fids) = fields_by_units.get(&u) {
+                    for &fid in fids {
+                        if let Some(s) = untyped_field_fn.get(&fid) {
+                            add_to_set(target, s, &mut changed);
+                        }
+                        if let Some(s) = class_field_any.get(&fid) {
+                            add_to_set(target, s, &mut changed);
+                        }
+                    }
+                }
+            }
+            add_to_set(&mut aux.dyn_sym_prop_fn, &dyn_prop_fn, &mut changed);
+            for &g in dyn_getters.iter() {
+                if cf_is_func(g) {
+                    mark_params_wild(&mut lf, &non_call, g, &mut changed);
+                    if let Some(&tidx) = fn_id_to_idx.get(&g) {
+                        let r = fn_ret[tidx].clone();
+                        add_to_set(&mut dyn_prop_fn, &r, &mut changed);
+                    }
+                }
+            }
+            for &sv in dyn_setters.iter() {
+                if cf_is_func(sv) {
+                    mark_params_wild(&mut lf, &non_call, sv, &mut changed);
+                }
+            }
+        }
+        let _ = &get_loc;
+        if !changed {
+            if !allow_bot_fallback {
+                allow_bot_fallback = true;
+                continue;
+            }
+            break;
+        }
+    }
+
+    // Populate protocol hook sets (coercions, sync/async iterators, toJSON, hasInstance).
+    let mut coercion_fns: BTreeSet<u32> = dyn_prop_fn.clone();
+    coercion_fns.extend(aux.dyn_sym_prop_fn.iter().copied());
+    coercion_fns.extend(extra_coercion_fn.iter().copied());
+    let mut coercion_wild = false;
+    let mut tojson_fns: BTreeSet<u32> = dyn_prop_fn.clone();
+    tojson_fns.extend(extra_tojson_fn.iter().copied());
+    let mut tojson_wild = false;
+    let mut has_instance_fns: BTreeSet<u32> = aux.dyn_sym_prop_fn.clone();
+    let has_instance_wild = false;
+
+    // Collect `[Symbol.iterator]` (`wksym:0`) entry functions.
+    let mut sync_iter_entry_fns: BTreeSet<u32> = aux.dyn_sym_prop_fn.clone();
+    let mut sync_iter_wild = aux.has_unknown_wksym_get;
+    if let Some(fns) = wksym_fn.get(&0) {
+        sync_iter_entry_fns.extend(fns.iter().copied());
+    }
+    if let Some(gs) = aux.wksym_getters.get(&0) {
+        for &g in gs {
+            sync_iter_entry_fns.insert(g);
+            if let Some(&gidx) = fn_id_to_idx.get(&g) {
+                sync_iter_entry_fns.extend(fn_ret[gidx].iter().copied());
+            }
+        }
+    }
+    for c in &program.classes {
+        for m in &c.own_methods {
+            if wksym_by_name.get(&m.name.0).copied() == Some(0) {
+                sync_iter_entry_fns.insert(m.func.0);
+            }
+        }
+    }
+
+    // Least fixpoint: functions whose return value (when invoked) is always a native sync
+    // generator or builtin iterator (or undefined, which GetIterator rejects before `.next`).
+    // When every `[Symbol.iterator]` entry satisfies this (and no prototype mutation occurs),
+    // sync iteration can never invoke `.next`/`.return` stored on a plain `AllocObject` literal
+    // (such as an async-only iterator object) or an unrelated class.
+    let mut returns_only_native_iter: BTreeSet<u32> = program
+        .functions
+        .iter()
+        .filter(|f| f.is_generator && !f.is_async)
+        .map(|f| f.id.0)
+        .collect();
+    {
+        let mut fn_flat: Vec<(Vec<&Inst>, BTreeSet<u32>)> = Vec::with_capacity(n_fns);
+        for f in &program.functions {
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            let mut defs: BTreeMap<u32, u32> = BTreeMap::new();
+            for p in &f.params {
+                *defs.entry(p.0).or_insert(0) += 1;
+            }
+            for &inst in &flat {
+                if let Some(d) = inst_def(inst) {
+                    *defs.entry(d).or_insert(0) += 1;
+                }
+                if let Inst::TryCatch { catch_var: Some(v), .. } = inst {
+                    *defs.entry(v.0).or_insert(0) += 1;
+                }
+            }
+            let single: BTreeSet<u32> = defs.into_iter().filter(|&(_, n)| n == 1).map(|(l, _)| l).collect();
+            fn_flat.push((flat, single));
+        }
+        for _ in 0..6 {
+            let before = returns_only_native_iter.len();
+            let dyn_ok = dyn_prop_fn.iter().all(|&x| cf_is_func(x) && returns_only_native_iter.contains(&x));
+            for (idx, f) in program.functions.iter().enumerate() {
+                if f.is_async || f.is_generator || returns_only_native_iter.contains(&f.id.0) {
+                    continue;
+                }
+                let (ref flat, ref single) = fn_flat[idx];
+                let mut native_locs: BTreeSet<u32> = BTreeSet::new();
+                for &inst in flat {
+                    match inst {
+                        Inst::CallBuiltin { dst: Some(d), builtin, .. }
+                            if single.contains(&d.0)
+                                && matches!(
+                                    builtin.as_str(),
+                                    "map.entries" | "map.keys" | "map.values" | "set.entries" | "set.keys" | "set.values"
+                                ) =>
+                        {
+                            native_locs.insert(d.0);
+                        }
+                        Inst::Call { dst: Some(d), callee, .. } if single.contains(&d.0) => {
+                            let call_ok = match callee {
+                                CalleeRef::Direct { func } => returns_only_native_iter.contains(&func.0),
+                                CalleeRef::Set { funcs } => {
+                                    !funcs.is_empty() && funcs.iter().all(|g| returns_only_native_iter.contains(&g.0))
+                                }
+                                CalleeRef::Method { recv_class, method, recv_stable: true, .. } => {
+                                    callee_method_targets(recv_class.0, method.0, true, by_name, by_class)
+                                        .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| returns_only_native_iter.contains(g)))
+                                }
+                                CalleeRef::Method { method, recv_stable: false, method_field, .. } => {
+                                    let mname = method_field
+                                        .and_then(|mf| field_names.get(&mf.0))
+                                        .or_else(|| method_prop_names.get(&method.0))
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let field_ok = match method_field {
+                                        Some(mf) => {
+                                            !dyn_acc_fields.contains(&mf.0)
+                                                && getter_fields.get(&mf.0).map_or(true, |gs| gs.is_empty())
+                                                && untyped_field_fn.get(&mf.0).map_or(true, |s| {
+                                                    s.iter().all(|&x| cf_is_func(x) && returns_only_native_iter.contains(&x))
+                                                })
+                                                && class_field_any.get(&mf.0).map_or(true, |s| {
+                                                    s.iter().all(|&x| cf_is_func(x) && returns_only_native_iter.contains(&x))
+                                                })
+                                        }
+                                        None => true,
+                                    };
+                                    matches!(mname, "entries" | "keys" | "values")
+                                        && dyn_ok
+                                        && field_ok
+                                        && by_name.get(&method.0).map_or(true, |ts| {
+                                            ts.iter().all(|g| returns_only_native_iter.contains(g))
+                                        })
+                                }
+                                _ => false,
+                            };
+                            if call_ok {
+                                native_locs.insert(d.0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !native_locs.is_empty() {
+                    loop {
+                        let b = native_locs.len();
+                        for &inst in flat {
+                            if let Inst::Copy { dst, src } = inst {
+                                if single.contains(&dst.0) && native_locs.contains(&src.0) {
+                                    native_locs.insert(dst.0);
+                                }
+                            }
+                        }
+                        if native_locs.len() == b {
+                            break;
+                        }
+                    }
+                }
+                let all_ret_native = flat.iter().all(|&inst| match inst {
+                    Inst::Return { src: None } => true,
+                    Inst::Return { src: Some(s) } => native_locs.contains(&s.0),
+                    _ => true,
+                });
+                if all_ret_native {
+                    returns_only_native_iter.insert(f.id.0);
+                }
+            }
+            if returns_only_native_iter.len() == before {
+                break;
+            }
+        }
+    }
+    let sync_iter_only_native = !aux.has_proto_mutation
+        && !sync_iter_wild
+        && sync_iter_entry_fns
+            .iter()
+            .all(|&fid| cf_is_func(fid) && returns_only_native_iter.contains(&fid));
+
+    let mut sync_iter_fns: BTreeSet<u32> = dyn_prop_fn.clone();
+    sync_iter_fns.extend(aux.dyn_sym_prop_fn.iter().copied());
+    sync_iter_fns.extend(sync_iter_entry_fns.iter().copied());
+    sync_iter_fns.extend(aux.non_plain_next_ret_fn.iter().copied());
+    sync_iter_fns.extend(extra_iter_fn.iter().copied());
+
+    let mut async_iter_fns: BTreeSet<u32> = sync_iter_fns.clone();
+    let mut async_iter_wild = sync_iter_wild;
+    if let Some(gs) = aux.wksym_getters.get(&1) {
+        for &g in gs {
+            async_iter_fns.insert(g);
+            if let Some(&gidx) = fn_id_to_idx.get(&g) {
+                async_iter_fns.extend(fn_ret[gidx].iter().copied());
+            }
+        }
+    }
+
+    for c in &program.classes {
+        for m in &c.own_methods {
+            let pn = m.prop_name.as_deref().unwrap_or("");
+            let wk = wksym_by_name.get(&m.name.0).copied();
+            if matches!(pn, "toString" | "valueOf") || matches!(wk, Some(2 | 5 | 6 | 7 | 8 | 9)) {
+                coercion_fns.insert(m.func.0);
+            }
+            if matches!(pn, "next" | "return") {
+                async_iter_fns.insert(m.func.0);
+                if !sync_iter_only_native {
+                    sync_iter_fns.insert(m.func.0);
+                }
+            }
+            if wk == Some(1) {
+                async_iter_fns.insert(m.func.0);
+            }
+            if pn == "toJSON" {
+                tojson_fns.insert(m.func.0);
+            }
+            if wk == Some(3) {
+                has_instance_fns.insert(m.func.0);
+            }
+        }
+    }
+    for (&wk, fns) in &wksym_fn {
+        if matches!(wk, 2 | 5 | 6 | 7 | 8 | 9) {
+            coercion_fns.extend(fns.iter().copied());
+        }
+        if wk == 1 {
+            async_iter_fns.extend(fns.iter().copied());
+        }
+        if wk == 3 {
+            has_instance_fns.extend(fns.iter().copied());
+        }
+    }
+    for (&fid, nm) in &field_names {
+        let collect_field = |dst: &mut BTreeSet<u32>, wild_flag: &mut bool| {
+            if let Some(s) = untyped_field_fn.get(&fid) {
+                dst.extend(s.iter().copied());
+            }
+            if let Some(s) = class_field_any.get(&fid) {
+                dst.extend(s.iter().copied());
+            }
+            if let Some(gs) = getter_fields.get(&fid) {
+                dst.extend(gs.iter().copied());
+                for &g in gs {
+                    if let Some(&gidx) = fn_id_to_idx.get(&g) {
+                        dst.extend(fn_ret[gidx].iter().copied());
+                    }
+                }
+            }
+            if dyn_acc_fields.contains(&fid) {
+                *wild_flag = true;
+            }
+        };
+        if matches!(nm.as_str(), "toString" | "valueOf") {
+            collect_field(&mut coercion_fns, &mut coercion_wild);
+        } else if matches!(nm.as_str(), "next" | "return") {
+            collect_field(&mut async_iter_fns, &mut async_iter_wild);
+            if !sync_iter_only_native {
+                collect_field(&mut sync_iter_fns, &mut sync_iter_wild);
+            } else {
+                // Even when sync iterators only return native iterators, getters/dynamic accessors on
+                // `next`/`return` could still live on a prototype chain.
+                if let Some(gs) = getter_fields.get(&fid) {
+                    sync_iter_fns.extend(gs.iter().copied());
+                    for &g in gs {
+                        if let Some(&gidx) = fn_id_to_idx.get(&g) {
+                            sync_iter_fns.extend(fn_ret[gidx].iter().copied());
+                        }
+                    }
+                }
+                if dyn_acc_fields.contains(&fid) {
+                    sync_iter_wild = true;
+                }
+            }
+        } else if nm == "toJSON" {
+            collect_field(&mut tojson_fns, &mut tojson_wild);
+        }
+    }
+
+    let mut local_fn: BTreeMap<u32, BTreeMap<u32, BTreeSet<u32>>> = BTreeMap::new();
+    for (idx, map) in lf.into_iter().enumerate() {
+        if !map.is_empty() {
+            local_fn.insert(program.functions[idx].id.0, map);
+        }
+    }
+    let mut then_ctor_getters: Vec<u32> = Vec::new();
+    for (&fid, nm) in &field_names {
+        if matches!(nm.as_str(), "then" | "constructor") {
+            if let Some(gs) = getter_fields.get(&fid) {
+                then_ctor_getters.extend(gs.iter().copied());
+            }
+        }
+    }
+    let mut const_str_fields: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for (idx, f) in program.functions.iter().enumerate() {
+        if const_str_sets[idx].is_empty() {
+            continue;
+        }
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            let key_loc = match inst {
+                Inst::LoadFieldDynamic { key, .. } | Inst::StoreFieldDynamic { key, .. } => Some(key.0),
+                _ => None,
+            };
+            if let Some(kl) = key_loc {
+                if let Some(keys) = const_str_sets[idx].get(&kl) {
+                    let entry = const_str_fields.entry((f.id.0, kl)).or_default();
+                    for u in keys {
+                        if let Some(fids) = fields_by_units.get(u) {
+                            for &fid in fids {
+                                if !entry.contains(&fid) {
+                                    entry.push(fid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut text_decoder_locs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut text_encoder_locs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut typedarray_locs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut node_host_locs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (idx, tags) in aux.obj_tag.iter().enumerate() {
+        let fn_id = program.functions[idx].id.0;
+        for (&loc, &oid) in tags {
+            if oid == OID_TEXT_DECODER {
+                text_decoder_locs.entry(fn_id).or_default().insert(loc);
+            } else if oid == OID_TEXT_ENCODER {
+                text_encoder_locs.entry(fn_id).or_default().insert(loc);
+            } else if oid == OID_TYPED_ARRAY && !aux.has_unknown_assign_to_top {
+                typedarray_locs.entry(fn_id).or_default().insert(loc);
+            } else if oid == OID_NODE_HOST {
+                node_host_locs.entry(fn_id).or_default().insert(loc);
+            }
+        }
+    }
+    let textcodec_patched = aux.textcodec_patched || aux.has_proto_mutation || !dyn_prop_fn.is_empty();
+    let node_host_patched = aux.node_host_patched
+        || aux.obj_escaped.contains(&OID_NODE_HOST)
+        || aux.has_proto_mutation
+        || !dyn_prop_fn.is_empty()
+        || has_define_prop_dyn
+        || aux.has_unknown_assign_to_top;
+    let garnet_arena_patched = aux.garnet_arena_patched
+        || aux.has_proto_mutation
+        || !dyn_prop_fn.is_empty()
+        || has_define_prop_dyn
+        || aux.has_unknown_assign_to_top
+        || field_names.iter().any(|(fid, nm)| {
+            matches!(nm.as_str(), "__garnet" | "arenaBegin" | "arenaEnd")
+                && (untyped_field_fn.contains_key(fid)
+                    || getter_fields.contains_key(fid)
+                    || dyn_acc_fields.contains(fid))
+        })
+        || method_prop_names.iter().any(|(mid, nm)| {
+            matches!(nm.as_str(), "arenaBegin" | "arenaEnd")
+                && by_name.get(mid).is_some_and(|ts| !ts.is_empty())
+        });
+
+    CallableFlow {
+        local_fn,
+        untyped_field_fn,
+        class_field_fn,
+        dyn_prop_fn,
+        wild,
+        field_names,
+        method_prop_names,
+        coercion_fns,
+        coercion_wild,
+        sync_iter_fns,
+        sync_iter_wild,
+        async_iter_fns,
+        async_iter_wild,
+        tojson_fns,
+        tojson_wild,
+        has_instance_fns,
+        has_instance_wild,
+        syncgen_fns,
+        asyncgen_fns,
+        dyn_getters,
+        dyn_setters,
+        then_ctor_getters,
+        const_str_fields,
+        has_proto_mutation: aux.has_proto_mutation,
+        text_decoder_locs,
+        text_encoder_locs,
+        textcodec_patched,
+        typedarray_locs,
+        ta_method_fn: aux.ta_method_fn,
+        field_written_on_top: aux.field_written_on_top,
+        garnet_arena_patched,
+        node_host_locs,
+        node_host_patched,
+    }
+}
+
 fn infer_param_objects_and_frozen(
     program: &Program,
     indirect: &BTreeSet<u32>,
@@ -12318,6 +17756,7 @@ fn infer_param_objects_and_frozen(
     fclass: &BTreeMap<u32, u32>,
     direct_sigs: &BTreeMap<u32, DirectSig>,
 ) -> ParamObjectFacts {
+    let strict_type_opts = program.version >= 2 && program.strict_type_optimizations.enabled;
     let by_name = methods_by_name(program);
     let by_class = methods_by_class(program, classes);
     let mut getter_fields: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -12354,6 +17793,7 @@ fn infer_param_objects_and_frozen(
         setter_fields: setter_fields.clone(),
         dyn_acc_fields: dyn_acc_fields.clone(),
         no_numeric_accessors: false,
+        strict_type_opts,
         ..ParamObjectFacts::default()
     };
     let arr_facts = ARRAY_FACTS.read().unwrap();
@@ -12370,6 +17810,8 @@ fn infer_param_objects_and_frozen(
         known_prims: BTreeSet<u32>,
         known_arrays: BTreeSet<u32>,
         known_typedarrays: BTreeMap<u32, u8>,
+        sync_acquired_iters: BTreeSet<u32>,
+        plain_objs: BTreeSet<u32>,
         body_defs: BTreeSet<u32>,
         plain_literals: BTreeSet<u32>,
     }
@@ -12386,7 +17828,7 @@ fn infer_param_objects_and_frozen(
         let unboxed = unboxed_candidates(f, &local_class);
         let int_local: BTreeSet<u32> = BTreeSet::new();
         let prim_kind = prim_kind_locals(f);
-        let known_prims = known_prim_locals(&f.body, &f.params);
+        let known_prims = BTreeSet::new();
         let mut known_arrays = known_array_locals(f);
         if !arr_facts.fields.is_empty() || !arr_facts.params.is_empty() || !arr_facts.returns.is_empty() {
             for (x, l) in array_locals(f, &arr_facts, &local_class, classes, this_local, &fresh, true) {
@@ -12423,6 +17865,8 @@ fn infer_param_objects_and_frozen(
             .filter(|(k, (n, lit))| !f_param_set.contains(k) && *n == *lit && *n > 0)
             .map(|(k, _)| k)
             .collect();
+        let sync_acquired_iters = sync_acquired_iter_locals(f);
+        let plain_objs = plain_obj_locals(f);
         fn_params.insert(f.id.0, f.params.iter().map(|p| p.0).collect());
         meta_idx.insert(f.id.0, idx);
         metas.push(FnMeta {
@@ -12435,40 +17879,290 @@ fn infer_param_objects_and_frozen(
             known_prims,
             known_arrays,
             known_typedarrays,
+            sync_acquired_iters,
+            plain_objs,
             body_defs,
             plain_literals,
         });
     }
 
-    // 1) Greatest fixpoint for `never_freezes`: functions that cannot transitively freeze any object.
-    if frozen_tests_on() && frozen_elide_v2_enabled() {
-        let mut nf: BTreeSet<u32> = program.functions.iter().map(|f| f.id.0).collect();
-        loop {
-            let before = nf.len();
-            let no_num_acc = num_acc_fns.as_ref().is_some_and(|v| v.iter().all(|g| nf.contains(g)));
-            let mut drop = Vec::new();
-            for (f, m) in program.functions.iter().zip(metas.iter()) {
-                if !nf.contains(&f.id.0) {
+    // 0) Least fixpoint for `returns_non_obj` + per-function `known_prims` (feeds Step 1 and Step 3).
+    {
+        let mut returns_non_obj: BTreeSet<u32> = BTreeSet::new();
+        let flat_returns: Vec<Vec<Option<u32>>> = program
+            .functions
+            .iter()
+            .map(|f| {
+                let mut flat = Vec::new();
+                flatten_inst(&f.body, &mut flat);
+                flat.into_iter()
+                    .filter_map(|inst| match inst {
+                        Inst::Return { src } => Some(src.map(|l| l.0)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        for _ in 0..8 {
+            let before = returns_non_obj.len();
+            for (idx, (f, m)) in program.functions.iter().zip(metas.iter_mut()).enumerate() {
+                m.known_prims = known_prim_locals_ex(
+                    f,
+                    strict_type_opts,
+                    classes,
+                    &m.local_class,
+                    m.this_local,
+                    &m.fresh,
+                    &returns_non_obj,
+                    &by_name,
+                    &by_class,
+                );
+                if f.is_async || f.is_generator || returns_non_obj.contains(&f.id.0) {
                     continue;
                 }
-                if !block_never_freezes(
-                    &f.body, &m.local_class, classes, m.this_local, &m.fresh,
-                    &m.unboxed, &m.int_local, &m.prim_kind, &m.known_prims, &m.known_arrays,
-                    &m.known_typedarrays, &nf, &by_name, &by_class, &getter_fields, &setter_fields,
-                    &dyn_acc_fields, no_num_acc,
-                ) {
-                    drop.push(f.id.0);
+                let all_non_obj = flat_returns[idx].iter().all(|ret| match ret {
+                    None => true,
+                    Some(s) => {
+                        is_prim_local(*s, &m.unboxed, &m.int_local, &m.prim_kind)
+                            || m.known_prims.contains(s)
+                    }
+                });
+                if all_non_obj {
+                    returns_non_obj.insert(f.id.0);
                 }
             }
-            for id in drop {
-                nf.remove(&id);
-            }
-            if nf.len() == before {
+            if returns_non_obj.len() == before {
                 break;
             }
         }
-        facts.no_numeric_accessors = num_acc_fns.as_ref().is_some_and(|v| v.iter().all(|g| nf.contains(g)));
+        facts.returns_non_obj = returns_non_obj;
+    }
+
+    // 1) Greatest fixpoint for `never_freezes`: functions that cannot transitively freeze any object
+    // that existed prior to the call. A balanced `garnet:arena` scope (`__garnet.arenaBegin(); try { ... } finally { __garnet.arenaEnd(); }`)
+    // only freezes objects allocated *inside* the arena (when the outermost scope ends), never pre-existing objects;
+    // it is still excluded from `unfrozen_returns` so objects allocated inside the arena are never treated as unfrozen after return.
+    let mut balanced_arena_fns: BTreeSet<u32> = BTreeSet::new();
+    if frozen_tests_on() && frozen_elide_v2_enabled() {
+        let cf_infos: Vec<CfFnInfo<'_>> = metas
+            .iter()
+            .map(|m| CfFnInfo {
+                local_class: &m.local_class,
+                this_local: m.this_local,
+                fresh: &m.fresh,
+                known_prims: &m.known_prims,
+                known_arrays: &m.known_arrays,
+                known_typedarrays: &m.known_typedarrays,
+                plain_literals: &m.plain_literals,
+            })
+            .collect();
+        let flow = compute_callable_flow(
+            program,
+            indirect,
+            classes,
+            &by_name,
+            &by_class,
+            &getter_fields,
+            &setter_fields,
+            &dyn_acc_fields,
+            &cf_infos,
+            strict_type_opts,
+        );
+        fn balanced_arena_try_body<'a>(f: &'a Function, flow: &CallableFlow) -> Option<&'a [Inst]> {
+            if flow.garnet_arena_patched || f.is_async || f.is_generator || f.body.len() < 3 {
+                return None;
+            }
+            let mut garnet_locs: BTreeSet<u32> = BTreeSet::new();
+            let mut idx = 0usize;
+            while idx < f.body.len() {
+                match &f.body[idx] {
+                    Inst::LoadBuiltinFn { dst, builtin }
+                        if matches!(builtin.as_str(), "globalref.__garnet" | "globalobj.__garnet") =>
+                    {
+                        garnet_locs.insert(dst.0);
+                        idx += 1;
+                    }
+                    Inst::Copy { dst, src } if garnet_locs.contains(&src.0) => {
+                        garnet_locs.insert(dst.0);
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if garnet_locs.is_empty() || idx + 2 != f.body.len() {
+                return None;
+            }
+            let begin_recv = match &f.body[idx] {
+                Inst::Call {
+                    callee: CalleeRef::Method { method, recv_stable: false, method_field, .. },
+                    recv: Some(r),
+                    args,
+                    ..
+                } if garnet_locs.contains(&r.0)
+                    && args.is_empty()
+                    && flow.method_name(method.0, *method_field) == "arenaBegin" =>
+                {
+                    r.0
+                }
+                _ => return None,
+            };
+            let Inst::TryCatch { try_body, catch_body, finally_body, .. } = &f.body[idx + 1] else {
+                return None;
+            };
+            if !catch_body.is_empty() || finally_body.len() != 1 {
+                return None;
+            }
+            match &finally_body[0] {
+                Inst::Call {
+                    callee: CalleeRef::Method { method, recv_stable: false, method_field, .. },
+                    recv: Some(r),
+                    args,
+                    ..
+                } if r.0 == begin_recv
+                    && args.is_empty()
+                    && flow.method_name(method.0, *method_field) == "arenaEnd" => {}
+                _ => return None,
+            }
+            let mut try_defs = BTreeSet::new();
+            collect_block_defs(try_body, &mut try_defs);
+            if try_defs.contains(&begin_recv) {
+                return None;
+            }
+            Some(try_body.as_slice())
+        }
+        for f in &program.functions {
+            if balanced_arena_try_body(f, &flow).is_some() {
+                balanced_arena_fns.insert(f.id.0);
+            }
+        }
+        // Calling a generator (`function*` / `async function*`) only allocates a suspended coroutine
+        // and never executes its body synchronously, whereas stepping it (`for..of`, `asyncgen.next`,
+        // dynamic `.next`/`.return`/`.throw`) executes its body. Track `body_nf` separately from call `nf`.
+        let mut body_nf: BTreeSet<u32> = program.functions.iter().map(|f| f.id.0).collect();
+        let mut nf: BTreeSet<u32> = body_nf.clone();
+        let final_no_num_acc;
+        let final_wild_nf;
+        let final_coercions_nf;
+        let final_sync_iterators_nf;
+        let final_async_iterators_nf;
+        let final_tojson_nf;
+        let final_has_instance_nf;
+        let final_syncgen_nf;
+        let final_asyncgen_nf;
+        let final_own_getters_nf;
+        let final_own_setters_nf;
+        let final_getters_nf;
+        let final_setters_nf;
+        loop {
+            let before = body_nf.len();
+            let no_num_acc = num_acc_fns.as_ref().is_some_and(|v| v.iter().all(|g| nf.contains(g)));
+            let base_wild_nf = flow.wild_nf(&nf, true);
+            let all_own_getters_nf = no_num_acc
+                && flow.then_ctor_getters.iter().all(|g| nf.contains(g))
+                && CallableFlow::set_nf(&flow.dyn_getters, &nf, base_wild_nf, true);
+            let wild_nf = flow.wild_nf(&nf, all_own_getters_nf);
+            let all_own_setters_nf = no_num_acc
+                && CallableFlow::set_nf(&flow.dyn_setters, &nf, wild_nf, all_own_getters_nf);
+            let all_getters_nf = all_own_getters_nf
+                && getter_fields.values().all(|gs| gs.iter().all(|g| nf.contains(g)));
+            let all_coercions_nf =
+                CallableFlow::hook_nf(&flow.coercion_fns, flow.coercion_wild, &nf, wild_nf, all_own_getters_nf);
+            let all_syncgen_nf = flow.syncgen_fns.iter().all(|g| body_nf.contains(g));
+            let all_asyncgen_nf = flow.asyncgen_fns.iter().all(|g| body_nf.contains(g));
+            let all_sync_iterators_nf = all_syncgen_nf
+                && CallableFlow::hook_nf(&flow.sync_iter_fns, flow.sync_iter_wild, &nf, wild_nf, all_own_getters_nf);
+            let all_async_iterators_nf = all_syncgen_nf
+                && all_asyncgen_nf
+                && CallableFlow::hook_nf(&flow.async_iter_fns, flow.async_iter_wild, &nf, wild_nf, all_own_getters_nf);
+            let all_tojson_nf =
+                CallableFlow::hook_nf(&flow.tojson_fns, flow.tojson_wild, &nf, wild_nf, all_own_getters_nf);
+            let all_has_instance_nf =
+                CallableFlow::hook_nf(&flow.has_instance_fns, flow.has_instance_wild, &nf, wild_nf, all_own_getters_nf);
+            let all_setters_nf = all_own_setters_nf
+                && setter_fields.values().all(|ss| ss.iter().all(|g| nf.contains(g)));
+            let mut drop = Vec::new();
+            for (f, m) in program.functions.iter().zip(metas.iter()) {
+                if !body_nf.contains(&f.id.0) {
+                    continue;
+                }
+                let nf_env = NfEnv {
+                    fn_id: f.id.0,
+                    local_class: &m.local_class,
+                    classes,
+                    this_local: m.this_local,
+                    fresh: &m.fresh,
+                    unboxed: &m.unboxed,
+                    int_local: &m.int_local,
+                    prim_kind: &m.prim_kind,
+                    known_prims: &m.known_prims,
+                    known_arrays: &m.known_arrays,
+                    known_typedarrays: &m.known_typedarrays,
+                    sync_acquired_iters: &m.sync_acquired_iters,
+                    plain_objs: &m.plain_objs,
+                    never_freezes: &nf,
+                    by_name: &by_name,
+                    by_class: &by_class,
+                    getter_fields: &getter_fields,
+                    setter_fields: &setter_fields,
+                    dyn_acc_fields: &dyn_acc_fields,
+                    no_numeric_accessors: no_num_acc,
+                    flow: &flow,
+                    wild_nf,
+                    all_coercions_nf,
+                    all_sync_iterators_nf,
+                    all_async_iterators_nf,
+                    all_tojson_nf,
+                    all_has_instance_nf,
+                    all_syncgen_nf,
+                    all_asyncgen_nf,
+                    all_own_getters_nf,
+                    all_own_setters_nf,
+                    all_getters_nf,
+                    all_setters_nf,
+                };
+                let check_body = balanced_arena_try_body(f, &flow).unwrap_or(&f.body);
+                if !block_never_freezes(check_body, &nf_env) {
+                    drop.push((f.id.0, f.is_generator));
+                }
+            }
+            for (id, is_gen) in drop {
+                body_nf.remove(&id);
+                if !is_gen {
+                    nf.remove(&id);
+                }
+            }
+            if body_nf.len() == before {
+                final_no_num_acc = no_num_acc;
+                final_wild_nf = wild_nf;
+                final_coercions_nf = all_coercions_nf;
+                final_sync_iterators_nf = all_sync_iterators_nf;
+                final_async_iterators_nf = all_async_iterators_nf;
+                final_tojson_nf = all_tojson_nf;
+                final_has_instance_nf = all_has_instance_nf;
+                final_syncgen_nf = all_syncgen_nf;
+                final_asyncgen_nf = all_asyncgen_nf;
+                final_own_getters_nf = all_own_getters_nf;
+                final_own_setters_nf = all_own_setters_nf;
+                final_getters_nf = all_getters_nf;
+                final_setters_nf = all_setters_nf;
+                break;
+            }
+        }
+        facts.no_numeric_accessors = final_no_num_acc;
         facts.never_freezes = nf;
+        facts.callable_flow = flow;
+        facts.wild_nf = final_wild_nf;
+        facts.all_coercions_nf = final_coercions_nf;
+        facts.all_sync_iterators_nf = final_sync_iterators_nf;
+        facts.all_async_iterators_nf = final_async_iterators_nf;
+        facts.all_tojson_nf = final_tojson_nf;
+        facts.all_has_instance_nf = final_has_instance_nf;
+        facts.all_syncgen_nf = final_syncgen_nf;
+        facts.all_asyncgen_nf = final_asyncgen_nf;
+        facts.all_own_getters_nf = final_own_getters_nf;
+        facts.all_own_setters_nf = final_own_setters_nf;
+        facts.all_getters_nf = final_getters_nf;
+        facts.all_setters_nf = final_setters_nf;
     }
     let no_numeric_accessors = facts.no_numeric_accessors;
 
@@ -12806,11 +18500,14 @@ fn infer_param_objects_and_frozen(
                             }
                             Inst::UnOp { dst, op, operand } if op == "!" => {
                                 let pend = st.pending.get(&operand.0).copied();
+                                let op_mu = st.mu.contains(&operand.0);
                                 st.kill(dst.0);
                                 if let Some((x, is_ne)) = pend {
                                     if x != dst.0 {
                                         st.pending.insert(dst.0, (x, !is_ne));
                                     }
+                                } else if op_mu && operand.0 != dst.0 {
+                                    st.pending.insert(dst.0, (operand.0, false));
                                 }
                             }
                             Inst::UnOp { dst, op, operand } if op == "isundef" => {
@@ -13045,6 +18742,27 @@ fn infer_param_objects_and_frozen(
                                                 });
                                             (ro, rmu)
                                         }
+                                        CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                                            match callee_method_targets(recv_class.0, method.0, true, by_name, by_class) {
+                                                Some(ts) if !ts.is_empty() => {
+                                                    let ro = ts.iter().all(|g| {
+                                                        returns.contains(g)
+                                                            || arr_facts.returns.get(g).copied() == Some(ARR_ALWAYS)
+                                                            || matches!(ta_facts.returns.get(g), Some(TaLevel::Always(_)))
+                                                    });
+                                                    let rmu = ro
+                                                        || ts.iter().all(|g| {
+                                                            returns.contains(g)
+                                                                || mu_returns.contains(g)
+                                                                || arr_facts.returns.get(g).copied() == Some(ARR_ALWAYS)
+                                                                || arr_facts.returns.get(g).copied() == Some(ARR_MAYBE)
+                                                                || matches!(ta_facts.returns.get(g), Some(TaLevel::Always(_) | TaLevel::Maybe(_)))
+                                                        });
+                                                    (ro, rmu)
+                                                }
+                                                _ => (false, false),
+                                            }
+                                        }
                                         _ => (false, false),
                                     };
                                     st.kill(d.0);
@@ -13056,8 +18774,25 @@ fn infer_param_objects_and_frozen(
                                     }
                                 }
                             }
+                            Inst::CallBuiltin { dst: Some(d), builtin, .. } => {
+                                let is_obj = matches!(
+                                    builtin.as_str(),
+                                    "array.slice" | "array.map" | "array.filter" | "array.concat"
+                                        | "array.toSorted" | "array.flatMap" | "typedarray.subarray" | "typedarray.slice"
+                                );
+                                st.kill(d.0);
+                                if is_obj {
+                                    st.proven.insert(d.0);
+                                    st.mu.insert(d.0);
+                                }
+                            }
                             Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } => {
-                                let is_obj = builtin == "forof.arraySource" || ta_ctor_elem(builtin).is_some();
+                                let is_obj = builtin == "forof.arraySource"
+                                    || ta_ctor_elem(builtin).is_some()
+                                    || matches!(builtin.as_str(), "object.keys" | "object.create" | "array.newLength" | "array.from")
+                                    || builtin.starts_with("error.new:")
+                                    || builtin.starts_with("arraybuffer.new:")
+                                    || builtin.starts_with("typedarray.from:");
                                 st.kill(d.0);
                                 if is_obj {
                                     st.proven.insert(d.0);
@@ -13081,6 +18816,9 @@ fn infer_param_objects_and_frozen(
                             Inst::If { cond, then_body, else_body } => {
                                 let branch = st.pending.get(&cond.0).copied();
                                 let mut else_st = st.clone();
+                                if st.mu.contains(&cond.0) {
+                                    st.proven.insert(cond.0);
+                                }
                                 if let Some((x, is_ne)) = branch {
                                     if is_ne {
                                         if st.mu.contains(&x) {
@@ -13107,7 +18845,7 @@ fn infer_param_objects_and_frozen(
                                     (true, false) => {}
                                 }
                             }
-                            Inst::Loop { cond_body, body, .. } => {
+                            Inst::Loop { cond, cond_body, body, .. } => {
                                 let mut defs = BTreeSet::new();
                                 collect_block_defs(cond_body, &mut defs);
                                 collect_block_defs(body, &mut defs);
@@ -13118,6 +18856,14 @@ fn infer_param_objects_and_frozen(
                                     obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
                                     &mut iter_st, params, mu_params, returns, mu_returns, object_fields, mu_fields, changed,
                                 ) {
+                                    if iter_st.mu.contains(&cond.0) {
+                                        iter_st.proven.insert(cond.0);
+                                    }
+                                    if let Some((x, true)) = iter_st.pending.get(&cond.0).copied() {
+                                        if iter_st.mu.contains(&x) {
+                                            iter_st.proven.insert(x);
+                                        }
+                                    }
                                     walk_joint(
                                         body, fn_id, m, synth_this, classes, arr_facts, ta_facts, obj_family,
                                         obj_field_owners, mu_field_owners, fn_params, by_name, by_class, empty_fresh,
@@ -13303,26 +19049,6 @@ fn infer_param_objects_and_frozen(
 
     // 3) Greatest fixpoint for `unfrozen_params` and `unfrozen_returns`.
     if frozen_tests_on() && frozen_elide_v2_enabled() {
-        let mut returns_non_obj: BTreeSet<u32> = BTreeSet::new();
-        for (f, m) in program.functions.iter().zip(metas.iter()) {
-            if f.is_async || f.is_generator {
-                continue;
-            }
-            let mut flat = Vec::new();
-            flatten_inst(&f.body, &mut flat);
-            let all_non_obj = flat.iter().all(|inst| match inst {
-                Inst::Return { src: None } => true,
-                Inst::Return { src: Some(s) } => {
-                    is_prim_local(s.0, &m.unboxed, &m.int_local, &m.prim_kind) || m.known_prims.contains(&s.0)
-                }
-                _ => true,
-            });
-            if all_non_obj {
-                returns_non_obj.insert(f.id.0);
-            }
-        }
-        facts.returns_non_obj = returns_non_obj;
-
         let mut unfrozen_params: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut unfrozen_returns: BTreeSet<u32> = BTreeSet::new();
         for f in &program.functions {
@@ -13332,17 +19058,70 @@ fn infer_param_objects_and_frozen(
                     unfrozen_params.insert(f.id.0, ps);
                 }
             }
-            if direct_sigs.contains_key(&f.id.0) && !f.is_async && !f.is_generator && always_exits_block(&f.body) {
+            if direct_sigs.contains_key(&f.id.0)
+                && !f.is_async
+                && !f.is_generator
+                && !balanced_arena_fns.contains(&f.id.0)
+                && always_exits_block(&f.body)
+            {
                 unfrozen_returns.insert(f.id.0);
             }
         }
         let nf_set = &facts.never_freezes;
         let rno_set = &facts.returns_non_obj;
+        let flow_ref = &facts.callable_flow;
+        let wild_nf = facts.wild_nf;
+        let all_coercions_nf = facts.all_coercions_nf;
+        let all_sync_iterators_nf = facts.all_sync_iterators_nf;
+        let all_async_iterators_nf = facts.all_async_iterators_nf;
+        let all_tojson_nf = facts.all_tojson_nf;
+        let all_has_instance_nf = facts.all_has_instance_nf;
+        let all_syncgen_nf = facts.all_syncgen_nf;
+        let all_asyncgen_nf = facts.all_asyncgen_nf;
+        let all_own_getters_nf = facts.all_own_getters_nf;
+        let all_own_setters_nf = facts.all_own_setters_nf;
+        let all_getters_nf = facts.all_getters_nf;
+        let all_setters_nf = facts.all_setters_nf;
         for _ in 0..32 {
             let mut changed = false;
             for (f, m) in program.functions.iter().zip(metas.iter()) {
                 let mut unfrozen: BTreeSet<u32> = unfrozen_params.get(&f.id.0).cloned().unwrap_or_default();
                 let mut non_obj: BTreeSet<u32> = BTreeSet::new();
+                let nf_env = NfEnv {
+                    fn_id: f.id.0,
+                    local_class: &m.local_class,
+                    classes,
+                    this_local: m.this_local,
+                    fresh: &m.fresh,
+                    unboxed: &m.unboxed,
+                    int_local: &m.int_local,
+                    prim_kind: &m.prim_kind,
+                    known_prims: &m.known_prims,
+                    known_arrays: &m.known_arrays,
+                    known_typedarrays: &m.known_typedarrays,
+                    sync_acquired_iters: &m.sync_acquired_iters,
+                    plain_objs: &m.plain_objs,
+                    never_freezes: nf_set,
+                    by_name: &by_name,
+                    by_class: &by_class,
+                    getter_fields: &getter_fields,
+                    setter_fields: &setter_fields,
+                    dyn_acc_fields: &dyn_acc_fields,
+                    no_numeric_accessors,
+                    flow: flow_ref,
+                    wild_nf,
+                    all_coercions_nf,
+                    all_sync_iterators_nf,
+                    all_async_iterators_nf,
+                    all_tojson_nf,
+                    all_has_instance_nf,
+                    all_syncgen_nf,
+                    all_asyncgen_nf,
+                    all_own_getters_nf,
+                    all_own_setters_nf,
+                    all_getters_nf,
+                    all_setters_nf,
+                };
                 #[allow(clippy::too_many_arguments)]
                 fn walk_uf(
                     block: &[Inst],
@@ -13352,25 +19131,16 @@ fn infer_param_objects_and_frozen(
                     fn_params: &BTreeMap<u32, Vec<u32>>,
                     by_name: &BTreeMap<u32, Vec<u32>>,
                     by_class: &BTreeMap<(u32, u32), Vec<u32>>,
-                    getter_fields: &BTreeMap<u32, Vec<u32>>,
-                    setter_fields: &BTreeMap<u32, Vec<u32>>,
-                    dyn_acc_fields: &BTreeSet<u32>,
-                    nf_set: &BTreeSet<u32>,
                     rno_set: &BTreeSet<u32>,
-                    no_numeric_accessors: bool,
+                    nf_env: &NfEnv<'_>,
                     unfrozen: &mut BTreeSet<u32>,
                     non_obj: &mut BTreeSet<u32>,
                     unfrozen_params: &mut BTreeMap<u32, BTreeSet<u32>>,
                     unfrozen_returns: &mut BTreeSet<u32>,
                     changed: &mut bool,
-                ) {
-                    let nf = |inst: &Inst| {
-                        inst_never_freezes(
-                            inst, &m.local_class, classes, m.this_local, &m.fresh,
-                            &m.unboxed, &m.int_local, &m.prim_kind, &m.known_prims, &m.known_arrays,
-                            &m.known_typedarrays, nf_set, by_name, by_class, getter_fields, setter_fields,
-                            dyn_acc_fields, no_numeric_accessors,
-                        )
+                ) -> bool {
+                    let nf_local = |inst: &Inst| {
+                        !matches!(inst, Inst::Await { .. } | Inst::Yield { .. }) && inst_never_freezes(inst, nf_env)
                     };
                     let is_no = |l: u32, non_obj: &BTreeSet<u32>| {
                         non_obj.contains(&l)
@@ -13379,7 +19149,33 @@ fn infer_param_objects_and_frozen(
                     };
                     for inst in block {
                         match inst {
-                            Inst::AllocObject { dst, proto: None, .. } | Inst::AllocObject { dst, class_id: Some(_), .. } => {
+                            Inst::Return { src } => {
+                                if unfrozen_returns.contains(&fn_id) && !src.is_some_and(|s| unfrozen.contains(&s.0)) {
+                                    unfrozen_returns.remove(&fn_id);
+                                    *changed = true;
+                                }
+                                return false;
+                            }
+                            Inst::Throw { .. } | Inst::Break { .. } | Inst::Continue { .. } => {
+                                return false;
+                            }
+                            Inst::Await { dst, .. } | Inst::Yield { dst, .. } => {
+                                unfrozen.clear();
+                                if let Some(d) = dst {
+                                    non_obj.remove(&d.0);
+                                }
+                            }
+                            Inst::AllocObject { dst, .. }
+                            | Inst::AllocArray { dst, .. }
+                            | Inst::NewMap { dst }
+                            | Inst::NewSet { dst } => {
+                                unfrozen.insert(dst.0);
+                                non_obj.remove(&dst.0);
+                            }
+                            Inst::ArraySlice { dst, .. } | Inst::ObjectRest { dst, .. } => {
+                                if !nf_local(inst) {
+                                    unfrozen.clear();
+                                }
                                 unfrozen.insert(dst.0);
                                 non_obj.remove(&dst.0);
                             }
@@ -13408,6 +19204,34 @@ fn infer_param_objects_and_frozen(
                             {
                                 unfrozen.insert(obj.0);
                             }
+                            Inst::CallBuiltinStatic { dst, builtin, .. } => {
+                                let fresh_ret = is_fresh_unfrozen_builtin_static(builtin);
+                                if !nf_local(inst) {
+                                    unfrozen.clear();
+                                }
+                                if let Some(d) = dst {
+                                    if fresh_ret {
+                                        unfrozen.insert(d.0);
+                                    } else {
+                                        unfrozen.remove(&d.0);
+                                    }
+                                    non_obj.remove(&d.0);
+                                }
+                            }
+                            Inst::CallBuiltin { dst, builtin, .. } => {
+                                let fresh_ret = is_fresh_unfrozen_builtin(builtin);
+                                if !nf_local(inst) {
+                                    unfrozen.clear();
+                                }
+                                if let Some(d) = dst {
+                                    if fresh_ret {
+                                        unfrozen.insert(d.0);
+                                    } else {
+                                        unfrozen.remove(&d.0);
+                                    }
+                                    non_obj.remove(&d.0);
+                                }
+                            }
                             Inst::CallSpread { dst, callee, .. } => {
                                 let targets: Vec<u32> = match callee {
                                     CalleeRef::Direct { func } => vec![func.0],
@@ -13427,7 +19251,11 @@ fn infer_param_objects_and_frozen(
                                         }
                                     }
                                 }
-                                unfrozen.clear();
+                                if !nf_local(inst) {
+                                    unfrozen.clear();
+                                } else if let Some(d) = dst {
+                                    unfrozen.remove(&d.0);
+                                }
                                 if let Some(d) = dst {
                                     non_obj.remove(&d.0);
                                 }
@@ -13468,14 +19296,22 @@ fn infer_param_objects_and_frozen(
                                 let ret_uf = match callee {
                                     CalleeRef::Direct { func } => unfrozen_returns.contains(&func.0),
                                     CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| unfrozen_returns.contains(&g.0)),
+                                    CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                                        callee_method_targets(recv_class.0, method.0, true, by_name, by_class)
+                                            .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| unfrozen_returns.contains(g)))
+                                    }
                                     _ => false,
                                 };
                                 let ret_no = match callee {
                                     CalleeRef::Direct { func } => rno_set.contains(&func.0),
                                     CalleeRef::Set { funcs } => !funcs.is_empty() && funcs.iter().all(|g| rno_set.contains(&g.0)),
+                                    CalleeRef::Method { recv_class, method, recv_stable: true, .. } if closed_receivers() => {
+                                        callee_method_targets(recv_class.0, method.0, true, by_name, by_class)
+                                            .is_some_and(|ts| !ts.is_empty() && ts.iter().all(|g| rno_set.contains(g)))
+                                    }
                                     _ => false,
                                 };
-                                if nf(inst) {
+                                if nf_local(inst) {
                                     if let Some(d) = dst {
                                         if ret_uf {
                                             unfrozen.insert(d.0);
@@ -13502,24 +19338,34 @@ fn infer_param_objects_and_frozen(
                                     }
                                 }
                             }
-                            Inst::Return { src } => {
-                                if unfrozen_returns.contains(&fn_id) && !src.is_some_and(|s| unfrozen.contains(&s.0)) {
-                                    unfrozen_returns.remove(&fn_id);
-                                    *changed = true;
-                                }
-                            }
                             Inst::If { then_body, else_body, .. } => {
                                 let mut t = unfrozen.clone();
                                 let mut e = unfrozen.clone();
                                 let mut tn = non_obj.clone();
                                 let mut en = non_obj.clone();
-                                walk_uf(then_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut t, &mut tn, unfrozen_params, unfrozen_returns, changed);
-                                walk_uf(else_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut e, &mut en, unfrozen_params, unfrozen_returns, changed);
-                                *unfrozen = t.intersection(&e).copied().collect();
-                                *non_obj = tn.intersection(&en).copied().collect();
+                                let t_live = walk_uf(then_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut t, &mut tn, unfrozen_params, unfrozen_returns, changed);
+                                let e_live = walk_uf(else_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut e, &mut en, unfrozen_params, unfrozen_returns, changed);
+                                match (t_live, e_live) {
+                                    (true, true) => {
+                                        *unfrozen = t.intersection(&e).copied().collect();
+                                        *non_obj = tn.intersection(&en).copied().collect();
+                                    }
+                                    (true, false) => {
+                                        *unfrozen = t;
+                                        *non_obj = tn;
+                                    }
+                                    (false, true) => {
+                                        *unfrozen = e;
+                                        *non_obj = en;
+                                    }
+                                    (false, false) => return false,
+                                }
                             }
                             Inst::Loop { cond_body, body, .. } => {
-                                let loop_nf = cond_body.iter().all(&nf) && body.iter().all(&nf);
+                                let backedge_nf = block_loop_nf(cond_body, 0, false, &nf_local)
+                                    && block_loop_nf(body, 0, false, &nf_local);
+                                let after_nf = block_loop_nf(cond_body, 0, true, &nf_local)
+                                    && block_loop_nf(body, 0, true, &nf_local);
                                 let one_shot = is_one_shot_loop(cond_body, body);
                                 let mut defs = BTreeSet::new();
                                 collect_block_defs(cond_body, &mut defs);
@@ -13527,28 +19373,32 @@ fn infer_param_objects_and_frozen(
                                 if one_shot {
                                     let mut b_u = unfrozen.clone();
                                     let mut b_n = non_obj.clone();
-                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
                                     for d in &defs {
                                         non_obj.remove(d);
                                     }
-                                    if loop_nf {
+                                    if after_nf {
                                         for d in &defs {
                                             unfrozen.remove(d);
                                         }
                                     } else {
                                         unfrozen.clear();
                                     }
-                                } else if loop_nf {
+                                } else if backedge_nf {
                                     for d in &defs {
                                         non_obj.remove(d);
                                         unfrozen.remove(d);
                                     }
                                     let mut c_u = unfrozen.clone();
                                     let mut c_n = non_obj.clone();
-                                    walk_uf(cond_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
-                                    let mut b_u = c_u.clone();
-                                    let mut b_n = c_n.clone();
-                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                    if walk_uf(cond_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed) {
+                                        let mut b_u = c_u.clone();
+                                        let mut b_n = c_n.clone();
+                                        walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                    }
+                                    if !after_nf {
+                                        unfrozen.clear();
+                                    }
                                 } else {
                                     for d in &defs {
                                         non_obj.remove(d);
@@ -13556,19 +19406,20 @@ fn infer_param_objects_and_frozen(
                                     unfrozen.clear();
                                     let mut c_u = BTreeSet::new();
                                     let mut c_n = non_obj.clone();
-                                    walk_uf(cond_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
-                                    let mut b_u = BTreeSet::new();
-                                    let mut b_n = c_n.clone();
-                                    walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                    if walk_uf(cond_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed) {
+                                        let mut b_u = BTreeSet::new();
+                                        let mut b_n = c_n.clone();
+                                        walk_uf(body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut b_u, &mut b_n, unfrozen_params, unfrozen_returns, changed);
+                                    }
                                 }
                             }
                             Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
-                                let try_nf = try_body.iter().all(&nf);
+                                let try_nf = try_body.iter().all(&nf_local);
                                 let mut try_defs = BTreeSet::new();
                                 collect_block_defs(try_body, &mut try_defs);
                                 let mut t_u = unfrozen.clone();
                                 let mut t_n = non_obj.clone();
-                                walk_uf(try_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut t_u, &mut t_n, unfrozen_params, unfrozen_returns, changed);
+                                walk_uf(try_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut t_u, &mut t_n, unfrozen_params, unfrozen_returns, changed);
 
                                 let mut c_u = if try_nf {
                                     let mut c = unfrozen.clone();
@@ -13581,10 +19432,10 @@ fn infer_param_objects_and_frozen(
                                 let mut c_n = non_obj.clone();
                                 for d in &try_defs { c_n.remove(d); }
                                 if let Some(v) = catch_var { c_n.remove(&v.0); }
-                                let catch_nf = catch_body.iter().all(&nf);
+                                let catch_nf = catch_body.iter().all(&nf_local);
                                 let mut catch_defs = BTreeSet::new();
                                 collect_block_defs(catch_body, &mut catch_defs);
-                                walk_uf(catch_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
+                                walk_uf(catch_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut c_u, &mut c_n, unfrozen_params, unfrozen_returns, changed);
 
                                 let mut f_u = if try_nf && catch_nf {
                                     let mut fu = unfrozen.clone();
@@ -13599,12 +19450,15 @@ fn infer_param_objects_and_frozen(
                                 for d in &try_defs { f_n.remove(d); }
                                 for d in &catch_defs { f_n.remove(d); }
                                 if let Some(v) = catch_var { f_n.remove(&v.0); }
-                                walk_uf(finally_body, fn_id, m, classes, fn_params, by_name, by_class, getter_fields, setter_fields, dyn_acc_fields, nf_set, rno_set, no_numeric_accessors, &mut f_u, &mut f_n, unfrozen_params, unfrozen_returns, changed);
+                                let f_live = walk_uf(finally_body, fn_id, m, classes, fn_params, by_name, by_class, rno_set, nf_env, &mut f_u, &mut f_n, unfrozen_params, unfrozen_returns, changed);
+                                if !f_live {
+                                    return false;
+                                }
                                 *unfrozen = f_u;
                                 *non_obj = f_n;
                             }
                             _ => {
-                                if nf(inst) {
+                                if nf_local(inst) {
                                     if let Some(d) = inst_def(inst) {
                                         unfrozen.remove(&d);
                                         non_obj.remove(&d);
@@ -13618,11 +19472,11 @@ fn infer_param_objects_and_frozen(
                             }
                         }
                     }
+                    true
                 }
                 walk_uf(
-                    &f.body, f.id.0, m, classes, &fn_params, &by_name, &by_class, &getter_fields,
-                    &setter_fields, &dyn_acc_fields, nf_set, rno_set, no_numeric_accessors,
-                    &mut unfrozen, &mut non_obj, &mut unfrozen_params, &mut unfrozen_returns, &mut changed,
+                    &f.body, f.id.0, m, classes, &fn_params, &by_name, &by_class, rno_set,
+                    &nf_env, &mut unfrozen, &mut non_obj, &mut unfrozen_params, &mut unfrozen_returns, &mut changed,
                 );
             }
             if !changed {
@@ -13710,22 +19564,57 @@ fn infer_param_objects_and_frozen(
         facts.unfrozen_returns = unfrozen_returns;
     }
 
-    if std::env::var("TSAOT_PARAM_OBJECTS_LOG").as_deref() == Ok("1") {
+    let log_lvl = std::env::var("TSAOT_PARAM_OBJECTS_LOG").ok();
+    if matches!(log_lvl.as_deref(), Some("1" | "2")) {
         let n_obj_p: usize = facts.params.values().map(|s| s.len()).sum();
+        let n_mu_p: usize = facts.mu_params.values().map(|s| s.len()).sum();
         let n_uf_p: usize = facts.unfrozen_params.values().map(|s| s.len()).sum();
         eprintln!(
-            "[param-objects] no_num_acc={} never_freezes={}/{} obj_fields={} obj_params={} ({} fns) returns={} unfrozen_params={} ({} fns) unfrozen_returns={}",
+            "[param-objects] no_num_acc={} wild_nf={} coerce={} sync_iter={} async_iter={} own_get={} own_set={} get={} set={} never_freezes={}/{} obj_fields={} mu_fields={} obj_params={} ({} fns) mu_params={} returns={} unfrozen_params={} ({} fns) unfrozen_returns={}",
             facts.no_numeric_accessors,
+            facts.wild_nf,
+            facts.all_coercions_nf,
+            facts.all_sync_iterators_nf,
+            facts.all_async_iterators_nf,
+            facts.all_own_getters_nf,
+            facts.all_own_setters_nf,
+            facts.all_getters_nf,
+            facts.all_setters_nf,
             facts.never_freezes.len(),
             program.functions.len(),
             facts.object_fields.len(),
+            facts.maybe_undef_object_fields.len(),
             n_obj_p,
             facts.params.len(),
+            n_mu_p,
             facts.returns.len(),
             n_uf_p,
             facts.unfrozen_params.len(),
             facts.unfrozen_returns.len(),
         );
+        if log_lvl.as_deref() == Some("2") {
+            let nf = &facts.never_freezes;
+            let show_bad = |label: &str, s: &BTreeSet<u32>| {
+                let bad: Vec<u32> = s.iter().copied().filter(|&x| !cf_is_func(x) || !nf.contains(&x)).take(10).collect();
+                let has_wild_src = s.contains(&CF_WILD_SRC);
+                let has_freezer = s.contains(&CF_FREEZER);
+                let has_gt = s.contains(&CF_GLOBAL_THIS);
+                if !bad.is_empty() || has_wild_src || has_freezer || has_gt {
+                    eprintln!("[param-objects]   bad {} (len={}, wild_src={}, freezer={}, gt={}): {:?}", label, s.len(), has_wild_src, has_freezer, has_gt, bad);
+                }
+            };
+            show_bad("wild", &facts.callable_flow.wild);
+            show_bad("dyn_prop_fn", &facts.callable_flow.dyn_prop_fn);
+            show_bad("coercion_fns", &facts.callable_flow.coercion_fns);
+            show_bad("sync_iter_fns", &facts.callable_flow.sync_iter_fns);
+            show_bad("async_iter_fns", &facts.callable_flow.async_iter_fns);
+            show_bad("dyn_getters", &facts.callable_flow.dyn_getters);
+            show_bad("dyn_setters", &facts.callable_flow.dyn_setters);
+            let bad_cg: Vec<u32> = getter_fields.values().flatten().copied().filter(|g| !nf.contains(g)).take(10).collect();
+            let bad_cs: Vec<u32> = setter_fields.values().flatten().copied().filter(|g| !nf.contains(g)).take(10).collect();
+            if !bad_cg.is_empty() { eprintln!("[param-objects]   bad class_getters: {:?}", bad_cg); }
+            if !bad_cs.is_empty() { eprintln!("[param-objects]   bad class_setters: {:?}", bad_cs); }
+        }
     }
     facts
 }
@@ -14092,7 +19981,7 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
     collect_non_numeric_consts(&f.body, &mut non_numeric);
     let definite_number = |id: u32| prim.contains(&id) && !maybe_undef.contains(&id) && !non_numeric.contains(&id);
     let mut nb: BTreeSet<u32> = BTreeSet::new();
-    let mut obs = |id: u32, nb: &mut BTreeSet<u32>| {
+    let obs = |id: u32, nb: &mut BTreeSet<u32>| {
         if maybe_undef.contains(&id) {
             nb.insert(id);
         }
@@ -18713,6 +24602,7 @@ fn emit_i64_function(
         fact_tas: BTreeMap::new(),
         entry_leave: None,
         entry_epure_ret: false,
+        entry_guards: std::cell::RefCell::new(EntryGuards::default()),
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -18984,6 +24874,7 @@ fn emit_f64_function(
         fact_tas: BTreeMap::new(),
         entry_leave: None,
         entry_epure_ret: false,
+        entry_guards: std::cell::RefCell::new(EntryGuards::default()),
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -19196,6 +25087,7 @@ fn emit_function(
         fact_tas: BTreeMap::new(),
             entry_leave: None,
         entry_epure_ret: false,
+        entry_guards: std::cell::RefCell::new(EntryGuards::default()),
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -19296,6 +25188,7 @@ fn emit_function(
         fact_tas: BTreeMap::new(),
             entry_leave: None,
         entry_epure_ret: false,
+        entry_guards: std::cell::RefCell::new(EntryGuards::default()),
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -19396,6 +25289,7 @@ fn emit_function(
         fact_tas: BTreeMap::new(),
             entry_leave: None,
         entry_epure_ret: false,
+        entry_guards: std::cell::RefCell::new(EntryGuards::default()),
             label_ctr: std::cell::Cell::new(900000),
             loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -19783,6 +25677,7 @@ fn emit_function(
         fact_tas,
         entry_leave: None,
         entry_epure_ret: false,
+        entry_guards: std::cell::RefCell::new(EntryGuards::default()),
         label_ctr: std::cell::Cell::new(900000),
         loop_labels: std::cell::RefCell::new(Vec::new()),
         switch_depth: std::cell::Cell::new(0),
@@ -21175,26 +27070,63 @@ fn guard_noreturn(hint: &Option<HintGuard>, obj: &str, c: u32) -> bool {
         && typed_slow_guard_for(obj, c) == "0"
 }
 fn receiver_guard(obj: &str, hint: &Option<HintGuard>, c: u32, classes: &BTreeMap<u32, &ClassDef>) -> String {
+    receiver_guard_ex(obj, hint, c, classes, false)
+}
+fn receiver_guard_ex(
+    obj: &str,
+    hint: &Option<HintGuard>,
+    c: u32,
+    classes: &BTreeMap<u32, &ClassDef>,
+    obj_proven: bool,
+) -> String {
     if classes.get(&c).is_some_and(|cd| fast_internal_ctx(cd)) {
         return "0".to_string();
     }
     match hint {
         None => typed_slow_guard_for(obj, c),
-        Some(HintGuard::Root | HintGuard::Object) => format!("!ts_is_obj({}) || ({})", obj, typed_slow_guard_for(obj, c)),
-        Some(HintGuard::Leaf(d)) => format!(
-            "!ts_is_obj({o}) || ts_obj_proto((const ts_object*)ts_obj_ptr({o})) != CLASS_PROTO[{d}] || ({g})",
-            o = obj,
-            d = d,
-            g = typed_slow_guard(obj)
-        ),
+        Some(HintGuard::Root | HintGuard::Object) => {
+            if obj_proven {
+                typed_slow_guard_for(obj, c)
+            } else {
+                format!("!ts_is_obj({}) || ({})", obj, typed_slow_guard_for(obj, c))
+            }
+        }
+        Some(HintGuard::Leaf(d)) => {
+            if obj_proven {
+                format!(
+                    "ts_obj_proto((const ts_object*)ts_obj_ptr({o})) != CLASS_PROTO[{d}] || ({g})",
+                    o = obj,
+                    d = d,
+                    g = typed_slow_guard(obj)
+                )
+            } else {
+                format!(
+                    "!ts_is_obj({o}) || ts_obj_proto((const ts_object*)ts_obj_ptr({o})) != CLASS_PROTO[{d}] || ({g})",
+                    o = obj,
+                    d = d,
+                    g = typed_slow_guard(obj)
+                )
+            }
+        }
         // a class index in the declaring class's interval is a sized,
         // unrelinked instance of it or a subclass: the flag adds nothing
-        Some(HintGuard::Range { lo, span }) => format!(
-            "!ts_is_obj({o}) || (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) >= {span}u",
-            o = obj,
-            lo = lo,
-            span = span
-        ),
+        Some(HintGuard::Range { lo, span }) => {
+            if obj_proven {
+                format!(
+                    "(uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) >= {span}u",
+                    o = obj,
+                    lo = lo,
+                    span = span
+                )
+            } else {
+                format!(
+                    "!ts_is_obj({o}) || (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) >= {span}u",
+                    o = obj,
+                    lo = lo,
+                    span = span
+                )
+            }
+        }
     }
 }
 
@@ -30747,6 +36679,8 @@ struct TaLoopPlan {
     ind: u32,
     /// the loop's step: `i++` is 1, `i += c` a positive integral constant
     step: u64,
+    /// true when the update is `i = (i + c) | 0` (int32-coerced); prefix bound is clamped so `i + c` cannot wrap int32.
+    int32_step: bool,
     bound: TaBound,
     views: Vec<(u32, u8)>,
     /// the index locals `i + off` defined at the body's top level, with their offsets
@@ -30759,10 +36693,10 @@ struct TaLoopPlan {
 /// The counted-loop shape the typed-array optimizations rely on: the exporter lowers the
 /// update into `cond_body`'s first instruction (an `If` on the first-iteration flag whose
 /// else arm increments `i`), then clears the flag and computes `cond = i < bound`. The
-/// induction local, the step (`i++` is 1, `i += c` a positive integral constant) and the
-/// bound; None for any other loop.
-fn ta_loop_induction(cond: u32, cond_body: &[Inst], ctx: &Ctx, hoisted: &[(u32, u8)]) -> Option<(u32, u64, TaBound)> {
-    // the update: If { first, then: [], else: [.., t = i + one, i = t] }
+/// induction local, the step (`i++` is 1, `i += c` a positive integral constant), the
+/// bound, and whether the step is int32-coerced (`(i + c) | 0`); None for any other loop.
+fn ta_loop_induction(cond: u32, cond_body: &[Inst], ctx: &Ctx, hoisted: &[(u32, u8)]) -> Option<(u32, u64, TaBound, bool)> {
+    // the update: If { first, then: [], else: [.., t = i + one (| 0), i = t] }
     let Inst::If { then_body, else_body, .. } = cond_body.first()? else { return None };
     if !then_body.is_empty() || else_body.is_empty() {
         return None;
@@ -30772,29 +36706,72 @@ fn ta_loop_induction(cond: u32, cond_body: &[Inst], ctx: &Ctx, hoisted: &[(u32, 
     if !ctx.int_local.contains(&ind) {
         return None;
     }
-    // the step: `i++`, `i += 1` or `i += c` with a positive integral constant c
+    // the step: `i++`, `i += 1`, `i += c`, or `i = (i + c) | 0` with a positive integral constant c
     let mut step_consts: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut step: Option<u64> = None;
-    for inst in else_body {
+    let mut zero_consts: BTreeSet<u32> = BTreeSet::new();
+    let mut add_steps: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut or0_steps: BTreeMap<u32, u64> = BTreeMap::new();
+    let clear_temp = |d: u32,
+                      sc: &mut BTreeMap<u32, u64>,
+                      zc: &mut BTreeSet<u32>,
+                      ad: &mut BTreeMap<u32, u64>,
+                      or: &mut BTreeMap<u32, u64>| {
+        sc.remove(&d);
+        zc.remove(&d);
+        ad.remove(&d);
+        or.remove(&d);
+    };
+    for (idx, inst) in else_body.iter().enumerate() {
+        let is_last = idx + 1 == else_body.len();
         match inst {
-            Inst::Const { dst, value: ConstVal::Num { value } } if *value >= 1.0 && *value < 4294967296.0 && value.fract() == 0.0 => {
+            Inst::Const { dst, value: ConstVal::Num { value } } if *value == 0.0 => {
+                clear_temp(dst.0, &mut step_consts, &mut zero_consts, &mut add_steps, &mut or0_steps);
+                zero_consts.insert(dst.0);
+            }
+            Inst::Const { dst, value: ConstVal::Num { value } }
+                if *value >= 1.0 && *value < 4294967296.0 && value.fract() == 0.0 =>
+            {
+                clear_temp(dst.0, &mut step_consts, &mut zero_consts, &mut add_steps, &mut or0_steps);
                 step_consts.insert(dst.0, *value as u64);
             }
-            Inst::Copy { dst, .. } if dst.0 != ind => {}
-            Inst::Copy { dst, .. } if dst.0 == ind => {}
-            Inst::BinOp { dst, op, lhs, rhs } if dst.0 == t.0 && op == "+" => {
-                step = if lhs.0 == ind {
+            Inst::Copy { dst, .. } if dst.0 != ind => {
+                clear_temp(dst.0, &mut step_consts, &mut zero_consts, &mut add_steps, &mut or0_steps);
+            }
+            Inst::Copy { dst, .. } if dst.0 == ind && is_last => {}
+            Inst::BinOp { dst, op, lhs, rhs } if op == "+" => {
+                let s = if lhs.0 == ind {
                     step_consts.get(&rhs.0).copied()
                 } else if rhs.0 == ind {
                     step_consts.get(&lhs.0).copied()
                 } else {
                     None
                 };
+                let Some(s) = s else { return None };
+                clear_temp(dst.0, &mut step_consts, &mut zero_consts, &mut add_steps, &mut or0_steps);
+                add_steps.insert(dst.0, s);
+            }
+            Inst::BinOp { dst, op, lhs, rhs } if op == "|" => {
+                let s = if zero_consts.contains(&rhs.0) {
+                    add_steps.get(&lhs.0).copied()
+                } else if zero_consts.contains(&lhs.0) {
+                    add_steps.get(&rhs.0).copied()
+                } else {
+                    None
+                };
+                let Some(s) = s.filter(|&s| s < 2147483648) else { return None };
+                clear_temp(dst.0, &mut step_consts, &mut zero_consts, &mut add_steps, &mut or0_steps);
+                or0_steps.insert(dst.0, s);
             }
             _ => return None,
         }
     }
-    let step = step?;
+    let (step, int32_step) = if let Some(&s) = add_steps.get(&t.0) {
+        (s, false)
+    } else if let Some(&s) = or0_steps.get(&t.0) {
+        (s, true)
+    } else {
+        return None;
+    };
     // the condition: `cond = i < bound`, after the flag is cleared
     let mut consts: BTreeMap<u32, f64> = BTreeMap::new();
     let mut lens: BTreeMap<u32, u32> = BTreeMap::new();
@@ -30833,7 +36810,7 @@ fn ta_loop_induction(cond: u32, cond_body: &[Inst], ctx: &Ctx, hoisted: &[(u32, 
         }
     }
     let bound = bound?;
-    Some((ind, step, bound))
+    Some((ind, step, bound, int32_step))
 }
 
 /// Recognize a `for (let i = ...; i < bound; i++)` loop over hoisted typed-array
@@ -30847,7 +36824,7 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
     if !ta_loops_enabled() || hoisted.is_empty() {
         return None;
     }
-    let (ind, step, bound) = ta_loop_induction(cond, cond_body, ctx, hoisted)?;
+    let (ind, step, bound, int32_step) = ta_loop_induction(cond, cond_body, ctx, hoisted)?;
     // nothing in the loop assigns the induction local (outside the update) or
     // the bound local
     let mut flat: Vec<&Inst> = Vec::new();
@@ -30973,15 +36950,25 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
                     }
                 }
                 Inst::LoadIndex { dst, arr, index, elem } => {
-                    if *elem == 0 || !index_ok(w, index.0) || !ctx.unboxed.contains(&dst.0) {
+                    if *elem == 0 || !ctx.unboxed.contains(&dst.0) {
                         return false;
                     }
                     match hoisted.iter().find(|(a, _)| *a == arr.0) {
                         Some(&(a, e)) if e == *elem - 1 => {
-                            if !w.views.iter().any(|(v, _)| *v == a) {
-                                w.views.push((a, e));
+                            if index_ok(w, index.0) {
+                                if !w.views.iter().any(|(v, _)| *v == a) {
+                                    w.views.push((a, e));
+                                }
+                                note_access(w, a, index.0);
+                            } else if ctx.int_local.contains(&index.0) {
+                                // Auxiliary table lookup (e.g. `table[ch]`): guard view non-null at
+                                // prefix entry so the read cannot throw, while keeping its bounds check.
+                                if !w.views.iter().any(|(v, _)| *v == a) {
+                                    w.views.push((a, e));
+                                }
+                            } else {
+                                return false;
                             }
-                            note_access(w, a, index.0);
                         }
                         _ => return false,
                     }
@@ -31016,7 +37003,7 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
                         return false;
                     }
                 }
-                Inst::Break { up: 0 } => {}
+                Inst::Break { up: 0 } | Inst::Continue { up: 0 } => {}
                 Inst::CallBuiltinStatic { dst: Some(d), builtin, args } if builtin == "math.imul" => {
                     if !ctx.unboxed.contains(&d.0) || args.iter().any(|a| !ctx.unboxed.contains(&a.0)) {
                         return false;
@@ -31041,12 +37028,12 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
     if !walk(body, &mut w, true) {
         return None;
     }
-    if views.is_empty() {
+    if views.is_empty() || clamps.is_empty() {
         return None;
     }
     // only the offsets of indices that are used
     offsets.retain(|(l, _)| clamps.iter().any(|(_, i)| *i == Some(*l)));
-    Some(TaLoopPlan { ind, step, bound, views, offsets, clamps })
+    Some(TaLoopPlan { ind, step, int32_step, bound, views, offsets, clamps })
 }
 
 /// The prefix loop of a simple typed-array loop: once the views exist (and the
@@ -31104,6 +37091,10 @@ fn emit_ta_prefix_loop(s: &mut String, plan: &TaLoopPlan, body: &[Inst], ctx: &C
     }
     if range_flag.is_some() {
         s.push_str("    }\n");
+    }
+    if plan.int32_step {
+        let max_i32 = (2147483648u64 - plan.step) as u32;
+        let _ = writeln!(s, "    if (_te{t} > {m}u) _te{t} = {m}u;", t = top, m = max_i32);
     }
     let inc = if plan.step == 1 { format!("d{}++", i) } else { format!("d{} += {}", i, plan.step) };
     let _ = writeln!(s, "    for (; (unsigned long long)d{i} < (unsigned long long)_te{t}; {inc}) {{", i = i, t = top, inc = inc);
@@ -31165,7 +37156,10 @@ fn ta_range_flags(s: &mut String, cond: u32, cond_body: &[Inst], body: &[Inst], 
     if hoisted_now.is_empty() {
         return keys;
     }
-    let Some((ind, step, bound)) = ta_loop_induction(cond, cond_body, ctx, &hoisted_now) else { return keys };
+    let Some((ind, step, bound, int32_step)) = ta_loop_induction(cond, cond_body, ctx, &hoisted_now) else { return keys };
+    if int32_step {
+        return keys;
+    }
     let vt = |a: u32| -> u32 { ctx.ta_hoisted.borrow().get(&a).map_or(top, |(_, t)| *t) };
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&cond_body[1..], &mut flat);
@@ -35558,10 +41552,19 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     false,
                 ),
                 // (an empty array answers before fromIndex is converted)
+                "array.indexOf" if args.len() == 1 => (
+                    format!("ts_array_indexof_fast({}, {})", r, v(0)),
+                    true,
+                ),
                 "array.indexOf" => (
                     format!("{}ts_array_indexof({}, {}, {}, {})", boxed_from("-1.0 : "), r, v(0), n(1), has(1)),
                     true,
                 ),
+                "array.includes" if args.len() == 1 => wrap_bool(format!(
+                    "ts_array_includes_fast({}, {})",
+                    r,
+                    v(0)
+                )),
                 "array.includes" => wrap_bool(format!(
                     "{}ts_array_includes({}, {}, {}, {})",
                     boxed_from("0 : "),
@@ -36295,9 +42298,31 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // method's this) routes `this.field` through ts_get. The
                     // g_typed_slow gate keeps the direct struct path for every
                     // program that never creates one.
+                    let entry_mode = ctx.entry_leave.is_some() && closed_no_proto_escape();
+                    let entry_obj_ok = entry_mode && ctx.entry_guards.borrow().objs.contains(&obj.0);
+                    let entry_range_ok = entry_mode && match &hinted {
+                        Some(HintGuard::Range { lo, span }) => ctx.entry_guards.borrow().covers_range(obj.0, *lo, *span),
+                        _ => false,
+                    };
+                    let obj_proven = ctx.narrowed_obj_fields.contains(&load_addr)
+                        || ctx.fresh_objects.contains(&obj.0)
+                        || entry_obj_ok;
                     let narrowed_ok = narrowed_class_covers(ctx, load_addr, c)
-                        || (ctx.narrowed_obj_fields.contains(&load_addr) && guard_noreturn(&hinted, &obj_name, c));
-                    let guard = if field_guard_proven || narrowed_ok || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
+                        || entry_range_ok
+                        || (obj_proven && guard_noreturn(&hinted, &obj_name, c));
+                    let guard = if field_guard_proven || narrowed_ok || measure_unguarded() {
+                        "0".into()
+                    } else {
+                        receiver_guard_ex(&obj_name, &hinted, c, ctx.classes, obj_proven)
+                    };
+                    if entry_mode {
+                        let mut eg = ctx.entry_guards.borrow_mut();
+                        match &hinted {
+                            Some(HintGuard::Range { lo, span }) => eg.record_range(obj.0, *lo, *span),
+                            Some(HintGuard::Root | HintGuard::Object | HintGuard::Leaf(_)) => eg.record_obj(obj.0),
+                            None => {}
+                        }
+                    }
                     // a hinted receiver may be null or undefined, and so may a
                     // method's `this` once it can be called bare: the read throws
                     // (the frozen emitter's ts_get under TSAOT_TYPED_SLOW=0)
@@ -36518,9 +42543,15 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // frozen instance throws as strict JS does (the dynamic
                     // paths test the same bit before they store).
                     let obj_name = ctx.val(obj.0);   // boxed: a lie can leave a number behind a class type
+                    let obj_proven = ctx.narrowed_obj_fields.contains(&addr)
+                        || ctx.fresh_objects.contains(&obj.0);
                     let narrowed_ok = narrowed_class_covers(ctx, addr, c)
-                        || (ctx.narrowed_obj_fields.contains(&addr) && guard_noreturn(&hinted, &obj_name, c));
-                    let guard = if field_guard_proven || narrowed_ok || measure_unguarded() { "0".into() } else { receiver_guard(&obj_name, &hinted, c, ctx.classes) };
+                        || (obj_proven && guard_noreturn(&hinted, &obj_name, c));
+                    let guard = if field_guard_proven || narrowed_ok || measure_unguarded() {
+                        "0".into()
+                    } else {
+                        receiver_guard_ex(&obj_name, &hinted, c, ctx.classes, obj_proven)
+                    };
                     // Two tests, in this order: a receiver that is not the struct takes the generic store
                     // (which answers for whatever it is, a frozen object and undefined among them: the frozen
                     // bit is read off a struct only, never off a value that may be no object), then a frozen

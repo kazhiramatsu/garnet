@@ -25,7 +25,8 @@ declare global {
 
 /** Makes the graph reachable from `graph` immutable and returns `graph`. */
 export function publish<T>(graph: T): T {
-  return __garnet.publish(graph) as T;
+  __garnet.publish(graph);
+  return graph;
 }
 
 /** Whether `value` is a primitive or an object a `publish` has reached. */

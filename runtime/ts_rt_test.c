@@ -1299,7 +1299,8 @@ int main(){
      ((ts_map*)ts_ptr(hash_map))->index_cap>=2048 &&
      ts_to_num(ts_map_get(hash_map,ts_num(1777)))==5331);
   CK("set open-addressing index",
-     ((ts_set_t*)ts_ptr(hash_set))->index!=NULL &&
+     ((ts_set_t*)ts_ptr(hash_set))->index_cap != 0 &&
+     ((ts_set_t*)ts_ptr(hash_set))->index != NULL &&
      ts_set_has(hash_set,ts_num(1777)));
   for (int i=0;i<2048;i+=2){
     ts_map_delete(hash_map,ts_num((double)i));
@@ -1334,7 +1335,8 @@ int main(){
     pos = ts_map_cursor_next(m, last, pos);
     last = ts_map_cursor_order(m, pos);
     CK("implicit ids survive clear without an order buffer",
-       !((ts_map*)ts_ptr(m))->iteration_order && !((ts_set_t*)ts_ptr(st))->iteration_order &&
+       !ts_mapset_has_explicit_order((const ts_gc_header*)ts_ptr(m)) &&
+       !ts_mapset_has_explicit_order((const ts_gc_header*)ts_ptr(st)) &&
        pos == 0 && ts_map_cursor_val(m, pos) == ts_num(40));
     ts_map_delete(m, ts_num(4));
     for (int i=0; i<100; i++) ts_set_delete(st, ts_num(i));
@@ -2527,7 +2529,8 @@ int main(){
         if (shared_iter_check_map(m) != 0) iter_bad |= 4;
         if (shared_iter_keys_count(m) != 2400) iter_bad |= 8;
       }
-      if (((ts_map*)ts_ptr(m))->iteration_order || ((ts_set_t*)ts_ptr(st))->iteration_order) iter_bad |= 16;
+      if (ts_mapset_has_explicit_order((const ts_gc_header*)ts_ptr(m)) ||
+          ts_mapset_has_explicit_order((const ts_gc_header*)ts_ptr(st))) iter_bad |= 16;
     }
     if (iter_bad) printf("    (iteration flags %d)\n", iter_bad);
     CK("shared worker: the published Map and Set iterate in the identity order with nothing stored in the shared cells, after another process iterated them", ok && !iter_bad);
@@ -2668,7 +2671,7 @@ int main(){
     ts_weakset_proto_init();
     tsv ap = ts_array_proto();
     CK("compact Array/Map/Set/String cell sizes",
-       sizeof(ts_array) == 48 && sizeof(ts_map) == 96 && sizeof(ts_set_t) == 80 && sizeof(ts_string) == 32);
+       sizeof(ts_array) == 48 && sizeof(ts_map) == 64 && sizeof(ts_set_t) == 48 && sizeof(ts_string) == 32);
     CK("Array.prototype is an Array inheriting from Object.prototype",
        ts_is_array(ap) && ts_strict_eq(ts_get_proto(ap), ts_object_proto()));
     tsv a = ts_new_array(0), m = ts_new_map(), wm = ts_new_weakmap(), s = ts_new_set(), ws = ts_new_weakset();
@@ -2694,6 +2697,60 @@ int main(){
     int restore_ok = ts_strict_eq(ts_get_proto(a), ts_array_proto());
     ts_gc_unroot(6);
     CK("compact Array/Map/Set default and custom prototypes", def_ok && custom_ok && restore_ok);
+  }
+  /* Payload freelist epoch/cursor guard: growing an old Map after a minor GC must not
+     alias a newly allocated young Map's backing buffer when the block's cursor resets. */
+  {
+    tsv old_maps = ts_new_array(0); ts_gc_root(&old_maps);
+    for (int i = 0; i < 64; i++){
+      tsv m = ts_new_map(); ts_gc_root(&m);
+      for (int k = 0; k < 20; k++){
+        char kb[16]; int kl = snprintf(kb, sizeof kb, "k%d_%d", i, k);
+        ts_map_set(m, ts_new_string(kb, (uint32_t)kl), ts_num((double)(i * 100 + k)));
+      }
+      ts_array_push(old_maps, m);
+      ts_gc_unroot(1);
+    }
+    ts_gc_collect_young(); /* old_maps and its Maps + payloads are now old in an older epoch */
+    /* Grow old maps (freeing old payloads from the prior epoch), allocate young maps of the
+       same size class, and force block rescans in the new epoch. */
+    tsv young_maps = ts_new_array(0); ts_gc_root(&young_maps);
+    for (int i = 0; i < 64; i++){
+      tsv om = ts_array_get(old_maps, (uint32_t)i);
+      for (int k = 20; k < 60; k++){
+        char kb[16]; int kl = snprintf(kb, sizeof kb, "k%d_%d", i, k);
+        ts_map_set(om, ts_new_string(kb, (uint32_t)kl), ts_num((double)(i * 100 + k)));
+      }
+      for (int j = 0; j < 4; j++){
+        tsv ym = ts_new_map(); ts_gc_root(&ym);
+        for (int k = 0; k < 20; k++){
+          char kb[16]; int kl = snprintf(kb, sizeof kb, "y%d_%d_%d", i, j, k);
+          ts_map_set(ym, ts_new_string(kb, (uint32_t)kl), ts_num((double)(i * 1000 + j * 100 + k)));
+        }
+        ts_array_push(young_maps, ym);
+        ts_gc_unroot(1);
+      }
+    }
+    int alias_bad = 0;
+    for (int i = 0; i < 64 && !alias_bad; i++){
+      tsv om = ts_array_get(old_maps, (uint32_t)i);
+      for (int k = 0; k < 60; k++){
+        char kb[16]; int kl = snprintf(kb, sizeof kb, "k%d_%d", i, k);
+        tsv v = ts_map_get(om, ts_new_string(kb, (uint32_t)kl));
+        if (!ts_is_num(v) || ts_to_num(v) != (double)(i * 100 + k)){ alias_bad = 1; break; }
+      }
+    }
+    for (int idx = 0; idx < 256 && !alias_bad; idx++){
+      int i = idx / 4, j = idx % 4;
+      tsv ym = ts_array_get(young_maps, (uint32_t)idx);
+      for (int k = 0; k < 20; k++){
+        char kb[16]; int kl = snprintf(kb, sizeof kb, "y%d_%d_%d", i, j, k);
+        tsv v = ts_map_get(ym, ts_new_string(kb, (uint32_t)kl));
+        if (!ts_is_num(v) || ts_to_num(v) != (double)(i * 1000 + j * 100 + k)){ alias_bad = 1; break; }
+      }
+    }
+    ts_gc_unroot(2);
+    CK("payload freelist respects epoch/cursor across minor GC (no aliasing)", !alias_bad);
   }
   printf("\n%s\n", fail==0?"ALL RUNTIME TESTS PASS":"FAILURES");
   return fail?1:0;

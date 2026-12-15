@@ -1041,6 +1041,9 @@ interface Local {
   keyKind?: "string" | "reference";
   /** Declared type, allowing null and undefined. Shared locals retain their declaration at every use. */
   tyKind?: "string" | "reference" | "boolean";
+  /** Under strictTypeOptimizations, true when the declared TS type can never hold a callable
+   *  function or global freezer namespace (`Function`, `Object`, `Reflect`, `globalThis`, `__garnet`). */
+  nonCallable?: boolean;
 }
 /** A scope record (capture context): the synthetic class holding one owner
  *  function's record-resident captured bindings. See docs/capture_contexts_design.md. */
@@ -1952,6 +1955,70 @@ class Exporter {
     return undefined;
   }
 
+  private isNonCallableType(t: ts.Type): boolean {
+    if (!this.strictTypeOptimizationsEnabled()) return false;
+    if (this.typeHasAnyOrUnknown(t)) return false;
+    const F = ts.TypeFlags;
+    const members = t.isUnion() ? t.types : [t];
+    if (members.length === 0) return false;
+    for (const m of members) {
+      if (m.flags & (F.Undefined | F.Null | F.Void | F.Never | F.StringLike | F.NumberLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike)) {
+        continue;
+      }
+      if ((m.flags & F.Object) === 0) return false;
+      if (this.checker.isArrayType(m) || this.checker.isTupleType(m)) continue;
+      if (m.getCallSignatures().length > 0 || m.getConstructSignatures().length > 0) return false;
+      const sym = m.getSymbol();
+      const name = sym?.getName();
+      if (name && (
+          name === "Map" || name === "ReadonlyMap" || name === "Set" || name === "ReadonlySet" ||
+          name === "WeakMap" || name === "WeakSet" || name === "RegExp" || name === "Date" ||
+          name === "Error" || name === "Promise" || name === "Uint8Array" || name === "Int32Array" ||
+          name === "Uint32Array" || name === "Uint16Array" || name === "Int8Array" || name === "Int16Array" ||
+          name === "Float32Array" || name === "Float64Array" || name === "Uint8ClampedArray" ||
+          name === "ArrayBuffer" || name === "SharedArrayBuffer" || name === "DataView")) {
+        continue;
+      }
+      if (sym && (sym.flags & ts.SymbolFlags.Class) !== 0 &&
+          name !== "Object" && name !== "Function" && name !== "Array") {
+        continue;
+      }
+      const props = m.getProperties();
+      const hasNonFnRequiredProp = props.some(p => {
+        if ((p.flags & ts.SymbolFlags.Optional) !== 0) return false;
+        const pn = p.getName();
+        return pn !== "name" && pn !== "length" && pn !== "prototype" && pn !== "constructor" &&
+               pn !== "call" && pn !== "apply" && pn !== "bind" && pn !== "arguments" && pn !== "caller" &&
+               pn !== "toString" && pn !== "valueOf" && pn !== "hasOwnProperty" &&
+               pn !== "freeze" && pn !== "seal" && pn !== "preventExtensions" && pn !== "publish" &&
+               pn !== "globalThis" && pn !== "Object" && pn !== "Reflect" && pn !== "__garnet";
+      });
+      if (!hasNonFnRequiredProp) return false;
+    }
+    return true;
+  }
+
+  private isNonCallableExpr(e: ts.Expression): boolean {
+    if (!this.strictTypeOptimizationsEnabled()) return false;
+    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) ||
+           ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isSatisfiesExpression(e))
+      e = e.expression;
+    if (this.hasForeign && this.foreignValue(e)) return false;
+    let t: ts.Type | undefined;
+    try {
+      if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
+        const sym = this.checker.getSymbolAtLocation(ts.isIdentifier(e) ? e : e.name);
+        const target = sym && (sym.flags & ts.SymbolFlags.Alias) ? this.checker.getAliasedSymbol(sym) : sym;
+        if (target?.valueDeclaration) t = this.checker.getTypeOfSymbolAtLocation(target, target.valueDeclaration);
+      } else {
+        t = this.checker.getTypeAtLocation(e);
+      }
+    } catch {
+      return false;
+    }
+    return t !== undefined && this.isNonCallableType(t);
+  }
+
   private markTypedOperand(ctx: FnCtx, id: number, e: ts.Expression): void {
     // Some expressions (comma, assignment, erased casts) return an existing
     // variable slot. Its declaration is recorded when the slot is created.
@@ -2075,8 +2142,10 @@ class Exporter {
     if (existing !== undefined) { (ctx.storageLocals ??= new Set()).add(existing); return existing; }
     const id = this.newLocal(ctx, refKind, name);
     const decl = sym.valueDeclaration;
-    if (this.typedTruthy && decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) && ts.isIdentifier(decl.name))
+    if (this.typedTruthy && decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) && ts.isIdentifier(decl.name)) {
       ctx.locals[id].tyKind = this.declaredKind(decl.name);
+      if (this.isNonCallableExpr(decl.name)) ctx.locals[id].nonCallable = true;
+    }
     ctx.localOfSymbol.set(sym, id);
     (ctx.storageLocals ??= new Set()).add(id);
     return id;
@@ -6776,6 +6845,14 @@ class Exporter {
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "class.methodEscape", args: [] });
   }
   lowerExpr(ctx: FnCtx, node: ts.Expression, hint?: string): number {
+    const id = this.lowerExprInner(ctx, node, hint);
+    if (this.strictTypeOptimizationsEnabled() && !this.isMutableStorageLocal(ctx, id) &&
+        !ctx.locals[id].nonCallable && this.isNonCallableExpr(node)) {
+      ctx.locals[id].nonCallable = true;
+    }
+    return id;
+  }
+  private lowerExprInner(ctx: FnCtx, node: ts.Expression, hint?: string): number {
     // Optional-chaining: a guard receiver whose value was already computed once
     // returns its memoized local (no re-evaluation, preserving side effects).
     const bound = this.optChainBound.get(node);
