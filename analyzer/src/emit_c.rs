@@ -18384,15 +18384,116 @@ fn infer_param_objects_and_frozen(
             }
         }
         let freeze_facts = if frozen_elide_v2_enabled() {
+            let wild_funcs: Vec<u32> =
+                flow.wild.iter().copied().filter(|&x| cf_is_func(x)).collect();
+            let wild_has_freezer =
+                flow.wild.contains(&CF_FREEZER) || flow.wild.contains(&CF_FREEZER_NS);
+            let all_gen_fns: Vec<u32> = flow
+                .syncgen_fns
+                .iter()
+                .chain(flow.asyncgen_fns.iter())
+                .copied()
+                .collect();
             soundness::compute_freeze_facts(
                 world,
                 indirect,
+                recv_sound,
+                &dyn_acc_fields,
                 object_freeze_audit(),
                 frozen_tests_on(),
                 flow.has_proto_mutation,
                 flow.garnet_arena_patched,
                 flow.garnet_publish_patched,
+                flow.node_host_patched,
+                flow.textcodec_patched,
                 &balanced_arena_bodies,
+                |fn_id, loc_id| {
+                    let mut out = soundness::CallableTargets::default();
+                    if let Some(s) = flow.local_fn.get(&fn_id).and_then(|m| m.get(&loc_id)) {
+                        for &v in s {
+                            if v == CF_FREEZER || v == CF_FREEZER_NS {
+                                out.may_freeze_builtin = true;
+                            } else if v == CF_WILD_SRC {
+                                out.is_wild = true;
+                            } else if cf_is_func(v) {
+                                out.funcs.push(v);
+                            }
+                        }
+                    }
+                    out
+                },
+                |fn_id, loc_id| {
+                    flow.node_host_locs
+                        .get(&fn_id)
+                        .is_some_and(|s| s.contains(&loc_id))
+                },
+                |fn_id, loc_id| {
+                    flow.text_decoder_locs
+                        .get(&fn_id)
+                        .is_some_and(|s| s.contains(&loc_id))
+                        || flow
+                            .text_encoder_locs
+                            .get(&fn_id)
+                            .is_some_and(|s| s.contains(&loc_id))
+                },
+                |fn_id, loc_id| {
+                    flow.typedarray_locs
+                        .get(&fn_id)
+                        .is_some_and(|s| s.contains(&loc_id))
+                },
+                |field_id| {
+                    if !flow.dyn_prop_fn.is_empty()
+                        || flow.field_written_on_top.contains(&field_id)
+                        || dyn_acc_fields.contains(&field_id)
+                    {
+                        return None;
+                    }
+                    let mut out = soundness::CallableTargets::default();
+                    if let Some(fs) = flow.ta_method_fn.get(&field_id) {
+                        for &v in fs {
+                            if v == CF_FREEZER || v == CF_FREEZER_NS {
+                                out.may_freeze_builtin = true;
+                            } else if v == CF_WILD_SRC {
+                                out.is_wild = true;
+                            } else if cf_is_func(v) {
+                                out.funcs.push(v);
+                            }
+                        }
+                    }
+                    Some(out)
+                },
+                |field_id| {
+                    let mut out = soundness::CallableTargets::default();
+                    let mut add_set = |fs: &BTreeSet<u32>| {
+                        for &v in fs {
+                            if v == CF_FREEZER || v == CF_FREEZER_NS {
+                                out.may_freeze_builtin = true;
+                            } else if v == CF_WILD_SRC {
+                                out.is_wild = true;
+                            } else if cf_is_func(v) {
+                                out.funcs.push(v);
+                            }
+                        }
+                    };
+                    if let Some(fs) = flow.untyped_field_fn.get(&field_id) {
+                        add_set(fs);
+                    }
+                    for (&(_, fid), cs) in &flow.class_field_fn {
+                        if fid == field_id {
+                            add_set(cs);
+                        }
+                    }
+                    if !flow.dyn_prop_fn.is_empty() {
+                        add_set(&flow.dyn_prop_fn);
+                    }
+                    if dyn_acc_fields.contains(&field_id) && !flow.dyn_getters.is_empty() {
+                        add_set(&flow.dyn_getters);
+                    }
+                    out
+                },
+                &all_gen_fns,
+                &wild_funcs,
+                wild_has_freezer,
             )
         } else {
             soundness::FreezeFacts::default()

@@ -3292,6 +3292,19 @@ TS_RT_ALWAYS_INLINE int ts_strict_eq(tsv a, tsv b){
 TS_RT_ALWAYS_INLINE int ts_eq_num(tsv x, double n){
   return ts_is_num(x) && ts_to_num(x) == n;
 }
+/* True when two heap strings are proven unequal by their cached 32-bit hashes.
+   In TS_ISO_MODE, published strings cache non-zero hashes atomically without
+   setting TS_STR_FLAG_HASHED (which is non-atomic), so checking non-zero atomic
+   hash works for both published and private strings. */
+static inline int ts_str_hash_ne(const ts_string* a, const ts_string* b){
+#if TS_ISO_MODE
+  uint32_t ha = __atomic_load_n(&a->hash, __ATOMIC_RELAXED);
+  uint32_t hb = __atomic_load_n(&b->hash, __ATOMIC_RELAXED);
+  return ha != 0u && hb != 0u && ha != hb;
+#else
+  return ((a->flags & b->flags & TS_STR_FLAG_HASHED) != 0u) && a->hash != b->hash;
+#endif
+}
 /* `x === "literal"` (a static string of `len` code units): only a string of
    that length can be equal, so other kinds and lengths answer in line and
    only an equal length compares the content (string switch chains test a
@@ -3306,7 +3319,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_strlit(tsv x, tsv lit, uint32_t len){
   if (ts_is_heap_str(x)) {
     const ts_string* s = ts_str_ptr_typed(x);
     if (s->len != len) return 0;
-    if (!ts_is_short_str(lit) && (s->flags & TS_STR_FLAG_HASHED) && s->hash != ts_str_ptr_typed(lit)->hash) return 0;
+    if (!ts_is_short_str(lit) && ts_str_hash_ne(s, ts_str_ptr_typed(lit))) return 0;
     return ts_strict_eq_str(x, lit);
   }
   return len <= TS_SHORTSTR_MAX && !ts_is_short_str(lit) && ts_is_short_str(x) &&
@@ -3324,7 +3337,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_str_pure_try(tsv a, tsv b, int* out){
     const ts_string* x = ts_str_ptr_typed(a);
     const ts_string* y = ts_str_ptr_typed(b);
     if (x->len != y->len){ *out = 0; return 1; }
-    if ((x->flags & y->flags & TS_STR_FLAG_HASHED) && x->hash != y->hash){ *out = 0; return 1; }
+    if (ts_str_hash_ne(x, y)){ *out = 0; return 1; }
     return 0;
   }
   if (!ts_is_str(a) || !ts_is_str(b)){ *out = 0; return 1; }
@@ -3339,7 +3352,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_strlit_pure_try(tsv x, tsv lit, uint32_t len, int*
     const ts_string* s = ts_str_ptr_typed(x);
     if (s->len != len){ *out = 0; return 1; }
     if (len == 0){ *out = 1; return 1; }
-    if (!ts_is_short_str(lit) && (s->flags & TS_STR_FLAG_HASHED) && s->hash != ts_str_ptr_typed(lit)->hash){ *out = 0; return 1; }
+    if (!ts_is_short_str(lit) && ts_str_hash_ne(s, ts_str_ptr_typed(lit))){ *out = 0; return 1; }
     return 0;
   }
   if (ts_is_short_str(x)){
@@ -3351,11 +3364,12 @@ TS_RT_ALWAYS_INLINE int ts_eq_strlit_pure_try(tsv x, tsv lit, uint32_t len, int*
 }
 TS_RT_ALWAYS_INLINE int ts_eq_str(tsv a, tsv b){
   if (a == b) return 1;
+  if (ts_is_short_str(a) && ts_is_short_str(b)) return 0;
   if (ts_is_heap_str(a) && ts_is_heap_str(b)) {
     const ts_string* x = ts_str_ptr_typed(a);
     const ts_string* y = ts_str_ptr_typed(b);
     if (x->len != y->len) return 0;
-    if ((x->flags & y->flags & TS_STR_FLAG_HASHED) && x->hash != y->hash) return 0;
+    if (ts_str_hash_ne(x, y)) return 0;
     return ts_strict_eq_str(a, b);
   }
   return ts_is_str(a) && ts_is_str(b) && ts_strict_eq_str(a, b);

@@ -375,6 +375,84 @@ impl<'a> WorldAudit<'a> {
         self.by_name.get(&method).map(Vec::as_slice)
     }
 
+    /// Soundly resolve method targets when the receiver is proven to be an instance
+    /// of `cid` (or any subclass / generic specialization of `cid`) and prototypes are
+    /// unmutated. Returns `None` if any class in the subtree is unstable, has an own
+    /// field or getter shadowing `method_field`, or lacks a prototype method `method`.
+    pub fn method_targets_for_subtree(
+        &self,
+        cid: u32,
+        method: u32,
+        method_field: Option<u32>,
+    ) -> Option<Vec<u32>> {
+        if !self.closed_receivers {
+            return None;
+        }
+        let root = self
+            .classes
+            .get(&cid)
+            .and_then(|cd| cd.specialization_of)
+            .map_or(cid, |g| g.0);
+        let mut sub: Vec<u32> = vec![root];
+        let mut seen: BTreeSet<u32> = std::iter::once(root).collect();
+        let mut idx = 0;
+        while idx < sub.len() {
+            let cur = sub[idx];
+            idx += 1;
+            if let Some(cs) = self.children.get(&cur) {
+                for &ch in cs {
+                    if seen.insert(ch) {
+                        sub.push(ch);
+                    }
+                }
+            }
+            if let Some(ms) = self.fam_members.get(&cur) {
+                for &m in ms {
+                    if seen.insert(m) {
+                        sub.push(m);
+                    }
+                }
+            }
+        }
+        let mut impls: BTreeSet<u32> = BTreeSet::new();
+        for &k in &sub {
+            let kd = self.classes.get(&k)?;
+            if !kd.stable {
+                return None;
+            }
+            let mut found: Option<u32> = None;
+            let mut cur = Some(k);
+            let mut guard = 0usize;
+            while let Some(id) = cur {
+                let cd = self.classes.get(&id)?;
+                if let Some(mf) = method_field {
+                    if cd.own_fields.iter().any(|f| f.0 == mf) {
+                        return None;
+                    }
+                }
+                if found.is_none() {
+                    if let Some(m) = cd.own_methods.iter().find(|m| m.name.0 == method) {
+                        if m.kind != MethodKind::Method {
+                            return None;
+                        }
+                        found = Some(m.func.0);
+                    }
+                }
+                cur = cd.parent.map(|p| p.0);
+                guard += 1;
+                if guard > self.program.classes.len() {
+                    return None;
+                }
+            }
+            impls.insert(found?);
+        }
+        if impls.is_empty() {
+            None
+        } else {
+            Some(impls.into_iter().collect())
+        }
+    }
+
     /// Resolve static callee targets of a `CalleeRef`.
     pub fn targets_of(&self, callee: &CalleeRef) -> Vec<u32> {
         match callee {

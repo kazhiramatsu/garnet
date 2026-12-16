@@ -18,9 +18,18 @@ declare global {
   var __garnet: {
     publish(graph: unknown): unknown;
     isPublished(value: unknown): boolean;
+    endSharedPhase?(youngMb?: number): void;
     sharesGraphs: boolean;
     sharesPostMessage?: boolean;
   };
+}
+
+/**
+ * Transitions a shared worker out of shared-arena mode into private isolate mode,
+ * collecting dead young state from the shared phase and detaching published blocks.
+ */
+export function endSharedPhase(youngMb?: number): void {
+  if (__garnet.endSharedPhase !== undefined) __garnet.endSharedPhase(youngMb);
 }
 
 /** Makes the graph reachable from `graph` immutable and returns `graph`. */

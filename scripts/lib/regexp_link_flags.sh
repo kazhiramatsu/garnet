@@ -122,6 +122,7 @@ tsaot_prepare_fetch_runtime() {
   local cfile="$1"
   local work="$2$TSAOT_RT_ABI_SUBDIR"
   local default_rt_obj="${3:-}"
+  local extra_flags="${4:-}"
   TSAOT_FETCH_RT_OBJ_ARG="$default_rt_obj"
   TSAOT_FETCH_LDLIBS=""
   if ! tsaot_c_needs_fetch "$cfile"; then
@@ -130,9 +131,10 @@ tsaot_prepare_fetch_runtime() {
   local outdir="$work/fetch"
   mkdir -p "$outdir"
   local obj="$outdir/ts_rt_fetch.o"
+  [[ "$extra_flags" == *-flto* ]] && obj="$outdir/ts_rt_fetch_lto.o"
   # (made again when the default object or any runtime source is newer: a persistent work directory kept a stale one)
   if [[ ! -f "$obj" || "$default_rt_obj" -nt "$obj" || -n "$(find "$ROOT/runtime" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$obj" -print -quit)" ]]; then
-    $CC -c "$ROOT/runtime/ts_rt.c" -DTSAOT_ENABLE_FETCH=1 \
+    $CC $extra_flags -c "$ROOT/runtime/ts_rt.c" -DTSAOT_ENABLE_FETCH=1 \
       -I"$ROOT/runtime" -o "$obj" || return 1
   fi
   TSAOT_FETCH_RT_OBJ_ARG="$obj"

@@ -16,8 +16,8 @@ pub mod receiver;
 pub mod world;
 
 pub use freeze::{
-    audit_object_freeze, balanced_arena_try_body, compute_freeze_facts, FreezeFacts,
-    ObjectFreezeAudit,
+    audit_object_freeze, balanced_arena_try_body, compute_freeze_facts, CallableTargets,
+    FreezeFacts, ObjectFreezeAudit,
 };
 pub use receiver::{
     compute_safe_subclasses, first_stored_fields, range_mu_candidate_fields, ReceiverSoundness,
@@ -321,11 +321,137 @@ mod tests {
         let of = audit_object_freeze(&prog);
         assert!(!of.may_hit_class);
         assert!(!of.indirect);
-        let ff = compute_freeze_facts(&world, &BTreeSet::new(), of, true, false, false, false, &BTreeMap::new());
+        let ff = compute_freeze_facts(
+            &world,
+            &BTreeSet::new(),
+            &ReceiverSoundness::default(),
+            &BTreeSet::new(),
+            of,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &BTreeMap::new(),
+            |_, _| CallableTargets::default(),
+            |_, _| false,
+            |_, _| false,
+            |_, _| false,
+            |_| None,
+            |_| CallableTargets::default(),
+            &[],
+            &[],
+            false,
+        );
         assert!(ff.never_frozen_classes.contains(&0));
         assert!(ff.never_frozen_classes.contains(&1));
         assert!(ff.never_frozen_hierarchies.contains(&0));
         assert!(ff.never_frozen_subtrees.contains(&1));
+    }
+
+    #[test]
+    fn freeze_facts_publish_reachability_aliasing_and_field_extraction() {
+        let mut prog = empty_program();
+        // 0: Program (published via checker.program -> must freeze!)
+        // 1: Node (stored into aliased Program.items -> must freeze!)
+        // 2: Checker (holds Program in field 0, never published itself -> never frozen!)
+        // 3: TypeInfo (stored into Checker.items, never published -> never frozen!)
+        // 4: Inner (nested extraction a.f1.f2 -> must freeze!)
+        // 5: Outer (holds Mid in f1, never published -> never frozen!)
+        // 6: Mid (holds Inner in f2, never published -> never frozen!)
+        prog.classes.push(make_class(0, "Program", None, &[0, 1]));
+        prog.classes.push(make_class(1, "Node", None, &[0]));
+        prog.classes.push(make_class(2, "Checker", None, &[0, 1]));
+        prog.classes.push(make_class(3, "TypeInfo", None, &[0]));
+        prog.classes.push(make_class(4, "Inner", None, &[0]));
+        prog.classes.push(make_class(5, "Outer", None, &[1]));
+        prog.classes.push(make_class(6, "Mid", None, &[2]));
+
+        let load_f = |dst: u32, obj: u32, field: u32| Inst::LoadField {
+            dst: LocalId(dst),
+            obj: LocalId(obj),
+            field: FieldId(field),
+            slots: 0,
+            elem: 0,
+            cls: 0,
+            sized: false,
+            cands: vec![],
+        };
+        let f_main = make_func(
+            0,
+            "main",
+            &[],
+            false,
+            &[],
+            vec![
+                // prog = new Program(); alias = prog; alias.items = new Node();
+                alloc_obj(0, 0, 1),
+                Inst::Copy { dst: LocalId(1), src: LocalId(0) },
+                alloc_obj(2, 1, 2),
+                store_f(1, 1, 2),
+                // checker = new Checker(); checker.id = prog; checker.items = new TypeInfo();
+                alloc_obj(3, 2, 3),
+                store_f(3, 0, 0),
+                alloc_obj(4, 3, 4),
+                store_f(3, 1, 4),
+                // p = checker.id; publish(p);
+                load_f(5, 3, 0),
+                Inst::CallBuiltinStatic {
+                    dst: None,
+                    builtin: "garnet.shared.publish".into(),
+                    args: vec![LocalId(5)],
+                },
+                // outer = new Outer(); mid = new Mid(); mid.tags = new Inner(); outer.items = mid;
+                // x = outer.items; y = x.tags; publish(y);
+                alloc_obj(6, 5, 5),
+                alloc_obj(7, 6, 6),
+                alloc_obj(8, 4, 7),
+                store_f(7, 2, 8),
+                store_f(6, 1, 7),
+                load_f(9, 6, 1),
+                load_f(10, 9, 2),
+                Inst::CallBuiltinStatic {
+                    dst: None,
+                    builtin: "garnet.shared.publish".into(),
+                    args: vec![LocalId(10)],
+                },
+            ],
+        );
+        prog.functions.push(f_main);
+
+        let world = WorldAudit::build(&prog, true);
+        let of = audit_object_freeze(&prog);
+        let ff = compute_freeze_facts(
+            &world,
+            &BTreeSet::new(),
+            &ReceiverSoundness::default(),
+            &BTreeSet::new(),
+            of,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &BTreeMap::new(),
+            |_, _| CallableTargets::default(),
+            |_, _| false,
+            |_, _| false,
+            |_, _| false,
+            |_| None,
+            |_| CallableTargets::default(),
+            &[],
+            &[],
+            false,
+        );
+        assert!(!ff.never_frozen_classes.contains(&0), "Program is published");
+        assert!(!ff.never_frozen_classes.contains(&1), "Node reachable via alias of Program");
+        assert!(ff.never_frozen_classes.contains(&2), "Checker is never published");
+        assert!(ff.never_frozen_classes.contains(&3), "TypeInfo in Checker is never published");
+        assert!(!ff.never_frozen_classes.contains(&4), "Inner reachable via nested field extraction");
+        assert!(ff.never_frozen_classes.contains(&5), "Outer is never published");
+        assert!(ff.never_frozen_classes.contains(&6), "Mid is never published");
     }
 
     #[test]

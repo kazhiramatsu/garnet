@@ -511,6 +511,10 @@ pub struct ReceiverSoundness {
     /// Root classes whose instances are proven to never be forged from `Top`
     /// (e.g. `JSON.parse` / plain objects) at any `local_class` receiver.
     pub safe_roots: BTreeSet<u32>,
+    /// Soundly proven receiver subtree class per `(fn_id, local_id)`: when present,
+    /// `local_id` in `fn_id` is proven to hold only `{undefined, null} ∪ below(cid)`
+    /// (empty if the fixpoint did not converge).
+    pub proven_local_class: BTreeMap<u32, BTreeMap<u32, u32>>,
 }
 
 /// Compute S2 `safe_subclasses` (and `safe_roots`) across the whole program.
@@ -659,6 +663,7 @@ where
         Some((world.family.get(&d).copied().unwrap_or(d), fid))
     };
 
+    let mut converged = false;
     for _round in 0..24 {
         let mut changed = false;
         all_seen_by_fn.clear();
@@ -1026,6 +1031,7 @@ where
         }
 
         if !changed {
+            converged = true;
             break;
         }
     }
@@ -1091,8 +1097,26 @@ where
         }
     }
 
+    let proven_local_class = if converged {
+        let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
+        for (fid, seen) in &all_seen_by_fn {
+            let mut m = BTreeMap::new();
+            for (&loc, &pc) in seen {
+                if let ProvenClass::Subtree(cid) = pc {
+                    m.insert(loc, cid);
+                }
+            }
+            if !m.is_empty() {
+                out.insert(*fid, m);
+            }
+        }
+        out
+    } else {
+        BTreeMap::new()
+    };
+
     let _ = fn_this;
-    ReceiverSoundness { safe_subclasses, safe_roots }
+    ReceiverSoundness { safe_subclasses, safe_roots, proven_local_class }
 }
 
 // ---------------------------------------------------------------------------

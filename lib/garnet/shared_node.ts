@@ -17,6 +17,7 @@ export function isPublished(value: unknown): boolean {
 
 export const sharesGraphs: boolean = false;
 export const sharesPostMessage: boolean = false;
+export function endSharedPhase(_youngMb?: number): void {}
 
 function kindRejected(v: object): string | null {
   if (v instanceof ArrayBuffer) return "an ArrayBuffer";

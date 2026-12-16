@@ -2,7 +2,7 @@
 // command line through upstream's `runEntry`; a worker runs this file again. Parse threads are shared
 // workers (docs/published_graphs_design.md), checker threads get a young budget their run fits in.
 import { arena } from 'garnet:arena';
-import { sharesPostMessage } from 'garnet:shared';
+import { endSharedPhase, sharesPostMessage } from 'garnet:shared';
 import { availableParallelism, totalmem } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { runServer } from '../src/api/server.js';
@@ -66,5 +66,6 @@ function spawnThread(data: ThreadData, together = false): Worker {
     together: (workers: readonly Worker[]) => void,
     scope: <T>(work: () => T) => T,
     prewarm: boolean,
+    endShared: (youngMb?: number) => void,
   ) => void
-)(spawnThread, runServer, (workers) => Worker.startTogether(workers), arena, sharesPostMessage);
+)(spawnThread, runServer, (workers) => Worker.startTogether(workers), arena, sharesPostMessage, endSharedPhase);

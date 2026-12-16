@@ -135,7 +135,7 @@ native_build() { # <extra cflags> <output executable> <pass directory>
     [[ -n "$rx_table_obj" ]] && TSAOT_REGEXP_OBJ_ARGS="$TSAOT_REGEXP_OBJ_ARGS $rx_table_obj"
   fi
   tsaot_prepare_unicode_objs "$MARKERS_C" "$pw"
-  tsaot_prepare_fetch_runtime "$MARKERS_C" "$pw" "$pw/rt.o"
+  tsaot_prepare_fetch_runtime "$MARKERS_C" "$pw" "$pw/rt.o" "$rt_lto"
   if [[ "$UNITS" == "1" ]]; then
     . "$ROOT/scripts/lib/units.sh"
     TSAOT_UNITS_CC="$GEN_CC" \

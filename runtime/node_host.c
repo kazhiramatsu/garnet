@@ -552,7 +552,7 @@ static tsv nh_read_file_utf8(tsv* a, int n){
     got += (size_t)r;
   }
   close(fd);
-  if (cache_json && got <= 65536u)
+  if (cache_json && got <= 524288u)
     nh_vfs_put(NH_VFS_FILE_SM, path, plen, vh, buf, (uint32_t)got, (uint32_t)got);
   free(owned);
   tsv out = ts_decode_utf8_bytes((const uint8_t*)buf, (uint32_t)got, 0);

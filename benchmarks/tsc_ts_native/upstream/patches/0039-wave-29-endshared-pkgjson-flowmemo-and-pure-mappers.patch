@@ -1,0 +1,919 @@
+diff -ruN a/packages/tsc-ts/src/compiler/checker-narrowing.ts b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts	2026-12-16 21:24:24
+@@ -34,6 +34,7 @@
+   NodeList,
+ } from './ast.js';
+ import { FlowFlags, type FlowNode, FlowReduceLabel, FlowSwitchClause } from './flow.js';
++import type { IdentifierName } from './identifier-name.js';
+ import { SyntaxKind } from './syntax-kind.js';
+ import type { Checker } from './checker.js';
+ import {
+@@ -56,7 +57,7 @@
+   TypePredicate,
+   TypePredicateKind,
+ } from './checker-types.js';
+-import { getSymbolId, CheckFlags, InstantiatedSymbol, InternalSymbolName, SymbolFlags, type Symbol } from './symbol.js';
++import { getSymbolId, CheckFlags, InstantiatedSymbol, InternalSymbolName, Symbol, SymbolFlags } from './symbol.js';
+ import { getNodeId } from './ast.js';
+ import {
+   TypeFacts,
+@@ -245,8 +246,10 @@
+   anchor: FlowNode | undefined = undefined;
+   /** Whether the result depends on where the reference is, not only on its key. */
+   positional = false;
+-  /** The symbol of an identifier whose frames the exact flow memo keeps (`FlowMemoEntry`), and its hash mix. */
++  /** The symbol of an identifier (or `thisMemoSymbol`) and up to two interned property names for the exact flow memo. */
+   memoSymbol: Symbol | undefined = undefined;
++  memoProp1: IdentifierName | undefined = undefined;
++  memoProp2: IdentifierName | undefined = undefined;
+   memoHash = 0;
+   /** Lowest shared-flow cache index hit during the current frame (0x7fffffff if none). */
+   minSharedHit = 0x7fffffff;
+@@ -285,6 +288,8 @@
+     this.anchor = undefined;
+     this.positional = false;
+     this.memoSymbol = undefined;
++    this.memoProp1 = undefined;
++    this.memoProp2 = undefined;
+     this.memoHash = 0;
+     this.minSharedHit = 0x7fffffff;
+     this.memoBlocked = false;
+@@ -302,7 +307,15 @@
+ const flowMemoShift = 22;
+ const flowMemoSharedSlabLimit = 65536;
+ const flowMemoCacheSlabLimit = 32768;
++/** Sentinel symbol representing a `ThisKeyword` root in `FlowMemoEntry` (never equals any real symbol). */
++const thisMemoSymbol = new Symbol(SymbolFlags.None, 'this');
+ 
++function flowMemoPropHash(s: string): number {
++  const len = s.length | 0;
++  if (len === 0) return 0;
++  return (Math.imul(len, 0x9e3779b1) ^ Math.imul(s.charCodeAt(0) | 0, 0x85ebca6b) ^ (s.charCodeAt(len - 1) | 0)) | 0;
++}
++
+ /**
+  * Exact per-checker flow memo entry: caches the result of a pure flow frame together with its step
+  * counts, nesting height, flags (`1` = resets `instantiationCount`, `2` = clears `sharedFlow`), and
+@@ -312,6 +325,8 @@
+ export class FlowMemoEntry {
+   flow: FlowNode | undefined = undefined;
+   symbol: Symbol | undefined = undefined;
++  prop1: IdentifierName | undefined = undefined;
++  prop2: IdentifierName | undefined = undefined;
+   declaredType: Type | undefined = undefined;
+   initialType: Type | undefined = undefined;
+   flowContainer: Node | undefined = undefined;
+@@ -513,6 +528,8 @@
+   const e = c.flowMemo[(Math.imul(start.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
+   e.flow = start;
+   e.symbol = f.memoSymbol;
++  e.prop1 = f.memoProp1;
++  e.prop2 = f.memoProp2;
+   e.declaredType = f.declaredType;
+   e.initialType = f.initialType;
+   e.flowContainer = f.flowContainer;
+@@ -712,13 +729,70 @@
+     c.flowReduceLabels.length === 0 &&
+     c.inlineLevel === 0 &&
+     isDottedReference(reference);
+-  if (flowMemoOn && reference.kind === SyntaxKind.Identifier) {
+-    const symbol = c.resolvedSymbols.get(reference.id);
+-    if (symbol !== undefined && symbol !== c.unknownSymbol && !isThisInTypeQuery(reference)) {
++  if (flowMemoOn) {
++    const rk = reference.kind;
++    if (rk === SyntaxKind.Identifier) {
++      const symbol = c.resolvedSymbols.get(reference.id);
++      if (symbol !== undefined && symbol !== c.unknownSymbol && !isThisInTypeQuery(reference)) {
++        const memo = c.flowMemo;
++        if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
++        f.memoSymbol = symbol;
++        f.memoHash = (Math.imul(symbol.id, 0x85ebca6b) + declaredType.id) | 0;
++      }
++    } else if (rk === SyntaxKind.ThisKeyword) {
+       const memo = c.flowMemo;
+       if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
+-      f.memoSymbol = symbol;
+-      f.memoHash = (Math.imul(symbol.id, 0x85ebca6b) + declaredType.id) | 0;
++      f.memoSymbol = thisMemoSymbol;
++      f.memoHash = (0x517cc1b7 + declaredType.id) | 0;
++    } else if (rk === SyntaxKind.PropertyAccessExpression && (reference.flags & NodeFlags.OptionalChain) === 0) {
++      const pa = reference as PropertyAccessExpression;
++      const pname = pa.name;
++      if (pname.kind === SyntaxKind.Identifier) {
++        const expr = pa.expression;
++        const ek = expr.kind;
++        let sym: Symbol | undefined;
++        let p1: IdentifierName | undefined;
++        let p2: IdentifierName | undefined;
++        if (ek === SyntaxKind.Identifier) {
++          const s = c.resolvedSymbols.get(expr.id);
++          if (s !== undefined && s !== c.unknownSymbol && !isThisInTypeQuery(expr)) {
++            sym = s;
++            p1 = (pname as Identifier).identifierName;
++          }
++        } else if (ek === SyntaxKind.ThisKeyword) {
++          sym = thisMemoSymbol;
++          p1 = (pname as Identifier).identifierName;
++        } else if (ek === SyntaxKind.PropertyAccessExpression && (expr.flags & NodeFlags.OptionalChain) === 0) {
++          const pa0 = expr as PropertyAccessExpression;
++          const pname0 = pa0.name;
++          if (pname0.kind === SyntaxKind.Identifier) {
++            const root = pa0.expression;
++            if (root.kind === SyntaxKind.Identifier) {
++              const s = c.resolvedSymbols.get(root.id);
++              if (s !== undefined && s !== c.unknownSymbol && !isThisInTypeQuery(root)) {
++                sym = s;
++                p1 = (pname0 as Identifier).identifierName;
++                p2 = (pname as Identifier).identifierName;
++              }
++            } else if (root.kind === SyntaxKind.ThisKeyword) {
++              sym = thisMemoSymbol;
++              p1 = (pname0 as Identifier).identifierName;
++              p2 = (pname as Identifier).identifierName;
++            }
++          }
++        }
++        if (sym !== undefined) {
++          const memo = c.flowMemo;
++          if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
++          f.memoSymbol = sym;
++          f.memoProp1 = p1;
++          f.memoProp2 = p2;
++          let h = ((sym === thisMemoSymbol ? 0x517cc1b7 : Math.imul(sym.id, 0x85ebca6b)) + declaredType.id) | 0;
++          h = Math.imul(h ^ flowMemoPropHash(p1!.text), 0x9e3779b1) | 0;
++          if (p2 !== undefined) h = Math.imul(h ^ flowMemoPropHash(p2.text), 0x85ebca6b) | 0;
++          f.memoHash = h;
++        }
++      }
+     }
+   }
+   const cycles = c.resolutionCycleCount;
+@@ -845,7 +919,9 @@
+   const flowMemo = c.flowMemo;
+   const fMemoHash = f.memoHash | 0;
+   const memoSym = f.memoSymbol;
+-  const refIdentName = memoSym !== undefined ? (f.reference as Identifier).identifierName : undefined;
++  const memoProp1 = f.memoProp1;
++  const memoProp2 = f.memoProp2;
++  const refIdentName = f.reference.kind === SyntaxKind.Identifier ? (f.reference as Identifier).identifierName : undefined;
+   const refIdentText = refIdentName !== undefined ? refIdentName.text : '';
+   const fastAssignReject = refIdentName !== undefined && refIdentText !== 'this';
+   for (;;) {
+@@ -915,6 +991,8 @@
+         if (
+           e.flow === flow &&
+           e.symbol === memoSym &&
++          e.prop1 === memoProp1 &&
++          e.prop2 === memoProp2 &&
+           e.declaredType === f.declaredType &&
+           e.initialType === f.initialType &&
+           e.flowContainer === f.flowContainer
+diff -ruN a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 22:32:34
+@@ -99,8 +99,13 @@
+ // ---- Keys
+ 
+ export function typeListKey(types: readonly Type[]): string {
+-  let key = '';
+-  for (let i = 0; i < types.length; i++) key += (i === 0 ? '' : ',') + types[i]!.id;
++  const len = types.length;
++  if (len === 0) return '';
++  if (len === 1) return '' + types[0]!.id;
++  if (len === 2) return types[0]!.id + ',' + types[1]!.id;
++  if (len === 3) return types[0]!.id + ',' + types[1]!.id + ',' + types[2]!.id;
++  let key = types[0]!.id + ',' + types[1]!.id + ',' + types[2]!.id + ',' + types[3]!.id;
++  for (let i = 4; i < len; i++) key += ',' + types[i]!.id;
+   return key;
+ }
+ 
+diff -ruN a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 22:32:33
+@@ -240,30 +240,56 @@
+   }
+   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
+     return instantiateTypeWithAliasLimit(c);
+-  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array/ThisArgument mappers skip
++  // In `--fast` mode, leaf TypeParameter lookups on any pure mapper (`((mk - 1) >>> 0) < 7`,
++  // including Prepend miss, Merged, Array, ThisArgument, IndexedArray, ArrayToSingle) skip
+   // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
+   if (isTypeParam && c.fastMode) {
+     const mk = mapper.mapperKind | 0;
+-    const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-    if (mk === TypeMapperKind.Simple) {
+-      const sm = mapper as SimpleTypeMapper;
+-      return tp === sm.source ? sm.target : tp;
++    if (((mk - 1) >>> 0) < 7) {
++      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
++      if (mk === TypeMapperKind.Simple) {
++        const sm = mapper as SimpleTypeMapper;
++        return tp === sm.source ? sm.target : tp;
++      }
++      if (mk === TypeMapperKind.Prepend) {
++        const pm = mapper as PrependTypeMapper;
++        if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
++        return getMappedTypeSlow(tp, mapper, mk);
++      }
++      if (mk === TypeMapperKind.Array) {
++        const am = mapper as ArrayTypeMapper;
++        const sources = am.sources;
++        const targets = am.targets;
++        const slen = sources.length;
++        if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
++        if (slen === 3)
++          return tp === sources[0]
++            ? targets[0]!
++            : tp === sources[1]
++              ? targets[1]!
++              : tp === sources[2]
++                ? targets[2]!
++                : tp;
++        if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
++        return getMappedTypeSlow(tp, mapper, mk);
++      }
++      if (mk === TypeMapperKind.ThisArgument) {
++        const tm = mapper as ThisArgumentTypeMapper;
++        const sources = tm.sources;
++        const slen = sources.length;
++        if (slen === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
++        if (slen === 3)
++          return tp === sources[0]
++            ? tm.targets[0]!
++            : tp === sources[1]
++              ? tm.targets[1]!
++              : tp === sources[2]
++                ? tm.thisTarget
++                : tp;
++        return getMappedTypeSlow(tp, mapper, mk);
++      }
++      return getMappedTypeSlow(tp, mapper, mk);
+     }
+-    if (mk === TypeMapperKind.Prepend) {
+-      const pm = mapper as PrependTypeMapper;
+-      if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
+-    } else if (mk === TypeMapperKind.Array) {
+-      const am = mapper as ArrayTypeMapper;
+-      const sources = am.sources;
+-      const targets = am.targets;
+-      const slen = sources.length;
+-      if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+-      if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
+-    } else if (mk === TypeMapperKind.ThisArgument) {
+-      const tm = mapper as ThisArgumentTypeMapper;
+-      const sources = tm.sources;
+-      if (sources.length === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+-    }
+   }
+   const index = mapper.activeSlot | 0;
+   if (index !== -1 && alias === undefined) {
+@@ -332,18 +358,6 @@
+   checkProbe: boolean,
+ ): Type {
+   index = index | 0;
+-  if (isTypeParam && c.fastMode) {
+-    const mk = mapper.mapperKind | 0;
+-    if (
+-      mk === TypeMapperKind.Array ||
+-      mk === TypeMapperKind.ThisArgument ||
+-      mk === TypeMapperKind.IndexedArray ||
+-      mk === TypeMapperKind.ArrayToSingle
+-    ) {
+-      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+-      return getMappedTypeSlow(tp, mapper, mk);
+-    }
+-  }
+   let depth = 0;
+   let aliasCacheKey: string | undefined = undefined;
+   if (index !== -1) {
+diff -ruN a/packages/tsc-ts/src/compiler/package-json.ts b/packages/tsc-ts/src/compiler/package-json.ts
+--- a/packages/tsc-ts/src/compiler/package-json.ts	2026-12-11 02:29:15
++++ b/packages/tsc-ts/src/compiler/package-json.ts	2026-12-16 21:47:09
+@@ -55,6 +55,26 @@
+ 
+ export type JsonValue = JsonNull | JsonBoolean | JsonNumber | JsonString | JsonArray | JsonObject;
+ 
++class JsonStringObj implements JsonString {
++  readonly type = 'string' as const;
++  constructor(readonly value: string) {}
++}
++class JsonNumberObj implements JsonNumber {
++  readonly type = 'number' as const;
++  constructor(readonly value: number) {}
++}
++class JsonArrayObj implements JsonArray {
++  readonly type = 'array' as const;
++  constructor(readonly items: readonly JsonValue[]) {}
++}
++class JsonObjectObj implements JsonObject {
++  readonly type = 'object' as const;
++  constructor(
++    readonly entries: ReadonlyMap<string, JsonValue>,
++    readonly kind: JsonObjectKind,
++  ) {}
++}
++
+ const JSON_NULL: JsonNull = { type: 'null' };
+ const JSON_TRUE: JsonBoolean = { type: 'boolean', value: true };
+ const JSON_FALSE: JsonBoolean = { type: 'boolean', value: false };
+@@ -77,23 +97,6 @@
+   }
+ }
+ 
+-function objectKind(entries: ReadonlyMap<string, JsonValue>): JsonObjectKind {
+-  let seenDot = false;
+-  let seenHash = false;
+-  let seenOther = false;
+-  for (const key of entries.keys()) {
+-    if (key.length === 0) continue;
+-    const c = key.charCodeAt(0);
+-    if (c === 0x2e) seenDot = true;
+-    else if (c === 0x23) seenHash = true;
+-    else seenOther = true;
+-  }
+-  if (seenOther && (seenDot || seenHash)) return JsonObjectKind.Invalid;
+-  if (seenDot) return JsonObjectKind.Subpaths;
+-  if (seenHash) return JsonObjectKind.Imports;
+-  return JsonObjectKind.Conditions;
+-}
+-
+ /** Strict RFC 8259 parser. Any error makes the whole document unparseable. */
+ export class JsonParser {
+   pos = 0;
+@@ -130,13 +133,13 @@
+     if (c === 0x5b) return this.array();
+     if (c === 0x22) {
+       const s = this.string();
+-      return s === undefined ? undefined : { type: 'string', value: s };
++      return s === undefined ? undefined : new JsonStringObj(s);
+     }
+     if (c === 0x74) return this.literal('true', JSON_TRUE);
+     if (c === 0x66) return this.literal('false', JSON_FALSE);
+     if (c === 0x6e) return this.literal('null', JSON_NULL);
+     const n = this.number();
+-    return n === undefined ? undefined : { type: 'number', value: n };
++    return n === undefined ? undefined : new JsonNumberObj(n);
+   }
+ 
+   literal(text: string, value: JsonValue): JsonValue | undefined {
+@@ -150,18 +153,35 @@
+     this.skipWhitespace();
+     if (this.peek() === 0x7d) {
+       this.pos++;
+-      return { type: 'object', entries, kind: JsonObjectKind.Conditions };
++      return new JsonObjectObj(entries, JsonObjectKind.Conditions);
+     }
++    let seenDot = false;
++    let seenHash = false;
++    let seenOther = false;
+     for (;;) {
+       const key = this.key();
+       if (key === undefined) return undefined;
+       const value = this.value();
+       if (value === undefined) return undefined;
++      if (key.length !== 0) {
++        const c0 = key.charCodeAt(0);
++        if (c0 === 0x2e) seenDot = true;
++        else if (c0 === 0x23) seenHash = true;
++        else seenOther = true;
++      }
+       entries.set(key, value);
+       if (!this.endOfMember(0x7d)) return undefined;
+       if (this.peek() === 0x7d) {
+         this.pos++;
+-        return { type: 'object', entries, kind: objectKind(entries) };
++        const kind =
++          seenOther && (seenDot || seenHash)
++            ? JsonObjectKind.Invalid
++            : seenDot
++              ? JsonObjectKind.Subpaths
++              : seenHash
++                ? JsonObjectKind.Imports
++                : JsonObjectKind.Conditions;
++        return new JsonObjectObj(entries, kind);
+       }
+     }
+   }
+@@ -172,7 +192,7 @@
+     this.skipWhitespace();
+     if (this.peek() === 0x5d) {
+       this.pos++;
+-      return { type: 'array', items };
++      return new JsonArrayObj(items);
+     }
+     for (;;) {
+       const item = this.value();
+@@ -181,7 +201,7 @@
+       if (!this.endOfMember(0x5d)) return undefined;
+       if (this.peek() === 0x5d) {
+         this.pos++;
+-        return { type: 'array', items };
++        return new JsonArrayObj(items);
+       }
+     }
+   }
+@@ -198,6 +218,17 @@
+     return key;
+   }
+ 
++  /** Validates `"key":` without allocating the key string, leaving `pos` after the colon. */
++  skipKey(): boolean {
++    this.skipWhitespace();
++    if (this.peek() !== 0x22) return false;
++    if (!this.skipString()) return false;
++    this.skipWhitespace();
++    if (this.peek() !== 0x3a) return false;
++    this.pos++;
++    return true;
++  }
++
+   /** After a member: consumes `,` (requiring another member) or stops before `close`. */
+   endOfMember(close: number): boolean {
+     this.skipWhitespace();
+@@ -209,10 +240,87 @@
+     return this.peek() !== close;
+   }
+ 
+-  /** Validates a value without building it. */
++  /** Validates a string at `pos` (opening `"`) without allocating it. */
++  skipString(): boolean {
++    const text = this.text;
++    const len = text.length;
++    let pos = this.pos + 1;
++    for (;;) {
++      if (pos >= len) return false;
++      const c = text.charCodeAt(pos);
++      if (c === 0x22) {
++        this.pos = pos + 1;
++        return true;
++      }
++      if (c < 0x20) return false;
++      if (c !== 0x5c) {
++        pos++;
++        continue;
++      }
++      const e = pos + 1 < len ? text.charCodeAt(pos + 1) : -1;
++      pos += 2;
++      switch (e) {
++        case 0x22:
++        case 0x5c:
++        case 0x2f:
++        case 0x62:
++        case 0x66:
++        case 0x6e:
++        case 0x72:
++        case 0x74:
++          break;
++        case 0x75: {
++          const unit = hex4(text, pos);
++          if (unit < 0) return false;
++          pos += 4;
++          if (unit >= 0xd800 && unit <= 0xdbff) {
++            const low = text.startsWith('\\u', pos) ? hex4(text, pos + 2) : -1;
++            if (low < 0xdc00 || low > 0xdfff) return false;
++            pos += 6;
++          } else if (unit >= 0xdc00 && unit <= 0xdfff) {
++            return false;
++          }
++          break;
++        }
++        default:
++          return false;
++      }
++    }
++  }
++
++  /** Validates a JSON number at `pos` without allocating a slice or converting it. */
++  skipNumber(): boolean {
++    const text = this.text;
++    const len = text.length;
++    let pos = this.pos;
++    if (pos < len && text.charCodeAt(pos) === 0x2d) pos++;
++    const first = pos < len ? text.charCodeAt(pos) : -1;
++    if (first === 0x30) pos++;
++    else if (first >= 0x31 && first <= 0x39) pos = digits(text, pos);
++    else return false;
++    if (pos < len && text.charCodeAt(pos) === 0x2e) {
++      const end = digits(text, pos + 1);
++      if (end === pos + 1) return false;
++      pos = end;
++    }
++    const e = pos < len ? text.charCodeAt(pos) : -1;
++    if (e === 0x65 || e === 0x45) {
++      pos++;
++      const sign = pos < len ? text.charCodeAt(pos) : -1;
++      if (sign === 0x2b || sign === 0x2d) pos++;
++      const end = digits(text, pos);
++      if (end === pos) return false;
++      pos = end;
++    }
++    this.pos = pos;
++    return true;
++  }
++
++  /** Validates a value without building or allocating it. */
+   skip(): boolean {
+     this.skipWhitespace();
+     const c = this.peek();
++    if (c === 0x22) return this.skipString();
+     if (c === 0x7b) {
+       this.pos++;
+       this.skipWhitespace();
+@@ -221,7 +329,7 @@
+         return true;
+       }
+       for (;;) {
+-        if (this.key() === undefined || !this.skip() || !this.endOfMember(0x7d)) return false;
++        if (!this.skipKey() || !this.skip() || !this.endOfMember(0x7d)) return false;
+         if (this.peek() === 0x7d) {
+           this.pos++;
+           return true;
+@@ -243,7 +351,10 @@
+         }
+       }
+     }
+-    return this.value() !== undefined;
++    if (c === 0x74) return this.eat('true');
++    if (c === 0x66) return this.eat('false');
++    if (c === 0x6e) return this.eat('null');
++    return this.skipNumber();
+   }
+ 
+   string(): string | undefined {
+@@ -256,7 +367,7 @@
+       const c = text.charCodeAt(pos);
+       if (c === 0x22) {
+         this.pos = pos + 1;
+-        return result + text.slice(start, pos);
++        return result === '' ? text.slice(start, pos) : result + text.slice(start, pos);
+       }
+       if (c < 0x20) return undefined;
+       if (c !== 0x5c) {
+@@ -395,9 +506,21 @@
+   readonly isNull: boolean;
+ }
+ 
+-const ABSENT_STRING: Expected<string> = { actualType: undefined, value: undefined, isNull: false };
+-const ABSENT_MAP: Expected<ReadonlyMap<string, string>> = { actualType: undefined, value: undefined, isNull: false };
++class ExpectedObj<T> implements Expected<T> {
++  constructor(
++    readonly actualType: JsonType | undefined,
++    readonly value: T | undefined,
++    readonly isNull: boolean,
++  ) {}
++}
+ 
++const ABSENT_STRING: Expected<string> = new ExpectedObj<string>(undefined, undefined, false);
++const ABSENT_MAP: Expected<ReadonlyMap<string, string>> = new ExpectedObj<ReadonlyMap<string, string>>(
++  undefined,
++  undefined,
++  false,
++);
++
+ /** `typesVersions` paths for the entry matching the compiler version. */
+ export interface VersionPaths {
+   /** The matching `typesVersions` key. */
+@@ -515,26 +638,89 @@
+ 
+ /** A repeated key re-reads into the previous value, as Go's JSON decoding does. */
+ function readStringField(previous: Expected<string>, value: JsonValue): Expected<string> {
+-  if (value.type === 'null') return { actualType: 'null', value: undefined, isNull: true };
+-  if (value.type === 'string') return { actualType: 'string', value: value.value, isNull: previous.isNull };
+-  return { actualType: value.type, value: previous.value, isNull: previous.isNull };
++  if (value.type === 'null') return new ExpectedObj<string>('null', undefined, true);
++  if (value.type === 'string') return new ExpectedObj<string>('string', value.value, previous.isNull);
++  return new ExpectedObj<string>(value.type, previous.value, previous.isNull);
+ }
+ 
++/** Parses a string field directly without allocating an intermediate `JsonString` wrapper. */
++function readDirectStringField(parser: JsonParser, previous: Expected<string>): Expected<string> | undefined {
++  parser.skipWhitespace();
++  const c = parser.peek();
++  if (c === 0x22) {
++    const s = parser.string();
++    return s === undefined ? undefined : new ExpectedObj<string>('string', s, previous.isNull);
++  }
++  if (c === 0x6e) {
++    return parser.eat('null') ? new ExpectedObj<string>('null', undefined, true) : undefined;
++  }
++  const value = parser.value();
++  return value === undefined ? undefined : readStringField(previous, value);
++}
++
+ function readStringMapField(
+   previous: Expected<ReadonlyMap<string, string>>,
+   value: JsonValue,
+ ): Expected<ReadonlyMap<string, string>> {
+-  if (value.type === 'null') return { actualType: 'null', value: undefined, isNull: true };
+-  if (value.type !== 'object') return { actualType: value.type, value: previous.value, isNull: previous.isNull };
++  if (value.type === 'null') return new ExpectedObj<ReadonlyMap<string, string>>('null', undefined, true);
++  if (value.type !== 'object')
++    return new ExpectedObj<ReadonlyMap<string, string>>(value.type, previous.value, previous.isNull);
+   const map = previous.value === undefined ? new Map<string, string>() : new Map(previous.value);
+   for (const [key, entry] of value.entries) {
+     if (entry.type === 'string') map.set(key, entry.value);
+     else if (entry.type === 'null') map.set(key, '');
+-    else return { actualType: 'object', value: previous.value, isNull: previous.isNull };
++    else return new ExpectedObj<ReadonlyMap<string, string>>('object', previous.value, previous.isNull);
+   }
+-  return { actualType: 'object', value: map, isNull: previous.isNull };
++  return new ExpectedObj<ReadonlyMap<string, string>>('object', map, previous.isNull);
+ }
+ 
++/** Parses a `{ [k]: string }` field directly without intermediate `JsonObject` / `JsonString` wrappers. */
++function readDirectStringMapField(
++  parser: JsonParser,
++  previous: Expected<ReadonlyMap<string, string>>,
++): Expected<ReadonlyMap<string, string>> | undefined {
++  parser.skipWhitespace();
++  const c = parser.peek();
++  if (c === 0x6e) {
++    return parser.eat('null') ? new ExpectedObj<ReadonlyMap<string, string>>('null', undefined, true) : undefined;
++  }
++  if (c !== 0x7b) {
++    const value = parser.value();
++    return value === undefined ? undefined : readStringMapField(previous, value);
++  }
++  const objStart = parser.pos;
++  parser.pos++;
++  const map = previous.value === undefined ? new Map<string, string>() : new Map(previous.value);
++  parser.skipWhitespace();
++  if (parser.peek() === 0x7d) {
++    parser.pos++;
++    return new ExpectedObj<ReadonlyMap<string, string>>('object', map, previous.isNull);
++  }
++  for (;;) {
++    const key = parser.key();
++    if (key === undefined) return undefined;
++    parser.skipWhitespace();
++    const vc = parser.peek();
++    if (vc === 0x22) {
++      const s = parser.string();
++      if (s === undefined) return undefined;
++      map.set(key, s);
++    } else if (vc === 0x6e) {
++      if (!parser.eat('null')) return undefined;
++      map.set(key, '');
++    } else {
++      parser.pos = objStart;
++      const value = parser.value();
++      return value === undefined ? undefined : readStringMapField(previous, value);
++    }
++    if (!parser.endOfMember(0x7d)) return undefined;
++    if (parser.peek() === 0x7d) {
++      parser.pos++;
++      return new ExpectedObj<ReadonlyMap<string, string>>('object', map, previous.isNull);
++    }
++  }
++}
++
+ function unparseable(): PackageJson {
+   const result = new PackageJson();
+   result.parseable = false;
+@@ -573,67 +759,87 @@
+ 
+ function readField(parser: JsonParser, result: PackageJson, key: string): boolean {
+   switch (key) {
+-    case 'name':
+-    case 'version':
+-    case 'type':
+-    case 'tsconfig':
+-    case 'main':
+-    case 'types':
+-    case 'typings':
+-    case 'typesVersions':
+-    case 'imports':
+-    case 'exports':
+-    case 'dependencies':
+-    case 'peerDependencies':
+-    case 'optionalDependencies':
+-      break;
++    case 'name': {
++      const v = readDirectStringField(parser, result.name);
++      if (v === undefined) return false;
++      result.name = v;
++      return true;
++    }
++    case 'version': {
++      const v = readDirectStringField(parser, result.version);
++      if (v === undefined) return false;
++      result.version = v;
++      return true;
++    }
++    case 'type': {
++      const v = readDirectStringField(parser, result.type);
++      if (v === undefined) return false;
++      result.type = v;
++      return true;
++    }
++    case 'tsconfig': {
++      const v = readDirectStringField(parser, result.tsconfig);
++      if (v === undefined) return false;
++      result.tsconfig = v;
++      return true;
++    }
++    case 'main': {
++      const v = readDirectStringField(parser, result.main);
++      if (v === undefined) return false;
++      result.main = v;
++      return true;
++    }
++    case 'types': {
++      const v = readDirectStringField(parser, result.types);
++      if (v === undefined) return false;
++      result.types = v;
++      return true;
++    }
++    case 'typings': {
++      const v = readDirectStringField(parser, result.typings);
++      if (v === undefined) return false;
++      result.typings = v;
++      return true;
++    }
++    case 'typesVersions': {
++      const v = parser.value();
++      if (v === undefined) return false;
++      result.typesVersions = v;
++      return true;
++    }
++    case 'imports': {
++      const v = parser.value();
++      if (v === undefined) return false;
++      result.imports = v;
++      return true;
++    }
++    case 'exports': {
++      const v = parser.value();
++      if (v === undefined) return false;
++      result.exports = v;
++      return true;
++    }
++    case 'dependencies': {
++      const v = readDirectStringMapField(parser, result.dependencies);
++      if (v === undefined) return false;
++      result.dependencies = v;
++      return true;
++    }
++    case 'peerDependencies': {
++      const v = readDirectStringMapField(parser, result.peerDependencies);
++      if (v === undefined) return false;
++      result.peerDependencies = v;
++      return true;
++    }
++    case 'optionalDependencies': {
++      const v = readDirectStringMapField(parser, result.optionalDependencies);
++      if (v === undefined) return false;
++      result.optionalDependencies = v;
++      return true;
++    }
+     default:
+       return parser.skip();
+   }
+-  const value = parser.value();
+-  if (value === undefined) return false;
+-  switch (key) {
+-    case 'name':
+-      result.name = readStringField(result.name, value);
+-      break;
+-    case 'version':
+-      result.version = readStringField(result.version, value);
+-      break;
+-    case 'type':
+-      result.type = readStringField(result.type, value);
+-      break;
+-    case 'tsconfig':
+-      result.tsconfig = readStringField(result.tsconfig, value);
+-      break;
+-    case 'main':
+-      result.main = readStringField(result.main, value);
+-      break;
+-    case 'types':
+-      result.types = readStringField(result.types, value);
+-      break;
+-    case 'typings':
+-      result.typings = readStringField(result.typings, value);
+-      break;
+-    case 'typesVersions':
+-      result.typesVersions = value;
+-      break;
+-    case 'imports':
+-      result.imports = value;
+-      break;
+-    case 'exports':
+-      result.exports = value;
+-      break;
+-    case 'dependencies':
+-      result.dependencies = readStringMapField(result.dependencies, value);
+-      break;
+-    case 'peerDependencies':
+-      result.peerDependencies = readStringMapField(result.peerDependencies, value);
+-      break;
+-    case 'optionalDependencies':
+-      result.optionalDependencies = readStringMapField(result.optionalDependencies, value);
+-      break;
+-  }
+-  return true;
+ }
+ 
+ //// package.json lookup cache
+diff -ruN a/packages/tsc-ts/src/compiler/parallel-parse.ts b/packages/tsc-ts/src/compiler/parallel-parse.ts
+--- a/packages/tsc-ts/src/compiler/parallel-parse.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/compiler/parallel-parse.ts	2026-12-16 21:24:23
+@@ -165,6 +165,8 @@
+   scope: (<T>(work: () => T) => T) | undefined = undefined;
+   /** Hands finished parse workers to the checker pool for OS-thread reuse instead of exiting them. */
+   recycle: ((workers: Worker[]) => void) | undefined = undefined;
++  /** Transitions a recycled shared parse worker back to private isolate mode before checking. */
++  endShared: ((youngMb?: number) => void) | undefined = undefined;
+ }
+ 
+ export const parallelParse = new ParallelParse();
+diff -ruN a/packages/tsc-ts/src/compiler/thread-entry.ts b/packages/tsc-ts/src/compiler/thread-entry.ts
+--- a/packages/tsc-ts/src/compiler/thread-entry.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/compiler/thread-entry.ts	2026-12-16 21:24:23
+@@ -115,6 +115,7 @@
+   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
+   scope: (<T>(work: () => T) => T) | undefined = undefined,
+   prewarm: boolean = false,
++  endShared: ((youngMb?: number) => void) | undefined = undefined,
+ ): void {
+   parallelCheck.writer = drivers.outputWriter();
+   // Where the threads of one kind can be started together (`together`), the parse threads and the
+@@ -122,6 +123,7 @@
+   parallelCheck.together = together;
+   parallelParse.together = together;
+   if (process.env.TSC_TS_ARENA !== '0') parallelParse.scope = scope;
++  parallelParse.endShared = endShared;
+   const unstarted = together !== undefined;
+   const warmCheckers: Worker[] = [];
+   if (prewarm && sharesPublishedGraphs) {
+@@ -415,6 +417,7 @@
+       thread = undefined;
+       shareNodeIds(undefined);
+       shareSymbolIds(undefined);
++      if (parallelParse.endShared !== undefined) parallelParse.endShared();
+       standby = true;
+     } else if (chunk.stop) {
+       port.close();
+diff -ruN a/packages/tsc-ts/src/compiler/tsc-cli.ts b/packages/tsc-ts/src/compiler/tsc-cli.ts
+--- a/packages/tsc-ts/src/compiler/tsc-cli.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/compiler/tsc-cli.ts	2026-12-16 22:32:34
+@@ -546,8 +546,8 @@
+             if (parsedChars < 40_000 || estChecked < 4) return false;
+             // Live parse workers will be recycled into `warmCheckers` on `finish()`,
+             // so only prewarm the remaining delta needed for checking. Respect the `--fast`
+-            // small-project cap (`ceil(checked / 32)`, min 4) so small projects don't warm
+-            // unused worker isolates.
++            // small-project cap (`floor(checked / 40)`, min 4) matching `parallel-check.ts`
++            // so small projects don't warm unused worker isolates.
+             let targetThreads = prewarmThreads;
+             if (
+               isFastMode() &&
+@@ -556,7 +556,7 @@
+               process.env.TSC_TS_CHECKERS === undefined &&
+               maxCheckedChars < 200_000
+             ) {
+-              const cap = Math.max(4, Math.ceil(Math.max(estChecked, config.fileNames.length) / 32));
++              const cap = Math.max(4, Math.floor(Math.max(estChecked, config.fileNames.length) / 40));
+               if (cap < targetThreads) targetThreads = cap;
+             }
+             const liveParse = parallelParse.recycle !== undefined ? session.aliveCount() : 0;
+@@ -840,7 +840,7 @@
+   args: readonly string[],
+   configFileName: string,
+ ): ThreadProject | undefined {
+-  const fs = new CachedFileSystem(new SystemFileSystem(sys));
++  const fs = new CachedFileSystem(new SystemFileSystem(sys), true);
+   // The main thread hands out the root files: matching the config's `include` patterns again (tens
+   // of milliseconds on large trees) would only delay the thread's first files.
+   let config: ProjectConfig | undefined;
+diff -ruN a/packages/tsc-ts/src/entry.ts b/packages/tsc-ts/src/entry.ts
+--- a/packages/tsc-ts/src/entry.ts	2026-12-16 22:41:52
++++ b/packages/tsc-ts/src/entry.ts	2026-12-16 21:24:23
+@@ -33,6 +33,7 @@
+   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
+   scope: (<T>(work: () => T) => T) | undefined = undefined,
+   prewarm: boolean = false,
++  endShared: ((youngMb?: number) => void) | undefined = undefined,
+ ): void {
+ 
+   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
+@@ -49,7 +50,7 @@
+   };
+ 
+   if (!isMainThread) {
+-    startThreads(spawnThread, drivers, args, together, scope, prewarm);
++    startThreads(spawnThread, drivers, args, together, scope, prewarm, endShared);
+     runThread(workerData as ThreadData, drivers);
+     return;
+   }
+@@ -77,7 +78,7 @@
+       process.env.TSC_TS_FAST = '1';
+     }
+   }
+-  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope, prewarm);
++  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope, prewarm, endShared);
+   const status = doctor
+     ? runDoctor(args.slice(1))
+     : serves

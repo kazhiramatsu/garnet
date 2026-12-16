@@ -6805,7 +6805,11 @@ void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_p
     if (slots && cursor != first && g_is_worker && i < g_proto_batch_cap && g_proto_batch_shapes[i]){
       ts_object* po = (ts_object*)ts_obj_ptr(class_proto[cid]);
       uint32_t n = g_proto_batch_lens[i];
-      tsv* vals = gc_owned_alloc(&po->h, sizeof(tsv) * (size_t)n);
+      /* Worker prototypes stay rooted for the isolate lifetime; allocating their
+         property value arrays via malloc packs them tightly instead of touching
+         ~30 separate 64 KiB cage payload blocks (~1.9 MiB) per worker. */
+      tsv* vals = (tsv*)malloc(sizeof(tsv) * (size_t)n);
+      if (!vals) ts_abort_msg("out of memory allocating prototype property slots");
       for (uint32_t k = 0; k < n; k++) vals[k] = TS_UNDEFINED;
       ts_propmap* map = obj_map_plain(po);
       map->props = (ts_prop*)vals; map->cap = n; map->len = n;
@@ -9237,7 +9241,7 @@ int ts_strict_eq_str(tsv a, tsv b){
      type switches test one string against every label) */
   if (!ts_is_short_str(a) && !ts_is_short_str(b)){
     const ts_string* x = ts_str_ptr_typed(a); const ts_string* y = ts_str_ptr_typed(b);
-    if ((x->flags & y->flags & TS_STR_FLAG_HASHED) && x->hash != y->hash) return 0;
+    if (ts_str_hash_ne(x, y)) return 0;
   }
   return ts_strict_eq_slow(a, b);
 }
@@ -9262,9 +9266,13 @@ int ts_strict_eq_slow(tsv a, tsv b){
   if ((ts_is_obj(a) || ts_is_func(a)) && ts_same_cell(a, b)) return 1;
   if (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(a) && ts_is_bigint(b)) return ts_bigint_eq(a, b);
   if (ts_is_str(a)&&ts_is_str(b)){
+    if (ts_is_heap_str(a) && ts_is_heap_str(b)){
+      const ts_string* ha = ts_str_ptr_typed(a); const ts_string* hb = ts_str_ptr_typed(b);
+      if (ha->len != hb->len) return 0;
+      if (ts_str_hash_ne(ha, hb)) return 0;
+    }
     ts_strview x=ts_str_view_typed(a), y=ts_str_view_typed(b);
     if (x.len!=y.len) return 0;
-    if ((x.flags & TS_STR_FLAG_HASHED) && (y.flags & TS_STR_FLAG_HASHED) && x.hash!=y.hash) return 0;
     return ts_str_region_eq(x, 0, y, 0, x.len);
   }
   return a==b;
@@ -12701,8 +12709,8 @@ __attribute__((noinline)) int ts_mapset_key_eq_slow(tsv key, tsv k){
   if (ts_is_heap_str(key) && ts_is_heap_str(k)){
     const ts_string* a = ts_str_ptr_typed(key); const ts_string* b = ts_str_ptr_typed(k);
     if (a->len != b->len) return 0;
+    if (ts_str_hash_ne(a, b)) return 0;
     uint32_t fa = a->flags, fb = b->flags;
-    if ((fa & fb & TS_STR_FLAG_HASHED) && a->hash != b->hash) return 0;
     if (!((fa | fb) & TS_STR_FLAG_VIEW) && ((fa ^ fb) & TS_STR_FLAG_UTF16) == 0){
       size_t bytes = (fa & TS_STR_FLAG_UTF16) ? (size_t)a->len * 2u : (size_t)a->len;
       return ts_str_bytes_eq(a->data, b->data, bytes);
@@ -31066,7 +31074,13 @@ static void arena_check_graph(tsv root){
     if (!region_holds(h)) continue;                       /* the parent's own, from before the fork */
 #if TS_ISO_MODE
     { uintptr_t off = (uintptr_t)h - (uintptr_t)g_cage_base;
-      if (off < g_cage_bytes && __atomic_load_n(&g_cage_block_pub[off >> GC_BLOCK_SHIFT], __ATOMIC_ACQUIRE) == 2u) continue; }
+      if (off < g_cage_bytes){
+        uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
+        if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_ACQUIRE) == 2u &&
+            (g_blocks[bi].state != GC_BLK_CELL || (off & (GC_BLOCK_BYTES - 1u)) < g_blocks[bi].slack))
+          continue;
+      }
+    }
 #endif
     size_t at = (size_t)(((uintptr_t)h >> 4) * 0x9E3779B97F4A7C15ull >> 20) & (cap - 1u);
     while (seen[at] && seen[at] != (uintptr_t)h) at = (at + 1u) & (cap - 1u);
@@ -31112,6 +31126,18 @@ static void arena_check_graph(tsv root){
 }
 static tsv garnet_arena_begin_fn(tsv* a, int n){ (void)a; (void)n; ts_arena_begin(); return TS_UNDEFINED; }
 static tsv garnet_arena_end_fn(tsv* a, int n){ (void)a; (void)n; ts_arena_end(); return TS_UNDEFINED; }
+#if TS_ISO_MODE
+static void ts_iso_end_shared_phase(uint32_t new_young_mb);
+#endif
+static tsv garnet_end_shared_phase_fn(tsv* a, int n){
+#if TS_ISO_MODE
+  uint32_t young_mb = (n > 0 && ts_is_num(a[0]) && ts_to_num(a[0]) > 0.0) ? (uint32_t)ts_to_num(a[0]) : 0u;
+  ts_iso_end_shared_phase(young_mb);
+#else
+  (void)a; (void)n;
+#endif
+  return TS_UNDEFINED;
+}
 static tsv garnet_publish_fn(tsv* a, int n){ return ts_publish(n > 0 ? a[0] : TS_UNDEFINED); }
 static tsv garnet_is_published_fn(tsv* a, int n){ return ts_bool(ts_is_published(n > 0 ? a[0] : TS_UNDEFINED)); }
 /* The `__garnet` global the garnet:shared module calls (lib/garnet/shared.ts). */
@@ -31180,8 +31206,10 @@ static void ts_garnet_global_init(tsv global){
   ts_set_fn_meta(f11, 0u, "arenaBegin"); ts_set_cstr(g, "arenaBegin", f11);
   tsv f12 = ts_make_fn_t(garnet_arena_end_fn, NULL, 0, 0); ts_gc_root(&f12);
   ts_set_fn_meta(f12, 0u, "arenaEnd"); ts_set_cstr(g, "arenaEnd", f12);
+  tsv f13 = ts_make_fn_t(garnet_end_shared_phase_fn, NULL, 0, 0); ts_gc_root(&f13);
+  ts_set_fn_meta(f13, 1u, "endSharedPhase"); ts_set_cstr(g, "endSharedPhase", f13);
   ts_set_cstr(global, "__garnet", g);
-  ts_gc_unroot(15);
+  ts_gc_unroot(16);
 }
 /* The `__garnet_json` global the garnet:json module calls (lib/garnet/json.ts,
    docs/typed_json_design.md): `layout(keys)` interns a key sequence as a
@@ -32164,6 +32192,10 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
     uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
     uintptr_t in = off & (GC_BLOCK_BYTES - 1u);
     __atomic_store_n(&g_cage_block_pub[bi], 2u, __ATOMIC_RELEASE);
+    if (e->fam != GC_RUN_PAYLOAD){
+      uint32_t hi_off = (uint32_t)(hi - gc_block_base(bi));
+      if (hi_off > g_blocks[bi].slack) g_blocks[bi].slack = hi_off;
+    }
     if (e->fam != GC_RUN_OLD && e->fam != GC_RUN_OLD_SIZED){
       uint32_t g0 = (uint32_t)(in >> GC_GRANULE_SHIFT);
       gc_mark_bits_fill_run(bi, e->cls, g0, g0 + (uint32_t)((hi - e->lo) >> GC_GRANULE_SHIFT));
@@ -32199,6 +32231,7 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
         if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED) == 2u) continue;
         __atomic_store_n(&g_cage_block_pub[bi], 2u, __ATOMIC_RELEASE);
         if (fam < GC_RUN_PAYLOAD){
+          g_blocks[bi].slack = (uint32_t)GC_BLOCK_BYTES;
           uint64_t* bm = gc_block_bitmap(bi);
           char* base = gc_block_base(bi);
           for (uint32_t w = 0; w < GC_BLOCK_BITMAP_WORDS; w++){
@@ -32231,16 +32264,47 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
   }
   g_old_bytes = g_heap_bytes;
   g_young_new_since_minor = 0; g_young_fresh_bytes = 0; g_payload_fresh_bytes = 0;
-  for (int cls = 0; cls < g_pclass_n; cls++){
-    for (unsigned fam = 0; fam < GC_RUN_FAMILIES; fam++){
-      gc_pclass* c = &g_run_classes[fam][cls];
-      /* Detach every sealed pub=2 block so post-init allocations open fresh
-         private blocks instead of mixing young cells into published blocks. */
-      c->ptr = NULL; c->end = NULL; c->limit = NULL;
-      c->acc = NULL; c->pend = 0; c->allow = 0;
+  /* Keep active bump cursors attached so subsequent arena allocations pack into
+     the unused tails of these ~75 init blocks instead of abandoning ~4-5 MiB per
+     shared worker; g_blocks[bi].slack marks the exact pre-entry boundary for
+     arena_check_graph, and gc_alloc_restart restarts g_runs from c->ptr. */
+  gc_alloc_restart();
+}
+
+static void ts_iso_end_shared_phase(uint32_t new_young_mb){
+  if (g_arena_depth) ts_abort_msg("cannot end shared phase inside an active arena");
+  /* Exit shared-region / arena mode and drop the run log without triggering a
+     concurrent minor GC (which would contend with main-thread publish and
+     fragment c->scan). Detach only bump cursors currently pointing into pub!=0
+     blocks so subsequent private work allocates into clean pub==0 blocks
+     (enabling cage payloads in gc_owned_alloc and immediate gc_payload_free). */
+  gc_alloc_count_all();
+  g_region_mode = 0;
+  g_runs_on = 0;
+  g_runs_len = 0;
+  free(g_runs); g_runs = NULL; g_runs_cap = 0;
+  if (g_cage_base){
+    for (int cls = 0; cls < g_pclass_n; cls++){
+      for (unsigned fam = 0; fam < GC_RUN_FAMILIES; fam++){
+        gc_pclass* c = &g_run_classes[fam][cls];
+        if (!c->ptr) continue;
+        uintptr_t off = (uintptr_t)(c->ptr - g_cage_base);
+        if (off < g_cage_bytes &&
+            __atomic_load_n(&g_cage_block_pub[off >> GC_BLOCK_SHIFT], __ATOMIC_RELAXED) != 0u){
+          c->ptr = NULL; c->end = NULL; c->limit = NULL;
+          c->acc = NULL; c->pend = 0; c->allow = 0;
+        }
+      }
     }
   }
-  gc_runs_restart();
+  if (new_young_mb && !g_young_budget_env){
+    ts_iso_full* iso = ISO();
+    size_t bpc = iso->young_threshold ? (iso->young_cap_bytes / iso->young_threshold) : 64u;
+    if (!bpc) bpc = 64u;
+    iso->young_cap_bytes = (size_t)new_young_mb << 20;
+    iso->young_threshold = iso->young_cap_bytes / bpc;
+    if (!g_payload_budget_env) iso->payload_budget_bytes = iso->young_cap_bytes * 16u;
+  }
 }
 
 static __attribute__((noinline)) void worker_thread_run(ts_thread_worker* w, ts_iso_full* iso){
