@@ -7,6 +7,7 @@
 //!                                     order is printed, one unit per line
 //!   tsaot <program.json> escape    -> print escape result JSON
 //!   tsaot <program.json> report    -> print codegen strategy report JSON
+mod c_tmpl;
 mod c_units;
 mod call_graph;
 mod codegen;
@@ -15,6 +16,7 @@ mod emit_c;
 mod escape_ir;
 mod interproc;
 mod rx_native;
+mod soundness;
 mod sroa;
 mod string_accum;
 mod string_materialization;

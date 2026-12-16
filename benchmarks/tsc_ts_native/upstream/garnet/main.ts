@@ -35,7 +35,7 @@ function spawnThread(data: ThreadData, together = false): Worker {
       if (program !== undefined && program !== budgetProgram) {
         budgetProgram = program;
         let totalChars = 0;
-        for (const file of program.getSourceFiles()) totalChars += file.text.length;
+        for (const file of program.getSourceFiles()) totalChars += file.end;
         checkerBudgetMb = budgetForChars(totalChars);
       }
     }

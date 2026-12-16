@@ -2495,24 +2495,27 @@ extern tsv g_array_proto_v;    /* Array.prototype; null before the setup */
 extern tsv g_object_proto_v;   /* Object.prototype; null before the setup */
 extern tsv g_function_proto_v; /* Rooted Function.prototype, shared by runtime and generated code in every TS_ISO_MODE. */
 #endif
-/* Small size-class mapping (<= 256 B): 8-byte steps from 16..128 B (classes 0..14),
-   16-byte steps from 144..256 B (classes 15..22). Constant-folds when `size` is constant. */
+/* Small size-class mapping (<= 512 B): 8-byte steps from 16..128 B (classes 0..14),
+   16-byte steps from 144..256 B (classes 15..22), 32-byte steps from 288..512 B
+   (classes 23..30). Constant-folds when `size` is constant. */
 static inline size_t ts_gc_small_csz(size_t size){
   if (size <= 16u) return 16u;
   if (size <= 128u) return (size + 7u) & ~(size_t)7u;
-  return (size + 15u) & ~(size_t)15u;
+  if (size <= 256u) return (size + 15u) & ~(size_t)15u;
+  return (size + 31u) & ~(size_t)31u;
 }
 static inline unsigned ts_gc_small_cls(size_t size){
   if (size <= 16u) return 0u;
   if (size <= 128u) return (unsigned)(((size + 7u) >> 3) - 2u);
-  return (unsigned)(14u + ((size - 128u + 15u) >> 4));
+  if (size <= 256u) return (unsigned)(14u + ((size - 128u + 15u) >> 4));
+  return (unsigned)(22u + ((size - 256u + 31u) >> 5));
 }
 /* A class instance at a site: the unzeroed run's bump, the header word (the kind, the young
    generation, the sidecar and sized flags, the site, the extent) and the prefix; the generated
    code then writes the class index and every field. A tenured site, a class without struct
    fields (its instance is a plain object), an exhausted run or budget: ts_new_sized_site. */
 TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv proto){
-  if (size > sizeof(ts_sized_head) && size <= 256u && (size - sizeof(ts_sized_head)) % sizeof(tsv) == 0){
+  if (size > sizeof(ts_sized_head) && size <= 512u && (size - sizeof(ts_sized_head)) % sizeof(tsv) == 0){
     size_t csz = ts_gc_small_csz(size);
     ts_gc_pclass* c = &g_cclass_sized[ts_gc_small_cls(size)];
     char* p = c->ptr;
@@ -2541,7 +2544,7 @@ void ts_compact_set_proto_init(tsv obj, tsv proto);
    cls_word and TS_SHAPE_COMPACT_BIT in place. When !g_tenured_inline or in debug
    modes, g_cclass_old_sized's limit equals ptr so tenured sites fall back cleanly. */
 TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint32_t cls_word){
-  if (size > sizeof(ts_compact_head) && size <= 256u && (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
+  if (size > sizeof(ts_compact_head) && size <= 512u && (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
     size_t csz = ts_gc_small_csz(size);
     unsigned cls = ts_gc_small_cls(size);
     ts_alloc_site* as = g_alloc_sites;
@@ -2567,7 +2570,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
 /* Static pretenured compact class allocation (16-byte ts_compact_head): bumps inline
    from g_cclass_old_sized when g_pretenure_ctors is active, or g_cclass_sized otherwise. */
 static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
-  if (size > sizeof(ts_compact_head) && size <= 256u && (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
+  if (size > sizeof(ts_compact_head) && size <= 512u && (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
     size_t csz = ts_gc_small_csz(size);
     unsigned cls = ts_gc_small_cls(size);
     int old = g_pretenure_ctors != 0;
@@ -2630,7 +2633,7 @@ slow:;
    over 256 bytes is the runtime's call). */
 TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, uint32_t site){
   size_t size = ts_array_cell_bytes(n);
-  if (n > TS_ARRAY_INLINE_CAP && size <= 256u){
+  if (n > TS_ARRAY_INLINE_CAP && size <= 512u){
     size_t csz = ts_gc_small_csz(size);
     ts_gc_pclass* cl = &g_cclass[ts_gc_small_cls(size)];
     char* p = cl->ptr;
@@ -3894,7 +3897,7 @@ static inline tsv ts_int_slot_word(int32_t i){ return TS_BOX(TS_SEL_INT32, (uint
    shaped, a tenured site, an exhausted run or budget: ts_new_object_layout_site. */
 TS_RT_ALWAYS_INLINE tsv ts_new_object_layout_site_in(ts_lit_layout* L, uint32_t n, const uint8_t* kinds, uint32_t site){
   size_t size = sizeof(ts_object) + sizeof(tsv) * (size_t)n;
-  if (size <= 256u){
+  if (size <= 512u){
 #if TS_ISO_MODE
     uint32_t sh = __atomic_load_n(&L->shape, __ATOMIC_ACQUIRE);
 #else

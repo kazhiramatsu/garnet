@@ -526,6 +526,11 @@ static void gc_cage_init_once(void){
     sz = next > GC_PAYLOAD_SMALL_MAX ? (uint32_t)GC_PAYLOAD_SMALL_MAX : next;
   }
   if (g_pclass_size[g_pclass_n - 1] != GC_PAYLOAD_SMALL_MAX) ts_abort_msg("payload size classes do not reach the small maximum");
+  for (size_t s = 16u; s <= 512u; s += 8u){
+    unsigned k = ts_gc_small_cls(s);
+    if ((int)k >= g_pclass_n || g_pclass_size[k] != ts_gc_small_csz(s))
+      ts_abort_msg("ts_gc_small_cls/csz mismatch with g_pclass_size");
+  }
   int c = 0;
   for (uint32_t g = 0; g <= (GC_PAYLOAD_SMALL_MAX >> GC_GRANULE_SHIFT); g++){
     while (g_pclass_size[c] < g * GC_GRANULE_BYTES) c++;
@@ -2427,11 +2432,11 @@ __attribute__((noinline)) static void* gc_old_cell_slow(gc_pclass* classes, size
   }
   return p;
 }
-/* The fast path: a size of 256 bytes or less is its class by arithmetic (8-byte steps
-   up to 128 B, 16-byte above), a larger one through the table (the slow path initializes it). */
+/* The fast path: a size of 512 bytes or less is its class by arithmetic (8-byte steps
+   up to 128 B, 16-byte to 256 B, 32-byte to 512 B), a larger one through the table (the slow path initializes it). */
 static inline void* gc_small_cell(gc_pclass* classes, size_t bytes, int old){
   unsigned cls; size_t size;
-  if (bytes <= 256u){ cls = ts_gc_small_cls(bytes); size = ts_gc_small_csz(bytes); }
+  if (bytes <= 512u){ cls = ts_gc_small_cls(bytes); size = ts_gc_small_csz(bytes); }
   else {
     if (TS_RT_UNLIKELY(!g_cage_base)) return old ? gc_old_cell_slow(classes, bytes) : gc_young_cell_slow(classes, bytes);
     cls = g_pclass_of[(bytes + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT]; size = g_pclass_size[cls];
@@ -3917,7 +3922,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
   ts_alloc_site* as = g_alloc_sites;
   ts_alloc_site* s = as ? &as[site] : NULL;
   int old = s && site && s->state == TS_SITE_TENURED;
-  if (GC_CELL_RUNS_ZEROED && size > sizeof(ts_sized_head) && size <= 256u &&
+  if (GC_CELL_RUNS_ZEROED && size > sizeof(ts_sized_head) && size <= 512u &&
       (size - sizeof(ts_sized_head)) % sizeof(tsv) == 0){
     if (!old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)){
       size_t csz = ts_gc_small_csz(size);
@@ -4012,7 +4017,7 @@ tsv ts_new_compact_pretenured(size_t size, uint32_t cls_word, tsv proto){
   gc_pclass* old_classes = NULL;
   if (g_pretenure_ctors){
     old_classes = (GC_CELL_RUNS_ZEROED && g_tenured_inline && !g_alloc_every_slow &&
-                   size > sizeof(ts_compact_head) && size <= 256u &&
+                   size > sizeof(ts_compact_head) && size <= 512u &&
                    (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u)
                   ? g_cclass_old_sized : g_cclass_old;
   }
@@ -4023,7 +4028,7 @@ static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, 
   ts_alloc_site* as = g_alloc_sites;
   ts_alloc_site* s = as ? &as[site] : NULL;
   int old = s && site && s->state == TS_SITE_TENURED;
-  if (old && GC_CELL_RUNS_ZEROED && size > sizeof(ts_compact_head) && size <= 256u &&
+  if (old && GC_CELL_RUNS_ZEROED && size > sizeof(ts_compact_head) && size <= 512u &&
       (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
     size_t csz = ts_gc_small_csz(size);
     gc_pclass* c = &g_cclass_old_sized[ts_gc_small_cls(size)];
@@ -4044,7 +4049,7 @@ static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, 
   return gc_site_note(ts_new_compact_impl(size, cls_word, TS_UNDEFINED, classes), site);
 }
 tsv ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word){
-  if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && size > sizeof(ts_compact_head) && size <= 256u &&
+  if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && size > sizeof(ts_compact_head) && size <= 512u &&
       (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u && site <= TS_ALLOC_SITE_MAX)){
     ts_alloc_site* as = g_alloc_sites;
     ts_alloc_site* s = as ? &as[site] : NULL;
@@ -7899,7 +7904,7 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
       }
       if (n > 65536u && len * 8u < n){
         size_t req = sizeof(ts_string) + (size_t)len + 1u;
-        if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && req <= 256u && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
+        if (TS_RT_LIKELY(GC_CELL_RUNS_ZEROED && req <= 512u && !((g_young_log_kinds >> TS_KIND_STRING) & 1u))){
           size_t csz = ts_gc_small_csz(req);
           gc_pclass* c = &g_cclass[ts_gc_small_cls(req)];
           char* p = c->ptr;
@@ -26836,7 +26841,7 @@ tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
     uint32_t sh = L->shape, n = L->n;
 #endif
     size_t size = sizeof(ts_object) + sizeof(tsv) * (size_t)n;
-    if (sh - 1u < TS_SHAPE_MAX && n <= TS_INLINE_SLOTS_MAX && size <= 256u){
+    if (sh - 1u < TS_SHAPE_MAX && n <= TS_INLINE_SLOTS_MAX && size <= 512u){
       size_t csz = ts_gc_small_csz(size);
       unsigned cls = ts_gc_small_cls(size);
       if (!old && !g_alloc_every_slow && !((g_young_log_kinds >> TS_KIND_OBJECT) & 1u)){

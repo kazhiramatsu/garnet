@@ -1,0 +1,1647 @@
+diff -ruN a/packages/tsc-ts/src/compiler/checker-association.ts b/packages/tsc-ts/src/compiler/checker-association.ts
+--- a/packages/tsc-ts/src/compiler/checker-association.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker-association.ts	2026-12-16 17:51:12
+@@ -42,6 +42,13 @@
+   readonly checkers: Int32Array;
+ }
+ 
++export interface LocalityAssociation extends CheckerAssociation {
++  /** Normalized placement weights per file (`0` for unchecked files). */
++  readonly weights: Float64Array;
++  /** Direct resolved import target file indices per checked file (empty for unchecked files). */
++  readonly targets: readonly (readonly number[])[];
++}
++
+ interface AssociationPolicy {
+   /** Place source files before declarations, by descending weight, and put weight on neither. */
+   readonly prioritizeSourceFiles: boolean;
+@@ -87,42 +94,58 @@
+   return { count, checkers };
+ }
+ 
++/** Strength of the shared-module worth term relative to direct import edges in locality FENNEL. */
++const localityModuleAffinity = 1.0;
++
++/** Refinement passes moving groups lightest-first to cut duplicated module worth across checkers. */
++const localityRefinementPasses = 3;
++
+ /**
+- * Locality-aware FENNEL assignment (`--fast` mode): groups checked files by their shallowest
+- * directory subtree whose checked weight is at most `1/4` of an average checker load, then places
+- * those directory-subtree groups by descending weight with FENNEL (`penaltyMultiplier = 1`) over
+- * inter-group import edges. Keeps feature folders and packages on one checker to minimize
+- * duplicated type resolution across checkers.
++ * Locality-aware FENNEL assignment (`--fast` mode, ported from `tsc-rs` `shard.rs`):
++ * 1. Groups checked files by their shallowest directory subtree whose checked weight is at most
++ *    `1/4` of an average checker load.
++ * 2. Places groups by descending weight with FENNEL (`penaltyMultiplier = 1`) plus a module-worth
++ *    affinity term (`sqrt(nodeCount)`) over each group's files and direct imports (including `.d.ts`).
++ * 3. Runs up to 3 refinement passes moving groups lightest-first under the load cap to minimize
++ *    duplicated module worth across checkers.
++ * 4. Isolates oversized single-file groups (`sourceWeight > syntaxShare`) off neighbor critical paths.
+  */
+ export function localityCheckerAssociation(
+   program: Program,
+   requested: number,
+   checkedOrder: readonly number[],
+-): CheckerAssociation {
++): LocalityAssociation {
+   const files = program.getSourceFiles();
++  const nFiles = files.length;
+   const count = Math.max(Math.min(requested, checkedOrder.length, maxCheckers), 1);
+-  const checkers = new Int32Array(files.length);
+-  if (count <= 1 || checkedOrder.length === 0) return { count: 1, checkers };
++  const checkers = new Int32Array(nFiles);
++  const emptyTargets: number[][] = [];
++  if (count <= 1 || checkedOrder.length === 0) {
++    return { count: 1, checkers, weights: new Float64Array(nFiles), targets: emptyTargets };
++  }
+ 
+-  const baseWeights = new Float64Array(files.length);
+-  const importCounts = new Int32Array(files.length);
+-  let totalBaseWeight = 0;
++  const sourceWeights = new Float64Array(nFiles);
++  const importCounts = new Int32Array(nFiles);
++  const isChecked = new Uint8Array(nFiles);
++  let totalSourceWeight = 0;
+   let totalImports = 0;
+   for (let k = 0; k < checkedOrder.length; k++) {
+     const i = checkedOrder[k]!;
+     const file = files[i]!;
+-    const w = Math.max(file.nodeCount + Math.floor(utf8Length(file.text) / textWeightDivisor), 1);
+-    baseWeights[i] = w;
++    isChecked[i] = 1;
++    const base = Math.max(file.nodeCount + Math.floor(file.end / textWeightDivisor), 1);
++    const sw = base * sourceFileWeightMultiplier;
++    sourceWeights[i] = sw;
+     importCounts[i] = file.imports.length;
+-    totalBaseWeight += w;
++    totalSourceWeight += sw;
+     totalImports += file.imports.length;
+   }
+-  const importWeight = totalImports > 0 ? Math.max(Math.floor(totalBaseWeight / totalImports), 1) : 0;
+-  const fileWeights = new Float64Array(files.length);
++  const importWeight = totalImports > 0 ? Math.max(Math.floor(totalSourceWeight / totalImports), 1) : 0;
++  const fileWeights = new Float64Array(nFiles);
+   let totalWeight = 0;
+   for (let k = 0; k < checkedOrder.length; k++) {
+     const i = checkedOrder[k]!;
+-    const w = baseWeights[i]! + importCounts[i]! * importWeight;
++    const w = sourceWeights[i]! + importCounts[i]! * importWeight;
+     fileWeights[i] = w;
+     totalWeight += w;
+   }
+@@ -146,13 +169,12 @@
+   }
+ 
+   const groupIds = new Map<string, number>();
+-  const groupOfFile = new Int32Array(files.length).fill(-1);
++  const groupOfFile = new Int32Array(nFiles).fill(-1);
+   const groupWeights: number[] = [];
+-  const checkedIndices = new Map<string, number>();
++  const groupSizes: number[] = [];
+   for (let k = 0; k < order.length; k++) {
+     const i = order[k]!;
+     const path = files[i]!.path;
+-    checkedIndices.set(path, i);
+     let key = path;
+     for (let pos = path.indexOf('/'); pos >= 0; pos = path.indexOf('/', pos + 1)) {
+       const dir = path.slice(0, pos);
+@@ -166,39 +188,299 @@
+       g = groupWeights.length;
+       groupIds.set(key, g);
+       groupWeights.push(0);
++      groupSizes.push(0);
+     }
+     groupOfFile[i] = g;
+     groupWeights[g] = groupWeights[g]! + fileWeights[i]!;
++    groupSizes[g] = groupSizes[g]! + 1;
+   }
+ 
++  const allIndices = new Map<string, number>();
++  for (let i = 0; i < nFiles; i++) allIndices.set(files[i]!.path, i);
++
++  const numGroups = groupWeights.length;
+   const groupAdj: number[][] = [];
+-  for (let g = 0; g < groupWeights.length; g++) groupAdj.push([]);
++  const groupModules: number[][] = [];
++  for (let g = 0; g < numGroups; g++) {
++    groupAdj.push([]);
++    groupModules.push([]);
++  }
++  const targets: number[][] = [];
++  for (let i = 0; i < nFiles; i++) targets.push([]);
+   for (let k = 0; k < order.length; k++) {
+     const i = order[k]!;
+     const gi = groupOfFile[i]!;
++    const gMods = groupModules[gi]!;
++    gMods.push(i);
++    const tList = targets[i]!;
+     for (const resolved of program.resolvedModulesOf(files[i]!)) {
+       if (resolved.resolvedFileName === '') continue;
+       const imported = program.getSourceFileForResolvedModule(resolved.resolvedFileName);
+       if (imported === undefined) continue;
+-      const j = checkedIndices.get(imported.path);
++      const j = allIndices.get(imported.path);
+       if (j === undefined || j === i) continue;
+-      const gj = groupOfFile[j]!;
+-      if (gj >= 0 && gj !== gi) {
+-        groupAdj[gi]!.push(gj);
+-        groupAdj[gj]!.push(gi);
++      if (tList.indexOf(j) < 0) tList.push(j);
++      gMods.push(j);
++      if (isChecked[j] !== 0) {
++        const gj = groupOfFile[j]!;
++        if (gj >= 0 && gj !== gi) {
++          groupAdj[gi]!.push(gj);
++          groupAdj[gj]!.push(gi);
++        }
+       }
+     }
+   }
++  for (let g = 0; g < numGroups; g++) {
++    const mods = groupModules[g]!;
++    if (mods.length > 1) {
++      mods.sort((a, b) => a - b);
++      let w = 1;
++      for (let r = 1; r < mods.length; r++) {
++        if (mods[r] !== mods[w - 1]) mods[w++] = mods[r]!;
++      }
++      mods.length = w;
++    }
++  }
+ 
+-  const groupOrder: number[] = [];
+-  for (let g = 0; g < groupWeights.length; g++) groupOrder.push(g);
+-  groupOrder.sort((a, b) => groupWeights[b]! - groupWeights[a]! || a - b);
+-  const groupAssoc = associateInOrder(groupWeights, groupAdj, groupOrder, count, 1);
++  const worth = new Float64Array(nFiles);
++  for (let i = 0; i < nFiles; i++) worth[i] = Math.sqrt(Math.max(files[i]!.nodeCount, 1));
++
++  const placed = placeLocalityGroups(groupWeights, groupAdj, groupModules, worth, count);
++
++  const syntaxShare = Math.floor(totalSourceWeight / count);
++  const oversized: number[] = [];
+   for (let k = 0; k < order.length; k++) {
+     const i = order[k]!;
+-    checkers[i] = groupAssoc[groupOfFile[i]!]!;
++    const g = groupOfFile[i]!;
++    if (g >= 0 && groupSizes[g] === 1 && sourceWeights[i]! > syntaxShare) {
++      oversized.push(g);
++    }
+   }
+-  return { count, checkers };
++  if (oversized.length > 0) isolateOversizedGroups(groupWeights, oversized, count, placed);
++
++  for (let k = 0; k < order.length; k++) {
++    const i = order[k]!;
++    checkers[i] = placed[groupOfFile[i]!]!;
++  }
++  return { count, checkers, weights: fileWeights, targets };
++}
++
++/**
++ * Places locality groups via FENNEL with shared-module worth affinity, then refines by moving
++ * groups lightest-first to minimize duplicated module worth across checkers.
++ */
++function placeLocalityGroups(
++  weights: readonly number[],
++  adjacent: readonly (readonly number[])[],
++  modules: readonly (readonly number[])[],
++  worth: Float64Array,
++  count: number,
++): Int32Array {
++  const nGroups = weights.length;
++  const nFiles = worth.length;
++  let total = 0;
++  let heaviest = 0;
++  let edges = 0;
++  for (let g = 0; g < nGroups; g++) {
++    const w = weights[g]!;
++    total += w;
++    if (w > heaviest) heaviest = w;
++    edges += adjacent[g]!.length;
++  }
++  const average = Math.floor((total + count - 1) / count);
++  const cap = Math.max(heaviest, average + Math.floor(average / 100));
++  const alpha = total > 0 ? (Math.floor(edges / 2) * Math.sqrt(count)) / (total * Math.sqrt(total)) : 0;
++
++  const groupWorth = new Float64Array(nGroups);
++  for (let g = 0; g < nGroups; g++) {
++    const mods = modules[g]!;
++    let sum = 0;
++    for (let k = 0; k < mods.length; k++) sum += worth[mods[k]!]!;
++    groupWorth[g] = sum;
++  }
++
++  const words = (count + 31) >>> 5;
++  const counts = new Int32Array(nFiles * count);
++  const held = new Uint32Array(nFiles * words);
++  const once = new Uint32Array(nFiles * words);
++  const fits = new Uint32Array(words);
++  const placed = new Int32Array(nGroups).fill(-1);
++  const loads = new Float64Array(count);
++  const neighbors = new Int32Array(count);
++  const sums = new Float64Array(count);
++
++  const changeHolding = (mod: number, checker: number, delta: number): void => {
++    const idx = mod * count + checker;
++    const next = (counts[idx]! + delta) | 0;
++    counts[idx] = next;
++    const wIdx = mod * words + (checker >>> 5);
++    const bit = 1 << (checker & 31);
++    if (next !== 0) held[wIdx] = held[wIdx]! | bit;
++    else held[wIdx] = held[wIdx]! & ~bit;
++    if (next === 1) once[wIdx] = once[wIdx]! | bit;
++    else once[wIdx] = once[wIdx]! & ~bit;
++  };
++
++  const addWorth = (mod: number, missing: boolean, w: number): void => {
++    const base = mod * words;
++    for (let wi = 0; wi < words; wi++) {
++      let mask = ((missing ? ~held[base + wi]! : held[base + wi]!) & fits[wi]!) | 0;
++      const shift = wi << 5;
++      while (mask !== 0) {
++        const c = shift + (31 - Math.clz32(mask & -mask));
++        sums[c] = sums[c]! + w;
++        mask &= mask - 1;
++      }
++    }
++  };
++
++  const order: number[] = [];
++  for (let g = 0; g < nGroups; g++) order.push(g);
++  order.sort((a, b) => weights[b]! - weights[a]! || a - b);
++
++  for (let oi = 0; oi < nGroups; oi++) {
++    const g = order[oi]!;
++    const gw = weights[g]!;
++    const adj = adjacent[g]!;
++    neighbors.fill(0);
++    for (let k = 0; k < adj.length; k++) {
++      const c = placed[adj[k]!]!;
++      if (c >= 0) neighbors[c] = neighbors[c]! + 1;
++    }
++    const gwWorth = groupWorth[g]!;
++    const scale = gwWorth > 0 ? (localityModuleAffinity * (adj.length + 1)) / gwWorth : 0;
++    fits.fill(0);
++    for (let c = 0; c < count; c++) {
++      if (loads[c]! + gw <= cap) fits[c >>> 5] = fits[c >>> 5]! | (1 << (c & 31));
++    }
++    sums.fill(0);
++    const mods = modules[g]!;
++    if (scale > 0) {
++      for (let k = 0; k < mods.length; k++) {
++        const m = mods[k]!;
++        addWorth(m, false, worth[m]!);
++      }
++    }
++    let best = -1;
++    let bestScore = -Infinity;
++    for (let c = 0; c < count; c++) {
++      const load = loads[c]!;
++      if (load + gw > cap) continue;
++      const newLoad = load + gw;
++      const penalty = alpha * (newLoad * Math.sqrt(newLoad) - load * Math.sqrt(load));
++      const score = neighbors[c]! + scale * sums[c]! - penalty;
++      if (score > bestScore || (score === bestScore && (best < 0 || load < loads[best]!))) {
++        best = c;
++        bestScore = score;
++      }
++    }
++    if (best < 0) {
++      best = 0;
++      for (let c = 1; c < count; c++) if (loads[c]! < loads[best]!) best = c;
++    }
++    placed[g] = best;
++    loads[best] = loads[best]! + gw;
++    for (let k = 0; k < mods.length; k++) changeHolding(mods[k]!, best, 1);
++  }
++
++  const sequence: number[] = [];
++  for (let g = 0; g < nGroups; g++) sequence.push(g);
++  sequence.sort((a, b) => weights[a]! - weights[b]! || a - b);
++  for (let pass = 0; pass < localityRefinementPasses; pass++) {
++    let moved = false;
++    for (let si = 0; si < nGroups; si++) {
++      const g = sequence[si]!;
++      const gw = weights[g]!;
++      const from = placed[g]!;
++      fits.fill(0);
++      let anyFit = false;
++      for (let to = 0; to < count; to++) {
++        if (to !== from && loads[to]! + gw <= cap) {
++          fits[to >>> 5] = fits[to >>> 5]! | (1 << (to & 31));
++          anyFit = true;
++        }
++      }
++      if (!anyFit) continue;
++      const mods = modules[g]!;
++      const fromWordOff = from >>> 5;
++      const fromBit = 1 << (from & 31);
++      let released = 0;
++      sums.fill(0);
++      for (let k = 0; k < mods.length; k++) {
++        const m = mods[k]!;
++        const w = worth[m]!;
++        if ((once[m * words + fromWordOff]! & fromBit) !== 0) released += w;
++        addWorth(m, true, w);
++      }
++      let best = -1;
++      let bestGain = 1e-9;
++      for (let to = 0; to < count; to++) {
++        if (to === from || loads[to]! + gw > cap) continue;
++        const gain = released - sums[to]!;
++        if (gain > bestGain) {
++          best = to;
++          bestGain = gain;
++        }
++      }
++      if (best < 0) continue;
++      for (let k = 0; k < mods.length; k++) {
++        const m = mods[k]!;
++        changeHolding(m, from, -1);
++        changeHolding(m, best, 1);
++      }
++      loads[from] = loads[from]! - gw;
++      loads[best] = loads[best]! + gw;
++      placed[g] = best;
++      moved = true;
++    }
++    if (!moved) break;
++  }
++
++  return placed;
++}
++
++/** Keeps each oversized single-file group on its own checker and moves its neighbors off its critical path. */
++function isolateOversizedGroups(
++  weights: readonly number[],
++  oversized: readonly number[],
++  count: number,
++  placed: Int32Array,
++): void {
++  const reserved = new Uint8Array(count);
++  const stays = new Uint8Array(weights.length);
++  for (let k = 0; k < oversized.length; k++) {
++    const g = oversized[k]!;
++    reserved[placed[g]!] = 1;
++    stays[g] = 1;
++  }
++  let hasUnreserved = false;
++  for (let c = 0; c < count; c++) {
++    if (reserved[c] === 0) {
++      hasUnreserved = true;
++      break;
++    }
++  }
++  if (!hasUnreserved) return;
++  const loads = new Float64Array(count);
++  const movables: number[] = [];
++  for (let g = 0; g < weights.length; g++) {
++    const c = placed[g]!;
++    loads[c] = loads[c]! + weights[g]!;
++    if (reserved[c] !== 0 && stays[g] === 0) movables.push(g);
++  }
++  movables.sort((a, b) => weights[b]! - weights[a]! || a - b);
++  for (let k = 0; k < movables.length; k++) {
++    const g = movables[k]!;
++    const from = placed[g]!;
++    let to = -1;
++    for (let c = 0; c < count; c++) {
++      if (reserved[c] === 0 && (to < 0 || loads[c]! < loads[to]!)) to = c;
++    }
++    if (to < 0) break;
++    loads[from] = loads[from]! - weights[g]!;
++    loads[to] = loads[to]! + weights[g]!;
++    placed[g] = to;
++  }
+ }
+ 
+ /**
+diff -ruN a/packages/tsc-ts/src/compiler/checker-deprecation.ts b/packages/tsc-ts/src/compiler/checker-deprecation.ts
+--- a/packages/tsc-ts/src/compiler/checker-deprecation.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker-deprecation.ts	2026-12-16 17:31:12
+@@ -65,16 +65,28 @@
+  * members when all are.
+  */
+ export function isDeprecatedSymbol(c: Checker, symbol: Symbol): boolean {
++  const sid = symbol.id | 0;
++  const persistent = sid > 0 && (symbol.flags & SymbolFlags.Transient) === 0;
++  let slot = 0;
++  if (persistent) {
++    slot = (Math.imul(sid, 0x9e3779b1 | 0) >>> 20) & 4095;
++    if (c.notDeprecatedFront[slot] === sid) return false;
++  }
+   const count = declarationCount(symbol);
+   const parentSymbol = getParentOfSymbol(c, symbol);
++  let deprecated: boolean;
+   if (parentSymbol !== undefined && count > 1)
+-    return (parentSymbol.flags & SymbolFlags.Interface) !== 0
++    deprecated = (parentSymbol.flags & SymbolFlags.Interface) !== 0
+       ? someDeprecatedDeclaration(symbol)
+       : everyDeprecatedDeclaration(symbol);
+-  return (
+-    (symbol.valueDeclaration !== undefined && isDeprecatedDeclaration(symbol.valueDeclaration)) ||
+-    (count !== 0 && everyDeprecatedDeclaration(symbol))
+-  );
++  else
++    deprecated =
++      (symbol.valueDeclaration !== undefined && isDeprecatedDeclaration(symbol.valueDeclaration)) ||
++      (count !== 0 && everyDeprecatedDeclaration(symbol));
++  if (!deprecated && persistent && count <= 1) {
++    c.notDeprecatedFront[slot] = sid;
++  }
++  return deprecated;
+ }
+ 
+ function someDeprecatedDeclaration(symbol: Symbol): boolean {
+diff -ruN a/packages/tsc-ts/src/compiler/checker-members.ts b/packages/tsc-ts/src/compiler/checker-members.ts
+--- a/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker-members.ts	2026-12-16 18:36:07
+@@ -2659,6 +2659,26 @@
+   return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+ }
+ 
++function finishPendingKept(
++  c: Checker,
++  t: StructuredType,
++  pending: PendingInstantiatedMembers,
++  name: string,
++  pos: number,
++  skipObjectFunctionPropertyAugment: boolean,
++  includeTypeOnlyMembers: boolean,
++): Symbol | undefined {
++  const hit = pending.sourceMembers[pos | 0]!;
++  if (
++    includeTypeOnlyMembers ||
++    ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++      (hit.flags & SymbolFlags.Value) !== 0)
++  ) {
++    return rememberPendingHit(pending, hit, pos | 0);
++  }
++  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++}
++
+ function getPropertyOfPendingInstantiatedMembers(
+   c: Checker,
+   t: StructuredType,
+@@ -2675,93 +2695,75 @@
+     }
+     return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+   }
++  let hit: Symbol | undefined;
+   const first = pending.firstInstantiated;
+   if (first !== undefined && first.name === name) {
+-    if (
+-      includeTypeOnlyMembers ||
+-      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+-        (first.flags & SymbolFlags.Value) !== 0)
+-    )
+-      return first;
+-    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-  }
+-  const second = pending.secondInstantiated;
+-  if (second !== undefined && second.name === name) {
+-    if (
+-      includeTypeOnlyMembers ||
+-      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+-        (second.flags & SymbolFlags.Value) !== 0)
+-    )
+-      return second;
+-    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-  }
+-  let pos = -1;
+-  if (srcLen <= 3) {
+-    if (srcLen === 3 && src[2]!.name === name) pos = 2;
+-    else if (srcLen >= 2 && src[1]!.name === name) pos = 1;
+-    else if (src[0]!.name === name) pos = 0;
++    hit = first;
+   } else {
+-    const position = pending.positions.get(name);
+-    if (position !== undefined) pos = position | 0;
+-  }
+-  if (pos < 0) {
+-    if ((pending.baseAndFlags >>> 8) !== 0) {
+-      return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++    const second = pending.secondInstantiated;
++    if (second !== undefined && second.name === name) {
++      hit = second;
++    } else {
++      let pos = -1;
++      if (srcLen <= 3) {
++        if (srcLen === 3 && src[2]!.name === name) pos = 2;
++        else if (srcLen >= 2 && src[1]!.name === name) pos = 1;
++        else if (src[0]!.name === name) pos = 0;
++      } else {
++        const position = pending.positions.get(name);
++        if (position !== undefined) pos = position | 0;
++      }
++      if (pos < 0) {
++        if ((pending.baseAndFlags >>> 8) !== 0) {
++          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++        }
++        if (skipObjectFunctionPropertyAugment) return undefined;
++        return getPropertyOfPendingMissing(c, t, name, false, includeTypeOnlyMembers);
++      }
++      const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
++      const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
++      if (st === MemberState.Kept) {
++        if (first === undefined || second === undefined) {
++          return finishPendingKept(
++            c,
++            t,
++            pending,
++            name,
++            pos,
++            skipObjectFunctionPropertyAugment,
++            includeTypeOnlyMembers,
++          );
++        }
++        hit = src[pos]!;
++      } else if (st === MemberState.Instantiated) {
++        const byPos = pending.instantiatedByPos;
++        hit = byPos !== undefined ? byPos[pos] : undefined;
++        if (hit === undefined) {
++          return finishPendingInstantiate(
++            c,
++            t,
++            pending,
++            name,
++            pos,
++            skipObjectFunctionPropertyAugment,
++            includeTypeOnlyMembers,
++          );
++        }
++      } else {
++        if ((pending.baseAndFlags >>> 8) !== 0) {
++          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++        }
++        return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++      }
+     }
+-    if (skipObjectFunctionPropertyAugment) return undefined;
+-    const allAug = c.augmentMemberNames;
+-    if (allAug !== undefined) {
+-      const len = name.length;
+-      if (
+-        len !== 0 &&
+-        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+-          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+-      )
+-        return undefined;
+-      if (!allAug.has(name)) return undefined;
+-    }
+-    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+   }
+-  const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+-  const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+-  if (st === MemberState.Kept) {
+-    const hit = src[pos]!;
+-    if (
+-      includeTypeOnlyMembers ||
+-      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+-        (hit.flags & SymbolFlags.Value) !== 0)
+-    ) {
+-      if (first !== undefined && second !== undefined) return hit;
+-      return rememberPendingHit(pending, hit, pos);
+-    }
+-    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-  }
+-  if (st === MemberState.Instantiated) {
+-    const byPos = pending.instantiatedByPos;
+-    const hit = byPos !== undefined ? byPos[pos] : undefined;
+-    if (hit !== undefined) {
+-      if (
+-        includeTypeOnlyMembers ||
+-        ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+-          (hit.flags & SymbolFlags.Value) !== 0)
+-      )
+-        return hit;
+-      return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-    }
+-    return finishPendingInstantiate(
+-      c,
+-      t,
+-      pending,
+-      name,
+-      pos,
+-      skipObjectFunctionPropertyAugment,
+-      includeTypeOnlyMembers,
+-    );
+-  }
+-  if ((pending.baseAndFlags >>> 8) !== 0) {
+-    return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+-  }
+-  return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
++  if (
++    includeTypeOnlyMembers ||
++    ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
++      (hit.flags & SymbolFlags.Value) !== 0)
++  )
++    return hit;
++  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+ }
+ 
+ function getPropertyOfPendingMissing(
+diff -ruN a/packages/tsc-ts/src/compiler/checker-property-access.ts b/packages/tsc-ts/src/compiler/checker-property-access.ts
+--- a/packages/tsc-ts/src/compiler/checker-property-access.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker-property-access.ts	2026-12-16 17:31:32
+@@ -454,6 +454,16 @@
+   containingType: Type,
+   prop: Symbol,
+ ): boolean {
++  if (!isSuper) {
++    const pid = prop.id | 0;
++    if (
++      pid > 0 &&
++      (prop.flags & (SymbolFlags.Transient | SymbolFlags.Accessor)) === 0 &&
++      (prop.checkFlags & CheckFlags.Synthetic) === 0 &&
++      c.notPrivateFront[(Math.imul(pid, 0x9e3779b1 | 0) >>> 20) & 4095] === pid
++    )
++      return true;
++  }
+   let errorNode: Node | undefined;
+   if (node.kind === SyntaxKind.PropertyAccessExpression) errorNode = (node as PropertyAccessExpression).name;
+   else if (node.kind === SyntaxKind.QualifiedName) errorNode = (node as QualifiedName).right;
+@@ -492,7 +502,22 @@
+   prop: Symbol,
+   errorNode: Node | undefined,
+ ): boolean {
++  const pid = prop.id | 0;
++  const canCache =
++    !isSuper &&
++    pid > 0 &&
++    (prop.flags & (SymbolFlags.Transient | SymbolFlags.Accessor)) === 0 &&
++    (prop.checkFlags & CheckFlags.Synthetic) === 0;
++  let cacheSlot = 0;
++  if (canCache) {
++    cacheSlot = (Math.imul(pid, 0x9e3779b1 | 0) >>> 20) & 4095;
++    if (c.notPrivateFront[cacheSlot] === pid) return true;
++  }
+   const flags = getDeclarationModifierFlagsFromSymbol(c, prop, writing);
++  if (canCache && (flags & (ModifierFlags.Abstract | ModifierFlags.NonPublicAccessibilityModifier)) === 0) {
++    c.notPrivateFront[cacheSlot] = pid;
++    return true;
++  }
+   if (isSuper) {
+     // Abstract methods can't be reached through `super`.
+     if ((flags & ModifierFlags.Abstract) !== 0) {
+diff -ruN a/packages/tsc-ts/src/compiler/checker-symbols.ts b/packages/tsc-ts/src/compiler/checker-symbols.ts
+--- a/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker-symbols.ts	2026-12-16 17:49:59
+@@ -126,6 +126,7 @@
+     this.requireSymbol = checker.requireSymbol;
+     this.fastUnmergedLookup = true;
+     this.maxMergedSymbolId = checker.maxMergedSymbolId | 0;
++    this.mergedSymbolBits = checker.mergedSymbolBits;
+     this.deferResolvedHook = true;
+   }
+ 
+@@ -262,7 +263,9 @@
+       ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
+         (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
+     ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
+-      (result.id !== 0 && result.id <= c.maxMergedSymbolId))
++      (result.id !== 0 &&
++        result.id <= c.maxMergedSymbolId &&
++        (c.mergedSymbolBits[(result.id >>> 5) & 4095]! & (1 << (result.id & 31))) !== 0))
+   )
+     checkResolvedBlockScopedVariable(c, result, location);
+   // A module can't reference the value of a UMD global (`export as namespace`).
+@@ -984,6 +987,7 @@
+   /** Stable for this program, including the exact order of its libraries. */
+   readonly fileIndex: ReadonlyMap<SourceFile, number>;
+   readonly symbolIndex: LinkTable<Symbol>;
++  readonly mergedSymbolIds: readonly number[];
+   readonly maxMergedSymbolId: number;
+   readonly globals: SymbolTable;
+   readonly mergedSymbols: Map<number, Symbol>;
+@@ -1015,7 +1019,12 @@
+     this.patternAmbientModuleAugmentations = new Map(c.patternAmbientModuleAugmentations);
+     this.patternAmbientModuleAugmentationTargets = new Map(c.patternAmbientModuleAugmentationTargets);
+     // Shared symbols are never written, so they need their ids now.
+-    for (const target of this.mergedSymbols.values()) getSymbolId(target);
++    const mergedIds: number[] = [];
++    for (const [id, target] of this.mergedSymbols) {
++      getSymbolId(target);
++      mergedIds.push(id);
++    }
++    this.mergedSymbolIds = mergedIds;
+     // The checker can add related information to its diagnostics later.
+     for (let idx = 0; idx < c.mergeDiagnostics.length; idx++) {
+       const list = c.mergeDiagnostics[idx]!;
+@@ -1163,6 +1172,7 @@
+     c.maxMergedSymbolId = id;
+     if (c.resolver !== undefined) c.resolver.maxMergedSymbolId = id | 0;
+   }
++  c.mergedSymbolBits[(id >>> 5) & 4095] = c.mergedSymbolBits[(id >>> 5) & 4095]! | (1 << (id & 31));
+   // The publishing checker shares the index too, even when it borrowed
+   // the map from the default libraries. Its changes still go in the log.
+   if (c.mergedGlobals !== undefined && c.mergedSymbolIndex === c.mergedGlobals.symbolIndex) {
+@@ -1567,8 +1577,10 @@
+ }
+ 
+ export function getMergedSymbol(c: Checker, symbol: Symbol): Symbol {
+-  const id = symbol.id;
+-  return id === 0 || id > c.maxMergedSymbolId ? symbol : c.mergedSymbolIndex.get(id) ?? symbol;
++  const id = symbol.id | 0;
++  if (id === 0 || id > c.maxMergedSymbolId) return symbol;
++  if ((c.mergedSymbolBits[(id >>> 5) & 4095]! & (1 << (id & 31))) === 0) return symbol;
++  return c.mergedSymbolIndex.get(id) ?? symbol;
+ }
+ 
+ export function getParentOfSymbol(c: Checker, symbol: Symbol): Symbol | undefined {
+diff -ruN a/packages/tsc-ts/src/compiler/checker-type-factory.ts b/packages/tsc-ts/src/compiler/checker-type-factory.ts
+--- a/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker-type-factory.ts	2026-12-16 18:36:07
+@@ -1346,53 +1346,10 @@
+   const len = types.length | 0;
+   if (len === 0) return c.neverType;
+   if (len === 1) return types[0]!;
+-  // Direct-mapped front cache (`tsrs` `unioncache.rs`): answers repeated short unions (2..7 key
+-  // words including optional alias symbol + type arguments) without Map/TypeListCache probing,
+-  // string key building, or `types.slice()`. Exactness guard ensures no difference in type counts,
+-  // instantiation counts, impure reductions, or error reporting.
++  // Direct-mapped front cache (ported from tsrs `unioncache.rs`): answers repeated union requests
++  // with `origin === undefined` and `totalWords <= 7` in a single Int32Array probe without Map/TypeListCache
++  // hashing or string key building. Exactness guard ensures identical counters and diagnostics.
+   if (origin === undefined) {
+-    if (len === 2 && alias === undefined) {
+-      const id0 = types[0]!.id | 0;
+-      const id1 = types[1]!.id | 0;
+-      const meta = (1 | (unionReduction << 1) | (2 << 3)) | 0;
+-      let h = Math.imul(meta ^ id0, 0x9e3779b1 | 0) ^ Math.imul(id1, 0x85ebca6b | 0);
+-      const slot = (h ^ (h >>> 16)) & UnionFrontMask;
+-      const base = slot << 3;
+-      let fkeys = c.unionFrontKeys;
+-      let fvals = c.unionFrontVals;
+-      if (
+-        fkeys !== undefined &&
+-        fkeys[base] === meta &&
+-        fkeys[base + 1] === id0 &&
+-        fkeys[base + 2] === id1
+-      ) {
+-        return fvals![slot]!;
+-      }
+-      const saveTypes = c.typeCount;
+-      const saveInst = c.instantiationCount;
+-      const saveTotalInst = c.totalInstantiations;
+-      const saveImpure = c.unionImpureCount;
+-      const result = getUnionTypeExMiss(c, types, unionReduction, undefined);
+-      if (
+-        result !== c.errorType &&
+-        (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
+-        c.instantiationCount === saveInst &&
+-        c.totalInstantiations === saveTotalInst &&
+-        c.unionImpureCount === saveImpure
+-      ) {
+-        if (fkeys === undefined) {
+-          fkeys = new Int32Array(UnionFrontSlots * UnionFrontStride);
+-          fvals = new Array<Type | undefined>(UnionFrontSlots);
+-          c.unionFrontKeys = fkeys;
+-          c.unionFrontVals = fvals;
+-        }
+-        fkeys[base] = meta;
+-        fkeys[base + 1] = id0;
+-        fkeys[base + 2] = id1;
+-        fvals![slot] = result;
+-      }
+-      return result;
+-    }
+     const aliasArgs = alias !== undefined ? alias.typeArguments : undefined;
+     const totalWords = (len + (alias !== undefined ? 1 + aliasArgs!.length : 0)) | 0;
+     if (totalWords <= 7) {
+@@ -3163,8 +3120,10 @@
+   if (alias === undefined) {
+     // A reference written as a type alias's whole type goes by the alias.
+     alias = getAliasForTypeNode(c, node);
+-    if (alias !== undefined && mapper !== undefined)
+-      alias = new TypeAlias(alias.symbol, instantiateTypes(c, alias.typeArguments, mapper));
++    if (alias !== undefined && mapper !== undefined) {
++      const args = instantiateTypes(c, alias.typeArguments, mapper);
++      if (args !== alias.typeArguments) alias = new TypeAlias(alias.symbol, args);
++    }
+   }
+   const type = newObjectType(c, ObjectFlags.Reference, target.symbol) as TypeReference;
+   type.alias = alias;
+diff -ruN a/packages/tsc-ts/src/compiler/checker.ts b/packages/tsc-ts/src/compiler/checker.ts
+--- a/packages/tsc-ts/src/compiler/checker.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/checker.ts	2026-12-16 17:50:20
+@@ -533,7 +533,13 @@
+   mergedSymbols: Map<number, Symbol>;
+   /** Direct lookups share the program's pages until the first local merge. */
+   mergedSymbolIndex: LinkTable<Symbol>;
++  /** Bounded 16 KiB bitset filter for `mergedSymbolIndex`; collisions resolve via exact id lookup. */
++  readonly mergedSymbolBits: Uint32Array;
+   maxMergedSymbolId = 0;
++  /** 4096-slot front cache of persistent non-deprecated symbol ids (tsc-rs `not_deprecated_front`). */
++  readonly notDeprecatedFront = new Int32Array(4096);
++  /** 4096-slot front cache of persistent public non-abstract symbol ids (tsc-rs `not_private_front`). */
++  readonly notPrivateFront = new Int32Array(4096);
+   /** Globals merged from the default libraries, shared with other checkers. */
+   libGlobals: LibGlobals | undefined;
+   /** The program's globals and module augmentations as another checker merged them, shared with it. */
+@@ -1005,16 +1011,24 @@
+       for (let i = 0; i < this.files.length; i++) index.set(this.files[i]!, i);
+       this.fileIndex = index;
+     }
++    const bits = new Uint32Array(4096);
+     if (merged !== undefined) {
+       this.mergedSymbolIndex = merged.symbolIndex;
++      const ids = merged.mergedSymbolIds;
++      for (let i = 0; i < ids.length; i++) {
++        const id = ids[i]!;
++        bits[(id >>> 5) & 4095] = bits[(id >>> 5) & 4095]! | (1 << (id & 31));
++      }
+       this.maxMergedSymbolId = merged.maxMergedSymbolId;
+     } else {
+       this.mergedSymbolIndex = new LinkTable<Symbol>();
+       for (const [id, target] of this.mergedSymbols) {
+         this.mergedSymbolIndex.set(id, target);
++        bits[(id >>> 5) & 4095] = bits[(id >>> 5) & 4095]! | (1 << (id & 31));
+         if (id > this.maxMergedSymbolId) this.maxMergedSymbolId = id;
+       }
+     }
++    this.mergedSymbolBits = bits;
+     this.globalThisSymbol = this.newSymbol(SymbolFlags.Module, 'globalThis');
+     this.globalThisSymbol.checkFlags = CheckFlags.Readonly;
+     this.globalThisSymbol.exports = this.globals;
+diff -ruN a/packages/tsc-ts/src/compiler/instantiation.ts b/packages/tsc-ts/src/compiler/instantiation.ts
+--- a/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/instantiation.ts	2026-12-16 18:44:26
+@@ -597,6 +597,7 @@
+     const pooled = newTypes !== types;
+     if (!pooled && alias?.symbol === type.alias?.symbol) return type;
+     const newAlias = alias ?? instantiateTypeAlias(c, type.alias, mapper);
++    if (c.fastMode && !pooled && newAlias === type.alias) return type;
+     const res =
+       (source.flags & TypeFlags.Intersection) !== 0
+         ? getIntersectionTypeEx(c, newTypes, IntersectionFlags.None, newAlias)
+@@ -1256,22 +1257,24 @@
+   if (alias === undefined) return undefined;
+   const src = alias.typeArguments;
+   const len = src.length;
++  if (len === 0) return alias;
+   let typeArguments: Type[];
+   if (len === 1) {
+     const t0 = src[0]!;
+     const m0 = instantiateType(c, t0, mapper);
+-    typeArguments = m0 === t0 ? src : c.typeLists.intern1(m0, emptyTypes, true);
++    if (m0 === t0) return alias;
++    typeArguments = c.typeLists.intern1(m0, emptyTypes, true);
+   } else if (len === 2) {
+     const t0 = src[0]!;
+     const t1 = src[1]!;
+     const m0 = instantiateType(c, t0, mapper);
+     const m1 = instantiateType(c, t1, mapper);
+-    typeArguments =
+-      m0 === t0 && m1 === t1 ? src : c.typeLists.intern2(typeListHash2(m0.id | 0, m1.id | 0), m0, m1);
++    if (m0 === t0 && m1 === t1) return alias;
++    typeArguments = c.typeLists.intern2(typeListHash2(m0.id | 0, m1.id | 0), m0, m1);
+   } else {
+     const instantiated = instantiateTypes(c, src, mapper);
+-    typeArguments =
+-      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
++    if (instantiated === src) return alias;
++    typeArguments = c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
+   }
+   // The alias's type keeps its type arguments.
+   return new TypeAlias(alias.symbol, typeArguments);
+diff -ruN a/packages/tsc-ts/src/compiler/name-resolver.ts b/packages/tsc-ts/src/compiler/name-resolver.ts
+--- a/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/name-resolver.ts	2026-12-16 17:49:59
+@@ -75,6 +75,8 @@
+   protected fastUnmergedLookup: boolean;
+   /** Upper bound of merged symbol ids; symbols with id === 0 or id > maxMergedSymbolId are unmerged. */
+   maxMergedSymbolId: number;
++  /** Bounded 16 KiB bitset filter for merged symbols (shared with `Checker.mergedSymbolBits`). */
++  mergedSymbolBits: Uint32Array | undefined;
+   /** When true, `resolve` defers `symbolReferenced`/`onSuccessfullyResolvedSymbol` to direct calls in `resolveName`. */
+   protected deferResolvedHook: boolean;
+   /** Bit 0: `symbolReferenced` pending; Bit 1: `onSuccessfullyResolvedSymbol` pending. */
+@@ -91,6 +93,7 @@
+     this.interceptsMisses = false;
+     this.fastUnmergedLookup = false;
+     this.maxMergedSymbolId = 0x7fffffff | 0;
++    this.mergedSymbolBits = undefined;
+     this.deferResolvedHook = false;
+     this.resolvedPendingFlags = 0 | 0;
+     this.resolvedLastLocation = undefined;
+@@ -189,6 +192,7 @@
+     // For did-you-mean suggestions, which start at the original location.
+     const originalLocation = location;
+     const interceptsMisses = this.interceptsMisses;
++    const mergedBits = this.mergedSymbolBits;
+     const trackDeferred = nameNotFoundMessage !== undefined && (meaning & SymbolFlags.Value) === SymbolFlags.Value;
+     const stops = resolveStopsAt;
+     let current = location;
+@@ -239,7 +243,12 @@
+             const raw = locals.get(name);
+             if (raw === undefined) {
+               result = undefined;
+-            } else if (this.fastUnmergedLookup && (raw.id === 0 || raw.id > this.maxMergedSymbolId)) {
++            } else if (
++              this.fastUnmergedLookup &&
++              (raw.id === 0 ||
++                raw.id > this.maxMergedSymbolId ||
++                (mergedBits !== undefined && (mergedBits[(raw.id >>> 5) & 4095]! & (1 << (raw.id & 31))) === 0))
++            ) {
+               if ((meaning & SymbolFlags.All) === 0) {
+                 result = undefined;
+               } else if ((raw.flags & meaning) !== 0) {
+@@ -490,7 +499,12 @@
+         const rawGlobal = this.globals.get(name);
+         if (rawGlobal === undefined) {
+           result = undefined;
+-        } else if (this.fastUnmergedLookup && (rawGlobal.id === 0 || rawGlobal.id > this.maxMergedSymbolId)) {
++        } else if (
++          this.fastUnmergedLookup &&
++          (rawGlobal.id === 0 ||
++            rawGlobal.id > this.maxMergedSymbolId ||
++            (mergedBits !== undefined && (mergedBits[(rawGlobal.id >>> 5) & 4095]! & (1 << (rawGlobal.id & 31))) === 0))
++        ) {
+           if ((globalMeaning & SymbolFlags.All) === 0) {
+             result = undefined;
+           } else if ((rawGlobal.flags & globalMeaning) !== 0) {
+diff -ruN a/packages/tsc-ts/src/compiler/parallel-check.ts b/packages/tsc-ts/src/compiler/parallel-check.ts
+--- a/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/parallel-check.ts	2026-12-16 18:36:08
+@@ -1091,6 +1091,14 @@
+ export const helpedSchedule = -4;
+ 
+ /**
++ * The `heavy` header word of the `--fast` locality schedule (ported from `tsc-rs` `shard.rs`):
++ * each checker takes its own lane from the front (heavy & high-taker-cost files first, light
++ * files in program order) and when empty steals one file at a time from the back of the fullest
++ * admitted lane, with at most 1 thief per victim lane and sticky-victim stay at 8..15 checkers.
++ */
++export const fastLocalitySchedule = -5;
++
++/**
+  * Whether a check that may take files in any order (`dynamicCheck`) starts on the fixed ranges with help
+  * instead of the shared queue (TSC_TS_CHECK_HELPED=0 for the queue). What the two report is the same;
+  * the difference is a program with an instantiation limit: the queue's round is thrown away at the hit
+@@ -1108,10 +1116,10 @@
+   return parallelCheck.together !== undefined;
+ }
+ 
+-export function newSchedule(count: number, positions = 0, libraries = 0, references = 0): SharedArrayBuffer {
++export function newSchedule(count: number, positions = 0, libraries = 0, references = 0, extra = 0): SharedArrayBuffer {
+   const words = (libraries + 31) >> 5;
+   const plan = positions === 0 ? 0 : 3 * positions + 1 + references + libraries + count * words;
+-  const buffer = new SharedArrayBuffer(4 * (scheduleHeader + 3 * count + 1 + plan + 1));
++  const buffer = new SharedArrayBuffer(4 * (scheduleHeader + 3 * count + 1 + plan + extra + 1));
+   const schedule = new Int32Array(buffer);
+   schedule[3] = count;
+   if (positions > 0) {
+@@ -1169,6 +1177,11 @@
+     return this.data[this.layout.starts - this.layout.lengths + position]!;
+   }
+ 
++  /** Prefix scheduling weight of positions `[0..position)` in `fastLocalitySchedule`. */
++  weightBefore(position: number): number {
++    return this.data[this.layout.starts - this.layout.lengths + position]!;
++  }
++
+   reference(k: number): number {
+     return this.data[this.layout.references - this.layout.lengths + k]!;
+   }
+@@ -1251,6 +1264,7 @@
+   const heavy = Atomics.load(schedule, 2);
+   if (heavy === staticSchedule) return takeOwnPosition(schedule, index);
+   if (heavy === helpedSchedule) return takeHelpedPosition(schedule, index, plan);
++  if (heavy === fastLocalitySchedule) return takeFastLocalityPosition(schedule, index, plan);
+   if (heavy < 0) {
+     const k = Atomics.add(schedule, 0, 1);
+     return k < length ? k : -1;
+@@ -1336,7 +1350,136 @@
+   return lo;
+ }
+ 
++interface FastLocalityCursor {
++  buf: SharedArrayBuffer | undefined;
++  lane: number;
++  last: number;
++}
++
++/** Per-checker stealing cursor for `fastLocalitySchedule` (mirrors `tsc-rs` `TakeCursor`). */
++const fastLocalityCursors = new Map<number, FastLocalityCursor>();
++
+ /**
++ * The next position for checker `index` under `fastLocalitySchedule` (ported from `tsc-rs`
++ * `shard.rs::ShardFileQueue::next_fixture`): takes from the front of its own lane, and once empty
++ * steals one file at a time from the back of the fullest admitted lane. Between 8 and 15 checkers,
++ * at most one thief takes from a given victim lane at a time and stays with that lane until empty.
++ */
++function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: SchedulePlan | undefined): number {
++  while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
++    // Another checker is taking a file.
++  }
++  const own = scheduleHeader + 2 * index;
++  const ownLo = Atomics.load(schedule, own);
++  const ownHi = Atomics.load(schedule, own + 1);
++  if (ownLo < ownHi) {
++    Atomics.store(schedule, own, ownLo + 1);
++    Atomics.store(schedule, 1, 0);
++    return ownLo;
++  }
++  const count = Atomics.load(schedule, 3);
++  const positions = Atomics.load(schedule, 4);
++  const ownerBase = plan !== undefined ? plan.layout.resolved : -1;
++  const retireFlags = retirementAt(schedule) + 1;
++  const takerLimit = count >= 8 && count < 16 ? 1 : 0;
++  const stays = count >= 8 && count < 16;
++  const sticky = count >= 16 || (count >= 8 && positions >= 24_000);
++  let cursor = fastLocalityCursors.get(index);
++  if (cursor === undefined) {
++    cursor = { buf: schedule.buffer as SharedArrayBuffer, lane: -1, last: -1 };
++    fastLocalityCursors.set(index, cursor);
++  } else if (cursor.buf !== schedule.buffer) {
++    cursor.buf = schedule.buffer as SharedArrayBuffer;
++    cursor.lane = -1;
++    cursor.last = -1;
++  }
++  const leave = (): void => {
++    if (cursor!.lane >= 0 && takerLimit > 0 && ownerBase >= 0) {
++      if (Atomics.load(schedule, ownerBase + cursor!.lane) === index) {
++        Atomics.store(schedule, ownerBase + cursor!.lane, -1);
++      }
++      cursor!.lane = -1;
++    }
++  };
++  const admits = (v: number): boolean => {
++    if (takerLimit === 0 || ownerBase < 0) return true;
++    if (Atomics.load(schedule, retireFlags + v) !== 0) return true;
++    const owner = Atomics.load(schedule, ownerBase + v);
++    if (owner === -1 || owner === index) return true;
++    return Atomics.load(schedule, retireFlags + owner) !== 0;
++  };
++  const takeable = (v: number): number => {
++    const at = scheduleHeader + 2 * v;
++    const lo = Atomics.load(schedule, at);
++    const hi = Atomics.load(schedule, at + 1);
++    if (lo >= hi) return 0;
++    if (plan === undefined) return hi - lo;
++    const w = plan.weightBefore(hi) - plan.weightBefore(lo);
++    return w > 0 ? w : 1;
++  };
++  let bestLane = -1;
++  let bestLeft = 0;
++  for (let v = 0; v < count; v++) {
++    if (v === index || !admits(v)) continue;
++    const left = takeable(v);
++    if (left > bestLeft) {
++      bestLeft = left;
++      bestLane = v;
++    }
++  }
++  let overflowSteal = false;
++  if (bestLane < 0) {
++    // Tail-drain fallback: every remaining non-empty lane already has its primary thief.
++    // Rather than retiring idle while straggler lanes finish, help drain the fullest lane
++    // from the back without displacing its primary thief's `takerOwner` slot.
++    for (let v = 0; v < count; v++) {
++      if (v === index) continue;
++      const left = takeable(v);
++      if (left > bestLeft) {
++        bestLeft = left;
++        bestLane = v;
++      }
++    }
++    if (bestLane < 0) {
++      leave();
++      Atomics.store(schedule, 1, 0);
++      return -1;
++    }
++    overflowSteal = true;
++  }
++  let from = bestLane;
++  if (!overflowSteal && (sticky || stays) && cursor.last >= 0 && cursor.last !== index) {
++    const last = cursor.last;
++    if (admits(last)) {
++      const lastLeft = takeable(last);
++      if ((sticky && lastLeft * 2 >= bestLeft) || (stays && lastLeft > 0)) {
++        from = last;
++      }
++    }
++  }
++  if (!overflowSteal && (sticky || stays)) cursor.last = from;
++  if (overflowSteal) {
++    leave();
++  } else if (from !== cursor.lane) {
++    leave();
++    if (takerLimit > 0 && ownerBase >= 0 && Atomics.load(schedule, retireFlags + from) === 0) {
++      Atomics.store(schedule, ownerBase + from, index);
++      cursor.lane = from;
++    }
++  }
++  const at = scheduleHeader + 2 * from;
++  const lo = Atomics.load(schedule, at);
++  const hi = Atomics.load(schedule, at + 1) - 1;
++  Atomics.store(schedule, at + 1, hi);
++  if (hi <= lo) leave();
++  Atomics.store(schedule, 1, 0);
++  if (traceSteals) {
++    process.stderr.write(`checkers: fast-steal ${index} from ${from} pos ${hi} (${hi - lo} left)\n`);
++  }
++  return hi;
++}
++
++/**
+  * At an instantiation-limit hit on the fixed ranges with help: keeps the ranges fixed from here on if no
+  * checker has taken another's files yet, and says whether the round is still the fixed ranges' own (false
+  * once one has: that round is checked again).
+@@ -1585,6 +1728,18 @@
+ 
+ /** The shared schedule of `plan` for `count` checkers. */
+ export function scheduleOf(plan: CheckPlan, count: number): SharedArrayBuffer {
++  if (plan.heavy === fastLocalitySchedule) {
++    const positions = plan.order.length;
++    const buffer = newSchedule(count, positions, 0, 0, count);
++    const schedule = new Int32Array(buffer);
++    const layout = new PlanLayout(schedule);
++    const wb = plan.lengths;
++    for (let p = 0; p <= positions; p++) schedule[layout.starts + p] = wb[p]!;
++    for (let c = 0; c < count; c++) schedule[layout.resolved + c] = -1;
++    Atomics.store(schedule, 2, fastLocalitySchedule);
++    for (let k = 0; k < plan.ranges.length; k++) Atomics.store(schedule, scheduleHeader + k, plan.ranges[k]!);
++    return buffer;
++  }
+   const buffer = newSchedule(count, plan.lengths.length, plan.libraryCosts.length, plan.references);
+   const schedule = new Int32Array(buffer);
+   if (plan.lengths.length > 0)
+@@ -1768,7 +1923,7 @@
+       mode === 'all' ? count : Math.min(rangesPerChecker * count, Math.ceil((rangesPerShare * cost[i]!) / share)),
+     );
+     if (n < 2) continue;
+-    const text = file.text.length;
++    const text = file.end;
+     let start = 0;
+     for (let r = 1; r <= n && start < statements.length; r++) {
+       let end = statements.length;
+@@ -1787,7 +1942,7 @@
+ /** The estimated cost of range `u` of `units`, its file's share by text. */
+ function unitCost(checked: CheckedProgram, costs: CheckCosts, units: readonly number[], u: number): number {
+   const file = checked.program.getSourceFiles()[units[3 * u]!]!;
+-  return (costs.cost[units[3 * u]!]! * unitLength(file, units, u)) / Math.max(1, file.text.length);
++  return (costs.cost[units[3 * u]!]! * unitLength(file, units, u)) / Math.max(1, file.end);
+ }
+ 
+ /** The text length of the statements of range `u` of `units` of `file`. */
+@@ -1964,16 +2119,78 @@
+   return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
+ }
+ 
++function popcount32(x: number): number {
++  x = x - ((x >>> 1) & 0x55555555);
++  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
++  return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24) | 0;
++}
++
+ /**
+- * Locality-grouped static schedule (`--fast` mode): assigns directory subtrees to checkers with
+- * `localityCheckerAssociation` and orders each checker's range costliest-first so heavy files start
+- * immediately and cheap files sit at the tail for work stealing.
++ * Port of `tsc-rs` `shard.rs::takers_costs`: what each checked file would cost a checker of another
++ * lane that steals it, beyond its own placement weight — the node counts of the direct non-declaration
++ * source files it imports, weighted by the share of other lanes that do not already hold them.
+  */
++function takersCosts(
++  laneOf: Int32Array,
++  checkedOrder: readonly number[],
++  targets: readonly (readonly number[])[],
++  files: readonly SourceFile[],
++  lanes: number,
++): Float64Array {
++  const nFiles = files.length;
++  const costs = new Float64Array(nFiles);
++  if (lanes < 2 || lanes > 64 || targets.length !== nFiles) return costs;
++  const holdersLo = new Uint32Array(nFiles);
++  const holdersHi = new Uint32Array(nFiles);
++  for (let k = 0; k < checkedOrder.length; k++) {
++    const file = checkedOrder[k]!;
++    const lane = laneOf[file]!;
++    if (lane < 32) {
++      const bit = 1 << lane;
++      holdersLo[file] = holdersLo[file]! | bit;
++      const tList = targets[file]!;
++      for (let j = 0; j < tList.length; j++) {
++        const t = tList[j]!;
++        holdersLo[t] = holdersLo[t]! | bit;
++      }
++    } else {
++      const bit = 1 << (lane - 32);
++      holdersHi[file] = holdersHi[file]! | bit;
++      const tList = targets[file]!;
++      for (let j = 0; j < tList.length; j++) {
++        const t = tList[j]!;
++        holdersHi[t] = holdersHi[t]! | bit;
++      }
++    }
++  }
++  const others = lanes - 1;
++  for (let k = 0; k < checkedOrder.length; k++) {
++    const file = checkedOrder[k]!;
++    const tList = targets[file]!;
++    let sum = 0;
++    for (let j = 0; j < tList.length; j++) {
++      const t = tList[j]!;
++      if (t === file || files[t]!.isDeclarationFile) continue;
++      const heldBy = popcount32(holdersLo[t]!) + popcount32(holdersHi[t]!);
++      const without = lanes - heldBy;
++      sum += Math.floor((files[t]!.nodeCount * without) / others);
++    }
++    costs[file] = sum;
++  }
++  return costs;
++}
++
++/**
++ * Locality-grouped `--fast` schedule (ported from `tsc-rs` `shard.rs`): assigns directory subtrees
++ * with module-worth FENNEL + 3 refinement passes + oversized isolation (`localityCheckerAssociation`),
++ * then orders each lane heavy-and-high-taker-cost-first (`orderKey = weight + takersCost > share / 200`)
++ * followed by light files in program order so the back of each lane is one cheap contiguous region
++ * for 1-file-at-a-time back stealing (`takeFastLocalityPosition`).
++ */
+ function planLocalityStaticSchedule(
+   checked: CheckedProgram,
+   count: number,
+   checkedOrder: readonly number[],
+-  costs: CheckCosts | undefined,
+ ): CheckPlan {
+   const ranges: number[] = [];
+   if (count <= 1 || checkedOrder.length === 0) {
+@@ -1981,44 +2198,18 @@
+     for (let c = 0; c < count; c++) ranges.push(0, order.length);
+     return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
+   }
++  const files = checked.program.getSourceFiles();
+   const association = localityCheckerAssociation(checked.program, count, checkedOrder);
++  const weights = association.weights;
+   const members: number[][] = [];
+   for (let c = 0; c < count; c++) members.push([]);
+   for (let k = 0; k < checkedOrder.length; k++) {
+     const i = checkedOrder[k]!;
+     members[association.checkers[i]!]!.push(i);
+   }
+-  const len = textLengths(checked.program);
+-  const smallProject = checkedOrder.length < 250;
+-  const fileCost = costs !== undefined ? costs.cost : len;
+-  const fileImp = costs !== undefined ? costs.imports : undefined;
+-  const weight: number[] = [];
+-  for (let i = 0; i < len.length; i++) weight.push(0);
+-  let totalW = 0;
+-  let totalLen = 0;
+-  for (let k = 0; k < checkedOrder.length; k++) {
+-    const idx = checkedOrder[k]!;
+-    let w = fileCost[idx]!;
+-    const fl = len[idx]!;
+-    if (smallProject && fileImp !== undefined) {
+-      const imps = fileImp[idx];
+-      if (imps !== undefined) {
+-        for (let j = 0; j < imps.length; j++) w += 0.5 * len[imps[j]!]!;
+-      }
+-    }
+-    weight[idx] = w;
+-    totalW += w;
+-    totalLen += fl;
+-  }
+-  // Move truly heavy and tail-risk files (>= 1.15x avg on large projects, >= 2.0x on small projects)
+-  // ahead of program order within each warm directory bucket so dense test/type files start at t=0
+-  // rather than creating straggler tails, while keeping warm locality on normal files.
+-  const heavyFactor = smallProject ? 2.0 : 1.15;
+-  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * heavyFactor) / checkedOrder.length);
+-  const heavyLenThreshold = (totalLen * heavyFactor) / checkedOrder.length;
+-  // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
+-  // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
+-  if (smallProject) {
++  // On small projects, place the heaviest lane on c0 (main thread / P-core) before computing
++  // taker costs so the critical file starts immediately.
++  if (checkedOrder.length < 250) {
+     const bucketOrder: number[] = [];
+     const bucketMax: number[] = [];
+     const bucketSum: number[] = [];
+@@ -2028,7 +2219,7 @@
+       let sm = 0;
+       const list = members[c]!;
+       for (let k = 0; k < list.length; k++) {
+-        const v = weight[list[k]!]!;
++        const v = weights[list[k]!]!;
+         if (v > mx) mx = v;
+         sm += v;
+       }
+@@ -2036,10 +2227,28 @@
+       bucketSum.push(sm);
+     }
+     bucketOrder.sort((a, b) => bucketMax[b]! - bucketMax[a]! || bucketSum[b]! - bucketSum[a]! || a - b);
++    const remap = new Int32Array(count);
+     const sortedMembers: number[][] = [];
+-    for (let c = 0; c < count; c++) sortedMembers.push(members[bucketOrder[c]!]!);
++    for (let c = 0; c < count; c++) {
++      const old = bucketOrder[c]!;
++      remap[old] = c;
++      sortedMembers.push(members[old]!);
++    }
+     for (let c = 0; c < count; c++) members[c] = sortedMembers[c]!;
++    for (let k = 0; k < checkedOrder.length; k++) {
++      const i = checkedOrder[k]!;
++      association.checkers[i] = remap[association.checkers[i]!]!;
++    }
+   }
++  const tCosts = takersCosts(association.checkers, checkedOrder, association.targets, files, count);
++  let totalW = 0;
++  let active = 0;
++  for (let c = 0; c < count; c++) {
++    const list = members[c]!;
++    if (list.length > 0) active++;
++    for (let k = 0; k < list.length; k++) totalW += weights[list[k]!]!;
++  }
++  const heavyAbove = totalW / (Math.max(active, 1) * 200);
+   const order: number[] = [];
+   for (let c = 0; c < count; c++) {
+     const list = members[c]!;
+@@ -2049,10 +2258,12 @@
+       const light: number[] = [];
+       for (let k = 0; k < list.length; k++) {
+         const idx = list[k]!;
+-        if (weight[idx]! > heavyThreshold || len[idx]! > heavyLenThreshold) heavy.push(idx);
++        if (weights[idx]! + tCosts[idx]! > heavyAbove) heavy.push(idx);
+         else light.push(idx);
+       }
+-      if (heavy.length > 1) heavy.sort((a, b) => weight[b]! - weight[a]! || a - b);
++      if (heavy.length > 1) {
++        heavy.sort((a, b) => weights[b]! + tCosts[b]! - (weights[a]! + tCosts[a]!) || a - b);
++      }
+       if (light.length > 1) light.sort((a, b) => a - b);
+       for (let k = 0; k < heavy.length; k++) order.push(heavy[k]!);
+       for (let k = 0; k < light.length; k++) order.push(light[k]!);
+@@ -2061,7 +2272,15 @@
+     }
+     ranges.push(start, order.length);
+   }
+-  return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
++  // Prefix scheduling weights scaled to fit signed Int32 (`SchedulePlan.weightBefore`).
++  const scale = totalW > 1_000_000_000 ? 1_000_000_000 / totalW : 1;
++  const weightsBefore: number[] = [0];
++  let acc = 0;
++  for (let p = 0; p < order.length; p++) {
++    acc += weights[order[p]!]! * scale;
++    weightsBefore.push(Math.round(acc) | 0);
++  }
++  return new CheckPlan(order, fastLocalitySchedule, ranges, weightsBefore, [], [], 0, [], [], false);
+ }
+ 
+ /** Fixes each checked file's checker and its place in program order before any checker starts. */
+@@ -3195,12 +3414,7 @@
+   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
+   const planFixed = (checkers: number): CheckPlan =>
+     useFastLocality
+-      ? planLocalityStaticSchedule(
+-          checked,
+-          checkers,
+-          checkedOrder,
+-          checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
+-        )
++      ? planLocalityStaticSchedule(checked, checkers, checkedOrder)
+       : planStaticSchedule(
+           checked,
+           checkers,
+@@ -3212,69 +3426,108 @@
+   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
+   const planFor = (checkers: number): CheckPlan =>
+     checking && (!dynamicCheck || useFastLocality) ? planFixed(checkers) : planSchedule(checked, checkers, costOf(), false);
+-  let plan = planFor(count);
+-  // A fixed-range round keeps this run's count: the numbers and the sharing it holds are the run's, and
+-  // re-deciding them for the round could make its output differ from a run on the fixed ranges.
+-  if (!fixedRanges) {
+-    const signals = checkSignals(checked, plan, structureOf, count, config);
+-    if (config !== undefined) config.signals = signals;
+-    const fewer =
+-      config === undefined
+-        ? libraryBoundCount(signals.count, signals.library, signals.own)
+-        : decideCheck(config, signals, checkDecisionOf(config, signals, program, shared));
+-    if (fewer < count) {
+-      count = fewer;
+-      plan = planFor(count);
+-    }
+-    // Port of tsrs `default_checker_count` (`checked / 32`, min 4) for `--fast`: avoid N-way type
+-    // duplication on small projects without huge shared-statement files (e.g. hono: 187 files -> 5
+-    // checkers), while preserving full parallelism on projects with huge shared files (e.g. compiler).
+-    if (
+-      fast &&
+-      checking &&
+-      count > tsgoCheckers &&
+-      program.options.checkers === undefined &&
+-      process.env.TSC_TS_CHECKERS === undefined
+-    ) {
+-      let maxChars = 0;
+-      for (let k = 0; k < checkedOrder.length; k++) {
+-        const len = files[checkedOrder[k]!]!.text.length;
+-        if (len > maxChars) maxChars = len;
++  let plan: CheckPlan;
++  if (useFastLocality) {
++    // Port of `tsc-rs` `CheckerBudget::fast` (`FAST_FILES_PER_CHECKER = 40`, min 4): decide checker
++    // count BEFORE planning once, bypassing `checkSignals` / `libraryBoundCount` / `costOrder` /
++    // `helpedPlan` overhead while respecting memory admission limits.
++    if (!fixedRanges) {
++      if (
++        count > tsgoCheckers &&
++        program.options.checkers === undefined &&
++        process.env.TSC_TS_CHECKERS === undefined
++      ) {
++        let maxChars = 0;
++        for (let k = 0; k < checkedOrder.length; k++) {
++          const len = files[checkedOrder[k]!]!.end;
++          if (len > maxChars) maxChars = len;
++        }
++        if (maxChars < 200_000) {
++          const byFiles = Math.max(tsgoCheckers, Math.floor(checkedOrder.length / 40));
++          if (byFiles < count) count = byFiles;
++        }
+       }
+-      if (maxChars < 200_000) {
+-        const byFiles = Math.max(tsgoCheckers, Math.ceil(checkedOrder.length / 32));
+-        if (byFiles < count) {
+-          count = byFiles;
+-          plan = planFor(count);
++      if (count > tsgoCheckers) {
++        const fit = memoryCheckers(program);
++        const admitted = admittedCheckers(count, fit);
++        if (admitted < count) {
++          const wanted = count;
++          count = admitted;
++          if (config !== undefined) {
++            config.checkersSource = Source.Measured;
++            config.checkersReasons.push(`memory fits ${count} of ${wanted}`);
++          }
+         }
+       }
++      if (config !== undefined) config.checkers = count;
+     }
+-    // A pinned count is a maximum: admit only the checkers whose estimated peak fits the memory limit, never
+-    // fewer than tsgo's four. This runs after `decideCheck` so the library-bound cut, sharing and learning read
+-    // the signals of the count the plan was made for, not of the admitted one; the plan is made again for the
+-    // admitted count, so each file's checker (and the diagnostics that depend on it) stays fixed.
+-    if (count > tsgoCheckers) {
+-      const fit = memoryCheckers(program);
+-      const admitted = admittedCheckers(count, fit);
+-      if (admitted < count) {
+-        const wanted = count;
+-        count = admitted;
++    plan = planLocalityStaticSchedule(checked, count, checkedOrder);
++    if (!fixedRanges && config !== undefined && (config.records || config.measure)) {
++      config.signals = checkSignals(checked, plan, structureOf, count, config);
++    }
++  } else {
++    plan = planFor(count);
++    // A fixed-range round keeps this run's count: the numbers and the sharing it holds are the run's, and
++    // re-deciding them for the round could make its output differ from a run on the fixed ranges.
++    if (!fixedRanges) {
++      const signals = checkSignals(checked, plan, structureOf, count, config);
++      if (config !== undefined) config.signals = signals;
++      const fewer =
++        config === undefined
++          ? libraryBoundCount(signals.count, signals.library, signals.own)
++          : decideCheck(config, signals, checkDecisionOf(config, signals, program, shared));
++      if (fewer < count) {
++        count = fewer;
+         plan = planFor(count);
+-        const admittedSignals = checkSignals(checked, plan, structureOf, count, config);
+-        if (config !== undefined) {
+-          config.checkers = count;
+-          config.signals = admittedSignals;
+-          config.checkersSource = Source.Measured;
+-          config.checkersReasons.push(`memory fits ${count} of ${wanted}`);
+-          // A static sharing choice was measured at the larger count; below the count sharing was measured at,
+-          // it does not keep it.
+-          if (config.share && config.shareSource === Source.Static && count < minSharingCheckers) {
+-            config.share = false;
+-            config.shareSource = Source.Default;
+-            config.shareReasons.length = 0;
++      }
++      // Port of `tsc-rs` `FAST_FILES_PER_CHECKER = 40` (min 4) for `--fast` fallback paths.
++      if (
++        fast &&
++        checking &&
++        count > tsgoCheckers &&
++        program.options.checkers === undefined &&
++        process.env.TSC_TS_CHECKERS === undefined
++      ) {
++        let maxChars = 0;
++        for (let k = 0; k < checkedOrder.length; k++) {
++          const len = files[checkedOrder[k]!]!.end;
++          if (len > maxChars) maxChars = len;
++        }
++        if (maxChars < 200_000) {
++          const byFiles = Math.max(tsgoCheckers, Math.floor(checkedOrder.length / 40));
++          if (byFiles < count) {
++            count = byFiles;
++            plan = planFor(count);
+           }
+-          // The record keeps what this run actually used.
+-          if (config.chosen !== undefined && config.chosen.checkers === wanted) config.chosen.checkers = count;
++        }
++      }
++      // A pinned count is a maximum: admit only the checkers whose estimated peak fits the memory limit, never
++      // fewer than tsgo's four. This runs after `decideCheck` so the library-bound cut, sharing and learning read
++      // the signals of the count the plan was made for, not of the admitted one; the plan is made again for the
++      // admitted count, so each file's checker (and the diagnostics that depend on it) stays fixed.
++      if (count > tsgoCheckers) {
++        const fit = memoryCheckers(program);
++        const admitted = admittedCheckers(count, fit);
++        if (admitted < count) {
++          const wanted = count;
++          count = admitted;
++          plan = planFor(count);
++          const admittedSignals = checkSignals(checked, plan, structureOf, count, config);
++          if (config !== undefined) {
++            config.checkers = count;
++            config.signals = admittedSignals;
++            config.checkersSource = Source.Measured;
++            config.checkersReasons.push(`memory fits ${count} of ${wanted}`);
++            // A static sharing choice was measured at the larger count; below the count sharing was measured at,
++            // it does not keep it.
++            if (config.share && config.shareSource === Source.Static && count < minSharingCheckers) {
++              config.share = false;
++              config.shareSource = Source.Default;
++              config.shareReasons.length = 0;
++            }
++            // The record keeps what this run actually used.
++            if (config.chosen !== undefined && config.chosen.checkers === wanted) config.chosen.checkers = count;
++          }
+         }
+       }
+     }
+diff -ruN a/packages/tsc-ts/src/compiler/relations.ts b/packages/tsc-ts/src/compiler/relations.ts
+--- a/packages/tsc-ts/src/compiler/relations.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/relations.ts	2026-12-16 17:30:23
+@@ -708,6 +708,9 @@
+       isSimpleTypeRelatedTo(c, source, target, relation, undefined)
+     )
+       return true;
++    // Object -> Primitive stops before normalization in `isRelatedToEx` (`isRelatedToExObjPrim`)
++    // and only repeats the simple checks above without consulting or populating the cache.
++    if (source.flags === TypeFlags.Object && (target.flags & TypeFlags.Primitive) !== 0) return false;
+     // A primitive against a union: the relater (in typeRelatedToSomeType) finds it related when the
+     // union contains it, and decides a union of primitives without setting up a relater. Unions of
+     // four or more primitives that membership doesn't decide take the full check, which caches them.
+@@ -809,6 +812,10 @@
+   TypeFlags.Conditional |
+   TypeFlags.Substitution;
+ 
++const simplePlainSourceFlags = simpleStructuredFlags | TypeFlags.Unknown | TypeFlags.Void | TypeFlags.NonPrimitive;
++const simpleSpecialTargetFlags = TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive;
++const simpleSpecialSourceFlags = TypeFlags.Any | TypeFlags.Never | TypeFlags.Nullable;
++
+ const simpleNumberEnumMemberFlags = TypeFlags.NumberLiteral | TypeFlags.EnumLiteral;
+ const simpleStringEnumMemberFlags = TypeFlags.StringLiteral | TypeFlags.EnumLiteral;
+ 
+@@ -821,15 +828,19 @@
+ ): boolean {
+   const s = source.flags;
+   const t = target.flags;
+-  // Pure structured/instantiable sources (no Any/Never/primitives/Null/Undefined/EnumLiteral)
+-  // can only be simple-related to Any, Unknown, NonPrimitive (for Object), or an unknown-like Union.
++  // A plain structured/unknown/void/non-primitive source can only match Any, Unknown, NonPrimitive,
++  // or an unknown-like Union; in reverse, a structured target needs Any/Never/Nullable or the same
++  // unknown-like Union rule (ported from tsc-rs engine.rs).
++  if (
++    ((s & ~simplePlainSourceFlags) | (t & simpleSpecialTargetFlags)) === 0 ||
++    ((t & ~simpleStructuredFlags) | (s & simpleSpecialSourceFlags)) === 0
++  ) {
++    if ((t & TypeFlags.Union) === 0) return false;
++    if ((relation !== c.assignableRelation && relation !== c.comparableRelation) || !c.strictNullChecks) return false;
++    return isUnknownLikeUnionType(c, target);
++  }
+   if ((s & ~simpleStructuredFlags) === 0) {
+-    if ((t & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive | TypeFlags.Union)) === 0) return false;
+     if ((t & (TypeFlags.Any | TypeFlags.Unknown)) !== 0) return true;
+-    if ((t & TypeFlags.Union) !== 0) {
+-      if ((relation !== c.assignableRelation && relation !== c.comparableRelation) || !c.strictNullChecks) return false;
+-      return isUnknownLikeUnionType(c, target);
+-    }
+   } else if (s === t) {
+     if (s === TypeFlags.StringLiteral || s === simpleStringEnumMemberFlags) {
+       if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
+diff -ruN a/packages/tsc-ts/src/compiler/tsc-compile.ts b/packages/tsc-ts/src/compiler/tsc-compile.ts
+--- a/packages/tsc-ts/src/compiler/tsc-compile.ts	2026-12-16 18:48:20
++++ b/packages/tsc-ts/src/compiler/tsc-compile.ts	2026-12-16 17:50:20
+@@ -402,7 +402,7 @@
+     let maxCheckedChars = 0;
+     const skipLib = program.options.skipLibCheck === true;
+     for (const file of program.getSourceFiles()) {
+-      const len = file.text.length;
++      const len = file.end;
+       totalChars += len;
+       if (!skipLib || !file.isDeclarationFile) {
+         checkedCount++;
+@@ -417,7 +417,7 @@
+       process.env.TSC_TS_CHECKERS === undefined &&
+       maxCheckedChars < 200_000
+     ) {
+-      const cap = Math.max(4, Math.ceil(checkedCount / 32));
++      const cap = Math.max(4, Math.floor(checkedCount / 40));
+       if (cap < warmTarget) warmTarget = cap;
+     }
+     parallelCheck.prewarm(warmTarget, totalChars);
