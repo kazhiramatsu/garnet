@@ -1127,7 +1127,12 @@ enum {
   /* Internal-only storage owner for appendable prefix views. A BUFFER value
      must never be returned as a JavaScript string; public values are VIEW
      cells whose parent points at this contiguous storage. */
-  TS_STR_FLAG_BUFFER = 1u << 5
+  TS_STR_FLAG_BUFFER = 1u << 5,
+  /* Flat strings produced by 1st / 2nd concatenation: a 3rd chained concat on
+     the left operand promotes to a growable BUFFER so `s += piece` loops stay
+     O(N), while one-shot, two-shot, and forked concats stay compact flat cells. */
+  TS_STR_FLAG_CONCAT1 = 1u << 8,
+  TS_STR_FLAG_CONCAT2 = 1u << 9
 };
 
 typedef struct ts_string {
@@ -4839,6 +4844,19 @@ TS_RT_ALWAYS_INLINE uint32_t ts_ref_hash(tsv k){
 /* The candidate whose hash bits match but whose bits differ: SameValueZero,
    with flat strings by memcmp (ts_rt.c). */
 int ts_mapset_key_eq_slow(tsv key, tsv k);
+static inline int ts_mapset_key_eq_fast(tsv key, tsv k){
+  if (key == k) return 1;
+  if (TS_RT_LIKELY(ts_is_heap_str(key) && ts_is_heap_str(k))){
+    const ts_string* a = ts_str_ptr_typed(key);
+    const ts_string* b = ts_str_ptr_typed(k);
+    if (a->len != b->len) return 0;
+    if (TS_RT_LIKELY(!((a->flags | b->flags) & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))){
+      if (ts_str_hash_ne(a, b)) return 0;
+      return memcmp(a->data, b->data, a->len) == 0;
+    }
+  }
+  return ts_mapset_key_eq_slow(key, k);
+}
 /* The probe of an indexed collection's slot table for a key hashed to h, the
    shared loop of the typed probes below: *out = the dense index or -1. The
    receiver's index and keys are the caller's (a Map's or a Set's). */
@@ -4850,7 +4868,7 @@ TS_RT_ALWAYS_INLINE void ts_mapset_probe_inline(const uint32_t* index, uint32_t 
     if (w != 1u && ((w ^ h) & ~mask) == 0u){
       uint32_t di = (w & mask) - 2u;
       tsv key = keys[di];
-      if (key == k || (!identity_only && ts_mapset_key_eq_slow(key, k))){ *out = (long)di; return; }
+      if (key == k || (!identity_only && ts_mapset_key_eq_fast(key, k))){ *out = (long)di; return; }
     }
     slot = (slot + 1u) & mask;
   }
@@ -4883,7 +4901,7 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_str(tsv mv, tsv k, long* out){
   const uint32_t* hashes = ts_map_hashes(m);
   for (uint32_t i = 0, n = m->len; i < n; i++){
     tsv key = keys[i];
-    if (key == k || (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_slow(key, k))){ *out = (long)i; return 1; }
+    if (key == k || (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_fast(key, k))){ *out = (long)i; return 1; }
   }
   *out = -1; return 1;
 }
@@ -4972,7 +4990,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_str(tsv sv, tsv k, long* out){
   const uint32_t* hashes = ts_set_hashes(s);
   for (uint32_t i = 0, n = s->len; i < n; i++){
     tsv key = elems[i];
-    if (key == k || (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_slow(key, k))){ *out = (long)i; return 1; }
+    if (key == k || (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_fast(key, k))){ *out = (long)i; return 1; }
   }
   *out = -1; return 1;
 }

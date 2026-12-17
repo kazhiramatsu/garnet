@@ -3683,6 +3683,8 @@ struct CallableFlow {
     node_host_locs: BTreeMap<u32, BTreeSet<u32>>,
     /// True if `__garnet_node` or its properties may have been overwritten or shadowed.
     node_host_patched: bool,
+    /// Closed-world private `Map` field key & active-function audit.
+    private_map_audit: soundness::PrivateMapKeyAudit,
 }
 impl CallableFlow {
     const fn new() -> Self {
@@ -3721,6 +3723,7 @@ impl CallableFlow {
             garnet_publish_patched: false,
             node_host_locs: BTreeMap::new(),
             node_host_patched: false,
+            private_map_audit: soundness::PrivateMapKeyAudit::new(),
         }
     }
     fn set_nf(s: &BTreeSet<u32>, nf: &BTreeSet<u32>, wild_nf: bool, getters_nf: bool) -> bool {
@@ -14949,6 +14952,7 @@ fn compute_callable_flow(
         obj_proto: BTreeMap<u32, u32>,
         create_oids: BTreeMap<(usize, u32), u32>,
         next_create_oid: u32,
+        dead_if_ptrs: BTreeSet<usize>,
     }
     impl CfAux {
         fn is_wksym(&self, fidx: usize, loc: u32) -> bool {
@@ -15125,6 +15129,20 @@ fn compute_callable_flow(
             Some(out)
         }
     }
+    let private_map_audit = soundness::audit_private_map_keys(
+        program,
+        by_name,
+        by_class,
+        getter_fields,
+        setter_fields,
+        dyn_acc_fields,
+    );
+    let mut dead_if_ptrs: BTreeSet<usize> = BTreeSet::new();
+    if !private_map_audit.inserted_keys.is_empty() {
+        for f in &program.functions {
+            soundness::dead_map_has_if_ptrs(&f.body, &private_map_audit.inserted_keys, &mut dead_if_ptrs);
+        }
+    }
     let mut aux = CfAux {
         map_val_fn: BTreeSet::new(),
         map_key_fn: BTreeSet::new(),
@@ -15163,6 +15181,7 @@ fn compute_callable_flow(
         obj_proto: BTreeMap::new(),
         create_oids: BTreeMap::new(),
         next_create_oid: OID_CREATE_BASE,
+        dead_if_ptrs,
     };
     for (idx, f) in program.functions.iter().enumerate() {
         if indirect.contains(&f.id.0) {
@@ -15344,13 +15363,15 @@ fn compute_callable_flow(
             for (i, inst) in block.iter().enumerate() {
                 match inst {
                     Inst::If { then_body, else_body, .. } => {
-                        walk_block(
-                            then_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
-                            dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
-                            non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
-                            class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
-                            gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
-                        );
+                        if !aux.dead_if_ptrs.contains(&(inst as *const Inst as usize)) {
+                            walk_block(
+                                then_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
+                                dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
+                                non_call, known_str, pure_gt, const_str_sets, id_param_ret, root_owner, lf, fn_ret, global_fn, untyped_field_fn,
+                                class_field_fn, class_field_any, dyn_prop_fn, wksym_fn, extra_coercion_fn, extra_iter_fn, extra_tojson_fn, dyn_getters, dyn_setters, wild,
+                                gt_aliases, has_define_prop_dyn, has_object_assign, aux, allow_bot_fallback, changed,
+                            );
+                        }
                         walk_block(
                             else_body, fidx, program, classes, by_name, by_class, getter_fields, setter_fields,
                             dyn_acc_fields, fn_infos, fn_id_to_idx, field_names, fields_by_units, method_prop_names, method_ids_by_units, class_wksym_fn,
@@ -16827,6 +16848,26 @@ fn compute_callable_flow(
                                 let poid = aux.get_oid(fidx, a0.0);
                                 aux.join_proto(cid, poid, changed);
                             }
+                        } else if b == "dynclass.define:0" {
+                            let cid = aux.alloc_create_oid(fidx, dst.map(|d| d.0).unwrap_or(u32::MAX - (i as u32)));
+                            if let Some(d) = dst {
+                                aux.set_oid(fidx, d.0, cid, changed);
+                            }
+                        } else if b == "dynclass.define:1" {
+                            let sup_oid = args.get(1).map(|a| aux.get_oid(fidx, a.0)).unwrap_or(OID_TOP);
+                            if sup_oid > OID_BOT && sup_oid < OID_TOP {
+                                let cid = aux.alloc_create_oid(fidx, dst.map(|d| d.0).unwrap_or(u32::MAX - (i as u32)));
+                                if let Some(d) = dst {
+                                    aux.set_oid(fidx, d.0, cid, changed);
+                                }
+                                if sup_oid >= OID_BUILTIN_CTOR_BASE && sup_oid < OID_BUILTIN_PROTO_BASE {
+                                    aux.join_proto(cid, OID_BUILTIN_PROTO_BASE + (sup_oid - OID_BUILTIN_CTOR_BASE), changed);
+                                }
+                            } else if sup_oid != OID_BOT || allow_bot_fallback {
+                                if let Some(d) = dst {
+                                    aux.set_oid(fidx, d.0, OID_TOP, changed);
+                                }
+                            }
                         } else if b == "textdecoder.new" {
                             if let Some(d) = dst {
                                 aux.set_oid(fidx, d.0, OID_TEXT_DECODER, changed);
@@ -18033,6 +18074,7 @@ fn compute_callable_flow(
         garnet_publish_patched,
         node_host_locs,
         node_host_patched,
+        private_map_audit,
     }
 }
 
@@ -18407,6 +18449,7 @@ fn infer_param_objects_and_frozen(
                 flow.node_host_patched,
                 flow.textcodec_patched,
                 &balanced_arena_bodies,
+                &flow.private_map_audit,
                 |fn_id, loc_id| {
                     let mut out = soundness::CallableTargets::default();
                     if let Some(s) = flow.local_fn.get(&fn_id).and_then(|m| m.get(&loc_id)) {

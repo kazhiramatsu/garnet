@@ -63,7 +63,9 @@ enum {
 #define NH_VFS_MISSING     0xFFFFFFFFu   /* val_len: the path names nothing (ENOENT / ENOTDIR) */
 #define NH_VFS_FOREIGN     0xFFFFFFFEu   /* val_len: a directory left to node:fs (nh_readdir_fetch_packed) */
 #define NH_VFS_UNREADABLE  0xFFFFFFFDu   /* val_len: readdir failed with EACCES/ELOOP/ENAMETOOLONG */
-#define NH_VFS_HAS_OTHER   0x80000000u   /* top bit of hdr[2] (ns): dir contains a non-REG/DIR/LNK entry */
+#define NH_VFS_HAS_OTHER   0x80000000u   /* bit 31 of hdr[2] (ns): dir contains a non-REG/DIR/LNK entry */
+#define NH_VFS_HAS_NON_ASCII 0x40000000u /* bit 30 of hdr[2] (ns): dir contains a non-ASCII entry name */
+#define NH_VFS_NS_MASK     0x3FFFFFFFu
 #define NH_VFS_SPIN_MAX    4096u
 
 typedef struct {
@@ -198,6 +200,19 @@ static tsv nh_disable_vfs_cache(tsv* a, int n){
 static int nh_is_json_path(const char* p, uint32_t len){
   return len >= 5u && p[len - 5] == '.' && p[len - 4] == 'j' && p[len - 3] == 's' && p[len - 2] == 'o' && p[len - 1] == 'n';
 }
+#ifdef __APPLE__
+static int nh_ascii_ieq(const uint8_t* a, const char* b, uint32_t len){
+  for (uint32_t i = 0; i < len; i++){
+    unsigned char x = a[i], y = (unsigned char)b[i];
+    if (x != y){
+      if (x >= 'A' && x <= 'Z') x = (unsigned char)(x | 32u);
+      if (y >= 'A' && y <= 'Z') y = (unsigned char)(y | 32u);
+      if (x != y) return 0;
+    }
+  }
+  return 1;
+}
+#endif
 /* Answer stat(path, follow=1) from the parent directory's already-cached NH_VFS_READDIR listing
    without making a syscall. Returns 1 and writes *out_kind when provably exact, 0 to fall back
    to stat(). Safe on both case-sensitive (Linux) and case-insensitive (macOS) filesystems. */
@@ -222,61 +237,34 @@ static int nh_vfs_stat_from_parent(const char* path, uint32_t plen, int follow, 
   uint32_t nf = hdr[0], nd = hdr[1];
   int has_other = (hdr[2] & NH_VFS_HAS_OTHER) != 0;
 #ifdef __APPLE__
-  int base_ascii = 1;
-  for (uint32_t i = 0; i < blen; i++) if ((unsigned char)base[i] >= 0x80u){ base_ascii = 0; break; }
-  int ci_ambig = !base_ascii;
+  int ci_ambig = (hdr[2] & NH_VFS_HAS_NON_ASCII) != 0;
+  if (!ci_ambig){
+    for (uint32_t i = 0; i < blen; i++) if ((unsigned char)base[i] >= 0x80u){ ci_ambig = 1; break; }
+  }
 #endif
   const uint8_t* p = buf + 12u;
   for (uint32_t i = 0; i < nf; i++){
     if (p + 2u > end) return 0;
     uint16_t l; memcpy(&l, p, 2u); p += 2u;
     if (p + l > end) return 0;
-    if (l == blen && memcmp(p, base, blen) == 0){ *out_kind = 1; return 1; }
+    if (l == blen){
+      if (memcmp(p, base, blen) == 0){ *out_kind = 1; return 1; }
 #ifdef __APPLE__
-    if (!ci_ambig){
-      if (l == blen){
-        int eq = 1;
-        for (uint32_t k = 0; k < blen; k++){
-          unsigned char a = p[k], b = (unsigned char)base[k];
-          if (a >= 0x80u){ ci_ambig = 1; eq = 0; break; }
-          if (a != b){
-            if (a >= 'A' && a <= 'Z') a += 32;
-            if (b >= 'A' && b <= 'Z') b += 32;
-            if (a != b){ eq = 0; break; }
-          }
-        }
-        if (eq) ci_ambig = 1;
-      } else {
-        for (uint32_t k = 0; k < l; k++) if (p[k] >= 0x80u){ ci_ambig = 1; break; }
-      }
-    }
+      if (!ci_ambig && nh_ascii_ieq(p, base, blen)) ci_ambig = 1;
 #endif
+    }
     p += l;
   }
   for (uint32_t i = 0; i < nd; i++){
     if (p + 2u > end) return 0;
     uint16_t l; memcpy(&l, p, 2u); p += 2u;
     if (p + l > end) return 0;
-    if (l == blen && memcmp(p, base, blen) == 0){ *out_kind = 2; return 1; }
+    if (l == blen){
+      if (memcmp(p, base, blen) == 0){ *out_kind = 2; return 1; }
 #ifdef __APPLE__
-    if (!ci_ambig){
-      if (l == blen){
-        int eq = 1;
-        for (uint32_t k = 0; k < blen; k++){
-          unsigned char a = p[k], b = (unsigned char)base[k];
-          if (a >= 0x80u){ ci_ambig = 1; eq = 0; break; }
-          if (a != b){
-            if (a >= 'A' && a <= 'Z') a += 32;
-            if (b >= 'A' && b <= 'Z') b += 32;
-            if (a != b){ eq = 0; break; }
-          }
-        }
-        if (eq) ci_ambig = 1;
-      } else {
-        for (uint32_t k = 0; k < l; k++) if (p[k] >= 0x80u){ ci_ambig = 1; break; }
-      }
-    }
+      if (!ci_ambig && nh_ascii_ieq(p, base, blen)) ci_ambig = 1;
 #endif
+    }
     p += l;
   }
   if (has_other) return 0;
@@ -826,17 +814,21 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   uint32_t total_name_bytes = 0;
   int foreign = 0;
   int has_other = 0;
+  int has_non_ascii = 0;
   char fbuf[1536];
   struct dirent* e;
   while ((e = readdir(dir))){
     const char* nm = e->d_name;
     if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+    size_t nlen = strlen(nm);
+    if (!has_non_ascii){
+      for (size_t k = 0; k < nlen; k++) if ((unsigned char)nm[k] >= 0x80u){ has_non_ascii = 1; break; }
+    }
     int kind = 0; int is_sym = 0;
     if (e->d_type == DT_REG) kind = 1;
     else if (e->d_type == DT_DIR) kind = 2;
     else if (e->d_type == DT_LNK){
       is_sym = 1;
-      size_t nlen = strlen(nm);
       size_t flen = (size_t)plen + 1 + nlen;
       char* full = flen < sizeof fbuf ? fbuf : (char*)malloc(flen + 1);
       memcpy(full, path, plen); full[plen] = '/'; memcpy(full + plen + 1, nm, nlen + 1);
@@ -844,7 +836,6 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
       if (full != fbuf) free(full);
       if (kind != 0 && kind != 1 && kind != 2) has_other = 1;
     } else if (e->d_type == DT_UNKNOWN){
-      size_t nlen = strlen(nm);
       size_t flen = (size_t)plen + 1 + nlen;
       char* full = flen < sizeof fbuf ? fbuf : (char*)malloc(flen + 1);
       memcpy(full, path, plen); full[plen] = '/'; memcpy(full + plen + 1, nm, nlen + 1);
@@ -857,7 +848,6 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
       has_other = 1;
     }
     if (kind != 1 && kind != 2) continue;
-    size_t nlen = strlen(nm);
     if (nlen > 0xFFFFu || !nh_utf8_strict((const unsigned char*)nm, nlen)){ foreign = 1; break; }
     uint32_t need = (uint32_t)nlen + 1u;
     if (name_used + need > name_cap){
@@ -935,7 +925,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   uint32_t packed_len = 12u + total_name_bytes;
   int owned = !(scratch && packed_len <= scratch_cap);
   uint8_t* packed = owned ? (uint8_t*)malloc(packed_len) : scratch;
-  uint32_t hdr[3] = { nf, nd, ns | (has_other ? NH_VFS_HAS_OTHER : 0u) };
+  uint32_t hdr[3] = { nf, nd, ns | (has_other ? NH_VFS_HAS_OTHER : 0u) | (has_non_ascii ? NH_VFS_HAS_NON_ASCII : 0u) };
   memcpy(packed, hdr, 12);
   uint8_t* p = packed + 12;
   for (uint32_t i = 0; i < nf; i++){
@@ -998,7 +988,7 @@ static tsv nh_readdir_entries(tsv* a, int n){
   if (!ok) return TS_UNDEFINED;
   if (ok == 2) return TS_NULL;
   uint32_t hdr[3]; memcpy(hdr, buf, 12);
-  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & ~NH_VFS_HAS_OTHER;
+  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & NH_VFS_NS_MASK;
   const uint8_t* p = buf + 12;
   tsv files = nh_packed_str_array(&p, nf); ts_gc_root(&files);
   tsv dirs = nh_packed_str_array(&p, nd);  ts_gc_root(&dirs);
@@ -1049,7 +1039,7 @@ static void nh_pfb_enqueue_children(nh_pfb_batch* b, const char* parent, uint32_
                                     uint8_t next_depth, const uint8_t* buf, uint32_t blen){
   if (next_depth >= b->max_depth || blen < 12u) return;
   uint32_t hdr[3]; memcpy(hdr, buf, 12u);
-  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & ~NH_VFS_HAS_OTHER;
+  uint32_t nf = hdr[0], nd = hdr[1], ns = hdr[2] & NH_VFS_NS_MASK;
   if (nd == 0u || ns > 64u) return;
   const uint8_t* end = buf + blen;
   const uint8_t* p = buf + 12u;

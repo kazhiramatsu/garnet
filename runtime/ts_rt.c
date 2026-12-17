@@ -1787,7 +1787,7 @@ static void ts_mem_stats_dump(void){
   uint64_t* arr_site_cnt = detail ? (uint64_t*)calloc(65536, sizeof(uint64_t)) : NULL;
   uint64_t* arr_site_elem = detail ? (uint64_t*)calloc(65536, sizeof(uint64_t)) : NULL;
   uint64_t arr_len_hist[8] = {0}; /* 0,1,2,3,4..8,9..16,17..64,65+ */
-  uint64_t str_view_cnt = 0, str_flat_cnt = 0, str_len_hist[6] = {0};
+  uint64_t str_view_cnt = 0, str_flat_cnt = 0, str_buf_cnt = 0, str_utf16_cnt = 0, str_len_hist[6] = {0};
   typedef struct { void* code; const char* name; uint64_t cnt; } fn_site_t;
   const uint32_t fn_cap = 32768u;
   fn_site_t* fn_sites = detail ? (fn_site_t*)calloc(fn_cap, sizeof(fn_site_t)) : NULL;
@@ -1822,7 +1822,10 @@ static void ts_mem_stats_dump(void){
           arr_len_hist[l <= 3 ? l : l <= 8 ? 4 : l <= 16 ? 5 : l <= 64 ? 6 : 7]++;
         } else if (detail && k == TS_KIND_STRING){
           const ts_string* s = (const ts_string*)h;
-          if (s->flags & TS_STR_FLAG_VIEW) str_view_cnt++; else str_flat_cnt++;
+          if (s->flags & TS_STR_FLAG_VIEW) str_view_cnt++;
+          else if (s->flags & TS_STR_FLAG_BUFFER) str_buf_cnt++;
+          else str_flat_cnt++;
+          if (s->flags & TS_STR_FLAG_UTF16) str_utf16_cnt++;
           uint32_t l = s->len;
           str_len_hist[l <= 8 ? 0 : l <= 16 ? 1 : l <= 32 ? 2 : l <= 64 ? 3 : l <= 256 ? 4 : 5]++;
         } else if (detail && k == TS_KIND_FUNC && fn_sites){
@@ -1892,8 +1895,9 @@ static void ts_mem_stats_dump(void){
       }
       fprintf(stderr, "\n");
     }
-    fprintf(stderr, "[mem_stats] str: view=%llu flat=%llu len<=8:%llu 9-16:%llu 17-32:%llu 33-64:%llu 65-256:%llu 257+:%llu\n",
+    fprintf(stderr, "[mem_stats] str: view=%llu flat=%llu buf=%llu utf16=%llu len<=8:%llu 9-16:%llu 17-32:%llu 33-64:%llu 65-256:%llu 257+:%llu\n",
             (unsigned long long)str_view_cnt, (unsigned long long)str_flat_cnt,
+            (unsigned long long)str_buf_cnt, (unsigned long long)str_utf16_cnt,
             (unsigned long long)str_len_hist[0], (unsigned long long)str_len_hist[1],
             (unsigned long long)str_len_hist[2], (unsigned long long)str_len_hist[3],
             (unsigned long long)str_len_hist[4], (unsigned long long)str_len_hist[5]);
@@ -7547,6 +7551,21 @@ static uint32_t strflags_storage(const char* data, uint32_t flags, uint32_t n){
   for (uint32_t i = 0; i < n; i++){ uint16_t cu; memcpy(&cu, data + (size_t)i * 2u, 2); if (cu >= 0x80u) return f; }
   return f | TS_STR_FLAG_ASCII;
 }
+/* Check whether `len` UTF-16 code units starting at `start` of `x` all fit in
+   Latin-1 (<= 0xFF), and whether they are all ASCII (<= 0x7F). Only call when
+   `(x.flags & TS_STR_FLAG_UTF16) != 0` and `x.data != NULL`. */
+static inline int ts_str_utf16_range_latin1(ts_strview x, uint32_t start, uint32_t len, int* out_ascii){
+  if (x.flags & TS_STR_FLAG_ASCII){ *out_ascii = 1; return 1; }
+  const char* p = x.data + (size_t)start * 2u;
+  uint16_t acc = 0;
+  for (uint32_t i = 0; i < len; i++){
+    uint16_t cu;
+    memcpy(&cu, p + (size_t)i * 2u, 2);
+    acc |= cu;
+  }
+  *out_ascii = (acc & 0xFF80u) == 0u;
+  return (acc & 0xFF00u) == 0u;
+}
 /* Every string is allocated here, a builder's storage too, so a result past V8's maximum length is the RangeError
    V8 throws whatever built it (a build that counts in 32 bits checks its total first: a wrapped length would pass). */
 static ts_string* ts_string_alloc_storage(uint32_t len, uint32_t flags){
@@ -7583,9 +7602,7 @@ static uint32_t ts_string_builder_capacity(uint32_t used){
   if (used > TS_STR_MAX_LENGTH) return 0;
   uint64_t target = (uint64_t)used * 2u;
   if (target < 32u) target = 32u;
-  uint64_t cap = 32u;
-  while (cap < target && cap < TS_STR_MAX_LENGTH) cap <<= 1;
-  return cap < TS_STR_MAX_LENGTH ? (uint32_t)cap : TS_STR_MAX_LENGTH;
+  return target < TS_STR_MAX_LENGTH ? (uint32_t)target : TS_STR_MAX_LENGTH;
 }
 static ts_string* ts_string_alloc_buffer(uint32_t capacity, uint32_t flags){
   ts_string* str = ts_string_alloc_storage(capacity, flags);
@@ -7618,10 +7635,29 @@ static int ts_string_extendable_parent(tsv lhs, uint32_t result_flags,
   ts_string* parent = ts_str_ptr_typed(parent_v);
   if (!(parent->flags & TS_STR_FLAG_BUFFER)) return 0;
   if (view->len != parent->len) return 0; /* only the live tail may extend */
-  if (((parent->flags ^ result_flags) & TS_STR_FLAG_UTF16) != 0) return 0;
+  if ((result_flags & TS_STR_FLAG_UTF16) && !(parent->flags & TS_STR_FLAG_UTF16)) return 0;
   if (result_len > ts_string_storage_capacity(parent)) return 0;
   *parent_out = parent_v;
   return 1;
+}
+/* Whether concatenating onto `lhs` should promote to a growable BUFFER.
+   Only the live tail of an existing BUFFER (linear growth after overflow) or a
+   flat string that already went through two chained concats (CONCAT2) starts a
+   BUFFER; one-shot, two-shot, and forked concats stay single exact flat cells. */
+static inline int ts_string_wants_builder(tsv lhs){
+  if (!ts_is_heap_str(lhs)) return 0;
+  const ts_string* s = ts_str_ptr_typed(lhs);
+  if (s->flags & TS_STR_FLAG_CONCAT2) return 1;
+  if ((s->flags & TS_STR_FLAG_VIEW) && s->offset == 0 && ts_is_heap_str(s->parent)){
+    const ts_string* p = ts_str_ptr_typed(s->parent);
+    return (p->flags & TS_STR_FLAG_BUFFER) != 0 && s->len == p->len;
+  }
+  return 0;
+}
+static inline uint32_t ts_string_next_concat_flag(tsv lhs){
+  if (ts_is_heap_str(lhs) && (ts_str_ptr_typed(lhs)->flags & TS_STR_FLAG_CONCAT1))
+    return TS_STR_FLAG_CONCAT2;
+  return TS_STR_FLAG_CONCAT1;
 }
 /* A copy of at most 32 bytes as two to four overlapping word moves (a byte loop becomes a memcpy
    call), no byte read outside [s, s + n). */
@@ -7650,6 +7686,16 @@ static void ts_str_copy_units(char* dst, uint32_t dst_flags, uint32_t dst_pos,
     size_t nb = (size_t)len * w;
     if (nb <= 32u) ts_copy_small(dst + (size_t)dst_pos * w, src.data + (size_t)src_pos * w, nb);   /* a piece: no call */
     else memcpy(dst + (size_t)dst_pos * w, src.data + (size_t)src_pos * w, nb);
+    return;
+  }
+  if (src.data && !(dst_flags & TS_STR_FLAG_UTF16) && (src.flags & TS_STR_FLAG_UTF16)){
+    const char* sp = src.data + (size_t)src_pos * 2u;
+    char* dp = dst + dst_pos;
+    for (uint32_t i = 0; i < len; i++){
+      uint16_t cu;
+      memcpy(&cu, sp + (size_t)i * 2u, 2);
+      dp[i] = (char)(unsigned char)cu;
+    }
     return;
   }
   for(uint32_t i=0;i<len;i++) ts_str_cu_set(dst, dst_flags, dst_pos+i, ts_str_cu_at_view(src, src_pos+i));
@@ -7857,11 +7903,13 @@ static tsv ts_string_slice_copy(tsv src, uint32_t start, uint32_t len){
   if (start > x.len) start = x.len;
   if (len > x.len - start) len = x.len - start;
   uint32_t flags = x.flags & TS_STR_FLAG_UTF16;
+  int known_ascii = (x.flags & TS_STR_FLAG_ASCII) != 0;
+  if (flags && x.data && ts_str_utf16_range_latin1(x, start, len, &known_ascii)) flags = 0;
   ts_string* out = ts_string_alloc_storage(len, flags);
   x = ts_str_view_typed(src);
   out->len = len;
   ts_str_copy_units(out->data, flags, 0, x, start, len);
-  out->flags = (x.flags & TS_STR_FLAG_ASCII) ? (flags | TS_STR_FLAG_ASCII) : strflags_storage(out->data, flags, len);
+  out->flags = known_ascii ? (flags | TS_STR_FLAG_ASCII) : ((x.flags & TS_STR_FLAG_UTF16) ? flags : strflags_storage(out->data, flags, len));
   out->parent = TS_UNDEFINED;
   out->offset = 0;
   ts_gc_unroot(1);
@@ -7965,16 +8013,19 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
        cell (zeroed: its terminator is written anyway), the units copied by a few word moves, and
        the source's ASCII flag kept rather than found again by a scan. */
     uint32_t flags = x.flags & TS_STR_FLAG_UTF16;
+    int known_ascii = (x.flags & TS_STR_FLAG_ASCII) != 0;
+    if (flags && x.data && ts_str_utf16_range_latin1(x, start, len, &known_ascii)) flags = 0;
     uint32_t unit = ts_str_unit_size_flags(flags);
     ts_gc_root(&src);
     ts_string* out = gc_alloc(sizeof(ts_string) + (size_t)(len + 1u) * unit, TS_KIND_STRING);
     x = ts_str_view_typed(src);   /* after the allocation (it may collect) */
     out->len = len; out->hash = 0; out->parent = TS_UNDEFINED; out->offset = 0;
-    if (x.data) ts_copy_small(out->data, x.data + (size_t)start * unit, (size_t)len * unit);
+    if (x.data && ((flags ^ x.flags) & TS_STR_FLAG_UTF16) == 0)
+      ts_copy_small(out->data, x.data + (size_t)start * unit, (size_t)len * unit);
     else ts_str_copy_units(out->data, flags, 0, x, start, len);
     out->data[(size_t)len * unit] = 0;
     if (unit == 2u) out->data[(size_t)len * unit + 1u] = 0;
-    out->flags = (x.flags & TS_STR_FLAG_ASCII) ? (flags | TS_STR_FLAG_ASCII) : strflags_storage(out->data, flags, len);
+    out->flags = known_ascii ? (flags | TS_STR_FLAG_ASCII) : ((x.flags & TS_STR_FLAG_UTF16) ? flags : strflags_storage(out->data, flags, len));
     ts_gc_unroot(1);
     return ts_str_v(out);
   }
@@ -8734,10 +8785,13 @@ static int ts_int_digits(double d, char* buf, uint32_t* len){
 static int ts_add_str_int_fast(tsv s, const char* digits, uint32_t nl, int digits_first, tsv* out){
   ts_strview x = ts_str_view_typed(s);
   uint64_t n64 = (uint64_t)x.len + nl;
-  if (n64 >= TS_SB_MIN) return 0;
+  if (n64 > TS_STR_MAX_LENGTH) return 0;
+  if (n64 >= TS_SB_MIN && !digits_first && ts_string_wants_builder(s)) return 0;
   uint32_t n = (uint32_t)n64;
   uint32_t flags = x.flags & TS_STR_FLAG_UTF16;
   int all_ascii = !!(x.flags & TS_STR_FLAG_ASCII);
+  if (flags && x.data && ts_str_utf16_range_latin1(x, 0, x.len, &all_ascii)) flags = 0;
+  uint32_t cflag = digits_first ? TS_STR_FLAG_CONCAT1 : ts_string_next_concat_flag(s);
   RT_STAT_INC(concat_calls); RT_STAT_ADD(concat_bytes, n);
   if (all_ascii && n <= TS_SHORTSTR_MAX){
     char data[TS_SHORTSTR_MAX];
@@ -8759,7 +8813,7 @@ static int ts_add_str_int_fast(tsv s, const char* digits, uint32_t nl, int digit
     ts_str_copy_units(o->data, flags, 0, x, 0, x.len);
     ts_str_copy_units(o->data, flags, x.len, dv, 0, nl);
   }
-  o->flags = flags | (all_ascii ? TS_STR_FLAG_ASCII : 0);
+  o->flags = flags | (all_ascii ? TS_STR_FLAG_ASCII : 0) | cflag;
   o->hash = 0;
   *out = ts_str_v(o);
   ts_gc_unroot(1);
@@ -8778,6 +8832,7 @@ static int ts_add_str_digits_builder(tsv s, const char* digits, uint32_t nl, int
   uint32_t n = (uint32_t)n64;
   uint32_t flags = x.flags & TS_STR_FLAG_UTF16;
   int all_ascii = !!(x.flags & TS_STR_FLAG_ASCII);
+  if (flags && x.data && ts_str_utf16_range_latin1(x, 0, x.len, &all_ascii)) flags = 0;
   ts_strview dv = { digits, nl, 0, TS_STR_FLAG_ASCII, 0 };
   RT_STAT_INC(concat_calls); RT_STAT_ADD(concat_bytes, n);
   ts_gc_root(&s);
@@ -8877,6 +8932,16 @@ static tsv ts_str_add2(tsv sa, tsv sb){
   uint32_t n=(uint32_t)n64;
   uint32_t flags = (x.flags | y.flags) & TS_STR_FLAG_UTF16;
   int all_ascii = !!(x.flags & TS_STR_FLAG_ASCII) && !!(y.flags & TS_STR_FLAG_ASCII);
+  if (flags){
+    if (all_ascii){
+      flags = 0;
+    } else {
+      int xa = !!(x.flags & TS_STR_FLAG_ASCII), ya = !!(y.flags & TS_STR_FLAG_ASCII);
+      int xl = !(x.flags & TS_STR_FLAG_UTF16) || (x.data && ts_str_utf16_range_latin1(x, 0, x.len, &xa));
+      int yl = !(y.flags & TS_STR_FLAG_UTF16) || (y.data && ts_str_utf16_range_latin1(y, 0, y.len, &ya));
+      if (xl && yl){ flags = 0; all_ascii = xa && ya; }
+    }
+  }
   RT_STAT_INC(concat_calls); RT_STAT_ADD(concat_bytes, n);
   if (all_ascii && n <= TS_SHORTSTR_MAX){
     char data[TS_SHORTSTR_MAX];
@@ -8910,9 +8975,8 @@ static tsv ts_str_add2(tsv sa, tsv sb){
     return r;
   }
 
-  /* Start or grow a builder. A copied prefix becomes immutable as soon as a
-     later branch advances the old buffer's high-water mark. */
-  uint32_t capacity = n >= TS_SB_MIN ? ts_string_builder_capacity(n) : 0;
+  /* Start or grow a builder only on a 3rd chained concat or live-tail buffer overflow. */
+  uint32_t capacity = (n >= TS_SB_MIN && ts_string_wants_builder(sa)) ? ts_string_builder_capacity(n) : 0;
   if (capacity != 0){
     ts_string* buffer = ts_string_alloc_buffer(capacity, flags);
     tsv buffer_v = ts_str_v(buffer);
@@ -8935,12 +8999,13 @@ static tsv ts_str_add2(tsv sa, tsv sb){
     return r;
   }
 
+  uint32_t cflag = ts_string_next_concat_flag(sa);
   RT_STAT_INC(sb_flat);
   ts_string* out = ts_string_alloc_storage(n, flags);
   x=ts_str_view_typed(sa); y=ts_str_view_typed(sb);
   ts_str_copy_units(out->data, flags, 0, x, 0, x.len);
   ts_str_copy_units(out->data, flags, x.len, y, 0, y.len);
-  out->flags = flags | (all_ascii ? TS_STR_FLAG_ASCII : 0);
+  out->flags = flags | (all_ascii ? TS_STR_FLAG_ASCII : 0) | cflag;
   out->hash = 0; /* lazy: content consumers hash on first demand */
   tsv r=ts_str_v(out); ts_gc_unroot(2); return r;
 }
@@ -9014,22 +9079,34 @@ static int ts_concat_simple(tsv* args, int n, tsv* out){
   uint32_t dlen[16];
   uint32_t total = 0;
   int all_ascii = 1, heap = 0;
+  int wants_sb = ts_string_wants_builder(args[0]);
+  uint32_t cflag = ts_string_next_concat_flag(args[0]);
   for (int i = 0; i < n; i++){
     tsv p = args[i];
     dlen[i] = 0;
-    if (ts_is_short_str(p)){ total += ts_short_str_len(p); continue; }
+    if (ts_is_short_str(p)){
+      uint32_t l = ts_short_str_len(p);
+      if (l > TS_STR_MAX_LENGTH - total) return 0;
+      total += l;
+      continue;
+    }
     if (ts_is_heap_str(p)){
       ts_strview v = ts_str_view_typed(p);
       if (!v.data || (v.flags & TS_STR_FLAG_UTF16)) return 0;
+      if (v.len > TS_STR_MAX_LENGTH - total) return 0;
       all_ascii &= !!(v.flags & TS_STR_FLAG_ASCII);
       total += v.len; heap = 1;
-      if (total >= TS_SB_MIN) return 0;
+      if (wants_sb && total >= TS_SB_MIN) return 0;
       continue;
     }
-    if (ts_is_num(p) && ts_int_digits(ts_to_num(p), digits[i], &dlen[i]) && dlen[i]){ total += dlen[i]; continue; }
+    if (ts_is_num(p) && ts_int_digits(ts_to_num(p), digits[i], &dlen[i]) && dlen[i]){
+      if (dlen[i] > TS_STR_MAX_LENGTH - total) return 0;
+      total += dlen[i];
+      continue;
+    }
     return 0;
   }
-  if (total >= TS_SB_MIN) return 0;   /* a builder: the general path keeps the append history */
+  if (wants_sb && total >= TS_SB_MIN) return 0;   /* a builder: the general path keeps the append history */
   RT_STAT_INC(concat_calls); RT_STAT_ADD(concat_bytes, total);
   if (total <= TS_SHORTSTR_MAX && all_ascii){
     char data[8];
@@ -9051,9 +9128,14 @@ static int ts_concat_simple(tsv* args, int n, tsv* out){
     tsv p = args[i];
     if (dlen[i]){ ts_copy_small(s->data + pos, digits[i], dlen[i]); pos += dlen[i]; }
     else if (ts_is_short_str(p)){ ts_short_str_put(s->data + pos, p); pos += ts_short_str_len(p); }
-    else { ts_strview v = ts_str_view_typed(p); ts_copy_small(s->data + pos, v.data, v.len); pos += v.len; }   /* after the allocation */
+    else {
+      ts_strview v = ts_str_view_typed(p);
+      if (v.len <= 32u) ts_copy_small(s->data + pos, v.data, v.len);
+      else memcpy(s->data + pos, v.data, v.len);
+      pos += v.len;
+    }
   }
-  s->flags = all_ascii ? TS_STR_FLAG_ASCII : 0u;
+  s->flags = (all_ascii ? TS_STR_FLAG_ASCII : 0u) | cflag;
   *out = ts_str_v(s);
   return 1;
 }
@@ -9113,8 +9195,11 @@ tsv ts_str_concat_many(tsv* args, int n){
     }
     ts_strview v = PART_VIEW(i);
     total += v.len;
-    out_flags |= v.flags & TS_STR_FLAG_UTF16;
-    all_ascii = all_ascii && !!(v.flags & TS_STR_FLAG_ASCII);
+    uint32_t vf = v.flags & TS_STR_FLAG_UTF16;
+    int va = !!(v.flags & TS_STR_FLAG_ASCII);
+    if (vf && v.data && ts_str_utf16_range_latin1(v, 0, v.len, &va)) vf = 0;
+    out_flags |= vf;
+    all_ascii = all_ascii && va;
     if(total > TS_STR_MAX_LENGTH){
       ts_gc_unroot(rooted);
       if (heap_parts) free(parts);
@@ -9176,7 +9261,8 @@ tsv ts_str_concat_many(tsv* args, int n){
     return r;
   }
 
-  uint32_t capacity = total >= TS_SB_MIN
+  int first_is_digit = !heap_parts && digit_len[0];
+  uint32_t capacity = (total >= TS_SB_MIN && !first_is_digit && ts_string_wants_builder(parts[0]))
     ? ts_string_builder_capacity((uint32_t)total)
     : 0;
   if (capacity != 0){
@@ -9204,6 +9290,7 @@ tsv ts_str_concat_many(tsv* args, int n){
     return r;
   }
 
+  uint32_t cflag = first_is_digit ? TS_STR_FLAG_CONCAT1 : ts_string_next_concat_flag(parts[0]);
   RT_STAT_INC(sb_flat);
   ts_string* out = ts_string_alloc_storage((uint32_t)total, out_flags);
   uint32_t pos = 0;
@@ -9213,7 +9300,7 @@ tsv ts_str_concat_many(tsv* args, int n){
     pos += v.len;
   }
   out->len = (uint32_t)total;
-  out->flags = out_flags | (all_ascii ? TS_STR_FLAG_ASCII : 0);
+  out->flags = out_flags | (all_ascii ? TS_STR_FLAG_ASCII : 0) | cflag;
   out->hash = 0; /* lazy: JSX/SSR output normally goes straight to a sink */
   out->parent = TS_UNDEFINED;
   out->offset = 0;
@@ -9797,6 +9884,7 @@ static inline void gc_scan_payload(const void* p){
 }
 TS_RT_ALWAYS_INLINE void gc_mark_common_props_impl(ts_object* o, gc_mark_mode mode, int depth, int stable){
   /* a sidecar object's map is a payload of its own (docs/cell_header_design.md, H2) */
+  const int scan_payload = !gc_marking_young(mode) || o->h.gen == TS_GEN_YOUNG;
   ts_propmap* m;
   if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_SIDECAR)){
     if (TS_RT_LIKELY(!(o->shape & TS_SHAPE_HAS_EXT_BIT))) return;
@@ -9811,12 +9899,14 @@ TS_RT_ALWAYS_INLINE void gc_mark_common_props_impl(ts_object* o, gc_mark_mode mo
       m = ((ts_sized_head*)o)->dyn;
     }
     if (!m) return;
-    gc_scan_payload(m);
+    if (scan_payload) gc_scan_payload(m);
   } else {
     m = obj_map_plain(o);
   }
-  if (m->props) gc_scan_payload(m->props);
-  if (m->prop_index) gc_scan_payload(m->prop_index);
+  if (scan_payload){
+    if (m->props) gc_scan_payload(m->props);
+    if (m->prop_index) gc_scan_payload(m->prop_index);
+  }
   uint32_t first = 0, end = m->len;
   /* A remembered old plain object rescanned by a minor collection visits its
      dirty cards only (docs/remembered_slots_design.md); 0 (no range) and
@@ -9999,6 +10089,9 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
   const gc_mark_ctx ctx = gc_mark_ctx_load();
   /* slots of a cell that cannot move during this collection may be rewritten */
   int stable = h->gen != TS_GEN_YOUNG;
+  /* Old cells always allocate/promote their payloads marked; minor GC only needs
+     to mark payloads belonging to young cells being promoted. */
+  int scan_payload = !gc_marking_young(mode) || !stable;
   if (h->kind==TS_KIND_OBJECT){ ts_object* o=(ts_object*)h;
     gc_mark_class_fields_ctx(o, ctx, mode, depth, stable);
     if (TS_RT_LIKELY(o->shape & TS_SHAPE_COMPACT_BIT)){
@@ -10018,14 +10111,16 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     uint32_t elen = f->envlen;
     tsv* env = f->env;
     if (gc_marking_young(mode)) RT_STAT_ADD(kind_minor_elements[h->kind], elen);
-    gc_scan_payload(env);
+    if (scan_payload) gc_scan_payload(env);
     for (uint32_t i=0;i<elen;i++) gc_visit_slot_ctx(&env[i], ctx, mode, depth, stable);
     gc_mark_common_props((ts_object*)f, mode, depth, stable);
     gc_visit_slot_ctx(&f->prototype_prop, ctx, mode, depth, stable);
     gc_visit_slot_ctx(&f->o.proto, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_ARRAY){ ts_array* a=(ts_array*)h;
-    if (ts_array_sparse(a)) gc_scan_payload(array_sparse_table(a));
-    else if (a->data && !array_uses_inline(a)) gc_scan_payload(array_base(a));
+    if (scan_payload){
+      if (ts_array_sparse(a)) gc_scan_payload(array_sparse_table(a));
+      else if (a->data && !array_uses_inline(a)) gc_scan_payload(array_base(a));
+    }
     if (ts_array_sparse(a)){
       /* side table (far stores): every entry; a sparse store dirties the whole cell */
       ts_sparse_elems* s = array_sparse_table(a); tsv* vals = sparse_vals(s);
@@ -10047,11 +10142,13 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     /* compact header: rare custom prototype and named-property map live in compact_ext. */
     gc_mark_compact_ext_ctx((ts_object*)a, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_MAP){ ts_map* m=(ts_map*)h;
-    gc_scan_payload(m->keys);
-    gc_scan_payload(m->index);
-    if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)){
-      ts_mapset_iter_entry* ie = mapset_iter_find(h);
-      if (ie && ie->order) gc_scan_payload(ie->order);
+    if (scan_payload){
+      gc_scan_payload(m->keys);
+      gc_scan_payload(m->index);
+      if (TS_RT_UNLIKELY(m->has_iter_order == TS_MAP_ITER_TABLE)){
+        ts_mapset_iter_entry* ie = mapset_iter_find(h);
+        if (ie && ie->order) gc_scan_payload(ie->order);
+      }
     }
     if (m->weak){
       /* Ephemeron entries are deliberately skipped here. Their values are
@@ -10076,11 +10173,13 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
     }
     gc_mark_compact_ext_ctx((ts_object*)m, ctx, mode, depth, stable);
   } else if (h->kind==TS_KIND_SET){ ts_set_t* st=(ts_set_t*)h;
-    gc_scan_payload(st->elems);
-    if (st->index_cap) gc_scan_payload(st->index);
-    if (TS_RT_UNLIKELY(ts_set_has_iter_table(st))){
-      ts_mapset_iter_entry* ie = mapset_iter_find(h);
-      if (ie && ie->order) gc_scan_payload(ie->order);
+    if (scan_payload){
+      gc_scan_payload(st->elems);
+      if (st->index_cap) gc_scan_payload(st->index);
+      if (TS_RT_UNLIKELY(ts_set_has_iter_table(st))){
+        ts_mapset_iter_entry* ie = mapset_iter_find(h);
+        if (ie && ie->order) gc_scan_payload(ie->order);
+      }
     }
     int is_weak = ts_set_is_weak(st);
     if (gc_marking_young(mode) && !is_weak) RT_STAT_ADD(kind_minor_elements[h->kind], st->len);
@@ -12492,9 +12591,13 @@ tsv ts_array_join(tsv arr, tsv sep){
   int heap_parts = parts && parts != stack_parts;
   uint32_t rooted = 0;
   uint64_t total = 0;
-  uint32_t out_flags = ts_str_view_typed(sep).flags & TS_STR_FLAG_UTF16;
-  uint32_t sep_len = ts_str_len_typed(sep);
-  int all_ascii = len <= 1 || !!(ts_str_view_typed(sep).flags & TS_STR_FLAG_ASCII);
+  ts_strview sep0 = ts_str_view_typed(sep);
+  uint32_t out_flags = sep0.flags & TS_STR_FLAG_UTF16;
+  uint32_t sep_len = sep0.len;
+  int sep_ascii = !!(sep0.flags & TS_STR_FLAG_ASCII);
+  if (len > 1 && out_flags && sep0.data && ts_str_utf16_range_latin1(sep0, 0, sep0.len, &sep_ascii)) out_flags = 0;
+  if (len <= 1) out_flags = 0;
+  int all_ascii = len <= 1 || sep_ascii;
   if(len > 1) total += (uint64_t)sep_len * (uint64_t)(len - 1);
   for(uint32_t i=0;i<len;i++){
     a=as_arr(arr);
@@ -12507,8 +12610,11 @@ tsv ts_array_join(tsv arr, tsv sep){
     ts_gc_root(&parts[i]);
     rooted++;
     ts_strview pv=ts_str_view_typed(parts[i]);
-    out_flags |= pv.flags & TS_STR_FLAG_UTF16;
-    all_ascii = all_ascii && !!(pv.flags & TS_STR_FLAG_ASCII);
+    uint32_t pf = pv.flags & TS_STR_FLAG_UTF16;
+    int pa = !!(pv.flags & TS_STR_FLAG_ASCII);
+    if (pf && pv.data && ts_str_utf16_range_latin1(pv, 0, pv.len, &pa)) pf = 0;
+    out_flags |= pf;
+    all_ascii = all_ascii && pa;
     total += pv.len;
     if(total > TS_STR_MAX_LENGTH){
       ts_gc_unroot((int)rooted + 2);
@@ -12755,7 +12861,7 @@ static inline long mapset_probe(const uint32_t* index, uint32_t index_cap, const
     } else if (((w ^ h) & ~mask) == 0u){
       uint32_t di = (w & mask) - 2u;
       tsv key = keys[di];
-      if (key == k || ts_mapset_key_eq_slow(key, k)){   /* identical bits are SameValueZero */
+      if (key == k || ts_mapset_key_eq_fast(key, k)){   /* identical bits are SameValueZero */
         if (slot_out) *slot_out = slot;
         RT_STAT_ADD(map_find_probes, probes); RT_STAT_HIST(map_find_hist, probes);
         return (long)di;
@@ -12772,7 +12878,7 @@ static inline long mapset_scan(const tsv* keys, const uint32_t* hashes, uint32_t
   for (uint32_t i = 0; i < len; i++){
     tsv key = keys[i];
     if (key == k ||
-        (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_slow(key, k))){
+        (hashes[i] == h && key != TS_MAPSET_HOLE && ts_mapset_key_eq_fast(key, k))){
       RT_STAT_ADD(map_find_probes, i+1); RT_STAT_HIST(map_find_hist, i+1);
       return (long)i;
     }
@@ -20533,7 +20639,10 @@ static int sb_is_builder(tsv v){
 static tsv sb_from_view_value(tsv src, uint32_t extra, uint32_t want_utf16){
   ts_gc_root(&src);
   ts_strview x = ts_str_view_typed(src);
-  uint32_t flags = (x.flags | want_utf16) & TS_STR_FLAG_UTF16;
+  uint32_t x_utf16 = x.flags & TS_STR_FLAG_UTF16;
+  int x_ascii = (x.len == 0 || (x.flags & TS_STR_FLAG_ASCII)) ? 1 : 0;
+  if (x_utf16 && x.data && ts_str_utf16_range_latin1(x, 0, x.len, &x_ascii)) x_utf16 = 0;
+  uint32_t flags = (x_utf16 | want_utf16) & TS_STR_FLAG_UTF16;
   uint64_t need = (uint64_t)x.len + extra;
   if (need > TS_STR_MAX_LENGTH){ ts_gc_unroot(1); ts_throw_range_error_msg("Invalid string length"); }
   uint32_t cap = ts_string_builder_capacity(need < 16u ? 16u : (uint32_t)need);
@@ -20542,7 +20651,7 @@ static tsv sb_from_view_value(tsv src, uint32_t extra, uint32_t want_utf16){
   ts_str_copy_units(b->data, flags, 0, x, 0, x.len);
   b->len = x.len;
   b->hash = 0;
-  b->flags = TS_STR_FLAG_BUFFER | flags | ((x.len == 0 || (x.flags & TS_STR_FLAG_ASCII)) ? TS_STR_FLAG_ASCII : 0);
+  b->flags = TS_STR_FLAG_BUFFER | flags | (x_ascii ? TS_STR_FLAG_ASCII : 0);
   ts_string_write_terminator(b, x.len);
   ts_gc_unroot(1);
   return ts_str_v(b);
@@ -20567,6 +20676,10 @@ tsv ts_sb_append(tsv sb, tsv e){
     add_len = y.len;
     add_utf16 = y.flags & TS_STR_FLAG_UTF16;
     add_ascii = (y.len == 0 || (y.flags & TS_STR_FLAG_ASCII)) ? 1 : 0;
+    if (add_utf16 && y.data){
+      int ya = 0;
+      if (ts_str_utf16_range_latin1(y, 0, add_len, &ya)){ add_utf16 = 0; add_ascii = (uint32_t)ya; }
+    }
   }
   if (!sb_is_builder(sb)) sb = sb_from_view_value(ts_is_str(sb) ? sb : ts_to_string_v(sb), add_len, add_utf16);
   ts_string* b = ts_str_ptr_typed(sb);
@@ -20623,6 +20736,10 @@ tsv ts_sb_append_range(tsv sb, tsv s, uint32_t start, uint32_t end){
   uint32_t add_len = end - start;
   uint32_t add_utf16 = y.flags & TS_STR_FLAG_UTF16;
   uint32_t add_ascii = (y.flags & TS_STR_FLAG_ASCII) ? 1 : 0;
+  if (add_utf16 && y.data){
+    int ya = 0;
+    if (ts_str_utf16_range_latin1(y, start, add_len, &ya)){ add_utf16 = 0; add_ascii = (uint32_t)ya; }
+  }
   if (!add_ascii && !add_utf16){
     /* an 8-bit string that is not all ASCII: the range may still be ASCII,
        but the flag is only a hint for fast paths; leave it off */
@@ -32324,8 +32441,15 @@ static __attribute__((noinline)) void worker_thread_run(ts_thread_worker* w, ts_
       worker_post_error(ts_current_exception());
       exit_code = 1;
     } else {
-      if (g_iso_program_init) g_iso_program_init(1);
-      if (w->shared) ts_iso_seal_init_blocks(iso);
+      {
+        int saved_pretenure = g_pretenure_ctors;
+        if (w->shared) g_pretenure_ctors = 0;
+        if (g_iso_program_init) g_iso_program_init(1);
+        if (w->shared){
+          g_pretenure_ctors = saved_pretenure;
+          ts_iso_seal_init_blocks(iso);
+        }
+      }
       tsv data = TS_UNDEFINED;
       if (w->init_msg){
         data = msg_decode_wmsg(w->init_msg);
