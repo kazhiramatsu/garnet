@@ -195,6 +195,7 @@ static inline void gc_note_payload(size_t bytes){
    every payload mark before marking. Pointers outside the cage (a stack
    closure's borrowed environment) are not payloads and are ignored. */
 #include <sys/mman.h>
+#include <sys/resource.h>
 static size_t sab_mapped_bytes(uint32_t n);
 static int publish_protect_on(void);
 static int fork_trace_on(void);
@@ -1787,6 +1788,7 @@ static int prop_key_is_array_index(uint32_t key, uint32_t* idx);
 #if !TS_ISO_MODE
 static int g_gc_config_inited = 0;
 #endif
+static const char* ts_class_name_of_word(uint32_t w);
 static void ts_mem_stats_dump(void){
   if (!g_cage_base) return;
   const char* ev = getenv("TSAOT_MEM_STATS");
@@ -1804,6 +1806,31 @@ static void ts_mem_stats_dump(void){
   typedef struct { void* code; const char* name; uint64_t cnt; } fn_site_t;
   const uint32_t fn_cap = 32768u;
   fn_site_t* fn_sites = detail ? (fn_site_t*)calloc(fn_cap, sizeof(fn_site_t)) : NULL;
+  /* resident pages of the cage by block state (mincore), counted before the walk below reads any cell */
+  {
+    uint64_t res_st[8] = {0}, res_pub = 0, res_unpub = 0, res_all = 0;
+    const size_t pg = (size_t)getpagesize();
+    const size_t span = (size_t)front << GC_BLOCK_SHIFT, npg = (span + pg - 1) / pg;
+    const size_t per_blk = ((size_t)1 << GC_BLOCK_SHIFT) >= pg ? ((size_t)1 << GC_BLOCK_SHIFT) / pg : 1;
+    unsigned char* vec = npg ? (unsigned char*)malloc(npg) : NULL;
+    if (vec && mincore(g_cage_base, span, (char*)vec) == 0){
+      for (uint32_t bi = 0; bi < front; bi++){
+        uint64_t r = 0;
+        for (size_t j = 0; j < per_blk && (size_t)bi * per_blk + j < npg; j++) if (vec[(size_t)bi * per_blk + j] & 1) r += pg;
+        res_st[g_blocks[bi].state < 8u ? g_blocks[bi].state : 7u] += r; res_all += r;
+#if TS_ISO_MODE
+        if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)) res_pub += r; else res_unpub += r;
+#endif
+      }
+      struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+      fprintf(stderr, "[mem_stats] resident: cage=%.1fMB (pub=%.1fMB unpub=%.1fMB; cell=%.1fMB payload=%.1fMB large=%.1fMB "
+              "large_cell=%.1fMB free=%.1fMB) peak_rss=%.1fMB\n", res_all / 1048576.0, res_pub / 1048576.0,
+              res_unpub / 1048576.0, res_st[GC_BLK_CELL] / 1048576.0, res_st[GC_BLK_PAYLOAD] / 1048576.0,
+              res_st[GC_BLK_LARGE] / 1048576.0, res_st[GC_BLK_LARGE_CELL] / 1048576.0, res_st[GC_BLK_FREE] / 1048576.0,
+              (double)ru.ru_maxrss / 1048576.0);
+    }
+    free(vec);
+  }
   for (uint32_t bi = 0; bi < front; bi++){
     gc_block* b = &g_blocks[bi];
     uint8_t st = b->state < 8u ? b->state : 7u;
@@ -1888,7 +1915,9 @@ static void ts_mem_stats_dump(void){
     int best = -1; uint64_t bv = 0;
     for (int c = 0; c < 4096; c++) if (obj_cls_bytes[c] > bv){ bv = obj_cls_bytes[c]; best = c; }
     if (best < 0 || bv < (1u << 20)) break;
-    fprintf(stderr, " cls%d=%.1fMB(%llu)", best, bv/(1024.0*1024.0), (unsigned long long)obj_cls_cnt[best]);
+    const char* nm = ts_class_name_of_word((uint32_t)best);
+    fprintf(stderr, " cls%d%s%s%s=%.1fMB(%llu)", best, nm ? "(" : "", nm ? nm : "", nm ? ")" : "",
+            bv/(1024.0*1024.0), (unsigned long long)obj_cls_cnt[best]);
     obj_cls_bytes[best] = 0;
   }
   fprintf(stderr, "\n");
@@ -1927,6 +1956,12 @@ static void ts_mem_stats_dump(void){
     }
   }
   free(arr_site_cnt); free(arr_site_elem); free(fn_sites);
+  /* TSAOT_MEM_STATS_PAUSE=<s>: stay that long after the dump, for vmmap or footprint on the process as it ends */
+  const char* pause_s = getenv("TSAOT_MEM_STATS_PAUSE");
+  if (pause_s && atoi(pause_s) > 0){
+    fprintf(stderr, "[mem_stats] pid=%d pausing %d s\n", (int)getpid(), atoi(pause_s));
+    sleep((unsigned)atoi(pause_s));
+  }
 }
 static void ts_mem_stats_init(void){
   const char* v = getenv("TSAOT_MEM_STATS");

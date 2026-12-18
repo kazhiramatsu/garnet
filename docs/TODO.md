@@ -16823,3 +16823,26 @@ Found on the way:
   `scripts/tsc_ts_upstream_entry.py` writes the entry without them; a copy of the entry needs `TSAOT_THREADS=1`.
 - On Zod tsc-ts (every runtime) and tsrs report four errors tsgo 7.1.1-rc does not (two TS5115, two TS2344), with
   tsgo's lib files as well.
+
+### Session 374 (5): where the peak memory goes (Kaz: "ピークメモリを...tsgoレベルまで下げられないでしょうか。パフォーマンスは劣化しないように")
+
+The compiler project, `--noEmit`, Garnet's build of the fork (README's numbers): peak 540 MiB as it starts (ten checkers,
+nine parse threads), 473 MiB at four checkers, 299 MiB on one thread; tsgo 287 / 280 / 235. By `TSAOT_MEM_STATS=1` (it now
+names the classes and counts the resident pages, `TSAOT_MEM_STATS_PAUSE=<s>` holds the process for vmmap) and vmmap, as it
+starts: the cage 393 MiB resident (the published program 149, the checkers' and main's own 244), malloc 111 MiB (vmmap
+calls mimalloc's memory "IOAccelerator": its default os_tag 100 is VM_MEMORY_IOACCELERATOR), other mappings 20 MiB.
+- No collection runs in any isolate (a checker's young budget is 256-512 MiB and it allocates about 22 MiB): the peak is
+  everything every isolate allocated. Shrinking the nursery (`TSAOT_GC_NURSERY_BYTES`, 32-128 MiB) changes nothing.
+- A checker adds about 22 MiB of its own: LiteralType, InstantiatedSymbol, ObjectType, Signature, SymbolLinks, each made by
+  every checker that needs it. The layouts are already packed (int32 fields, compact headers).
+- The cage's unused cell slots (60 MiB at ten checkers) are mostly not resident: pages never touched.
+- Most of malloc is typed-array buffers: tsc-ts's Scanner copies a file's whole text into a Uint16Array(text.length + 4),
+  and the checkers make new scanners: the lazy JSDoc parser (`getJSDoc`, units on demand, but a full-length array, made
+  again each time the checker moves to another file) and the grammar checker (`GrammarChecker.getScanner`, a full copy, for
+  a regular expression literal). checker.ts is 3.15 M characters: 6.3 MB a scanner, two to four a checker, never freed
+  (no collection), 21 such buffers (126 MB) at ten checkers. `ArrayBuffer.prototype.transfer` would free one but makes the
+  analyzer give up its typed-array loop hoisting for the whole program (VIEWS_MAY_SHRINK).
+
+Next: tsc-ts patches that scan only the ranges a checker needs (the grammar checker's literal, the JSDoc comment) without a
+full-length array, measured for peak, time (A/B) and outputs (`tsc_ts_up_same.sh`, 25 of 25); then the checkers' duplicated
+type data, which no allocator change removes.
