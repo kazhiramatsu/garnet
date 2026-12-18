@@ -2753,11 +2753,9 @@ static ts_compact_ext* compact_ext_get_or_create(ts_object* o){
     const ts_object* k = tab->entries[slot].key;
     if (k == o){
       if (!had_bit){
-        if (tab->entries[slot].dyn){
-          gc_owned_free(tab->entries[slot].dyn->props);
-          gc_owned_free(tab->entries[slot].dyn->prop_index);
-          gc_owned_free(tab->entries[slot].dyn);
-        }
+        /* A stale entry: a cell that died at this address without leaving its entry. Its property vectors were
+           that cell's payloads, released with it (or another isolate's, gone with its blocks): never this cell's,
+           so nothing is freed here (an exited worker's entries were freed again, a free() of reused memory). */
         __atomic_store_n(&tab->entries[slot].proto, TS_UNDEFINED, __ATOMIC_RELAXED);
         __atomic_store_n(&tab->entries[slot].dyn, (ts_propmap*)NULL, __ATOMIC_RELAXED);
         __atomic_store_n(&tab->entries[slot].has_proto, (uint8_t)0, __ATOMIC_RELEASE);
@@ -35719,6 +35717,13 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
 
   /* Finalize surviving cells in unpublished blocks owned by this isolate */
   if (g_cage_base){
+    /* An old cell has its mark bit once its class's open run is closed (the next slow allocation or collection):
+       the cells of the open runs were never finalized, and a short worker that never collects has most of its
+       pretenured cells there. Array.prototype's entry in the process-wide compact-extension table stayed, and the
+       next isolate to make a cell at that address freed its vectors again (an abort in a worker's start; their
+       buffers, SharedArrayBuffer references and RegExp programs leaked). The teardown runs on the isolate's own
+       thread. */
+    if (ISO() == &iso->pub) gc_alloc_count_all();
     /* 1. Young logged cells */
     for (size_t i = 0; i < iso->young_log_len; i++){
       ts_gc_header* h = iso->young_log[i];
