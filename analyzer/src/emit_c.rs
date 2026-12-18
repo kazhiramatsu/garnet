@@ -37366,6 +37366,7 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
     let mut offsets: Vec<(u32, TaOff)> = Vec::new();
     let mut clamps: Vec<(u32, Option<u32>)> = Vec::new();
     let mut body_consts: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut carried: BTreeSet<u32> = BTreeSet::new();
     struct Walk<'a, 'c> {
         ind: u32,
         ctx: &'a Ctx<'c>,
@@ -37376,6 +37377,10 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
         offsets: &'a mut Vec<(u32, TaOff)>,
         clamps: &'a mut Vec<(u32, Option<u32>)>,
         consts: &'a mut BTreeMap<u32, f64>,
+        /// the locals an auxiliary lookup indexed with before the walk met a definition of them: the
+        /// value read there is the one the previous iteration (or the code before the loop) left, so
+        /// such a local is no `i + off` index, wherever the body defines it afterwards
+        carried: &'a mut BTreeSet<u32>,
     }
     fn index_ok(w: &Walk, index: u32) -> bool {
         index == w.ind || w.offsets.iter().any(|(l, _)| *l == index)
@@ -37404,8 +37409,8 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
                     if !ctx.unboxed.contains(&dst.0) || !ctx.unboxed.contains(&src.0) {
                         return false;
                     }
-                    // a copy of an offset index is that index (defined once)
-                    if top_level && w.def_counts.get(&dst.0) == Some(&1) {
+                    // a copy of an offset index is that index (defined once, and not read as an index before)
+                    if top_level && w.def_counts.get(&dst.0) == Some(&1) && !w.carried.contains(&dst.0) {
                         if let Some(&(_, off)) = w.offsets.iter().find(|(l, _)| *l == src.0) {
                             w.offsets.push((dst.0, off));
                         }
@@ -37415,7 +37420,7 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
                     if !ctx.unboxed.contains(&dst.0) || !ctx.unboxed.contains(&lhs.0) || !ctx.unboxed.contains(&rhs.0) {
                         return false;
                     }
-                    if top_level && op == "+" && w.def_counts.get(&dst.0) == Some(&1) && dst.0 != ind {
+                    if top_level && op == "+" && w.def_counts.get(&dst.0) == Some(&1) && dst.0 != ind && !w.carried.contains(&dst.0) {
                         let konst_of = |l: u32| -> Option<u64> {
                             w.consts.get(&l).and_then(|&c| if c >= 0.0 && c < 4294967296.0 && c.fract() == 0.0 { Some(c as u64) } else { None })
                         };
@@ -37478,6 +37483,13 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
                             } else if ctx.int_local.contains(&index.0) {
                                 // Auxiliary table lookup (e.g. `table[ch]`): guard view non-null at
                                 // prefix entry so the read cannot throw, while keeping its bounds check.
+                                // An index the body defines further down (`s += a[t]; t = i + 1; s += b[t];`)
+                                // is read here with the previous iteration's value: recorded, so that the
+                                // definition does not make it an offset index (every access by an offset
+                                // index is emitted as `i + off`, this one included: it read a[i + 1], unclamped).
+                                if w.defs.contains(&index.0) {
+                                    w.carried.insert(index.0);
+                                }
                                 if !w.views.iter().any(|(v, _)| *v == a) {
                                     w.views.push((a, e));
                                 }
@@ -37539,6 +37551,7 @@ fn ta_loop_plan(cond: u32, cond_body: &[Inst], body: &[Inst], ctx: &Ctx, hoisted
         offsets: &mut offsets,
         clamps: &mut clamps,
         consts: &mut body_consts,
+        carried: &mut carried,
     };
     if !walk(body, &mut w, true) {
         return None;
