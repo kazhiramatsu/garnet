@@ -7788,7 +7788,7 @@ static void ts_str_copy_units(char* dst, uint32_t dst_flags, uint32_t dst_pos,
   /* an immediate short string's bytes into a one-byte string: materialized, then the contiguous copy
      (a template's static pieces are such strings; they went unit by unit through the accessors) */
   char sbuf[TS_SHORTSTR_MAX];
-  if (!src.data && !(dst_flags & TS_STR_FLAG_UTF16)) src = ts_strview_materialize(src, sbuf);
+  if (!src.data) src = ts_strview_materialize(src, sbuf);
   if (src.data && ((dst_flags ^ src.flags) & TS_STR_FLAG_UTF16) == 0){
     uint32_t w = ts_str_unit_size_flags(dst_flags);
     size_t nb = (size_t)len * w;
@@ -7804,6 +7804,14 @@ static void ts_str_copy_units(char* dst, uint32_t dst_flags, uint32_t dst_pos,
       memcpy(&cu, sp + (size_t)i * 2u, 2);
       dp[i] = (char)(unsigned char)cu;
     }
+    return;
+  }
+  if (src.data && (dst_flags & TS_STR_FLAG_UTF16) && !(src.flags & TS_STR_FLAG_UTF16)){
+    /* one-byte units widened into a two-byte string (a join's pieces once one of them has a unit past 0xFF): a loop
+       the C compiler widens by vectors, where the accessors went unit by unit */
+    const unsigned char* sp = (const unsigned char*)src.data + src_pos;
+    char* dp = dst + (size_t)dst_pos * 2u;
+    for (uint32_t i = 0; i < len; i++){ uint16_t cu = sp[i]; memcpy(dp + (size_t)i * 2u, &cu, 2); }
     return;
   }
   for(uint32_t i=0;i<len;i++) ts_str_cu_set(dst, dst_flags, dst_pos+i, ts_str_cu_at_view(src, src_pos+i));
@@ -12760,9 +12768,10 @@ tsv ts_array_join(tsv arr, tsv sep){
       parts[i]=TS_UNDEFINED;
       continue;
     }
-    parts[i]=ts_is_str(e) ? e : ts_to_string_v(e);
-    ts_gc_root(&parts[i]);
-    rooted++;
+    /* a string the array holds stays alive with the (rooted) array, and nothing here runs user code (the parts are
+       strings, numbers and booleans): only a converted value needs a root */
+    if (ts_is_str(e)) parts[i] = e;
+    else { parts[i] = ts_to_string_v(e); ts_gc_root(&parts[i]); rooted++; }
     ts_strview pv=ts_str_view_typed(parts[i]);
     uint32_t pf = pv.flags & TS_STR_FLAG_UTF16;
     int pa = !!(pv.flags & TS_STR_FLAG_ASCII);
