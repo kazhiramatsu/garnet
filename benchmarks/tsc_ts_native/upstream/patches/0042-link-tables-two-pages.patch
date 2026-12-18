@@ -1,0 +1,54 @@
+A clustered link table keeps the pages of its last two lookups
+
+An emit's lookups alternate between the file's ids and the ids the emit synthesizes, far above them: the one page
+kept missed at every switch and asked the page map, a number key's hash probe (ClusteredLinkTable.pageOf was 2% of
+the compiler project's samples, half of it the map's probe, most of those for a page that is not there). The
+compiler project, one thread: -0.37% of its instructions, -1.0% of its cycles.
+
+--- a/packages/tsc-ts/src/compiler/link-tables.ts
++++ b/packages/tsc-ts/src/compiler/link-tables.ts
+@@ -106,6 +106,8 @@
+   private readonly pages = new Map<number, (T | undefined)[]>();
+   private lastIndex = -1;
+   private lastPage: (T | undefined)[] | undefined = undefined;
++  private prevIndex = -1;
++  private prevPage: (T | undefined)[] | undefined = undefined;
+ 
+   get(id: number): T | undefined {
+     const page = this.pageOf(id >> LinkPaging.Bits);
+@@ -126,8 +128,12 @@
+ 
+   private pageOf(index: number): (T | undefined)[] | undefined {
+     if (index !== this.lastIndex) {
++      // the two pages of the last lookups: an emit's lookups alternate between the file's ids and the synthesized ones
++      const page = index === this.prevIndex ? this.prevPage : this.pages.get(index);
++      this.prevIndex = this.lastIndex;
++      this.prevPage = this.lastPage;
+       this.lastIndex = index;
+-      this.lastPage = this.pages.get(index);
++      this.lastPage = page;
+     }
+     return this.lastPage;
+   }
+@@ -138,6 +144,8 @@
+   private readonly pages = new Map<number, Int32Array>();
+   private lastIndex = -1;
+   private lastPage: Int32Array | undefined = undefined;
++  private prevIndex = -1;
++  private prevPage: Int32Array | undefined = undefined;
+ 
+   get(id: number): number {
+     const page = this.pageOf(id >> LinkPaging.Bits);
+@@ -158,8 +166,11 @@
+ 
+   private pageOf(index: number): Int32Array | undefined {
+     if (index !== this.lastIndex) {
++      const page = index === this.prevIndex ? this.prevPage : this.pages.get(index);
++      this.prevIndex = this.lastIndex;
++      this.prevPage = this.lastPage;
+       this.lastIndex = index;
+-      this.lastPage = this.pages.get(index);
++      this.lastPage = page;
+     }
+     return this.lastPage;
+   }

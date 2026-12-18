@@ -341,3 +341,15 @@ A patch must leave every output as it was:
   that touches a file call (a name that is not UTF-8 is skipped where the file system refuses it, as APFS
   does). The projects and the corpus are ordinary trees: they passed `0005` as first written, which this
   reports in 20 of its 43 runs.
+
+### `0042` A clustered link table keeps the pages of its last two lookups
+
+`ClusteredLinkTable` and `ClusteredIntLinkTable` find a page of ids through a map from the page index and kept the
+page of the last lookup. An emit's lookups alternate between the file's ids and the ids the emit synthesizes, far
+above them, so the kept page missed at every switch and the map was asked, a number key's hash probe, mostly for a
+page that does not exist: `ClusteredLinkTable.pageOf` was 2% of the compiler project's samples (Session 374). The
+tables keep the pages of their last two lookups. The compiler project, one thread, the OS-thread build:
+-0.37% of its instructions and -1.0% of its cycles (with the collector kept out, -0.5% and -1.5%); its outputs the
+same in 25 of 25 comparisons. (A build from a copy of this entry is a fork build: `build_tsc_ts_native.sh` asks
+for the threads for this directory only, and the fork build runs some 1.5% fewer instructions on one thread.)
+
