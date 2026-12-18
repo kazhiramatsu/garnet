@@ -5468,6 +5468,13 @@ static void obj_to_dictionary(ts_object* o){
 static void array_own_iterator_note(ts_object* o);
 static ts_pref props_append_f(ts_object* o, ts_key key, uint32_t next_shape, uint8_t flags){
   if (TS_RT_UNLIKELY(key == TS_KEY_WKSYM(TS_WKSYM_ITERATOR))) array_own_iterator_note(o);
+  /* A property added to a class prototype can shadow what a cache found further up the chain: the method caches (a
+     site's, g_method_cache) serve class instances whose chain is class prototypes up to the holder they found, and
+     check the holder's shape alone, so after `Tri.prototype.area = f` a site that had called Shape's `area` on a Tri
+     kept calling it. They hold for the relink epoch they were filled in, which moves here. (A relinked instance and
+     a dynamic class's take the full lookup.) */
+  if (TS_RT_UNLIKELY(o->cls == TS_CLS_PROTO) && g_class_relink_epoch < TS_RELINK_EPOCH_EXHAUSTED)
+    g_class_relink_epoch++;
   int shaped = obj_shaped(o);
   if (shaped && next_shape == TS_SHAPE_NONE){ obj_to_dictionary(o); shaped = 0; }
   ts_propmap* m = obj_map_w(o);   /* a sidecar object's sidecar, made on its first property */
