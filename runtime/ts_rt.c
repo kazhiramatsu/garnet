@@ -12829,10 +12829,12 @@ TS_RT_ALWAYS_INLINE uint32_t sv0_hash(tsv k){
     return ts_str_hash_fast(k);
   } else if (ts_heap_ref(k)){
     if (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(k)) return ts_bigint_hash(k);
-    /* identity: the cell's address (cells never move); the high half of
-       the product mixes every address bit into the index bits */
-    uint64_t x = (ts_payload(k) >> 4) * 0x9E3779B97F4A7C15ull;
-    return (uint32_t)(x >> 32);
+    /* identity: the cell's address (cells never move), by the header's ts_ref_hash, which the
+       insertion and the lookup of a reference key take directly. One definition: a second formula
+       stood here (the address >> 4, where ts_ref_hash went to >> 3 with the 8-byte size classes),
+       and a delete, which hashes here, missed every object and symbol key of an indexed Map or Set
+       (8 entries or more: vue's compiler kept a helper it had removed) */
+    return ts_ref_hash(k);
   } else {
     bits = k;                                    /* bool/undefined/null singletons */
   }
