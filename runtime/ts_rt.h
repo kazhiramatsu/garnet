@@ -855,8 +855,13 @@ typedef struct { ts_gc_header h; tsv getter; tsv setter; uint8_t g_this, s_this;
    are singletons. wksym = TS_WKSYM_* id if this is a well-known symbol, else
    0xffffffff. registered = created via Symbol.for. description is the desc
    string (or undefined). The property key for obj[sym] is TS_KEY_USERSYM(sym_id)
-   for ordinary symbols, or TS_KEY_WKSYM(wksym) for well-known ones. */
-typedef struct { ts_gc_header h; uint32_t cls, shape; uint32_t sym_id; uint32_t wksym; tsv description; uint8_t registered; } ts_symbol;
+   for ordinary symbols, or TS_KEY_WKSYM(wksym) for well-known ones.
+   A Symbol has the object selector, and the property path reads a property bag's map out of it
+   before anything tells its kind (ts_is_propbag leaves out a BigInt only: `JSON.stringify({ v:
+   Symbol.match })` looks for the value's own `toJSON`). The cell therefore covers ts_obj_common's
+   extent, and the words where an object keeps its map's length and index stay zero (gc_alloc
+   zero-fills; asserted below), so that map reads empty. */
+typedef struct { ts_gc_header h; uint32_t cls, shape; uint32_t sym_id; uint32_t wksym; tsv description; uint8_t registered; uint8_t pad_[3]; uint32_t map_len_zero; uint32_t* map_index_zero; } ts_symbol;
 /* Common object header shared by ALL "object-like" GC values (unified object
    model, see docs/unified_object_model.md). Every object kind (plain object,
    class instance, Array, Map, Set, Function, ...) begins with this prefix so the
@@ -903,6 +908,16 @@ typedef struct ts_obj_common {
 } ts_obj_common;
 #define TS_CELL_ZERO_WORDS(T) (offsetof(T, cls) == offsetof(ts_obj_common, cls) && offsetof(T, shape) == offsetof(ts_obj_common, shape))
 _Static_assert(TS_CELL_ZERO_WORDS(ts_symbol), "a Symbol answers the class and shape words with zero");
+/* (the index word stood past the 40-byte cell once the size classes went to 8 bytes: the lookup read the
+   next cell's header as the index and faulted, tests/conformance/exhaustive/regexp/regexp_protocol.ts) */
+/* (the map is the prefix's last member, after `proto`; its words are named through ts_propmap here, not
+   through the prefix: tests/propmap_access_gate.sh) */
+#define TS_OBJ_COMMON_MAP_AT (offsetof(ts_obj_common, proto) + sizeof(tsv))
+_Static_assert(sizeof(ts_obj_common) == TS_OBJ_COMMON_MAP_AT + sizeof(ts_propmap), "the property map ends the common prefix");
+_Static_assert(sizeof(ts_symbol) >= sizeof(ts_obj_common) &&
+               offsetof(ts_symbol, map_len_zero) == TS_OBJ_COMMON_MAP_AT + offsetof(ts_propmap, len) &&
+               offsetof(ts_symbol, map_index_zero) == TS_OBJ_COMMON_MAP_AT + offsetof(ts_propmap, prop_index),
+               "a Symbol read as a property bag has an empty map inside its own cell");
 /* The class index word of a class's prototype object: no instance's, so
    intervals and tables reject it, and relinking such an object
    (setPrototypeOf on a class prototype) is what can change an instance's

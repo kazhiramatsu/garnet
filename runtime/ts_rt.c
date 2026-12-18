@@ -5806,9 +5806,10 @@ tsv ts_object_freeze_unseen(tsv v){
   return ts_object_freeze(v);
 }
 tsv ts_object_is_frozen(tsv v){
-  /* primitives are trivially "frozen" in JS; objects: check the flag. */
+  /* primitives are trivially "frozen" in JS; objects: check the flag. (A Symbol is a primitive in a
+     cell that ts_is_propbag admits: frozen, sealed and not extensible as the others are.) */
   if (g_has_proxies && ts_is_proxy(v)) return proxy_test_integrity(v, 1);
-  if (!ts_is_propbag(v) || (ts_obj_integrity((ts_object*)ts_ptr(v)) & 1u)) return ts_bool(1);
+  if (!ts_is_propbag(v) || ts_is_symbol(v) || (ts_obj_integrity((ts_object*)ts_ptr(v)) & 1u)) return ts_bool(1);
   return ts_bool(object_test_integrity(v, 1));
 }
 tsv ts_object_create(tsv proto){
@@ -5833,12 +5834,12 @@ tsv ts_object_seal(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set
 tsv ts_object_prevent_extensions(tsv v){ if (g_has_proxies && ts_is_proxy(v)){ ts_proxy_prevent_extensions(v); return v; } if (ts_is_propbag(v)) ts_obj_add_integrity((ts_object*)ts_ptr(v), 2u); return v; }
 tsv ts_object_is_sealed(tsv v){
   if (g_has_proxies && ts_is_proxy(v)) return proxy_test_integrity(v, 0);
-  if (!ts_is_propbag(v) || (ts_obj_integrity((ts_object*)ts_ptr(v)) & (1u|4u))) return ts_bool(1);
+  if (!ts_is_propbag(v) || ts_is_symbol(v) || (ts_obj_integrity((ts_object*)ts_ptr(v)) & (1u|4u))) return ts_bool(1);
   return ts_bool(object_test_integrity(v, 0));
 }
 tsv ts_object_is_extensible(tsv v){
   if (g_has_proxies && ts_is_proxy(v)) return ts_bool(ts_proxy_is_extensible(v));
-  return ts_bool(ts_is_propbag(v) && (ts_obj_integrity((ts_object*)ts_ptr(v)) & (1u|2u|4u)) == 0);
+  return ts_bool(ts_is_propbag(v) && !ts_is_symbol(v) && (ts_obj_integrity((ts_object*)ts_ptr(v)) & (1u|2u|4u)) == 0);
 }
 /* Frozen check used by the array mutators (pop/shift/sort/...): a frozen array
    must not be mutated. */
