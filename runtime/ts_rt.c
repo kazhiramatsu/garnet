@@ -3400,6 +3400,32 @@ void ts_register_class_names(const char* const* tab, uint32_t n){
 #endif
   g_class_name_tab = tab; g_class_name_n = n;
 }
+/* The classes the program was compiled never to freeze an instance of, by class index word (the
+   analyzer's freeze facts, emit_c.rs `frozen_class_facts_enabled`): their typed stores have no frozen
+   test, so whatever sets the frozen bit refuses such an instance where it stands: Object.freeze and
+   publish with a TypeError, the end of an arena with an abort (a fact that was wrong is loud, not a
+   store into a frozen object). A relinked instance keeps its allocation class's word. */
+static const uint8_t* g_never_frozen_words = NULL;
+static uint32_t g_never_frozen_n = 0;
+void ts_register_never_frozen_classes(const uint8_t* tab, uint32_t n){
+#if TS_ISO_MODE
+  if (g_is_worker) return;
+#endif
+  g_never_frozen_words = tab; g_never_frozen_n = n;
+}
+static inline int ts_never_frozen_cell(const ts_gc_header* h){
+  if (TS_RT_LIKELY(!g_never_frozen_words) || h->kind != TS_KIND_OBJECT) return 0;
+  uint32_t w = ((const ts_object*)h)->cls & ~TS_CLS_RELINKED;      /* (a prototype object's mark is past the table) */
+  return w < g_never_frozen_n && g_never_frozen_words[w];
+}
+static const char* ts_class_name_of_word(uint32_t w);
+/* "an instance of class C, which ..." for the refusals' messages */
+#define TS_NEVER_FROZEN_WHAT_MAX 240
+static const char* ts_never_frozen_what(const ts_gc_header* h, char buf[TS_NEVER_FROZEN_WHAT_MAX]){
+  const char* nm = h ? ts_class_name_of_word(((const ts_object*)h)->cls) : NULL;
+  snprintf(buf, TS_NEVER_FROZEN_WHAT_MAX, "an instance of class %s, which the program was compiled never to freeze (a freeze the compiler did not see; TSAOT_FROZEN_CLASSES=0 compiles without the assumption)", nm ? nm : "<anonymous>");
+  return buf;
+}
 /* The registered name of a sized instance's allocation class, or NULL (no
    table, an anonymous class, a prototype object, an unknown word). */
 static const char* ts_class_name_of_word(uint32_t w){
@@ -5786,7 +5812,12 @@ static tsv proxy_test_integrity(tsv pv, int frozen);
    with no properties left that could change, or none at all) */
 static int object_test_integrity(tsv v, int frozen);
 static void module_ns_freeze_refused(tsv v);
-tsv ts_object_freeze(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set_integrity(v, 1); if (ts_is_propbag(v)){ if (TS_RT_UNLIKELY(((ts_object*)ts_ptr(v))->h.flags & TS_HDR_MODULE_NS)) module_ns_freeze_refused(v); ta_integrity_check(v, 1); ts_obj_add_integrity((ts_object*)ts_ptr(v), 1u); prop_add_epoch_bump(); } return v; }
+TS_RT_NORETURN static void ts_throw_never_frozen(tsv v){
+  char what[TS_NEVER_FROZEN_WHAT_MAX], buf[TS_NEVER_FROZEN_WHAT_MAX + 32];
+  snprintf(buf, sizeof buf, "Cannot freeze %s", ts_never_frozen_what((const ts_gc_header*)ts_ptr(v), what));
+  ts_throw_type_error_msg(buf);
+}
+tsv ts_object_freeze(tsv v){ if (g_has_proxies && ts_is_proxy(v)) return proxy_set_integrity(v, 1); if (ts_is_propbag(v)){ if (TS_RT_UNLIKELY(((ts_object*)ts_ptr(v))->h.flags & TS_HDR_MODULE_NS)) module_ns_freeze_refused(v); ta_integrity_check(v, 1); if (TS_RT_UNLIKELY(ts_never_frozen_cell((const ts_gc_header*)ts_ptr(v)))) ts_throw_never_frozen(v); ts_obj_add_integrity((ts_object*)ts_ptr(v), 1u); prop_add_epoch_bump(); } return v; }
 /* Object.freeze of a module namespace object: an export is a writable binding, which a definition cannot make
    read-only (module_ns_define refuses `writable: false`), so a namespace with any export is a TypeError */
 static void module_ns_freeze_refused(tsv v){
@@ -30654,12 +30685,23 @@ static void publish_keep_record(ts_gc_header* h){
    payloads (strings included: a young string referenced only from the old
    published cells would be freed by the worker's next collection), a pre-fork
    cell logged for the parent; its mark is set and its children pushed. */
+/* publish_visit's answer for an instance of a class compiled never to be frozen, and the first such cell
+   of the walk */
+static const char PUBLISH_NEVER_FROZEN[] = "an instance of a class the program was compiled never to freeze";
+static const ts_gc_header* g_publish_refused = NULL;
 static const char* publish_visit(publish_walk* w, ts_gc_header* h){
   if (h->flags & TS_HDR_PUBLISHED) return NULL;            /* an earlier publish reached it */
   if (h->mark) return NULL;                                /* reached by this walk (or immortal) */
   if (h->kind == TS_KIND_STRING && h->gen != TS_GEN_YOUNG && h->gen != TS_GEN_OLD) return NULL;   /* interned: immortal */
   const char* rejected = publish_rejected_kind(h);
   if (rejected) return rejected;
+  /* (what a walk only keeps, the isolates' prototypes and what they reach, gets no frozen bit) */
+  if (TS_RT_UNLIKELY(!w->keeping && ts_never_frozen_cell(h))){
+    /* (the cell for the message, which the publishing thread writes: a walker's own storage ends with it) */
+    const ts_gc_header* none = NULL;
+    __atomic_compare_exchange_n(&g_publish_refused, &none, h, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return PUBLISH_NEVER_FROZEN;
+  }
   /* one of several walkers: the cell is this walker's if it sets the mark first */
   if (w->shared && __atomic_exchange_n(&h->mark, (uint8_t)1, __ATOMIC_RELAXED)) return NULL;
   int bag = h->kind == TS_KIND_OBJECT || h->kind == TS_KIND_ARRAY || h->kind == TS_KIND_FUNC || h->kind == TS_KIND_MAP || h->kind == TS_KIND_SET;
@@ -30949,7 +30991,8 @@ tsv ts_publish(tsv v){
       h->mark = 0;
     }
     free(w.edges); free(w.done); free(w.keep);
-    char buf[96];
+    char what[TS_NEVER_FROZEN_WHAT_MAX], buf[TS_NEVER_FROZEN_WHAT_MAX + 32];
+    if (rejected == PUBLISH_NEVER_FROZEN) rejected = ts_never_frozen_what(__atomic_exchange_n(&g_publish_refused, NULL, __ATOMIC_RELAXED), what);
     snprintf(buf, sizeof buf, "Cannot publish %s", rejected);
     ts_throw_type_error_msg(buf);
   }
@@ -31022,8 +31065,17 @@ static int arena_check_on(void){
 #endif
 }
 static const char* publish_rejected_kind(const ts_gc_header* h);
+/* The end of an arena reached an instance of a class compiled never to be frozen. No exception can leave
+   the end of an arena with half of it stamped: the program stops, and says which class. */
+__attribute__((noinline, cold)) static void arena_never_frozen_abort(const ts_gc_header* h){
+  char what[TS_NEVER_FROZEN_WHAT_MAX];
+  fflush(stdout);
+  fprintf(stderr, "garnet: internal error: an arena made %s\n", ts_never_frozen_what(h, what));
+  abort();
+}
 static inline int gc_arena_stamp(ts_gc_header* h){
   if ((h->flags & TS_HDR_PUBLISHED) || publish_rejected_kind(h)) return 0;
+  if (TS_RT_UNLIKELY(ts_never_frozen_cell(h))) arena_never_frozen_abort(h);
   if (h->kind == TS_KIND_OBJECT || h->kind == TS_KIND_ARRAY || h->kind == TS_KIND_FUNC || h->kind == TS_KIND_MAP || h->kind == TS_KIND_SET){
     ts_obj_add_integrity((ts_object*)h, 1u);
 #if !TS_ISO_MODE
@@ -31130,6 +31182,7 @@ void ts_arena_end(void){
 #ifdef TS_VALUE_CHECK
             if (o->h.kind != TS_KIND_OBJECT) ts_abort_msg("non-object in a sized arena run");
 #endif
+            if (TS_RT_UNLIKELY(ts_never_frozen_cell(&o->h))) arena_never_frozen_abort(&o->h);
             o->h.mark = 1;
             o->h.gen = TS_GEN_OLD;
             uint8_t fl = (uint8_t)((o->h.flags & (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED)) | TS_HDR_PUBLISHED);

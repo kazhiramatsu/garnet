@@ -3113,6 +3113,7 @@ TS_RT_NORETURN void ts_throw_frozen_field(tsv obj, ts_key key);
    messages and `console.log` prefixes of instances whose class value the
    program never observed (the prototype's `constructor` is realized lazily). */
 void ts_register_class_names(const char* const* tab, uint32_t n);
+void ts_register_never_frozen_classes(const uint8_t* tab, uint32_t n);
 /* garnet:shared (docs/published_graphs_design.md): a deep freeze of the graph
    reachable from v (its argument returned), and whether a value is a primitive
    or a cell a publish reached. */

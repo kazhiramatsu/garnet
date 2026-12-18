@@ -55,6 +55,16 @@ id_newtype!(Name);
 // Top-level program (exporter -> analyzer)
 // ---------------------------------------------------------------------------
 
+/// `Program::freeze_args`: every class (`all`: a type that names none, `any`, an unbound type parameter), or
+/// the listed ones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FreezeArgs {
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub classes: Vec<ClassId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Program {
@@ -68,6 +78,10 @@ pub struct Program {
     /// that raises g_typed_slow, so typed accesses drop the flag's test.
     #[serde(default, rename = "closedReceivers")]
     pub closed_receivers: ClosedReceivers,
+    /// The classes whose instances the argument of a direct `Object.freeze` call can hold, by the argument's
+    /// static type (emit_c.rs `frozen_class_facts_enabled`). Present when the program has such a call.
+    #[serde(default, rename = "freezeArgs")]
+    pub freeze_args: Option<FreezeArgs>,
     pub types: Vec<TypeInfo>,
     pub fields: Vec<FieldInfo>,
     pub signatures: Vec<SignatureInfo>,

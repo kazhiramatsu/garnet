@@ -34,6 +34,12 @@ if [[ -z "${TSAOT_THREADS:-}" && -z "${TSAOT_ISO_MODE:-}" && -z "${TSAOT_ISOLATE
       "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   export TSAOT_THREADS=1
 fi
+# The class fact of the freeze analysis (docs/frozen_classes_design.md) is asked for here: tsc-ts freezes by
+# publish and by its parse threads' arenas only, the flow finds 681 of its 1,012 classes never frozen, and
+# the runtime refuses a freeze that reaches one (no refusal in the five projects in four checking modes).
+# It is the frozen tests of those classes' stores back: -0.6% of one thread's instructions.
+# TSAOT_FROZEN_CLASSES=0 builds without it.
+export TSAOT_FROZEN_CLASSES="${TSAOT_FROZEN_CLASSES:-1}"
 mkdir -p "${2:-$ROOT/build/tsc_ts_native}"
 WORK="$(cd "${2:-$ROOT/build/tsc_ts_native}" && pwd)"
 SOURCE="$WORK/source"

@@ -6394,7 +6394,7 @@ impl PublishGraph {
                         } else if oid == OBJ_TOP {
                             new_dyn_fired_count += 1;
                             push_obj!(closure_callee, OBJ_TOP);
-                            for &cid in &world.dynamic_new_ctors {
+                            for &cid in &world.dynamic_new_classes {
                                 for &sub in world.below(cid) {
                                     if let Some(cn) = self.class_node(sub) {
                                         self.val_edge(cn, dn);
@@ -14388,7 +14388,7 @@ where
             non_direct_only.extend(ss.iter().copied());
             non_partial_ret_only.extend(ss.iter().copied());
         }
-        for &cid in &world.dynamic_new_ctors {
+        for &cid in &world.dynamic_new_classes {
             if let Some(&cf) = world.ctor_of.get(&cid) {
                 non_direct_only.insert(cf);
                 non_partial_ret_only.insert(cf);
@@ -18777,7 +18777,7 @@ where
                             }
                             g.guarded_new_dynamics.push((cn_loc, inst_site, closure_callee, an, dn));
                         } else {
-                            for &cid in &world.dynamic_new_ctors {
+                            for &cid in &world.dynamic_new_classes {
                                 for &sub in world.below(cid) {
                                     if let Some(cn) = g.class_node(sub) {
                                         g.val_edge(cn, dn);
@@ -21587,7 +21587,7 @@ where
                             ctor_bad.insert(func.0);
                         }
                         Inst::AllocClassValue { class_id, ctor, .. } => {
-                            if world.dynamic_new_ctors.contains(class_id) {
+                            if world.dynamic_new_classes.contains(class_id) {
                                 ctor_bad.insert(ctor.0);
                             }
                         }
@@ -21771,7 +21771,7 @@ where
                     // Verify `ctor_fid` is a pure constructor of `cid` (never invoked via closure/method/NewDynamic)
                     // and every direct call passes a fresh `AllocObject(Some(cid))` as `this`.
                     if world.pure_ctors.get(&ctor_fid) == Some(&cid)
-                        && !world.dynamic_new_ctors.contains(&cid)
+                        && !world.dynamic_new_classes.contains(&cid)
                         && ctor_recv_cls.get(&ctor_fid) == Some(&Some(cid))
                     {
                         readonly_ctor_fields.insert((cid, fid_f), (ctor_fid, arg_idx));
@@ -22582,8 +22582,11 @@ where
                         Inst::BinOp { dst, op, lhs, rhs } => {
                             let lu = st.undef.contains(&lhs.0);
                             let ru = st.undef.contains(&rhs.0);
-                            let lnn = st.non_nullish.contains(&lhs.0) || local_cls(st, lhs.0).is_some();
-                            let rnn = st.non_nullish.contains(&rhs.0) || local_cls(st, rhs.0).is_some();
+                            // (a proven class is "undefined, null or an instance": no answer to `=== undefined`.
+                            // Read as one, the branch of `if (p === undefined) p = new C()` was pruned and its
+                            // allocation with it.)
+                            let lnn = st.non_nullish.contains(&lhs.0);
+                            let rnn = st.non_nullish.contains(&rhs.0);
                             let bres = match op.as_str() {
                                 "===" | "==" => {
                                     if lu && ru {
@@ -22613,7 +22616,7 @@ where
                         }
                         Inst::UnOp { dst, op, operand } => {
                             let ou = st.undef.contains(&operand.0);
-                            let onn = st.non_nullish.contains(&operand.0) || local_cls(st, operand.0).is_some();
+                            let onn = st.non_nullish.contains(&operand.0);
                             let ob = st.bool_val.get(&operand.0).copied();
                             let bres = match op.as_str() {
                                 "isundef" | "nullish" => {
@@ -22661,7 +22664,7 @@ where
                         }
                         Inst::NewDynamic { dst, .. } => {
                             st.invalidate(dst.0);
-                            for &cid in &world.dynamic_new_ctors {
+                            for &cid in &world.dynamic_new_classes {
                                 pass2_classes.extend(world.below(cid).iter().copied());
                                 may_freeze_classes.extend(world.below(cid).iter().copied());
                             }

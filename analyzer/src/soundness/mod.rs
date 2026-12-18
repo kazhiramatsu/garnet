@@ -35,6 +35,7 @@ mod tests {
             version: 3,
             strict_type_optimizations: StrictTypeOptimizations::default(),
             closed_receivers: ClosedReceivers { closed: true, reasons: vec![], count: 0 },
+            freeze_args: None,
             types: vec![],
             fields: vec![
                 FieldInfo {

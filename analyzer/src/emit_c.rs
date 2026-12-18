@@ -2225,6 +2225,22 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
             w.line_fmt(format_args!("static const char* const CLASS_NAME_TAB[{}] = {{{}}};", n, names.join(", ")));
         }
     }
+    // The classes compiled with no frozen test on their stores, by class index word: the runtime refuses to
+    // freeze an instance of one (`frozen_class_facts_enabled`).
+    let never_frozen_words: Vec<u32> = if index_tab {
+        let po = PARAM_OBJECTS.read().unwrap();
+        po.never_frozen_classes.iter().map(|c| class_index_word(*c)).filter(|w| *w != 0).collect()
+    } else {
+        Vec::new()
+    };
+    if !never_frozen_words.is_empty() {
+        let n = never_frozen_words.iter().copied().max().unwrap_or(0) + 1;
+        let mut tab = vec!["0"; n as usize];
+        for wd in &never_frozen_words {
+            tab[*wd as usize] = "1";
+        }
+        w.line_fmt(format_args!("static const uint8_t CLASS_NEVER_FROZEN_TAB[{}] = {{{}}};", n, tab.join(",")));
+    }
     let reg_meta_fn = if compact_head_enabled() {
         "ts_register_class_meta_compact"
     } else {
@@ -2237,6 +2253,10 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
             if class_names_enabled() {
                 w.line_fmt(format_args!("ts_register_class_names(CLASS_NAME_TAB, {}u);", n));
             }
+        }
+        if !never_frozen_words.is_empty() {
+            let n = never_frozen_words.iter().copied().max().unwrap_or(0) + 1;
+            w.line_fmt(format_args!("ts_register_never_frozen_classes(CLASS_NEVER_FROZEN_TAB, {}u);", n));
         }
         for (cid, fields) in &typed {
             w.line_fmt(format_args!(
@@ -3579,8 +3599,9 @@ fn frozen_tests_on() -> bool {
 /// (`Object.fromEntries`, `Object.getOwnPropertyDescriptors`, a JSON reviver, `Reflect.set`'s receiver,
 /// `TypedArray.from`'s callback, an Error's cause), a value behind `any`, a branch it took for dead, and what
 /// a fixed point cut at its bound of rounds had not reached. Thirty-three programs of a review, each wrong
-/// with the facts and right without (tests/conformance/exhaustive/objects/frozen_store_routes.ts;
-/// tests/open_cases/freeze_elision/). Without the knob the elision is the block-local one (`walk_v1`).
+/// with the facts and right without (tests/conformance/exhaustive/objects/frozen_store_*.ts;
+/// tests/open_cases/freeze_elision/). Without the knob the elision is the block-local one (`walk_v1`), and,
+/// where it is asked for, the class fact, which the runtime holds the program to (`frozen_class_facts_enabled`).
 fn frozen_elide_v2_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -3589,6 +3610,136 @@ fn frozen_elide_v2_enabled() -> bool {
             Ok("1") | Ok("true") | Ok("yes") | Ok("on")
         )
     })
+}
+/// The class-level freeze fact (TSAOT_FROZEN_CLASSES=1 asks for it; docs/frozen_classes_design.md): a class no
+/// instance of which is ever frozen (`never_frozen_classes`) has no frozen test on its typed stores. Of the
+/// whole-program freeze facts it is the one the runtime can hold the program to: the generated program
+/// registers the classes (`ts_register_never_frozen_classes`), and a freeze that reaches an instance of one is
+/// refused where it happens: a TypeError from `Object.freeze` and from `publish`, the program stopped at the
+/// end of an arena. So what the flow analysis gets wrong is loud, not a store that goes through.
+///
+/// Not the default: the refusal is a deviation, and the flow misses enough for a valid program to meet it
+/// (an independent review of this change: an object made in a shared worker's arena by a default parameter,
+/// a lazily filled global, a hook; a `deepFreeze` over a type guard). Two rules keep it away from much of what
+/// programs do, whatever the flow says: a class the static type of an `Object.freeze` argument admits is not
+/// in the set (the exporter's `freezeArgs`: the type system follows a value through `Object.seal`, into a
+/// hook's `this`, out of another class's field), and a program that can reach a freezer without spelling the
+/// call (`indirect_freezer_route`) has no such class. For a program whose runs say the flow is right about
+/// it, the fact is its frozen tests back (tsc-ts: 11,735 -> 4,278; scripts/build_tsc_ts_native.sh asks).
+fn frozen_class_facts_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (the table is by class index word: no class index, no fact)
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("TSAOT_FROZEN_CLASSES").as_deref(),
+            Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+        )
+    }) && class_index_enabled()
+}
+/// A way to `Object.freeze` other than the direct call the exporter typed (`freezeArgs`): `Object` or
+/// `Reflect` as a value, `globalThis` used for anything but a named read or write of something else, the name
+/// `freeze` read, called on an untyped receiver or spelled as a string. (Sealing and preventing extensions
+/// set no frozen bit. `__garnet` is no such way: its freezers are `publish` and the arena, which refuse a
+/// never-frozen class's instance themselves. What is left, a key computed at run time on a value that happens
+/// to hold `Object`, is refused where it freezes.)
+fn indirect_freezer_route(program: &Program) -> bool {
+    fn freezer_name(name: &str) -> bool {
+        name == "freeze"
+    }
+    let field_name = |field: u32| -> &str { program.fields.get(field as usize).and_then(|fi| fi.name.as_deref()).unwrap_or("") };
+    // TSAOT_FROZEN_CLASSES_LOG=1 says which function has the route (why a program has no class fact)
+    let log = std::env::var("TSAOT_FROZEN_CLASSES_LOG").as_deref() == Ok("1");
+    let found = |f: &Function, what: &str| -> bool {
+        if log {
+            eprintln!("[frozen-classes] a way to Object.freeze the compiler does not type: {} in {}", what, f.debug_name.as_deref().or(f.name.as_deref()).unwrap_or("?"));
+        }
+        true
+    };
+    for f in &program.functions {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        // the locals that hold the global object
+        let mut global_this: BTreeSet<u32> = BTreeSet::new();
+        for inst in &flat {
+            match inst {
+                Inst::LoadBuiltinFn { dst, builtin } => {
+                    let name = builtin.strip_prefix("globalobj.").or_else(|| builtin.strip_prefix("globalref.")).unwrap_or(builtin);
+                    match name {
+                        "Object" | "Reflect" => return found(f, name),
+                        "globalThis" | "global" | "self" | "window" => {
+                            global_this.insert(dst.0);
+                        }
+                        _ => {}
+                    }
+                }
+                Inst::Copy { dst, src } if global_this.contains(&src.0) => {
+                    global_this.insert(dst.0);
+                }
+                // (the global object under its other names: `globalThis.global`, which node's library defines)
+                Inst::LoadField { dst, obj, field, .. }
+                    if global_this.contains(&obj.0) && matches!(field_name(field.0), "globalThis" | "global" | "self" | "window") =>
+                {
+                    global_this.insert(dst.0);
+                }
+                _ => {}
+            }
+        }
+        for inst in &flat {
+            match inst {
+                Inst::Call { callee: CalleeRef::Method { recv_stable: false, method_field: Some(mf), .. }, .. } if freezer_name(field_name(mf.0)) => {
+                    return found(f, "a call of .freeze on an untyped receiver");
+                }
+                Inst::LoadField { field, .. } if freezer_name(field_name(field.0)) => return found(f, "a read of .freeze"),
+                Inst::Const { value: ConstVal::Str { value }, .. } if freezer_name(value) => return found(f, "the string \"freeze\""),
+                _ => {}
+            }
+            if global_this.is_empty() {
+                continue;
+            }
+            let named = match inst {
+                Inst::LoadBuiltinFn { .. } | Inst::Copy { .. } => true,
+                Inst::LoadField { obj, field, .. } if global_this.contains(&obj.0) => {
+                    !matches!(field_name(field.0), "Object" | "Reflect" | "")
+                }
+                // (a global defined by name: `globalThis.process = ...`, `globalThis.global = globalThis`)
+                Inst::StoreField { obj, field, .. } if global_this.contains(&obj.0) => !field_name(field.0).is_empty(),
+                _ => false,
+            };
+            if !named && inst_refs(inst).iter().any(|l| global_this.contains(l)) {
+                return found(f, "globalThis used as a value");
+            }
+        }
+    }
+    false
+}
+/// The classes a shallow freeze can reach by the type of its argument (None: any class): the exporter's
+/// `freezeArgs`, each class with its generic family. A program with a direct `Object.freeze` call and no
+/// such record (an older exporter's) has no answer.
+fn shallow_freeze_classes(program: &Program, world: &soundness::WorldAudit<'_>) -> Option<BTreeSet<u32>> {
+    if indirect_freezer_route(program) {
+        return None;
+    }
+    let mut direct = false;
+    for f in &program.functions {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        if flat.iter().any(|inst| matches!(inst, Inst::CallBuiltinStatic { builtin, .. } | Inst::CallBuiltin { builtin, .. } if builtin == "object.freeze")) {
+            direct = true;
+            break;
+        }
+    }
+    let mut out: BTreeSet<u32> = BTreeSet::new();
+    match &program.freeze_args {
+        Some(fa) if fa.all => return None,
+        Some(fa) => {
+            for c in &fa.classes {
+                out.extend(world.family_of(c.0));
+            }
+        }
+        None if direct => return None,
+        None => {}
+    }
+    Some(out)
 }
 fn collect_block_defs(block: &[Inst], out: &mut BTreeSet<u32>) {
     for inst in block {
@@ -5294,7 +5445,9 @@ fn private_check_elision_for(f: &Function) -> BTreeSet<usize> {
 /// guards and cold calls inside `if (x instanceof C)` and after `if (!(x instanceof C)) return;`.
 fn instanceof_narrowing_for(f: &Function) -> BTreeMap<usize, u32> {
     // (only where the test is the interval alone: an answer of the chain walk says nothing of the layout,
-    // a prototype object or what `new F()` made behind a class prototype has none)
+    // a prototype object or what `new F()` made behind a class prototype has none. Measured with a walk
+    // that refuses such a yes, so that the default test could keep these proofs: 5,000 guards fewer in
+    // tsc-ts's C and -0.04% of its instructions, not worth a way for a program to stop.)
     if !instanceof_interval_only() || !class_index_enabled() {
         return BTreeMap::new();
     }
@@ -5442,6 +5595,26 @@ fn instanceof_narrowing_for(f: &Function) -> BTreeMap<usize, u32> {
     out
 }
 
+/// The proof-check build (TSAOT_PROOF_CHECK=1): an access recorded by `instanceof_narrowing_for` asserts
+/// that its receiver is an instance of the class the test named (a relinked one included), or undefined
+/// or null, which the access's own path answers.
+fn emit_narrowing_proof_check(s: &mut String, ctx: &Ctx, addr: usize, obj: u32) {
+    if !proof_check_enabled() {
+        return;
+    }
+    let Some(&nc) = ctx.narrowed_fields.get(&addr) else { return };
+    let dfs = class_dfs();
+    let (Some(&i), Some(&span)) = (dfs.index.get(&nc), dfs.span.get(&nc)) else { return };
+    let name: String = ctx
+        .classes
+        .get(&nc)
+        .and_then(|cd| cd.name.as_deref())
+        .unwrap_or("?")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '$')
+        .collect();
+    let _ = writeln!(s, "  ts_proof_check_class({}, {}u, {}u, \"instanceof\", {}, \"{}\");", ctx.val(obj), i + 1, span, obj, name);
+}
 fn narrowed_class_covers(ctx: &Ctx, addr: usize, target_cls: u32) -> bool {
     let Some(&nc) = ctx.narrowed_fields.get(&addr) else { return false };
     let dfs = class_dfs();
@@ -18332,7 +18505,7 @@ fn infer_param_objects_and_frozen(
     // only freezes objects allocated *inside* the arena (when the outermost scope ends), never pre-existing objects;
     // it is still excluded from `unfrozen_returns` so objects allocated inside the arena are never treated as unfrozen after return.
     let mut balanced_arena_fns: BTreeSet<u32> = BTreeSet::new();
-    if frozen_tests_on() && frozen_elide_v2_enabled() {
+    if frozen_tests_on() && class_index_enabled() && (frozen_elide_v2_enabled() || frozen_class_facts_enabled()) {
         let cf_infos: Vec<CfFnInfo<'_>> = metas
             .iter()
             .map(|m| CfFnInfo {
@@ -18481,7 +18654,7 @@ fn infer_param_objects_and_frozen(
                 break;
             }
         }
-        let freeze_facts = if frozen_elide_v2_enabled() {
+        let freeze_facts = if frozen_elide_v2_enabled() || frozen_class_facts_enabled() {
             let wild_funcs: Vec<u32> =
                 flow.wild.iter().copied().filter(|&x| cf_is_func(x)).collect();
             let wild_has_freezer =
@@ -18597,11 +18770,28 @@ fn infer_param_objects_and_frozen(
         } else {
             soundness::FreezeFacts::default()
         };
+        // (the class facts alone: what the flow says less what a shallow freeze reaches by its
+        // argument's type; the runtime refuses the rest, `frozen_class_facts_enabled`)
+        let freeze_facts = if frozen_elide_v2_enabled() {
+            freeze_facts
+        } else {
+            let mut base = freeze_facts.never_frozen_classes;
+            match shallow_freeze_classes(program, world) {
+                Some(reached) => base.retain(|c| !reached.contains(c)),
+                None => base.clear(),
+            }
+            // (the compiler's own records are among them, a closure's context, a cell: a publish that reaches a
+            // function freezes its environment, and is refused like any other when the flow did not see it)
+            if std::env::var("TSAOT_FROZEN_CTX_CLASSES").as_deref() == Ok("0") {
+                base.retain(|c| !classes.get(c).is_some_and(|cd| cd.is_internal_ctx));
+            }
+            soundness::freeze::build_freeze_facts(world, base)
+        };
         facts.never_frozen_classes = freeze_facts.never_frozen_classes;
         facts.never_frozen_subtrees = freeze_facts.never_frozen_subtrees;
         facts.never_frozen_hierarchies = freeze_facts.never_frozen_hierarchies;
         facts.no_numeric_accessors = final_no_num_acc;
-        facts.never_freezes = nf;
+        facts.never_freezes = if frozen_elide_v2_enabled() { nf } else { BTreeSet::new() };
         facts.callable_flow = flow;
         facts.wild_nf = final_wild_nf;
         facts.all_coercions_nf = final_coercions_nf;
@@ -41757,6 +41947,21 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             // links around it)
                             let check = if cold_paths_enabled() { "ts_instanceof_cold" } else { "ts_instanceof" };
                             let walk = ctx.lazy_linked_int(&format!("{check}({o}, CLASS_PROTO[{c}])"));
+                            if relink_guard().is_empty() {
+                                // The same answers in another order (a closed program, no relink flag to read): a
+                                // class word inside the interval is a plain index, so the interval says yes by
+                                // itself, one compare for an instance of the class; outside it a plain index is
+                                // another class's instance (no), and a word that is none (no class, a prototype
+                                // object's mark, a relinked instance) is walked.
+                                format!(
+                                    "(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; (uint32_t)(_ci - {lo}u) < {span}u ? 1 : ({plain} ? 0 : {walk}); }}))",
+                                    o = o,
+                                    lo = lo,
+                                    span = span,
+                                    plain = branch_hint("TS_RT_LIKELY", "((uint32_t)(_ci - 1u) < 0x7FFFFFFFu)".to_string()),
+                                    walk = walk
+                                )
+                            } else {
                             format!(
                                 "(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; {in_range} ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
                                 o = o,
@@ -41765,6 +41970,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                 in_range = branch_hint("TS_RT_LIKELY", format!("((uint32_t)(_ci - 1u) < 0x7FFFFFFFu{})", relink_guard())),
                                 walk = walk
                             )
+                            }
                         }
                     } else {
                         let walk = ctx.lazy_linked_int(&format!("ts_instanceof({}, CLASS_PROTO[{}])", o, c));
@@ -42879,6 +43085,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             } else {
                 *cls
             };
+            emit_narrowing_proof_check(s, ctx, load_addr, obj.0);
             let (class, hinted) = receiver_class(ctx, obj.0, eff_cls, field.0);
             if let Some(c) = class {
                 if let Some(off) = struct_offset_for(ctx, obj.0, c, field.0, &hinted) {
@@ -43130,6 +43337,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             } else {
                 *cls
             };
+            emit_narrowing_proof_check(s, ctx, addr, obj.0);
             let (class, hinted) = receiver_class(ctx, obj.0, eff_cls, field.0);
             if let Some(c) = class {
                 if let Some(off) = struct_offset_for(ctx, obj.0, c, field.0, &hinted) {

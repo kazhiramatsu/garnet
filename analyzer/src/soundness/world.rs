@@ -40,6 +40,9 @@ pub struct WorldAudit<'a> {
     /// (`NewDynamic`, `reflect.construct`, call args, fields, returns, etc.), so their
     /// non-`this` parameters cannot be assumed to come only from direct `new C(...)` sites.
     pub dynamic_new_ctors: BTreeSet<u32>,
+    /// The classes of those constructors (`dynamic_new_ctors` holds function ids; the freeze audit walks
+    /// classes, and read the function ids as such: a `new K()` of a class value allocated nothing it saw).
+    pub dynamic_new_classes: BTreeSet<u32>,
     /// Whether the program contains any dynamic constructor invocation
     /// (`Inst::NewDynamic` or `reflect.construct`).
     pub has_dynamic_new: bool,
@@ -262,6 +265,18 @@ impl<'a> WorldAudit<'a> {
             compute_escaped_class_ctors(program)
         };
 
+        // TSAOT_FROZEN_DYNAMIC_NEW=1: every `new K()` of a class value may allocate any class whose value
+        // escapes. The audit read the constructors' function ids as class ids here, so such a `new` allocated
+        // nothing it saw; read right, it takes 646 of tsc-ts's 681 never-frozen classes away (a node table's
+        // `new` in the parser is taken to make every class whose value is held anywhere). The class fact is a
+        // guess the runtime checks (emit_c.rs `frozen_class_facts_enabled`): without the knob the guess stays
+        // the one that fits the programs it was measured on, and a class made by such a `new` inside an arena
+        // or a published graph is refused there, loudly.
+        let dynamic_new_classes: BTreeSet<u32> = if std::env::var("TSAOT_FROZEN_DYNAMIC_NEW").as_deref() == Ok("1") {
+            dynamic_new_ctors.iter().filter_map(|f| ctor_class.get(f).copied()).collect()
+        } else {
+            BTreeSet::new()
+        };
         let by_class = if closed_receivers {
             compute_methods_by_class(program, &classes, &method_call_pairs)
         } else {
@@ -282,6 +297,7 @@ impl<'a> WorldAudit<'a> {
             ctor_of,
             ctor_class,
             pure_ctors,
+            dynamic_new_classes,
             dynamic_new_ctors,
             has_dynamic_new,
             has_json_parse,

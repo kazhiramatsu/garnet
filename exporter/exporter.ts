@@ -6825,6 +6825,7 @@ class Exporter {
         ctx.body.push({ kind: "ArrayPush", arr: raw, src: rawText });
       }
       this.defineDataField(ctx, template, "raw", raw, 0, 0, 0);
+      this.freezeArgSites++;   // (two arrays: no class's instance)
       for (const value of [raw, template]) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.freeze", args: [value] });
       ctx.body.push({ kind: "StoreGlobal", gref: global!, src: template });
     });
@@ -8133,6 +8134,11 @@ class Exporter {
           return this.lowerArrayConstruct(ctx, Array.from(node.arguments), node, hint);
         }
         const aliasBuiltin = sym && !node.arguments.some((a) => ts.isSpreadElement(a)) ? this.builtinAliasCallName(sym, node.arguments.length) : undefined;
+        if (aliasBuiltin === "object.freeze") this.noteFreezeArg(node.arguments[0]);
+        // garnet:shared's `publish(graph)` freezes what the graph reaches
+        if (sym && sym.name === "publish" && (sym.declarations ?? []).some((d) => this.isGarnetLibFile(d.getSourceFile().fileName, "shared"))) {
+          this.noteFreezeGraph(node.arguments[0]);
+        }
         if (sym && this.funcSymbols.has(sym)) {
           // Generic function monomorphization: if the callee is generic and the
           // call has concrete type args, route to a specialized clone whose body
@@ -8423,6 +8429,7 @@ class Exporter {
               if (other !== undefined && other !== "__UNSUPPORTED__") { sname = other; argCount = k; break; }
             }
           }
+          if (sname === "object.freeze") this.noteFreezeArg(node.arguments[0]);
           if (sname !== undefined) {
             // what `Math` and `JSON` inherit: the namespace object is an ordinary receiver
             if (sname === "__UNSUPPORTED__" && (OBJECT_PROTO_METHODS.has(fn.name.text) || LIBRARY_NAMESPACE_MEMBERS.has(fn.name.text))) {
@@ -15533,6 +15540,134 @@ class Exporter {
     return out;
   }
   private sizedCandsCache = new Map<ts.Type, number[]>();
+  /** `freezeArgs` of the program: the classes whose instances the argument of a direct `Object.freeze` call can
+   *  hold, by the argument's static type; `all` for a type that names none (`any`, `unknown`, an unbound type
+   *  parameter) or that the walk does not read. The analyzer keeps those classes out of the ones it compiles
+   *  with no frozen test (emit_c.rs `frozen_class_facts_enabled`): the type follows the value where the
+   *  analyzer's flow does not (through `Object.seal`, into a hook's `this`, out of another class's field). */
+  private freezeArgSites = 0;
+  private freezeArg = { all: false, classes: new Set<number>(), seen: new Set<ts.Type>() };
+  private noteFreezeArg(e: ts.Expression | undefined): void {
+    this.freezeArgSites++;
+    if (!e) return;
+    try {
+      // Inside a generic function or class a type is over parameters the checker does not relate a class
+      // to (`Box<T>`, `{ v: T }[]`, `this` of a generic base: no subclass is "assignable"): every class.
+      for (let p: ts.Node | undefined = e.parent; p !== undefined; p = p.parent) {
+        if ((ts.isFunctionLike(p) || ts.isClassLike(p)) && (p.typeParameters?.length ?? 0) > 0) { this.freezeArg.all = true; return; }
+      }
+      this.noteFreezeType(this.freezeArg, this.checker.getTypeAtLocation(e), 0);
+      // and what the name was declared to hold: the type at the call may be a guard's word
+      // (`if (isRecord(v)) Object.freeze(v)` with `v: unknown`), which no class need be assignable to
+      let inner: ts.Expression = e;
+      while (ts.isParenthesizedExpression(inner) || ts.isNonNullExpression(inner)) inner = inner.expression;
+      const name = ts.isIdentifier(inner) ? inner : ts.isPropertyAccessExpression(inner) ? inner.name : undefined;
+      const sym = name !== undefined ? this.checker.getSymbolAtLocation(name) : undefined;
+      const decl = sym?.valueDeclaration;
+      if (sym !== undefined && decl !== undefined) this.noteFreezeType(this.freezeArg, this.checker.getTypeOfSymbolAtLocation(sym, decl), 0);
+    } catch { this.freezeArg.all = true; }
+  }
+  /** A deep freeze (`publish(graph)`): the classes of the argument's type and of everything its type refers
+   *  to, by the fields' and the elements' types. Recorded when the walk closes on types that say what they
+   *  hold; a graph whose type has a function in it (its environment is in no type), `any`, `object`, or
+   *  more than the walk's bound is left to the analyzer's flow (the runtime refuses what the flow loses:
+   *  a compiler's own program, published whole, would name every class). */
+  private noteFreezeGraph(e: ts.Expression | undefined): void {
+    this.freezeArgSites++;
+    if (!e) return;
+    const F = ts.TypeFlags;
+    const into = { all: false, classes: new Set<number>(), seen: new Set<ts.Type>() };
+    const seen = new Set<ts.Type>();
+    try {
+      const work: ts.Type[] = [this.checker.getTypeAtLocation(e)];
+      for (let steps = 0; work.length > 0 && !into.all; steps++) {
+        const t = work.pop()!;
+        if (seen.has(t)) continue;
+        seen.add(t);
+        if (steps > 2000 || (t.flags & (F.Any | F.Unknown | F.NonPrimitive))) { into.all = true; break; }
+        if (t.flags & F.TypeParameter) {
+          const c = this.checker.getBaseConstraintOfType(t);
+          if (!c || c === t) { into.all = true; break; }
+          work.push(c);
+          continue;
+        }
+        if (t.isUnionOrIntersection()) { work.push(...t.types); continue; }
+        if (!(t.flags & F.Object)) {
+          if (!(t.flags & (F.StringLike | F.NumberLike | F.BigIntLike | F.BooleanLike | F.ESSymbolLike | F.Undefined | F.Null | F.Void | F.Never))) into.all = true;
+          continue;
+        }
+        if (t.getCallSignatures().length > 0 || t.getConstructSignatures().length > 0) { into.all = true; break; }
+        // the classes the type admits, and what their own fields refer to (a subclass has more than its base)
+        const before = new Set(into.classes);
+        this.noteFreezeType(into, t, 0);
+        for (const [csym, cid] of this.classSymToId) {
+          if (!before.has(cid) && into.classes.has(cid)) work.push(this.checker.getDeclaredTypeOfSymbol(csym));
+        }
+        // an array's elements, a Map's keys and values, a generic class's arguments
+        for (const a of this.checker.getTypeArguments(t as ts.TypeReference) ?? []) work.push(a);
+        for (const info of this.checker.getIndexInfosOfType(t)) work.push(info.type);
+        // its fields (not what a declaration file's type has for members: an Array's, a Map's are methods)
+        const decls = t.getSymbol()?.declarations ?? [];
+        if (decls.length > 0 && decls.every((d) => d.getSourceFile().isDeclarationFile)) continue;
+        for (const prop of this.checker.getPropertiesOfType(t)) {
+          if (prop.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor | ts.SymbolFlags.Prototype)) continue;
+          work.push(this.checker.getTypeOfSymbolAtLocation(prop, e));
+        }
+      }
+    } catch { into.all = true; }
+    if (!into.all) for (const c of into.classes) this.freezeArg.classes.add(c);
+  }
+  private noteFreezeType(into: { all: boolean; classes: Set<number>; seen: Set<ts.Type> }, t: ts.Type, depth: number): void {
+    if (into.all || into.seen.has(t)) return;
+    into.seen.add(t);
+    const F = ts.TypeFlags;
+    if (depth > 6 || (t.flags & (F.Any | F.Unknown))) { into.all = true; return; }
+    if (t.flags & F.TypeParameter) {
+      // (`this` in a class is one, bounded by the class's instances)
+      let c: ts.Type | undefined;
+      try { c = this.checker.getBaseConstraintOfType(t); } catch { c = undefined; }
+      if (!c || c === t) { into.all = true; return; }
+      this.noteFreezeType(into, c, depth + 1);
+      return;
+    }
+    if (t.isUnionOrIntersection()) { for (const m of t.types) this.noteFreezeType(into, m, depth + 1); return; }
+    if (!(t.flags & (F.Object | F.NonPrimitive))) {
+      // a primitive has nothing to freeze; any other kind of type (an indexed access, a conditional) is not read
+      if (!(t.flags & (F.StringLike | F.NumberLike | F.BigIntLike | F.BooleanLike | F.ESSymbolLike | F.Undefined | F.Null | F.Void | F.Never))) into.all = true;
+      return;
+    }
+    try {
+      const named = t.getSymbol();
+      const namesClass = named !== undefined && this.classSymToId.has(named);
+      // a class this table does not hold (one made at run time: its instances carry a base's layout and
+      // class word), a type with a string index signature (no class is "assignable" to `Record<string, unknown>`,
+      // and every object passes the guard that narrows to it): every class
+      if ((named !== undefined && (named.flags & ts.SymbolFlags.Class) !== 0 && !namesClass) || this.checker.getIndexInfosOfType(t).some((i) => (i.keyType.flags & ts.TypeFlags.StringLike) !== 0)) {
+        into.all = true;
+        return;
+      }
+      for (const [csym, cid] of this.classSymToId) {
+        if (into.classes.has(cid)) continue;
+        const inst = this.checker.getDeclaredTypeOfSymbol(csym);
+        let admitted = this.checker.isTypeAssignableTo(inst, t);
+        if (!admitted && ((inst as ts.InterfaceType).typeParameters?.length ?? 0) > 0) {
+          // A generic class's declared type is over its own parameters (`Box<T>` is not assignable to
+          // `Box<number>`, nor to `{ value: number }`): it is held to its name against a class's type, and
+          // admitted against any other object type.
+          admitted = true;
+          if (namesClass) {
+            admitted = false;
+            let cur: ts.Type | undefined = inst;
+            for (let i = 0; cur !== undefined && i < 64 && !admitted; i++) {
+              if (cur.getSymbol() === named) admitted = true;
+              cur = (cur.flags & F.Object) ? this.checker.getBaseTypes(cur as ts.InterfaceType)[0] : undefined;
+            }
+          }
+        }
+        if (admitted) into.classes.add(cid);
+      }
+    } catch { into.all = true; }
+  }
   private admitsClassCache = new Map<ts.Type, boolean>();
   private typeAdmitsClassInstance(t: ts.Type, depth: number): boolean {
     if (depth > 2) return false;
@@ -20543,6 +20678,8 @@ class Exporter {
       closedReceivers: process.env.TSAOT_CLOSED_RECEIVERS === "0"
         ? { closed: false, reasons: ["TSAOT_CLOSED_RECEIVERS=0"], count: 0 }
         : this.closedReceivers,
+      // (present when the program calls Object.freeze: a program that does not is as it was)
+      ...(this.freezeArgSites > 0 ? { freezeArgs: { all: this.freezeArg.all, classes: [...this.freezeArg.classes].sort((a, b) => a - b) } } : {}),
       types: [],
       fields: this.fields,
       signatures: [],
