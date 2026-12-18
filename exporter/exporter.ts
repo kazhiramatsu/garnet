@@ -5772,6 +5772,8 @@ class Exporter {
     }
   }
 
+  /** The enum whose members are being stored, and its object (`lowerIdentifier` reads a member it names off it). */
+  private enumUnderConstruction: { decl: ts.EnumDeclaration; obj: number } | undefined;
   private lowerEnumDeclaration(ctx: FnCtx, stmt: ts.EnumDeclaration): void {
     const esym = this.symbolOf(stmt.name);
     const site = this.site++;
@@ -5796,7 +5798,9 @@ class Exporter {
       } else if (typeof cv === "string") {
         valLocal = this.constString(ctx, cv, "enumval");
       } else if (m.initializer) {
-        valLocal = this.lowerExpr(ctx, m.initializer);
+        const outer = this.enumUnderConstruction;
+        this.enumUnderConstruction = { decl: stmt, obj };
+        try { valLocal = this.lowerExpr(ctx, m.initializer); } finally { this.enumUnderConstruction = outer; }
       } else {
         this.unsupported(m, `enum member with non-constant value`);
         continue;
@@ -5809,6 +5813,10 @@ class Exporter {
       if (numericValue !== undefined) {
         const nameLocal = this.constString(ctx, name, "enumkey");
         ctx.body.push({ kind: "StoreField", obj, field: this.internField(String(numericValue)), src: nameLocal });
+      } else if (typeof cv !== "string") {
+        // a computed member's reverse mapping, by its value at run time (`R[R["V"] = U * 3] = "V"`): it was missing
+        const nameLocal = this.constString(ctx, name, "enumkey");
+        ctx.body.push({ kind: "StoreFieldDynamic", obj, key: valLocal, src: nameLocal });
       }
     }
     if (esym) {
@@ -9866,6 +9874,20 @@ class Exporter {
 
   lowerIdentifier(ctx: FnCtx, node: ts.Identifier): number {
     let sym = this.symbolOf(node);
+    // A member of the enum being built, named in a computed member's initializer (`V = U * 3`): TypeScript reads it
+    // off the enum object (`R.U`), as a constant when it has one. It read as no binding at all (0, Session 374).
+    if (sym && (sym.flags & ts.SymbolFlags.EnumMember) && this.enumUnderConstruction !== undefined) {
+      const decl = sym.valueDeclaration;
+      if (decl && ts.isEnumMember(decl) && decl.parent === this.enumUnderConstruction.decl) {
+        let cv: string | number | undefined;
+        try { cv = this.checker.getConstantValue(decl); } catch { cv = undefined; }
+        if (typeof cv === "string") return this.constString(ctx, cv);
+        if (typeof cv === "number" && !Object.is(cv, -0)) return this.constNumber(ctx, cv);
+        const dst = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "LoadField", dst, obj: this.enumUnderConstruction.obj, field: this.internField(node.text) });
+        return dst;
+      }
+    }
     // a callback parameter bound by specialization names the function itself:
     // box it with the cells this clone holds (the binding rule guarantees them)
     if (sym && this.callbackSubst?.has(sym)) {
