@@ -1,0 +1,7 @@
+# The patched tsc-ts, as a repository: a fork of vercel-labs/tsc-ts whose branch `garnet` is `base` and one commit
+# for each patch of patches/, in order (README, "The fork"). A checkout at `commit` is built as it is (the build
+# applies no patch to it); `scripts/tsc_ts_fork_check.sh` says whether the patches and the fork's commit agree.
+repository=https://github.com/kazhiramatsu/tsc-ts
+branch=garnet
+base=8c3ea9120920323977d3d05b3d428344f48e2687
+commit=1d55bec78d9ce60acf16347cc35731b7c6b43c10

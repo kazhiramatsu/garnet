@@ -57,6 +57,25 @@ pass-through (the API server's), `Int32` a number.
   (`~/Library/Caches/tsc-ts`) and a later run may adopt a configuration the record's samples show faster: a
   measurement must not depend on the runs before it, nor leave records behind.
 
+## The fork
+
+Since Session 374 the patched tsc-ts is also a repository: [kazhiramatsu/tsc-ts](https://github.com/kazhiramatsu/tsc-ts),
+a fork of vercel-labs/tsc-ts whose branch `garnet` is the base revision and one commit for each patch below, in
+order, with the patch's message. `fork.pin` names the fork's commit (and the base). A checkout at that commit is
+built as it is: `build_tsc_ts_native.sh` sees the pinned commit, applies no patch and records the commit.
+
+    git clone https://github.com/kazhiramatsu/tsc-ts build/tsc-ts-fork   # (once; then fetch and check out the pin)
+    TSAOT_TSC_TS_ENTRY="$PWD/benchmarks/tsc_ts_native/upstream" TSAOT_PGO=off \
+      scripts/build_tsc_ts_native.sh build/tsc-ts-fork build/up-fork
+
+- While the patches here stay, they and the fork are one program: a new change is a commit on the fork's `garnet`
+  and a patch here with its message, and the pin moves to the commit. `scripts/tsc_ts_fork_check.sh` applies the
+  patches to the base as the build does and compares the result with the pinned commit.
+- A newer upstream is a rebase of `garnet` onto it, whose conflicts git shows (a first rebase onto upstream's main
+  three commits past `8c3ea91` stopped at one, in `checker-members.ts`), then the measurements, then the pin.
+- A pull request to upstream is a branch from upstream's main with one change that helps there too, measured under
+  Node: what fits any runtime (`0043`, `0044`), not what fits garnet (the arenas, the host's file calls, the workers).
+
 ## The patches
 
 Against `8c3ea91`. Each changes how fast the compiler runs under garnet and nothing it reports, and starts

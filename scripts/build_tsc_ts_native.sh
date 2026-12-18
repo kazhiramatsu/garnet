@@ -63,6 +63,23 @@ PY
 # by its name. (Not --posix: it leaves no backups either, but cannot name the
 # file a patch adds, whose old side is /dev/null.)
 PATCHES=()
+# A checkout of the fork at the commit its pin names (<entry>/fork.pin: benchmarks/tsc_ts_native/upstream/README.md,
+# "The fork") has the patches in its history: it is built as it is, and the build records the commit.
+ENTRY_DIR="${TSAOT_TSC_TS_ENTRY:-$ROOT/benchmarks/tsc_ts_native}"
+FORK_COMMIT=""
+if [[ -f "$ENTRY_DIR/fork.pin" ]]; then
+  FORK_COMMIT="$(sed -n 's/^commit=//p' "$ENTRY_DIR/fork.pin")"
+  HEAD_COMMIT="$(git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null || true)"
+  if [[ -n "$FORK_COMMIT" && "$HEAD_COMMIT" == "$FORK_COMMIT" ]]; then
+    if [[ -n "$(git -C "$CHECKOUT" status --porcelain -- packages/tsc-ts/src 2>/dev/null)" ]]; then
+      echo "the tsc-ts checkout $CHECKOUT is the fork's pinned commit with changes of its own in packages/tsc-ts/src: commit them (and pin the commit) or build another checkout" >&2
+      exit 1
+    fi
+    echo "[tsc-ts] $CHECKOUT is the fork's pinned commit ${FORK_COMMIT:0:12}: built without the patches, which its history has"
+    export TSAOT_TSC_TS_PATCHES=0
+    PATCHES=("fork:$FORK_COMMIT")
+  fi
+fi
 if [[ "${TSAOT_TSC_TS_PATCHES:-1}" != "0" ]]; then
   # another entry (TSAOT_TSC_TS_ENTRY) has the patches for its revision beside it
   PATCH_DIR="${TSAOT_TSC_TS_ENTRY:-$ROOT/benchmarks/tsc_ts_native}/patches"
