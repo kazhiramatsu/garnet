@@ -39,11 +39,28 @@ docs_only() { # <from> <to>
   return 0
 }
 
-# the newest run of a commit that a push or a pull request started: "<id> <status> <conclusion> <url>"
+# the newest run that tested a commit: "<id> <status> <conclusion> <url>". Three kinds of run test nothing and are
+# passed over: one started by hand (it may be a part of the suites), one of a pull request of a branch of this
+# repository (the workflow skips it: the branch's push is its run), and one whose plan found the commit green already
+# (a fast-forward of main, a second branch at the commit: its suites are skipped, the green run is an older one).
+# When every run of the commit is of the last kind, the newest of them is the answer.
 run_of() { # <sha>
-  gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$1&per_page=30" \
-    --jq '[.workflow_runs[] | select(.event != "workflow_dispatch")] | sort_by(.created_at) | last
-          | select(. != null) | "\(.id) \(.status) \(.conclusion // "-") \(.html_url)"' 2>/dev/null
+  local id status conclusion url deferred=""
+  while read -r id status conclusion url; do
+    [ -n "$id" ] || continue
+    if [ "$conclusion" = success ] && [ "$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100&filter=latest" \
+         --jq '[.jobs[] | select(.name == "build")][0].conclusion // "-"' 2>/dev/null)" = skipped ]; then
+      [ -n "$deferred" ] || deferred="$id $status $conclusion $url"
+      continue
+    fi
+    echo "$id $status $conclusion $url"
+    return 0
+  done < <(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$1&per_page=30" \
+    --jq '[.workflow_runs[] | select(.event != "workflow_dispatch"
+                                     and (.event != "pull_request" or .head_repository.full_name != .repository.full_name))]
+          | sort_by(.created_at) | reverse | .[] | "\(.id) \(.status) \(.conclusion // "-") \(.html_url)"' 2>/dev/null)
+  [ -n "$deferred" ] && echo "$deferred"
+  return 0
 }
 
 # sets RUN_ID, RUN_STATUS, RUN_CONCLUSION, RUN_URL, RUN_SHA for the run that covers <sha>; 1 when there is none

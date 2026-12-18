@@ -63,9 +63,10 @@ jobs:
         run: |
           run=true
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
-            # (a failed query runs everything)
-            green="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&per_page=20" \
-              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"workflow_dispatch\")][0].html_url // empty" 2>/dev/null || true)"
+            # (a failed query runs everything. The conclusion is tested here, not asked of the query: with head_sha,
+            # status=success answers no run at all and status=completed leaves completed runs out.)
+            green="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=30" \
+              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .event != \"workflow_dispatch\" and .conclusion == \"success\")][0].html_url // empty" 2>/dev/null || true)"
             if [ -n "$green" ]; then
               run=false
               echo "This commit is green already: $green" | tee -a "$GITHUB_STEP_SUMMARY"

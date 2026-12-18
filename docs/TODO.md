@@ -16823,3 +16823,12 @@ Found on the way:
   `scripts/tsc_ts_upstream_entry.py` writes the entry without them; a copy of the entry needs `TSAOT_THREADS=1`.
 - On Zod tsc-ts (every runtime) and tsrs report four errors tsgo 7.1.1-rc does not (two TS5115, two TS2344), with
   tsgo's lib files as well.
+
+### Session 374 (4): the run that tested a commit, found by the workflow and by hosted_ci.sh (Kaz: "直して")
+
+- `scripts/hosted_ci.sh status` answered "skipped" for a green commit once a pull request was open: it took the newest
+  run, and a pull request of a branch of this repository starts one the workflow skips. It now passes over that run,
+  a run started by hand, and a run whose plan found the commit green already (its suites skipped, the green run older).
+- That last kind did not happen: the plan's query asked GitHub for `head_sha=<sha>&status=success`, which answers no
+  run at all (`status=completed` leaves completed runs out; either filter alone works). Every fast-forward of main ran
+  the twelve suites again (`fe8dbb4`, `13f9d53`). The plan now asks by `head_sha` only and tests the conclusion itself.
