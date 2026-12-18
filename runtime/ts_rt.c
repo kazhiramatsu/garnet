@@ -24154,16 +24154,31 @@ static int atomics_wait_start(tsv ta, tsv index, tsv value, tsv timeout, uint32_
 }
 #if TS_ISO_MODE
 #include <errno.h>
+static void ts_worker_exit(int code);
 typedef struct ts_atomic_waiter {
   void* addr;
   pthread_cond_t cv;
   int notified;
+  int terminated;          /* its worker was terminated: it leaves the wait and the worker exits */
+  ts_iso_full* iso;        /* the waiting thread's isolate */
   struct ts_atomic_waiter* prev;
   struct ts_atomic_waiter* next;
 } ts_atomic_waiter;
 static pthread_mutex_t g_atomics_wait_mu = PTHREAD_MUTEX_INITIALIZER;
 static ts_atomic_waiter* g_atomics_wait_head = NULL;
 static ts_atomic_waiter* g_atomics_wait_tail = NULL;
+/* terminate() of a worker that may be blocked in Atomics.wait: a TERMINATE message waits in its inbox for an event loop
+   the worker does not reach, so `terminate()` never settled and a parent that exited joined the child forever. The
+   isolate is marked, and its waiters are woken to exit. (A worker in a loop that never returns is not interrupted.) */
+static void atomics_wake_terminated(ts_iso_full* target){
+  if (!target) return;
+  pthread_mutex_lock(&g_atomics_wait_mu);
+  target->terminate_requested = 1;
+  for (ts_atomic_waiter* w = g_atomics_wait_head; w; w = w->next){
+    if (w->iso == target){ w->terminated = 1; pthread_cond_signal(&w->cv); }
+  }
+  pthread_mutex_unlock(&g_atomics_wait_mu);
+}
 
 tsv ts_atomics_wait(tsv ta, tsv index, tsv value, tsv timeout){
   ts_gc_root(&ta); ts_gc_root(&timeout);
@@ -24190,9 +24205,15 @@ tsv ts_atomics_wait(tsv ta, tsv index, tsv value, tsv timeout){
     pthread_mutex_unlock(&g_atomics_wait_mu);
     return ts_new_string("timed-out", 9);
   }
+  if (ISO()->terminate_requested){
+    pthread_mutex_unlock(&g_atomics_wait_mu);
+    ts_worker_exit(1);
+  }
   ts_atomic_waiter w;
   w.addr = addr;
   w.notified = 0;
+  w.terminated = 0;
+  w.iso = ISO();
   w.prev = g_atomics_wait_tail;
   w.next = NULL;
   pthread_cond_init(&w.cv, NULL);
@@ -24208,7 +24229,7 @@ tsv ts_atomics_wait(tsv ta, tsv index, tsv value, tsv timeout){
     abs_ts.tv_nsec += nsec;
     if (abs_ts.tv_nsec >= 1000000000L){ abs_ts.tv_sec++; abs_ts.tv_nsec -= 1000000000L; }
   }
-  while (!w.notified){
+  while (!w.notified && !w.terminated){
     if (!timed){
       pthread_cond_wait(&w.cv, &g_atomics_wait_mu);
     } else {
@@ -24217,12 +24238,14 @@ tsv ts_atomics_wait(tsv ta, tsv index, tsv value, tsv timeout){
     }
   }
   int ok = w.notified;
+  int terminated = !ok && w.terminated;
   if (!ok){
     if (w.prev) w.prev->next = w.next; else g_atomics_wait_head = w.next;
     if (w.next) w.next->prev = w.prev; else g_atomics_wait_tail = w.prev;
   }
   pthread_mutex_unlock(&g_atomics_wait_mu);
   pthread_cond_destroy(&w.cv);
+  if (terminated) ts_worker_exit(1);
   return ok ? ts_new_string("ok", 2) : ts_new_string("timed-out", 9);
 }
 #else
@@ -32147,6 +32170,7 @@ void ts_worker_kill(int id){
   if (!m) ts_abort_msg("out of memory terminating worker");
   m->kind = TS_WMSG_TERMINATE;
   ts_iso_inbox_push(w->child_iso, m);
+  atomics_wake_terminated(w->child_iso);
 }
 void ts_worker_send(int id, tsv value){
   ts_thread_worker* w = thread_worker_by_id(id);
@@ -35717,6 +35741,7 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
     if (!cw->unstarted && cw->child_iso){
       ts_wmsg* tm = (ts_wmsg*)calloc(1, sizeof *tm);
       if (tm){ tm->kind = TS_WMSG_TERMINATE; ts_iso_inbox_push(cw->child_iso, tm); }
+      atomics_wake_terminated(cw->child_iso);
     }
     if (cw->started) pthread_join(cw->tid, NULL);
     ts_iso_inbox_destroy(cw->child_iso);

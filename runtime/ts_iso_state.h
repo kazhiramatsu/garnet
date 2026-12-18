@@ -429,6 +429,9 @@ typedef struct ts_iso_full {
   int worker_exit_code;
   int worker_exit_set;
   jmp_buf worker_exit_jmp;
+  /* terminate() was asked of this worker: set under g_atomics_wait_mu by the thread that asks, read there by
+     Atomics.wait, which a TERMINATE message in the inbox cannot reach (ts_atomics_wait) */
+  int terminate_requested;
   /* Side table for lazily observed Map/Set iteration order (rare; keeps ts_map 64B, ts_set_t 48B) */
   void* mapset_iter_entries;
   uint32_t mapset_iter_cap;
