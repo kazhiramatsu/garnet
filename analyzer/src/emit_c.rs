@@ -3333,6 +3333,11 @@ fn str_hoist_enabled() -> bool {
     })
 }
 
+fn charcode_int_hoist_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TSAOT_CHARCODE_INT_HOIST").as_deref() != Ok("0"))
+}
+
 /// TSAOT_TA_HOIST=0 keeps the per-use typed-array receiver test (the parity
 /// oracle): slice P reads a loop-invariant receiver's test and length once
 /// before the loop (docs/int32_codegen_design.md).
@@ -42345,8 +42350,41 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     }
                     let hoisted = ctx.sv_hoisted.borrow().get(&recv.0).copied();
                     if hoisted.is_none() && want_i64 {
-                        if let (Some(d), Some(ia)) = (dst, int_arg) {
+                        if let (Some(d), Some(ia)) = (dst, int_arg.as_ref()) {
                             let _ = writeln!(s, "  d{} = ts_str_charcodeat_i64_typed({}, {});", d.0, r, ia);
+                            return;
+                        }
+                    }
+                    // The receiver's view read before the loop and an integer index: one unsigned compare against the
+                    // length, the unit loaded, no conversion of the index to a double and back (a scanner's loop over
+                    // a source text took two of each a character). TSAOT_CHARCODE_INT_HOIST=0 keeps the double form.
+                    if let (Some(top), Some(ia)) = (hoisted, int_arg.as_ref()) {
+                        if charcode_int_hoist_enabled() {
+                            let load = format!(
+                                "uint32_t _cu; if (_sw{r}_{t}) {{ uint16_t _u2; memcpy(&_u2, _sd{r}_{t} + ((size_t)_ii * 2u), 2); _cu = _u2; }} else _cu = (unsigned char)_sd{r}_{t}[_ii];",
+                                r = recv.0,
+                                t = top
+                            );
+                            let in_range = format!("_sd{r}_{t} && (unsigned long long)_ii < (unsigned long long)_sn{r}_{t}", r = recv.0, t = top);
+                            if want_i64 {
+                                if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        s,
+                                        "  d{} = ({{ long long _ii = {ia}; ({in_range}) ? ({{ {load} (long long)_cu; }}) : ts_str_charcodeat_i64_typed({r}, _ii); }});",
+                                        d.0
+                                    );
+                                    return;
+                                }
+                            }
+                            let expr = format!(
+                                "({{ long long _ii = {ia}; ({in_range}) ? ({{ {load} (double)_cu; }}) : ts_str_charcodeat_general({r}, (double)_ii); }})"
+                            );
+                            match dst {
+                                Some(d) => s.push_str(&ctx.set_num(d.0, &expr)),
+                                None => {
+                                    let _ = writeln!(s, "  (void){};", expr);
+                                }
+                            }
                             return;
                         }
                     }
