@@ -5281,7 +5281,9 @@ fn private_check_elision_for(f: &Function) -> BTreeSet<usize> {
 /// sized instance of class `cid` (or a subclass), eliminating redundant `!ts_is_obj || cls`
 /// guards and cold calls inside `if (x instanceof C)` and after `if (!(x instanceof C)) return;`.
 fn instanceof_narrowing_for(f: &Function) -> BTreeMap<usize, u32> {
-    if !closed_no_proto_escape() || !class_index_enabled() {
+    // (only where the test is the interval alone: an answer of the chain walk says nothing of the layout,
+    // a prototype object or what `new F()` made behind a class prototype has none)
+    if !instanceof_interval_only() || !class_index_enabled() {
         return BTreeMap::new();
     }
     type Proven = BTreeMap<u32, u32>;
@@ -27732,6 +27734,22 @@ fn closed_no_proto_escape() -> bool {
     CLOSED_NO_PROTO_ESCAPE.with(|c| c.get())
 }
 
+/// `x instanceof C` answered by C's class interval alone (no chain walk for a word outside the sized
+/// range), and what its true side then proves of `x` (`instanceof_narrowing_for`). Off: it is not sound
+/// for a closed program without `getPrototypeOf`, which is all `closed_no_proto_escape` says. Such a
+/// program still has objects behind a class's prototype whose class word is outside the interval: an
+/// instance that a dynamic class's `super()` or a later evaluation of a class in a function relinked
+/// (TS_CLS_RELINKED), a class's prototype object (`ctor.prototype instanceof Base`, the subclass test),
+/// what `new F()` makes once `F.prototype` holds an instance, `Reflect.construct(F, [], C)`. Each
+/// answered false where V8 says true (tests/conformance/exhaustive/classes/instanceof_behind_prototype.ts;
+/// `classes/dynamic_base_empty` failed on every hosted run from the commit that added the interval).
+/// TSAOT_INSTANCEOF_INTERVAL_ONLY=1 takes the interval alone again, to measure what a proof of
+/// "nothing but an unrelinked sized instance stands behind a class prototype" would buy.
+fn instanceof_interval_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSAOT_INSTANCEOF_INTERVAL_ONLY").as_deref() == Ok("1")) && closed_no_proto_escape()
+}
+
 fn program_uses_get_proto_of(program: &Program) -> bool {
     let gp_fields: BTreeSet<u32> = program
         .fields
@@ -41714,9 +41732,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         // prototype was relinked, walks its chain
                         let lo = dfs.index[&cid] + 1;
                         let span = dfs.span[&cid];
-                        if closed_no_proto_escape() {
-                            // Closed receivers + no getPrototypeOf: only sized instances of cid
-                            // or its subclasses have cls in [lo, lo+span), and cls==0 wraps above span.
+                        if instanceof_interval_only() {
+                            // (an experiment, `instanceof_interval_only`: not sound)
                             format!(
                                 "(ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u)",
                                 o = o,
