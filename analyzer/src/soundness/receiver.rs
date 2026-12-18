@@ -1081,6 +1081,16 @@ where
 
     let mut safe_subclasses: BTreeSet<u32> = BTreeSet::new();
     let mut safe_roots: BTreeSet<u32> = BTreeSet::new();
+    // The classes that reach each parameter grow from nothing, round by round: the hierarchies found unsafe
+    // by a round that is not the last are what that round had seen, not all that reaches them. A loop that
+    // stopped before the fixed point says nothing is safe (a hierarchy whose sibling arrives 25 calls down
+    // would have been declared safe, and its subclasses' fields read without a test).
+    if !converged {
+        if log_detail {
+            eprintln!("[soundness] receiver classes did not converge in 24 rounds: no class is safe");
+        }
+        return ReceiverSoundness::default();
+    }
     for c in &world.program.classes {
         if !c.stable || c.is_internal_ctx {
             continue;
