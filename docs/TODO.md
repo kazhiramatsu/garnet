@@ -16777,9 +16777,14 @@ Measured on the way:
 - A build from a copy of `benchmarks/tsc_ts_native/upstream` is a fork build: `build_tsc_ts_native.sh` asks for the
   threads for that directory only. A patch tried from a copy of the entry needs `TSAOT_THREADS=1`, or its numbers
   carry the 1.9% (a first measurement of `0042` said -2.3% for that reason).
-- The patched tsc-ts is in no repository: garnet keeps the patches, each build applies them to a copy of
-  `build/tsc-ts-up` (8c3ea91, vercel-labs/tsc-ts), and `build/tsc-ts-up-garnet` holds `0001`-`0009` as commits and
-  `0010`-`0041` as uncommitted changes (they match what the build applies).
+- The patched tsc-ts was in no repository: garnet kept the patches, each build applied them to a copy of
+  `build/tsc-ts-up` (8c3ea91, vercel-labs/tsc-ts), and `build/tsc-ts-up-garnet` held `0001`-`0009` as commits and
+  `0010`-`0041` as uncommitted changes. Kaz approved a fork: [kazhiramatsu/tsc-ts](https://github.com/kazhiramatsu/tsc-ts),
+  branch `garnet` = 8c3ea91 and one commit for each of the 44 patches, pinned in
+  `benchmarks/tsc_ts_native/upstream/fork.pin`; the build takes a checkout at the pin as it is (same source and
+  instructions as the patch build), `scripts/tsc_ts_fork_check.sh` checks the two agree, the local clone is
+  `build/tsc-ts-fork` (README, "The fork"). Pull requests to upstream are to come from branches of upstream's main,
+  measured under Node first, and asked of Kaz before they are opened.
 
 Where the samples are now (top): NameResolver.resolve 3.1%, the young collection's scan 2.8%,
 getTypeAtFlowNodeWorker 2.5%, Scanner.scan 1.9%, ClusteredLinkTable.pageOf 1.5%, ts_array_join 1.4%,
