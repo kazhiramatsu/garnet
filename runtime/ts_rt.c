@@ -30801,6 +30801,16 @@ static const char* publish_visit(publish_walk* w, ts_gc_header* h){
     publish_mark_payloads(h);
   }
 #endif
+  /* A function's lazy prototype (and its pending `constructor`) is made now, by the publishing thread, and published
+     with the function: made later by a reader, it was that reader's cell written into the shared function, and
+     another isolate's block once the reader exited (main's `F.prototype` became one of its own objects). Collections
+     are held: the walk's marks and lists are live. (One walker: the shared walks of a fork's region are threads.) */
+  if (TS_RT_UNLIKELY(h->kind == TS_KIND_FUNC) && (((ts_func*)h)->proto_lazy || ((ts_func*)h)->ctor_pending) && !w->shared){
+    int hold = g_gc_hold;
+    g_gc_hold = 1;
+    (void)fn_materialize_prototype((ts_func*)h, ts_func_v(h));
+    g_gc_hold = hold;
+  }
   h->mark = 1;
   publish_children(w, h);
   return NULL;

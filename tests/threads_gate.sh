@@ -10,7 +10,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="$ROOT/scripts"
 rc=0
-FIXTURES='^(worker_arena|worker_nested|worker_published_strings|worker_shared_errors|worker_threads|worker_together|worker_young_generation|worker_threads_string_tail|worker_threads_exited_heap|published_graph_young|published_graphs)$'
+FIXTURES='^(worker_arena|worker_nested|worker_published_strings|worker_shared_errors|worker_threads|worker_together|worker_young_generation|worker_threads_string_tail|worker_threads_exited_heap|worker_threads_published_function|published_graph_young|published_graphs)$'
 echo "[threads] the worker fixtures under TSAOT_THREADS=1"
 TSAOT_THREADS=1 bash "$S/run_conformance.sh" exhaustive "$FIXTURES" || rc=1
 for i in 1 2 3; do
