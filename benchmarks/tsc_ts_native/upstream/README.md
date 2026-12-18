@@ -360,3 +360,12 @@ A text whose every CR is the first half of a CRLF has its lines start after the 
 one for CRs. The TypeScript compiler project's 78 sources are CRLF texts, so every one was walked (computeLineStarts
 was 1.1% of its samples). The compiler project, one thread: -1.4% of its instructions; its cycles moved little (the
 walk had a high rate of instructions a cycle).
+
+### `0044` The alias-reference walk keeps the ancestors an identifier is asked about
+
+`isUnresolvedIdentifier` walked the parents of every identifier the alias-reference walk marks, up to its file,
+for the innermost meta property, decorator, `for..in`/`for..of`, computed property name and heritage clause: the
+file's depth for each of its identifiers (`AliasReferences.mark` was 1.2% of the compiler project's samples, most of
+it this walk). The walk descends from the file, so it keeps those five as it goes and restores them on its way back.
+The compiler project, one thread: -0.8% of its instructions and of its cycles; outputs the same in 25 of 25.
+
