@@ -77,14 +77,14 @@ mapfile_compat allts < <(for d in "${dirs[@]}"; do [[ -d "$d" ]] && find "$d" -n
 # optional name filter
 if [[ -n "$FILTER" ]]; then
   filtered=(); for f in "${allts[@]}"; do n=$(basename "$f" .ts); [[ "$n" =~ ${FILTER} ]] && filtered+=("$f"); done
-  allts=("${filtered[@]}")
+  allts=(${filtered[@]+"${filtered[@]}"})   # (bash 3.2, the runners': an empty array is "unbound" under set -u)
 fi
 # optional sharding for distribution across runs (i/n)
 if [[ -n "${TSAOT_CONF_SHARD:-}" ]]; then
   si="${TSAOT_CONF_SHARD%/*}"; sn="${TSAOT_CONF_SHARD#*/}"
   sharded=(); idx=0
   for f in "${allts[@]}"; do (( idx % sn == si-1 )) && sharded+=("$f"); idx=$((idx+1)); done
-  allts=("${sharded[@]}")
+  allts=(${sharded[@]+"${sharded[@]}"})     # (a shard of fewer tests than jobs is empty)
 fi
 
 ntotal=${#allts[@]}
