@@ -514,21 +514,40 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
       // from re-running on worker threads.
       const keptRoot: string[] = head;
       const bodyRoot: ts.Statement[] = [];
+      // The module's own interfaces and type aliases: they go into the guarded block with the body, whose classes
+      // and enums they may name (`type JobList = Job[]` at the top level was "Cannot find name 'Job'" once the class
+      // was inside the block), unless something that stays at the top level may name them in turn.
+      const localTypes: ts.Statement[] = [];
+      let typesStayAtTop = false;
       let hasValueExport = false;
+      let bodyHasNamespace = false;
       for (const st of sf.statements) {
+        if ((ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) &&
+            !modifier(st, ts.SyntaxKind.ExportKeyword) && !modifier(st, ts.SyntaxKind.DeclareKeyword)) {
+          localTypes.push(st);
+          continue;
+        }
         if (ts.isImportDeclaration(st) || ts.isImportEqualsDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) ||
             modifier(st, ts.SyntaxKind.DeclareKeyword) || (ts.isEnumDeclaration(st) && modifier(st, ts.SyntaxKind.ConstKeyword)) ||
-            (ts.isExportDeclaration(st) && st.isTypeOnly)) { keptRoot.push(textOf(st)); continue; }
+            (ts.isExportDeclaration(st) && st.isTypeOnly)) {
+          if (!ts.isImportDeclaration(st) && !ts.isImportEqualsDeclaration(st) && !ts.isEnumDeclaration(st)) typesStayAtTop = true;
+          keptRoot.push(textOf(st));
+          continue;
+        }
         if (ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isNamespaceExportDeclaration(st) || modifier(st, ts.SyntaxKind.ExportKeyword)) {
           hasValueExport = true;
         }
+        if (ts.isModuleDeclaration(st)) bodyHasNamespace = true;   // (a namespace is a top-level declaration only)
         bodyRoot.push(st);
       }
+      const blockTypes = bodyRoot.length > 0 && !hasValueExport && !bodyHasNamespace && !typesStayAtTop;
+      if (!blockTypes) for (const st of localTypes) keptRoot.push(textOf(st));
       if (bodyRoot.length === 0) {
         texts.set(file, keptRoot.map((l) => l + "\n").join(""));
-      } else if (!hasValueExport) {
+      } else if (!hasValueExport && !bodyHasNamespace) {
         texts.set(file, keptRoot.map((l) => l + "\n").join("") +
-          `if (!${isWorkerExpr}) {\n` + bodyRoot.map((st) => textOf(st) + "\n").join("") + `}\n`);
+          `if (!${isWorkerExpr}) {\n` + (blockTypes ? localTypes.map((st) => textOf(st) + "\n").join("") : "") +
+          bodyRoot.map((st) => textOf(st) + "\n").join("") + `}\n`);
       } else {
         const lines: string[] = [...keptRoot];
         for (const st of bodyRoot) {
