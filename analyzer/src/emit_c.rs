@@ -8250,6 +8250,9 @@ fn typeof_test_expr(lit: &str, x: &str) -> String {
         "function" => format!("ts_typeof_is_function({})", x),
         "symbol" => format!("ts_typeof_is_symbol({})", x),
         "object" => format!("ts_typeof_is_object({})", x),
+        // (it was missing, and so the constant below: `typeof x === "bigint"` was false for every x)
+        "bigint" => format!("ts_is_bigint({})", x),
+        // no other string is a typeof's result
         _ => "0".to_string(),
     }
 }
