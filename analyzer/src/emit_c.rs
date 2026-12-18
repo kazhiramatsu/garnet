@@ -9959,12 +9959,17 @@ fn wide_entry_sigs(
         return (wide, direct_sigs.clone());
     }
     let pof = PARAM_OBJECTS.read().unwrap();
+    let arr_facts = ARRAY_FACTS.read().unwrap();
+    let ta_facts = TA_FACTS.read().unwrap();
     let has_fact = |f: &Function| {
         param_facts_by_func
             .get(&f.id.0)
             .is_some_and(|m| f.params.iter().any(|p| m.get(&p.0).is_some_and(|fact| *fact != NumFact::unknown())))
             || pof.params.get(&f.id.0).is_some_and(|s| !s.is_empty())
             || pof.unfrozen_params.get(&f.id.0).is_some_and(|s| !s.is_empty())
+            // (an array's or a typed array's: the generic entry tests those as well, `emit_direct_forwarder`)
+            || arr_facts.params.get(&f.id.0).is_some_and(|m| !m.is_empty())
+            || ta_facts.params.get(&f.id.0).is_some_and(|m| !m.is_empty())
     };
     let narrowed: BTreeMap<u32, &Function> = program
         .functions
@@ -10094,9 +10099,32 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
         let pof = PARAM_OBJECTS.read().unwrap();
         let obj_params = pof.params.get(&f.id.0);
         let unfrozen_params = pof.unfrozen_params.get(&f.id.0);
+        let arr_facts = ARRAY_FACTS.read().unwrap();
+        let ta_facts = TA_FACTS.read().unwrap();
+        let arr_params = arr_facts.params.get(&f.id.0);
+        let ta_params = ta_facts.params.get(&f.id.0);
         for (i, p) in f.params.iter().enumerate() {
             if sig.is_dead_cap(i) {
                 continue;
+            }
+            // A parameter the resolved calls pass an array (a typed array of one element type), or that
+            // or nothing: the direct entry's body reads it with no receiver test, so an argument of this
+            // entry is one or the call goes to the wide entry. (They had no test: a method called by a
+            // computed key with undefined, `c[k](m.get("zz")!)`, was a fault in `xs.length`, V8: a TypeError.)
+            if i >= ncap {
+                let k = i - ncap;
+                let value = format!("args[{}]", k);
+                let nothing = format!("ts_is_undef({value}) || ts_is_null({value})");
+                match arr_params.and_then(|m| m.get(&p.0).copied()) {
+                    Some(ARR_ALWAYS) => fits.push(format!("nargs > {k} && ts_is_indexed_array_fast({value})")),
+                    Some(ARR_MAYBE) => fits.push(format!("(nargs <= {k} || ts_is_indexed_array_fast({value}) || {nothing})")),
+                    _ => {}
+                }
+                match ta_params.and_then(|m| m.get(&p.0).copied()) {
+                    Some(TaLevel::Always(e)) => fits.push(format!("nargs > {k} && ts_ta_as({value}, {e}) != NULL")),
+                    Some(TaLevel::Maybe(e)) => fits.push(format!("(nargs <= {k} || ts_ta_as({value}, {e}) != NULL || {nothing})")),
+                    _ => {}
+                }
             }
             if let Some(fact) = param_facts.get(&p.0).filter(|fact| **fact != NumFact::unknown()) {
                 let (lo, hi, nonzero) = param_fact_bounds(Some(fact));
@@ -11456,7 +11484,7 @@ fn infer_array_facts(
             }
         }
     }
-    if array_params_enabled() {
+    if array_params_enabled() && wide_entries_enabled() {
         for f in &program.functions {
             if indirect.contains(&f.id.0)
                 || (f.capture_count > 0 && fclass.contains_key(&f.id.0))
@@ -12066,7 +12094,7 @@ fn infer_typed_array_facts(
             }
         }
     }
-    if ta_params_enabled() {
+    if ta_params_enabled() && wide_entries_enabled() {
         for f in &program.functions {
             if indirect.contains(&f.id.0)
                 || (f.capture_count > 0 && fclass.contains_key(&f.id.0))
