@@ -1982,6 +1982,10 @@ class Exporter {
       const c = this.checker;
       if ([c.getStringType(), c.getNumberType(), c.getBooleanType(), c.getBigIntType(), c.getESSymbolType()]
           .some(primitive => live.some(m => c.isTypeAssignableTo(primitive, m)))) return undefined;
+      // A type of optional properties only (an options bag) refuses a primitive directly (TypeScript's weak-type
+      // check) and takes one through `{}` (`const z: {} = ""; const o: Opts = z;`): `if (o)` read "" as truthy.
+      if (live.some(m => m.getCallSignatures().length === 0 && m.getConstructSignatures().length === 0 &&
+                         c.getPropertiesOfType(m).every(p => (p.flags & ts.SymbolFlags.Optional) !== 0))) return undefined;
       return "reference";
     }
     return undefined;
