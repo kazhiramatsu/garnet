@@ -14,6 +14,7 @@
 #   bundler             run_bundler_tests.sh（40 fixture）
 #   unit                run_runtime_tests.sh + run_unit_tests.sh + tests/closed_receivers.sh + tests/proof_check_gate.sh + tests/array_fields_gate.sh + tests/frozen_classes_gate.sh + tests/typed_json_schema_gate.sh + tests/pgo_build_gate.sh
 #   gc                  run_gc_stress.sh (hosted only: refused on a development machine without TSAOT_GC_STRESS_LOCAL=1)
+#   threads             tests/threads_gate.sh: the worker fixtures under the OS-thread workers (TSAOT_THREADS=1)
 #   bench [filter]      run_benchmarks.sh（correctness + time budget）
 #   bench-correct       ci_bench_correct1.sh + ci_bench_correct2.sh（budget なし全シャード）
 #   tsc <root> <mode>   run_tsc_conformance.sh <ts-root> <runtime|loud> [filter]
@@ -199,6 +200,7 @@ case "$cmd" in
   syntax)       exec bash "$S/run_syntax_conformance.sh" ;;
   selfconf)     run_selfconf "${1:-}" ;;
   bundler)      exec bash "$S/run_bundler_tests.sh" ;;
+  threads)      exec bash "$S/../tests/threads_gate.sh" ;;   # the worker fixtures under the OS-thread workers (hosted)
   unit)         rc=0
                 bash "$S/run_runtime_tests.sh" || rc=1
                 bash "$S/run_unit_tests.sh" || rc=1

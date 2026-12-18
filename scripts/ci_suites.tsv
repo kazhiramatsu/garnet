@@ -13,3 +13,4 @@ conf-proof	40	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
 misc	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
 gc	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
 gc-knobs	40	TSAOT_GC_STRESS_BASE=0 scripts/gate.sh gc
+threads	25	scripts/gate.sh threads
