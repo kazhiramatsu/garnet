@@ -6471,10 +6471,13 @@ void ts_global_var_decl(const char* name){
 }
 
 /* A string's key without a heap copy of its bytes: an ASCII string's own
-   bytes are its key bytes; a short one converts into a stack buffer (the
+   bytes are its key bytes when it is stored one byte a unit (TS_STR_FLAG_ASCII
+   says what the text is, not how it is stored: a replace or a join over
+   two-byte input keeps ASCII text in two-byte storage, whose first `len` bytes
+   are "n\0a\0" for "name"); a short one converts into a stack buffer (the
    encoding of ts_str_key_bytes_copy_view: lone surrogates kept). */
 static ts_key ts_intern_view(ts_strview x){
-  if (x.data && (x.flags & TS_STR_FLAG_ASCII)) return ts_intern_field(x.data, x.len);
+  if (x.data && (x.flags & TS_STR_FLAG_ASCII) && !(x.flags & TS_STR_FLAG_UTF16)) return ts_intern_field(x.data, x.len);
   if (x.len <= 64u){
     char buf[64u * 3u + 1u];
     uint32_t o = 0;
