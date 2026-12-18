@@ -7768,7 +7768,8 @@ class Exporter {
       // getter: obj.x where x is an accessor -> a method call (not a field load); unless a subclass's property of that
       // name has no getter (a setter alone, a method), which an instance behind the type may have: a read by name
       const gClass = this.classOfExpr(node.expression);
-      if (gClass !== undefined && this.hasGetter(gClass, node.name.text) && !this.getterShadowedBelow(gClass, node.name.text)) {
+      if (gClass !== undefined && this.hasGetter(gClass, node.name.text) && !this.getterShadowedBelow(gClass, node.name.text) &&
+          !this.ownPropertyDefinedBelow(gClass)) {
         const recv = this.lowerExpr(ctx, node.expression);
         const dst = this.newLocal(ctx, this.refKindOf(node));
         ctx.body.push({
@@ -19437,6 +19438,19 @@ class Exporter {
   }
   /** Is `name` a getter (anywhere up the chain) on classId? */
   hasGetter(classId: number, name: string): boolean { return this.findMember(classId, name, "getter") !== undefined; }
+  /** Whether the program defines own properties on an instance of `classId` or of a class below it
+   *  (`Object.defineProperty(inst, "label", { value })` on a value typed with the class): such a property shadows a
+   *  prototype getter, which the direct call of the getter never saw (it took the method key, the property is under
+   *  the field key). The read is by name there. */
+  ownPropertyDefinedBelow(classId: number): boolean {
+    const defines = (id: number): boolean =>
+      this.classInfos[id]?.reasons.some((r) => r === "Object.defineProperty" || r === "Object.defineProperties") ?? false;
+    for (const ci of this.classInfos) {
+      if (!defines(ci.id)) continue;
+      for (let cur: number | undefined = ci.id; cur !== undefined; cur = this.parentIdOf(cur)) if (cur === classId) return true;
+    }
+    return false;
+  }
   /** Whether a class below `classId` declares a property `name` without a getter (an accessor with a setter alone, a
    *  method): its instances read `name` as undefined or the method where the getter `classId` resolves would run. */
   getterShadowedBelow(classId: number, name: string): boolean {
