@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The array fields' one deviation (docs/receiver_proofs_design.md, "Array fields"): a class field the
 # compiler proved to hold arrays is read without a test, so a store the compiler does not see (a computed
-# key, Object.assign, Reflect.set on a value whose type hides the class) is checked where it runs, and a
-# value that is no array is refused with a TypeError that names the field, where V8 stores it.
+# key, Object.assign, Reflect.set on a value whose type hides the class; a wide body, which a call the program does not
+# resolve enters with what the parameters' facts did not test) is checked where it runs, and a value that is no array
+# is refused with a TypeError that names the field, where V8 stores it.
 #   1. the refusals, and that what the field held stays (the proof in use: a closed program, known accesses);
 #   2. TSAOT_ARRAY_FIELDS=0: the same program as V8 runs it;
 #   3. a program with open receivers (a Proxy): no proof, as V8 runs it.
@@ -36,7 +37,19 @@ attempt("a string by Reflect.set", () => { Reflect.set(b, "items", "abc"); retur
 attempt("extra: undefined by key", () => { poke(b, "extra", undefined); return b.extraSize(); });
 attempt("extra: an array by key", () => { poke(b, "extra", ["p", "q"]); return b.extraSize(); });
 attempt("extra: a string by key", () => { poke(b, "extra", "xyz"); return b.extraSize(); });
-attempt("extra after it", () => b.extraSize());'
+attempt("extra after it", () => b.extraSize());
+class Holder {
+  items: number[] = [];
+  put(p: number[]): void { if (p.length > 1000000) console.log("big"); this.items = p; }
+  put2(p: number[]): void { if (p.length > 2000000) console.log("big"); this.items = p; }
+  size(): number { return this.items.length; }
+}
+const h = new Holder();
+h.put([1]); h.put2([2, 3]);
+const putKeys: ("put" | "put2")[] = ["put", "put2"];
+const notArray = new Map<string, number[] | string>([["s", "xy"]]);
+attempt("a string through a call by key", () => { h[putKeys[0]](notArray.get("s") as number[]); return h.size(); });
+attempt("the holder after it", () => h.size());'
 WANT="an array by key: 2 7
 a string by key: TypeError: the array field 'items' receives a value that is not an array
 after it: 2 7
@@ -47,7 +60,9 @@ a string by Reflect.set: TypeError: the array field 'items' receives a value tha
 extra: undefined by key: -1
 extra: an array by key: 2
 extra: a string by key: TypeError: the array field 'extra' receives a value that is not an array
-extra after it: 2"
+extra after it: 2
+a string through a call by key: TypeError: the array field 'items' receives a value that is not an array
+the holder after it: 2"
 
 # 1. the proof in use, and the refusals
 DT_EXPORT_FLAGS=--strict dt array_fields_refusals "$PROGRAM" > /dev/null 2>&1

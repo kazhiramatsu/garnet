@@ -1288,6 +1288,17 @@ fn emit_program_with_string_plans(
     }
     // Emit all wide fallback bodies after all regular bodies so cold wide code
     // never interleaves with hot functions in the binary's __TEXT segment.
+    // A wide body calls the wide entries of its callees, whose results the callees' return facts do not
+    // describe (they were proved from the direct bodies, with the parameters' facts): the facts go before the
+    // wide bodies are written (every direct body is written by now). A wide body read `id__wide(p).v` untested.
+    if !wide_funcs_set.is_empty() {
+        let mut po = PARAM_OBJECTS.write().unwrap();
+        po.returns.clear();
+        po.maybe_undef_object_returns.clear();
+        drop(po);
+        ARRAY_FACTS.write().unwrap().returns.clear();
+        TA_FACTS.write().unwrap().returns.clear();
+    }
     for f in &program.functions {
         if wide_funcs_set.contains(&f.id.0) {
             // The wide entry: the body again with no fact of its parameters, calling the wide entries
@@ -43375,6 +43386,14 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 if let Some((_, true)) = open {
                     s.push_str("  }\n");   // the layout's block, opened at its allocation
                 }
+                return;
+            }
+            // A wide body stores what its parameters' facts did not test, and the field facts were proved
+            // from the direct bodies, which only fitting arguments enter: a field with a fact takes the
+            // runtime's store, which checks the value against the fact (`field_fact_level`). (Its direct
+            // store kept null in a field proved to hold objects, and the next read was a fault.)
+            if wide_body() && field_has_fact_anywhere(field.0, ctx.classes) {
+                emit_store_field_cached(s, ctx, obj, field, src, slots, sized);
                 return;
             }
             let eff_cls = if *cls == 0 {
