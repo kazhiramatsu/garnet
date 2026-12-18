@@ -9746,12 +9746,22 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
   }
 #endif
   if (mode == GC_MARK_YOUNG){
+    /* A published cell is another heap's under the isolates only (it was promoted into the shared
+       blocks when it was published, and no isolate marks those). In a process without them
+       `publish` freezes and flags the cell where it is: a young one is this collection's to mark
+       and promote like any other. (The flag was in the filter of both builds: the minor collection
+       after a `publish` freed the graph under its owner, and `g.list` read another array's elements.) */
+#if TS_ISO_MODE
+#define GC_YOUNG_FILTER_PUBLISHED TS_HDR_PUBLISHED
+#else
+#define GC_YOUNG_FILTER_PUBLISHED 0u
+#endif
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     /* Pack bytes [kind, mark, gen, flags] into one 32-bit load: reject mark!=0, gen!=YOUNG (0),
-       and TS_HDR_PUBLISHED in a single test without cold-outlining the live young branch. */
+       and (the isolates) TS_HDR_PUBLISHED in a single test without cold-outlining the live young branch. */
     uint32_t hw;
     memcpy(&hw, h, 4);
-    if (TS_RT_LIKELY((hw & (0x00FFFF00u | ((uint32_t)TS_HDR_PUBLISHED << 24))) != 0u)){
+    if (TS_RT_LIKELY((hw & (0x00FFFF00u | ((uint32_t)GC_YOUNG_FILTER_PUBLISHED << 24))) != 0u)){
       /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have bit 17 clear; only NONHEAP(2)/FREED(3) set it. */
       if (TS_RT_UNLIKELY(hw & (2u << 16))) gc_mark_check_freed_cold(h, hw);
 #ifdef TSAOT_RT_STATS
@@ -9760,7 +9770,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
       return;
     }
 #else
-    if (TS_RT_LIKELY(h->mark || h->gen != TS_GEN_YOUNG || (h->flags & TS_HDR_PUBLISHED))){
+    if (TS_RT_LIKELY(h->mark || h->gen != TS_GEN_YOUNG || (h->flags & GC_YOUNG_FILTER_PUBLISHED))){
       if (TS_RT_UNLIKELY(h->gen == GC_GEN_FREED)) gc_freed_reached(h);
 #ifdef TSAOT_RT_STATS
       if (h->gen == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
