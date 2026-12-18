@@ -1718,6 +1718,18 @@ static tsv nh_utf8_length(tsv* a, int n){
     if (ts_to_num(region_total) <= 4294967295.0){ g_nh_utf8len_side[slot].s = cell; g_nh_utf8len_side[slot].n = (uint32_t)ts_to_num(region_total); }
     return region_total;
   }
+#if TS_ISO_MODE
+  /* A string another thread reads (published, or of another isolate's block) is not written either: its length is
+     kept beside by the reader, as a region's is (a published cell is never freed). Written into the cell, two threads
+     raced on its flags and offset, and a reader could see the flag before the length. */
+  if (cell && TS_RT_UNLIKELY(!ts_string_cell_mine(cell))){
+    uint32_t slot = (uint32_t)((((uintptr_t)cell >> 4) * 0x9E3779B1u) >> 24) & (NH_UTF8LEN_SIDE - 1u);
+    if (g_nh_utf8len_side[slot].s == cell) return ts_num((double)g_nh_utf8len_side[slot].n);
+    tsv shared_total = nh_utf8_length_walk(v);
+    if (ts_to_num(shared_total) <= 4294967295.0){ g_nh_utf8len_side[slot].s = cell; g_nh_utf8len_side[slot].n = (uint32_t)ts_to_num(shared_total); }
+    return shared_total;
+  }
+#endif
   tsv total_v = nh_utf8_length_walk(v);
   if (cell && !(cell->flags & TS_STR_FLAG_KEY) && ts_to_num(total_v) <= 4294967295.0){ cell->offset = (uint32_t)ts_to_num(total_v); cell->flags |= TS_STR_FLAG_UTF8LEN; }   /* the offset word may already cache the key id */
   return total_v;
