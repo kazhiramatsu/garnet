@@ -353,3 +353,10 @@ tables keep the pages of their last two lookups. The compiler project, one threa
 same in 25 of 25 comparisons. (A build from a copy of this entry is a fork build: `build_tsc_ts_native.sh` asks
 for the threads for this directory only, and the fork build runs some 1.5% fewer instructions on one thread.)
 
+### `0043` Line starts of a CRLF text are found by a search
+
+`computeLineStarts` searched for LF in a text without CR, LS and PS and walked any other text a character at a time.
+A text whose every CR is the first half of a CRLF has its lines start after the LFs as well: the same search, after
+one for CRs. The TypeScript compiler project's 78 sources are CRLF texts, so every one was walked (computeLineStarts
+was 1.1% of its samples). The compiler project, one thread: -1.4% of its instructions; its cycles moved little (the
+walk had a high rate of instructions a cycle).
