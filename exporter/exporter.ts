@@ -4971,6 +4971,8 @@ class Exporter {
     const guardRecvs: ts.Expression[] = [];
     let cur: ts.Node = root;
     while (this.isOptChainAccess(cur)) {
+      // (a const enum's member folds to its constant: no guard below it, `E?.S.length` is `"s".length`)
+      if ((ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) && this.constEnumMemberValue(cur) !== undefined) break;
       if ((cur as any).questionDotToken) guardRecvs.push((cur as any).expression as ts.Expression);
       cur = (cur as any).expression;
     }
@@ -5300,13 +5302,34 @@ class Exporter {
    *  load, and so does a member of an ambient (`declare`) enum, whose object comes from outside the
    *  program. `TSAOT_ENUM_FOLD=0` keeps the field loads of the ordinary enums. */
   private constEnumMemberValue(node: ts.PropertyAccessExpression | ts.ElementAccessExpression): number | string | undefined {
-    if (ts.isOptionalChain(node)) return undefined;
     let value: string | number | undefined;
     try { value = this.checker.getConstantValue(node); } catch { return undefined; }
-    if (value === undefined && process.env.TSAOT_ENUM_FOLD !== "0") value = this.plainEnumMemberValue(node);
+    if (value !== undefined) {
+      // A const enum's member (the checker answers for those only): TypeScript writes the constant in its place, a
+      // `-0` as `0`, and the enum object is erased (`isErasedConstEnum`), so the read folds whatever its form: through
+      // `?.` as well, when the receiver names the enum or a namespace, which is never nullish (`E?.A` and `N?.F.B`
+      // read undefined from the missing object, and a `-0` member threw, until Session 374).
+      if (ts.isOptionalChain(node) && !this.namesEnumOrNamespace(node.expression)) return undefined;
+      if (typeof value === "string") return value;
+      if (typeof value === "number" && Number.isFinite(value)) return Object.is(value, -0) ? 0 : value;
+      return undefined;
+    }
+    if (ts.isOptionalChain(node)) return undefined;
+    if (process.env.TSAOT_ENUM_FOLD !== "0") value = this.plainEnumMemberValue(node);
     if (typeof value === "string") return value;
     if (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return value;
     return undefined;
+  }
+  /** Whether `e` names an enum or a namespace: an identifier, or property names after one (through `?.` too). */
+  private namesEnumOrNamespace(e: ts.Expression): boolean {
+    while (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.name)) e = e.expression;
+    if (!ts.isIdentifier(e)) return false;
+    let sym: ts.Symbol | undefined;
+    try {
+      sym = this.checker.getSymbolAtLocation(e);
+      if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias)) sym = this.checker.getAliasedSymbol(sym);
+    } catch { return false; }
+    return sym !== undefined && (sym.flags & (ts.SymbolFlags.Enum | ts.SymbolFlags.ValueModule | ts.SymbolFlags.NamespaceModule)) !== 0;
   }
   /** The constant of an ordinary enum's member named by `E.A` or `E["A"]` (undefined when the
    *  member is computed, the enum ambient, or the node not such an access). */
