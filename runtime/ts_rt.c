@@ -7703,6 +7703,22 @@ static void ts_string_write_terminator(ts_string* str, uint32_t pos){
   if (str->flags & TS_STR_FLAG_UTF16){ str->data[(size_t)pos * 2u] = 0; str->data[(size_t)pos * 2u + 1u] = 0; }
   else str->data[pos] = 0;   /* (a memset call per append) */
 }
+/* A buffer this isolate may append to in place: not reached by a published graph (other threads read
+   it, and append to their own copy of the tail: two appends into one buffer overwrote each other's
+   characters and lengths, and changed strings already returned, silently), and under the isolates in a
+   block of this isolate's own that is not published. Anything else is copied. */
+static inline int ts_string_buffer_mine(const ts_string* b){
+  if (TS_RT_UNLIKELY(b->h.flags & TS_HDR_PUBLISHED)) return 0;
+#if TS_ISO_MODE
+  uintptr_t off = (uintptr_t)&b->h - (uintptr_t)g_cage_base;
+  if (off < g_cage_bytes){
+    uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT);
+    if (TS_RT_UNLIKELY(GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED)) != ISO()->iso_id ||
+                       __atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED))) return 0;
+  }
+#endif
+  return 1;
+}
 static int ts_string_extendable_parent(tsv lhs, uint32_t result_flags,
                                        uint32_t result_len, tsv* parent_out){
   if (!ts_is_heap_str(lhs)) return 0;
@@ -7713,6 +7729,7 @@ static int ts_string_extendable_parent(tsv lhs, uint32_t result_flags,
   ts_string* parent = ts_str_ptr_typed(parent_v);
   if (!(parent->flags & TS_STR_FLAG_BUFFER)) return 0;
   if (view->len != parent->len) return 0; /* only the live tail may extend */
+  if (!ts_string_buffer_mine(parent)) return 0;
   if ((result_flags & TS_STR_FLAG_UTF16) && !(parent->flags & TS_STR_FLAG_UTF16)) return 0;
   if (result_len > ts_string_storage_capacity(parent)) return 0;
   *parent_out = parent_v;
@@ -8973,7 +8990,8 @@ static tsv ts_str_add2(tsv sa, tsv sb){
     ts_string* va = ts_str_ptr_typed(sa);
     if ((va->flags & TS_STR_FLAG_VIEW) && va->offset == 0 && ts_is_heap_str(va->parent)){
       ts_string* buf = ts_str_ptr_typed(va->parent);
-      if ((buf->flags & (TS_STR_FLAG_BUFFER | TS_STR_FLAG_UTF16)) == TS_STR_FLAG_BUFFER && buf->len == va->len){
+      if ((buf->flags & (TS_STR_FLAG_BUFFER | TS_STR_FLAG_UTF16)) == TS_STR_FLAG_BUFFER && buf->len == va->len &&
+          ts_string_buffer_mine(buf)){
         /* the piece: a short string's length from its value (ASCII), a heap string's from its view */
         int short_piece = ts_is_short_str(sb);
         uint32_t ylen, yflags;
