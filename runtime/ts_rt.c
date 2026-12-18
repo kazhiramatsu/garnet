@@ -5680,6 +5680,25 @@ static int array_link_get(ts_object* o, ts_key key, tsv* out){
   }
   return 0;
 }
+/* An inherited data property that a link holds outside its property map: a sized class instance's struct field, an
+   array's element or its length. 0: none; 1: writable (the receiver gets its own property); 2: read-only (a frozen
+   holder: a strict assignment throws, Reflect.set answers false). The store walks asked the map only, and a write
+   through `Object.create(Object.freeze(new C()))` made an own property where V8 throws. */
+static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeric);
+static int chain_link_slot_kind(ts_object* p, ts_key key){
+  int found = 0;
+  if (p->h.kind == TS_KIND_OBJECT){
+    size_t off; int numeric;
+    found = g_has_class_regs && class_field_lookup(p, key, &off, &numeric);
+  } else if (p->h.kind == TS_KIND_ARRAY){
+    ts_array* a = (ts_array*)p;
+    uint32_t idx;
+    found = field_name_is(key, "length") ||
+            (ts_array_sparse(a) != TS_ARRAY_DICT && prop_key_is_array_index(key, &idx) && ts_array_has_index(ts_obj(a), idx));
+  }
+  if (!found) return 0;
+  return (ts_obj_integrity(p) & 1u) ? 2 : 1;
+}
 static int lookup_prop_chain(tsv receiver, ts_object* o, ts_key key, tsv* out){
   while (o){
     if (chain_link_exotic(o)){
@@ -6245,6 +6264,11 @@ static ts_pref ts_set_named_prop(tsv obj, ts_object* o, ts_key key, tsv val,
         ts_throw_readonly_write(obj, key); return PREF_NONE;
       }
       break;   /* inherited writable data property: create an own data prop */
+    }
+    {
+      int k = chain_link_slot_kind(p, key);
+      if (k == 2){ ts_throw_readonly_write(obj, key); return PREF_NONE; }
+      if (k == 1) break;
     }
     p = ts_next_proto(p);
   }
@@ -27591,6 +27615,11 @@ static int ordinary_set_recv(tsv t, ts_key key, tsv v, tsv r){
         ts_pref ip = prop_find(p, key);
         if ((ts_obj_integrity(p) & 1u) || (pref_ok(ip) && !pref_is_writable(ip))){ ok = 0; goto done; }
         break;
+      }
+      {
+        int k = chain_link_slot_kind(p, key);
+        if (k == 2){ ok = 0; goto done; }
+        if (k == 1) break;
       }
       p = ts_next_proto(p);
     }
