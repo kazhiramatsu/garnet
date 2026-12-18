@@ -1685,15 +1685,37 @@ class Exporter {
     this.DATE_MS_FIELD = this.internField("__date_ms");
   }
 
+  /** An array may get an iterator of its own here: `xs[Symbol.iterator] = f` or a `defineProperty` of it on a value
+   *  that may be an array (an array type, `any`, `unknown`), or a subclass of Array that declares one. A `for..of`
+   *  over such an array runs that iterator, and the index walk ignored it (silent, Session 374): the program walks
+   *  its arrays through the protocol, as one that names `Array.prototype[Symbol.iterator]` does. */
+  private givesAnArrayItsOwnIterator(node: ts.Node): boolean {
+    const isSymbolIterator = (e: ts.Expression | undefined): boolean => e !== undefined && ts.isPropertyAccessExpression(e) &&
+      ts.isIdentifier(e.expression) && e.expression.text === "Symbol" && e.name.text === "iterator";
+    const mayBeArray = (e: ts.Expression): boolean => {
+      let t: ts.Type;
+      try { t = this.checker.getTypeAtLocation(e); } catch { return true; }
+      const members = t.isUnion() ? t.types : [t];
+      return members.some((m) => (m.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
+        this.checker.isArrayType(m) || this.checker.isTupleType(m));
+    };
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isElementAccessExpression(node.left) && isSymbolIterator(node.left.argumentExpression)) return mayBeArray(node.left.expression);
+    if (ts.isCallExpression(node) && node.arguments.length >= 2 && isSymbolIterator(node.arguments[1]) &&
+        ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "defineProperty") return mayBeArray(node.arguments[0]);
+    if (ts.isClassLike(node)) return this.overriddenBuiltinMembers().get("array")?.has("@@iterator") ?? false;
+    return false;
+  }
   /** Reject legal syntax whose runtime semantics would otherwise be silently
    *  erased because it is stored as declaration metadata or node flags. */
   preflightRuntimeSyntax(sf: ts.SourceFile): void {
     const visit = (node: ts.Node) => {
       // `Array.prototype[Symbol.iterator]`: a program that names it may replace it, so no pattern or loop here
       // reads an array by index
-      if (ts.isElementAccessExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "prototype" &&
-          ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "Array" &&
-          ts.isPropertyAccessExpression(node.argumentExpression) && node.argumentExpression.name.text === "iterator") {
+      if ((ts.isElementAccessExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "prototype" &&
+           ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "Array" &&
+           ts.isPropertyAccessExpression(node.argumentExpression) && node.argumentExpression.name.text === "iterator") ||
+          this.givesAnArrayItsOwnIterator(node)) {
         this.arrayIteratorNamed = true;
         this.arrayIterForOfEnabled = false;
         this.forOfCursorEnabled = false;
@@ -13850,6 +13872,8 @@ class Exporter {
           for (const m of n.members) {
             const nm = m.name;
             if (nm !== undefined && (ts.isIdentifier(nm) || ts.isStringLiteral(nm))) names.add(nm.text);
+            if (nm !== undefined && ts.isComputedPropertyName(nm) && ts.isPropertyAccessExpression(nm.expression) &&
+                ts.isIdentifier(nm.expression.expression) && nm.expression.expression.text === "Symbol" && nm.expression.name.text === "iterator") names.add("@@iterator");
           }
         }
       }

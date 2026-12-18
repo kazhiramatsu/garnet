@@ -5465,7 +5465,9 @@ static void obj_to_dictionary(ts_object* o){
    next_shape is the hidden class after the addition (shape_transition's
    answer for the current shape and key, or a cached copy of it); it is
    TS_SHAPE_NONE for dictionaries. */
+static void array_own_iterator_note(ts_object* o);
 static ts_pref props_append_f(ts_object* o, ts_key key, uint32_t next_shape, uint8_t flags){
+  if (TS_RT_UNLIKELY(key == TS_KEY_WKSYM(TS_WKSYM_ITERATOR))) array_own_iterator_note(o);
   int shaped = obj_shaped(o);
   if (shaped && next_shape == TS_SHAPE_NONE){ obj_to_dictionary(o); shaped = 0; }
   ts_propmap* m = obj_map_w(o);   /* a sidecar object's sidecar, made on its first property */
@@ -8435,6 +8437,15 @@ ts_key ts_symbol_key(tsv sym){
 #if !TS_ISO_MODE
 int g_array_iter_patched = 0;
 #endif
+/* An iterator of an array's own, or of a prototype an array may have (an Array subclass's): the same, every array
+   through the protocol (`for..of` over it ran the index walk and ignored the iterator; the exporter lowers the loops
+   of such a program through the protocol too). */
+static void array_own_iterator_note(ts_object* o){
+  if (g_array_iter_patched) return;
+  for (ts_object* p = o; p; p = ts_next_proto(p)){
+    if (p->h.kind == TS_KIND_ARRAY || ts_obj(p) == g_array_proto_v){ TS_SET_PROT(g_array_iter_patched, g_array_iter_patched_any); return; }
+  }
+}
 void ts_set_symkey(tsv obj, tsv sym, tsv val){
   if (!ts_is_propbag(obj) || !ts_is_prim_cell(sym)) return;
   if (TS_RT_UNLIKELY(obj == g_array_proto_v) && ts_symbol_key(sym) == TS_KEY_WKSYM(TS_WKSYM_ITERATOR)) TS_SET_PROT(g_array_iter_patched, g_array_iter_patched_any);
