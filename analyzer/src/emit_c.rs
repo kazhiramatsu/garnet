@@ -12221,7 +12221,18 @@ fn infer_typed_array_facts(
         facts.fields = next_fields;
         facts.returns = next_returns;
         facts.params = next_params;
-        if !changed || rounds >= 16 {
+        if !changed {
+            break;
+        }
+        // The levels start at the top and come down: before the fixed point they hold what no round
+        // has validated yet (the loop stopped at 16 rounds whatever it had: a parameter 17 calls below
+        // the one that passes an array kept "a Uint8Array at every call", and its read was NaN). A
+        // round lowers one link of a call chain, so a deep program takes that many: past the bound
+        // nothing is a fact.
+        if rounds >= 256 {
+            facts.fields.clear();
+            facts.returns.clear();
+            facts.params.clear();
             break;
         }
     }
@@ -18734,7 +18745,10 @@ fn infer_param_objects_and_frozen(
         }
 
         let empty_fresh: BTreeSet<u32> = BTreeSet::new();
-        for _ in 0..32 {
+        // (a greatest fixed point: every set starts full and loses what a round refutes, so the sets
+        // of a round that still changed something are assumptions, not facts)
+        let mut converged = false;
+        for _ in 0..256 {
             let mut changed = false;
             for (f, m) in program.functions.iter().zip(metas.iter()) {
                 let mut st = JointState::default();
@@ -19312,8 +19326,21 @@ fn infer_param_objects_and_frozen(
                 );
             }
             if !changed {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            // The loop ended at 32 rounds with what it had: the parameter of the 33rd function of a
+            // call chain stayed "an object at every call" when the first was passed undefined, and its
+            // field read, emitted without the object test, was a fault (V8: a TypeError).
+            params.clear();
+            mu_params.clear();
+            returns.clear();
+            mu_returns.clear();
+            object_fields.clear();
+            mu_fields.clear();
+            range_mu_fields.clear();
         }
 
         // Backward usefulness pruning for `params`: keep only facts used by a receiver guard,
