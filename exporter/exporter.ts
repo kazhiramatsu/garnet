@@ -7562,10 +7562,10 @@ class Exporter {
           return dst;
         }
       }
-      // map.size / set.size -> runtime size (returns a number)
+      // map.size / set.size -> runtime size (returns a number); not when a subclass of the program redefines it
       if (node.name.text === "size") {
         const k = this.builtinReceiverKind(node.expression) ?? this.derivedCollectionKind(node.expression);
-        if (k === "map" || k === "set") {
+        if ((k === "map" || k === "set") && !this.overriddenBuiltinMembers().get(k)?.has("size")) {
           const recv = this.lowerExpr(ctx, node.expression);
           const dst = this.newLocal(ctx, "primitive");
           ctx.body.push({ kind: "CallBuiltin", dst, builtin: `${k}.size`, recv, args: [] });
@@ -8753,6 +8753,8 @@ class Exporter {
             // implement: reject loudly rather than silently miscompiling/trapping.
             // (a method of the runtime's prototype the static table does not list: the dynamic path)
             if ((cls === "array" || cls === "number") && fn.name.text === "toLocaleString") return this.lowerStringMethodDynamically(ctx, node, fn.expression);
+            // (a member a subclass of the program redefines: the call by name, through the receiver's prototype)
+            if (this.overriddenBuiltinMembers().get(cls)?.has(fn.name.text)) return this.lowerStringMethodDynamically(ctx, node, fn.expression);
             if (!this.untyped && !(cls === "set" && ["union", "intersection", "difference", "symmetricDifference", "isSubsetOf", "isSupersetOf", "isDisjointFrom"].includes(fn.name.text)))
               this.unsupported(node, `${cls} method '${fn.name.text}' (stdlib method not yet implemented)`);
           }
@@ -13696,7 +13698,61 @@ class Exporter {
 
   /** Map (builtin kind, method) to a runtime builtin name, or undefined if the
    *  method is not implemented for that kind. */
+  /** The member names that a class of the program declares when it derives from Map, Set, WeakMap, WeakSet or Array
+   *  (through other classes of the program too), by the builtin's kind. A receiver typed with the builtin may hold
+   *  such an instance, so a call of one of those names on it goes through the receiver's prototype instead of the
+   *  builtin's own entry (an override such as a `DefaultMap`'s `get` was never called, silently). */
+  private overriddenBuiltinMembersCache: Map<string, Set<string>> | undefined;
+  overriddenBuiltinMembers(): Map<string, Set<string>> {
+    if (this.overriddenBuiltinMembersCache !== undefined) return this.overriddenBuiltinMembersCache;
+    const out = new Map<string, Set<string>>();
+    this.overriddenBuiltinMembersCache = out;
+    const kindOf: Record<string, string> = { Map: "map", Set: "set", WeakMap: "weakmap", WeakSet: "weakset", Array: "array" };
+    const builtinKind = (t: ts.Type): string | undefined => {
+      const seen = new Set<ts.Type>();
+      const walk = (u: ts.Type): string | undefined => {
+        if (seen.has(u)) return undefined;
+        seen.add(u);
+        const sym = u.getSymbol();
+        if (sym !== undefined && Object.prototype.hasOwnProperty.call(kindOf, sym.name) &&
+            (sym.declarations ?? []).length > 0 && (sym.declarations ?? []).every((d) => d.getSourceFile().isDeclarationFile)) {
+          return kindOf[sym.name];
+        }
+        if (!(u.flags & ts.TypeFlags.Object)) return undefined;
+        const target = (u as ts.TypeReference).target ?? u;
+        for (const b of this.checker.getBaseTypes(target as ts.InterfaceType) ?? []) {
+          const k = walk(b);
+          if (k !== undefined) return k;
+        }
+        return undefined;
+      };
+      return walk(t);
+    };
+    const visit = (n: ts.Node): void => {
+      if ((ts.isClassDeclaration(n) || ts.isClassExpression(n)) && n.heritageClauses !== undefined) {
+        let kind: string | undefined;
+        try {
+          const sym = n.name !== undefined ? this.checker.getSymbolAtLocation(n.name) : this.checker.getTypeAtLocation(n).getSymbol();
+          if (sym !== undefined) kind = builtinKind(this.checker.getDeclaredTypeOfSymbol(sym));
+        } catch { kind = undefined; }
+        if (kind !== undefined) {
+          let names = out.get(kind);
+          if (names === undefined) { names = new Set(); out.set(kind, names); }
+          for (const m of n.members) {
+            const nm = m.name;
+            if (nm !== undefined && (ts.isIdentifier(nm) || ts.isStringLiteral(nm))) names.add(nm.text);
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const sf of this.program.getSourceFiles()) {
+      if (!sf.isDeclarationFile) visit(sf);
+    }
+    return out;
+  }
   builtinMethodName2(kind: "string" | "array" | "map" | "set" | "weakmap" | "weakset" | "headers" | "number" | "boolean" | "promise", method: string): string | undefined {
+    if (this.overriddenBuiltinMembers().get(kind)?.has(method)) return undefined;
     const stringMethods = new Set([
       "toUpperCase","toLowerCase","toLocaleUpperCase","toLocaleLowerCase","slice","substring","indexOf","includes",
       "charAt","charCodeAt","codePointAt","concat","repeat","localeCompare","trim","split",
