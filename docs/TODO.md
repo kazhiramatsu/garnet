@@ -16745,3 +16745,46 @@ exporter's tsc, the runtime's syntax in both modes).
   inspect.c's Map/Set iterator preview; the module initialization's split under ThinLTO on a large program; node_host's
   VFS prefetch threads.
 
+### Session 374 (2): faster after the review (Kaz: "さらにパフォーマンスを上げてください"; the tsc-ts patches too)
+
+Branch `s374-perf`, on `s374-review-fixes`. Every number is the compiler project on one thread, the OS-thread build
+(`scripts/tsc_ts_insn_ab.sh`), outputs identical, and 25 of 25 the same where a patch changes tsc-ts
+(`scripts/tsc_ts_up_same.sh`).
+
+| change | instructions | cycles |
+|---|---|---|
+| analyzer: `charCodeAt` of a string read before the loop takes an integer index without a double | -0.11% | -0.16% |
+| runtime: a join roots only the parts it converted; one-byte parts widened by a loop the compiler vectorizes | -0.51% | -0.80% |
+| tsc-ts `0042`: a clustered link table keeps the pages of its last two lookups | -0.37% | -1.0% |
+| tsc-ts `0043`: line starts of a CRLF text by a search (the project's 78 sources are CRLF texts) | -1.4% | noise |
+| tsc-ts `0044`: the alias-reference walk keeps the ancestors `isUnresolvedIdentifier` walked up to for each identifier | -0.8% | -0.8% |
+
+Together: -3.1% of the instructions and -1.1% of the cycles of the review's build, -2.9% and -1.7% of main's
+before the review (the review's fixes cost +0.25%), peak 415 -> 408 MB.
+
+Tried and not kept: one double for the number fields a generic class's family (the class and its specializations)
+types alike, which `0042`'s boxed page indices asked for (+32% of the instructions, outputs the same: the family's
+methods seem to take the slow path on another member's instance; worth understanding before another try, since
+every generic class's number fields stay boxed); tsc-ts's page indices in a base class that is not generic (-0.16%);
+the printer's text writer grown by `+=` instead of a join (+0.6%, +10 MB); a join keeping the views of its first pass
+for its copy (+0.2% of the instructions, +0.7% of the cycles, +9 MB: the joins are of hundreds of thousands of parts).
+
+Measured on the way:
+- The OS-thread build runs 1.9% more instructions and 1.3% more cycles on one thread than the fork build of the same
+  sources. The site caches reached through the isolate are 0.1% of it; the rest is spread over the runtime's state
+  read through `TS_ISO()`. The largest single lever left that is garnet's own.
+- `instanceof`'s +0.95% (Session 373 (27)) is instructions only: no cycles to take back.
+- A build from a copy of `benchmarks/tsc_ts_native/upstream` is a fork build: `build_tsc_ts_native.sh` asks for the
+  threads for that directory only. A patch tried from a copy of the entry needs `TSAOT_THREADS=1`, or its numbers
+  carry the 1.9% (a first measurement of `0042` said -2.3% for that reason).
+- The patched tsc-ts is in no repository: garnet keeps the patches, each build applies them to a copy of
+  `build/tsc-ts-up` (8c3ea91, vercel-labs/tsc-ts), and `build/tsc-ts-up-garnet` holds `0001`-`0009` as commits and
+  `0010`-`0041` as uncommitted changes (they match what the build applies).
+
+Where the samples are now (top): NameResolver.resolve 3.1%, the young collection's scan 2.8%,
+getTypeAtFlowNodeWorker 2.5%, Scanner.scan 1.9%, ClusteredLinkTable.pageOf 1.5%, ts_array_join 1.4%,
+CompactLinkTable.get 1.1%, EmitContext.lookup 1.0%; by kind, callee-saved register saves and restores are 14% of the
+generated code's samples. Next, in the order I would take them: the OS-thread build's runtime state (1.3% of the
+cycles), the generic families' representation (why the family's methods fell to the slow path), the comment emission
+(3% over five functions, already worked on by Session 373's waves).
+
