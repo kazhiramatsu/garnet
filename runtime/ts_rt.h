@@ -4951,6 +4951,11 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_ref(tsv mv, tsv k, long* out){
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
   if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak)) return 0;
   if (TS_RT_UNLIKELY(!(ts_is_obj(k) || ts_is_func(k)))) return 0;
+  /* A BigInt has the object selector and is a key by its value (`{}` and a type parameter bounded by it
+     admit one): the general entry. Before the index and the filter, which are probed by the cell's
+     address: the test stood after the linear scan only, so an equal BigInt in another cell was absent
+     from an indexed map and from a small one whose filter did not happen to hold its address bits. */
+  if (TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k)) return 0;
   if (m->is_direct || !m->len){ *out = -1; return 1; }
   if (m->index){
     ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, ts_ref_hash(k), 1, out);
@@ -4961,7 +4966,6 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_ref(tsv mv, tsv k, long* out){
   for (uint32_t i = 0, n = m->len; i < n; i++){
     if (m->keys[i] == k){ *out = (long)i; return 1; }
   }
-  if (TS_RT_UNLIKELY(g_has_bigint_any && ts_is_bigint(k))) return 0;
   *out = -1; return 1;
 }
 TS_RT_ALWAYS_INLINE tsv ts_map_get_str(tsv mv, tsv k){
@@ -5036,6 +5040,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_ref(tsv sv, tsv k, long* out){
   ts_set_t* s = (ts_set_t*)ts_obj_ptr(sv);
   if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || ts_set_is_weak(s))) return 0;
   if (TS_RT_UNLIKELY(!(ts_is_obj(k) || ts_is_func(k)))) return 0;
+  if (TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k)) return 0;   /* (a key by its value: ts_map_probe_ref) */
   if (s->index_cap){
     ts_mapset_probe_inline(s->index, s->index_cap, s->elems, k, ts_ref_hash(k), 1, out);
     return 1;
@@ -5046,7 +5051,6 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_ref(tsv sv, tsv k, long* out){
   for (uint32_t i = 0, n = s->len; i < n; i++){
     if (s->elems[i] == k){ *out = (long)i; return 1; }
   }
-  if (TS_RT_UNLIKELY(g_has_bigint_any && ts_is_bigint(k))) return 0;
   *out = -1; return 1;
 }
 TS_RT_ALWAYS_INLINE int ts_set_has_str(tsv sv, tsv k){
