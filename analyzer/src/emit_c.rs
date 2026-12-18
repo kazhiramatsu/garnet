@@ -3569,12 +3569,24 @@ fn may_freeze_instances() -> bool {
 fn frozen_tests_on() -> bool {
     frozen_stores_enabled() && may_freeze_instances()
 }
+/// TSAOT_FROZEN_ELIDE_V2=1: the frozen test of a typed store elided by the whole-program freeze facts
+/// (`never_freezes`, `never_frozen_classes`, the unfrozen parameters, `this` and returns; `soundness::freeze`
+/// and the callable flow under it). Off by default: the facts are not sound as built. The flow they stand on
+/// follows what the program spells out and nothing else, so an object frozen by a route it does not model
+/// keeps "never frozen" and a store to it goes through where V8 throws: the `this` of a method the runtime
+/// calls by itself (`toJSON`, `toString`, `valueOf`, `Symbol.toPrimitive`, a Proxy's trap), the result of a
+/// builtin that returns its argument (`Object.seal`, `Object.preventExtensions`) or hands it on
+/// (`Object.fromEntries`, `Object.getOwnPropertyDescriptors`, a JSON reviver, `Reflect.set`'s receiver,
+/// `TypedArray.from`'s callback, an Error's cause), a value behind `any`, a branch it took for dead, and what
+/// a fixed point cut at its bound of rounds had not reached. Thirty-three programs of a review, each wrong
+/// with the facts and right without (tests/conformance/exhaustive/objects/frozen_store_routes.ts;
+/// tests/open_cases/freeze_elision/). Without the knob the elision is the block-local one (`walk_v1`).
 fn frozen_elide_v2_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("TSAOT_FROZEN_ELIDE_V2").as_deref(),
-            Ok("0") | Ok("false") | Ok("no") | Ok("off")
+            Ok("1") | Ok("true") | Ok("yes") | Ok("on")
         )
     })
 }
