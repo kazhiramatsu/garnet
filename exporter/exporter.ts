@@ -7765,9 +7765,10 @@ class Exporter {
           return dst;
         }
       }
-      // getter: obj.x where x is an accessor -> a method call (not a field load)
+      // getter: obj.x where x is an accessor -> a method call (not a field load); unless a subclass's property of that
+      // name has no getter (a setter alone, a method), which an instance behind the type may have: a read by name
       const gClass = this.classOfExpr(node.expression);
-      if (gClass !== undefined && this.hasGetter(gClass, node.name.text)) {
+      if (gClass !== undefined && this.hasGetter(gClass, node.name.text) && !this.getterShadowedBelow(gClass, node.name.text)) {
         const recv = this.lowerExpr(ctx, node.expression);
         const dst = this.newLocal(ctx, this.refKindOf(node));
         ctx.body.push({
@@ -19374,7 +19375,12 @@ class Exporter {
     let cur: number | undefined = classId;
     while (cur !== undefined) {
       const ci = this.classInfos[cur];
-      if (ci.ownMethods.some((m) => m.name === name && m.kind === kind)) return { classId: cur };
+      const own = ci.ownMethods.filter((m) => m.name === name);
+      if (own.some((m) => m.kind === kind)) return { classId: cur };
+      // A prototype's property of that name of another kind ends the walk: an accessor with a setter alone has no
+      // getter, whatever an ancestor declares (`new C().x` called A's getter past C's `set x`, Session 374's review),
+      // and a method is no accessor (nor an accessor a method).
+      if (own.length > 0) return undefined;
       cur = this.parentIdOf(cur);
     }
     return undefined;
@@ -19431,6 +19437,15 @@ class Exporter {
   }
   /** Is `name` a getter (anywhere up the chain) on classId? */
   hasGetter(classId: number, name: string): boolean { return this.findMember(classId, name, "getter") !== undefined; }
+  /** Whether a class below `classId` declares a property `name` without a getter (an accessor with a setter alone, a
+   *  method): its instances read `name` as undefined or the method where the getter `classId` resolves would run. */
+  getterShadowedBelow(classId: number, name: string): boolean {
+    for (const ci of this.classInfos) {
+      if (ci.id === classId || !ci.ownMethods.some((m) => m.name === name) || ci.ownMethods.some((m) => m.name === name && m.kind === "getter")) continue;
+      for (let cur = this.parentIdOf(ci.id); cur !== undefined; cur = this.parentIdOf(cur)) if (cur === classId) return true;
+    }
+    return false;
+  }
   hasSetter(classId: number, name: string): boolean { return this.findMember(classId, name, "setter") !== undefined; }
 
   /** Pre-pass: extract classes, assign a FunctionId to every method body, and
