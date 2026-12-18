@@ -16632,7 +16632,7 @@ written while fixing. All but the ones listed under "open" print what V8 prints 
 **Verified.** `gate.sh local` with the new fixtures (default and strict) and the benchmark budgets; the fixtures
 under the proof-check build; the runtime tests plain and under ASan with a collection at every allocation; 44 Rust
 tests; `scripts/tsc_ts_up_same.sh` tip against the final build: 25/25 the same (five projects: fixed ranges, shared
-queue, one thread, four checkers, counts). The hosted run: see below.
+queue, one thread, four checkers, counts). The hosted run: the next entry.
 
 **Not reviewed.** No reviewer finished, so no part of the 132k lines has a completed review; what is fixed is what
 the hosted runs showed and what 46 reviewers had time to probe in half an hour. The density (a dozen distinct
@@ -16645,3 +16645,26 @@ the string builder and the Latin-1 narrowing.
 **Open, found on the way (all on main as well).** `Object.defineProperty(F, "prototype", { value: inst })` is not
 what `new F()` links (`o instanceof Base` false); `Object.getOwnPropertyNames` of a Map with an expando is empty;
 a number field read off a non-instance behind `any` is NaN where V8 has undefined (the known typed-mode trust).
+
+### Session 373 (28): merged to main (Kaz: "緑になったらマージしてください")
+
+The hosted run of `b9a6625` (`review/s373-perf-fixes`: `s373-perf` and the fourteen commits of its review) is green
+in all eleven suites, the first green run of this line of work (plan, build, unit, ci, conf, conf-strict, conf-proof,
+conf-units, misc, gc, gc-knobs: https://github.com/kazhiramatsu/garnet/actions/runs/50256247147). The run before it
+(`947be9f`) was red for one reason of mine: `Program` had gained `freezeArgs` and the six `tests/*.rs` that build a
+`Program` literal had not (CLAUDE.md says so; `cargo test` does not build them, `scripts/run_unit_tests.sh` does).
+On that run `node/timers` differed once under the units build: two timers of 1 ms whose order Node decides by the
+clock (it passed in the other three profiles and in every profile of the green run).
+
+Pull request #1, main fast-forwarded `c3527b8` -> `b9a6625` (the commits the hosted run tested, as they are).
+
+What the merge does not say: "Not reviewed" of the entry above stands. And three things are decisions on record,
+each a line to change back: the freeze flow facts are off (`TSAOT_FROZEN_ELIDE_V2`), `instanceof` walks outside the
+interval (+0.95% of tsc-ts's instructions), and the tsc-ts build asks for the class fact (`TSAOT_FROZEN_CLASSES=1`
+in `scripts/build_tsc_ts_native.sh`: a guess the runtime checks, which stops the compiler where it was wrong).
+
+Next, in the order I would take them: the review that was cut off, part by part and one reviewer at a time (the
+list under "Not reviewed"); the `instanceof` slice (`docs/frozen_classes_design.md`, last section); the arena's and
+the generic `publish`'s refusals, which Kaz's soundness checker would turn into proofs for `Object.freeze` and into
+a typed call graph for the arena (his question of 2026-12-18, answered in the session: sound for all three, precise
+for `Object.freeze` and for `new K()` through a typed table, to be seen for `publish(program)`).
