@@ -2145,6 +2145,39 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
 /// Emit a class field-descriptor table + a registrar so the runtime inspector
 /// can render typed class instances structurally. For each class we list its
 /// fields in declaration order (parent fields first), with their offsets and storage kinds.
+/// What the compiler proved of a class field's contents and reads without a test, as the runtime's
+/// `ts_class_field.fact` level (0: nothing): an array or a typed array (`infer_array_facts`,
+/// `infer_typed_array_facts`), an object, or an object or undefined (`infer_param_objects_and_frozen`:
+/// `object_fields`; `maybe_undef_object_fields` and `range_mu_fields`). The proofs see the program's
+/// `StoreField`s; a store they cannot see (by key: `Object.assign`, `Reflect.set`, a computed key; and a wide
+/// body's, which stores what its parameters' facts did not test) is checked against this level where it
+/// runs (`fact_store_check`): a value that does not fit is a TypeError naming the field, where V8 stores it.
+fn field_fact_level(cid: u32, fid: u32, classes: &BTreeMap<u32, &ClassDef>) -> u32 {
+    let arr = ARRAY_FACTS.read().unwrap().field_level(cid, fid, classes);
+    if arr != ARR_NONE {
+        return arr as u32;
+    }
+    let ta = TA_FACTS.read().unwrap().field_c_fact(cid, fid, classes);
+    if ta != 0 {
+        return ta as u32;
+    }
+    let po = PARAM_OBJECTS.read().unwrap();
+    if po.is_object_field(cid, fid, classes) {
+        return FIELD_FACT_OBJECT;
+    }
+    // (`range_mu_fields` is by field id: every store of the id the program shows, whatever the receiver)
+    if po.is_maybe_undef_object_field(cid, fid, classes) || po.range_mu_fields.contains(&fid) {
+        return FIELD_FACT_OBJECT_OR_UNDEFINED;
+    }
+    0
+}
+/// ts_rt.h TS_FIELD_FACT_OBJECT / TS_FIELD_FACT_OBJECT_OR_UNDEFINED
+const FIELD_FACT_OBJECT: u32 = 3;
+const FIELD_FACT_OBJECT_OR_UNDEFINED: u32 = 4;
+/// Whether any class has a fact of field id `fid` (a wide body's store of it takes the runtime's checking store).
+fn field_has_fact_anywhere(fid: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
+    classes.keys().any(|&cid| field_fact_level(cid, fid, classes) != 0)
+}
 fn emit_class_descriptors(s: &mut String, program: &Program) {
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     // the struct's members (emit_field_chain): a redeclared field keeps the
@@ -2176,13 +2209,8 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
     for (cid, fields) in &typed {
         w.block_semi(&format!("static ts_class_field CLASS_FIELDS_{}[] =", cid), |w| {
             for (fid, kind) in fields {
-                // (an array or typed-array field's level, which the runtime's stores by key keep: `ts_class_field.fact`)
-                let arr_fact = ARRAY_FACTS.read().unwrap().field_level(*cid, *fid, &classes);
-                let fact = if arr_fact != ARR_NONE {
-                    arr_fact
-                } else {
-                    TA_FACTS.read().unwrap().field_c_fact(*cid, *fid, &classes)
-                };
+                // (the level the runtime's stores by key keep: `ts_class_field.fact`, `field_fact_level`)
+                let fact = if *kind == FieldKind::Boxed as u8 { field_fact_level(*cid, *fid, &classes) } else { 0 };
                 if fact == 0 {
                     w.line_fmt(format_args!(
                         "{{ {}u, offsetof(struct {}, f{}), {} }},",
@@ -18862,7 +18890,14 @@ fn infer_param_objects_and_frozen(
         let ctor_class = &world.ctor_class;
         let mut object_fields: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut obj_field_owners: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        if program.version >= 3 {
+        // The facts of a field's contents (an object, an object or undefined, `range_mu`) are asked for
+        // (TSAOT_OBJECT_FIELDS=1); the parameters' and the returns' facts stay. Their proof sees the program's
+        // `StoreField`s, and `Object.assign(c, { f: null })` (which TypeScript accepts for a field typed `D`),
+        // `Reflect.set` and a computed key store without one: the next `c.f.g` was a fault where V8 throws a
+        // TypeError. With the knob such a store is checked where it runs (`field_fact_level`, a TypeError at the
+        // store); without it the read keeps its test, which cost tsc-ts 0.04% of its instructions.
+        let object_fields_on = std::env::var("TSAOT_OBJECT_FIELDS").as_deref() == Ok("1");
+        if program.version >= 3 && object_fields_on {
             for c in &program.classes {
                 if obj_family.contains_key(&c.id.0) || c.is_internal_ctx {
                     continue;
@@ -18899,7 +18934,7 @@ fn infer_param_objects_and_frozen(
         }
         let mut mu_fields: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut mu_field_owners: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        if closed_receivers() && program.version >= 3 {
+        if closed_receivers() && program.version >= 3 && object_fields_on {
             for c in &program.classes {
                 if obj_family.contains_key(&c.id.0) || c.is_internal_ctx {
                     continue;
@@ -18921,7 +18956,7 @@ fn infer_param_objects_and_frozen(
                 }
             }
         }
-        let range_mu_on = std::env::var("TSAOT_RANGE_MU").as_deref() != Ok("0");
+        let range_mu_on = std::env::var("TSAOT_RANGE_MU").as_deref() != Ok("0") && object_fields_on;
         let mut range_mu_fields: BTreeSet<u32> = if range_mu_on && closed_receivers() && program.version >= 3 {
             soundness::range_mu_candidate_fields(
                 world,

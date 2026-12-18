@@ -3469,12 +3469,16 @@ enum {
   TS_FIELD_WIDE_INT32 = 5
 };
 /* `fact`: what the compiler proved of the field from the program's stores and now reads without a test
-   (emit_c.rs, "Array fields"): TS_FIELD_FACT_ARRAY_OR_NULLISH, an array, undefined or null;
-   TS_FIELD_FACT_ARRAY, an array. A store by key keeps it (struct_field_set): another value is a TypeError
-   that names the field. 0 for a field nothing is proved of. */
+   (emit_c.rs `field_fact_level`): TS_FIELD_FACT_ARRAY_OR_NULLISH, an array, undefined or null;
+   TS_FIELD_FACT_ARRAY, an array; TS_FIELD_FACT_OBJECT, a value with the object selector (`ts_is_obj`);
+   TS_FIELD_FACT_OBJECT_OR_UNDEFINED, that or undefined; a typed array's levels below. A store the proof does
+   not see keeps it (struct_field_set: by key, and a wide body's, which the emitter routes there): another
+   value is a TypeError that names the field. 0 for a field nothing is proved of. */
 enum {
   TS_FIELD_FACT_ARRAY_OR_NULLISH = 1,
   TS_FIELD_FACT_ARRAY = 2,
+  TS_FIELD_FACT_OBJECT = 3,
+  TS_FIELD_FACT_OBJECT_OR_UNDEFINED = 4,
   TS_FIELD_FACT_TA_BASE = 16,         /* 16 + elem (0..8): always TypedArray<elem> */
   TS_FIELD_FACT_TA_NULLISH_BASE = 32  /* 32 + elem (0..8): TypedArray<elem> | null | undefined */
 };

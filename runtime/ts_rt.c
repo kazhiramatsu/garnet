@@ -19445,8 +19445,8 @@ static int class_field_lookup_by_proto(ts_object* o, ts_key key, size_t* off, in
   }
   return 0;
 }
-/* A field the compiler proved to hold arrays (ts_class_field.fact): its level for a store by key, 0 for
-   any other field. g_fact_fields is set once a registered class has one. */
+/* A field the compiler proved something of (ts_class_field.fact: an array, a typed array, an object): its level
+   for a store by key, 0 for any other field. g_fact_fields is set once a registered class has one. */
 #if !TS_ISO_MODE
 static int g_fact_fields = 0;
 #endif
@@ -19465,6 +19465,16 @@ static void fact_store_check(int level, tsv v, ts_key key){
     const char* nm = ts_field_name(key);
     char msg[256];
     snprintf(msg, sizeof msg, "the typed-array field '%s' receives a value of another kind (garnet: every store the program shows stores one; TSAOT_TA_FIELDS=0 compiles without the proof)", nm ? nm : "?");
+    ts_throw_type_error_msg(msg);
+  }
+  if (level == TS_FIELD_FACT_OBJECT || level == TS_FIELD_FACT_OBJECT_OR_UNDEFINED){
+    if (ts_is_obj(v)) return;
+    if (level == TS_FIELD_FACT_OBJECT_OR_UNDEFINED && ts_is_undef(v)) return;
+    const char* nm = ts_field_name(key);
+    char msg[288];
+    snprintf(msg, sizeof msg, "the field '%s' receives %s where every store the program shows stores an object%s (garnet reads it without a test: TSAOT_OBJECT_FIELDS=1 asked for the proof)",
+             nm ? nm : "?", ts_is_undef(v) ? "undefined" : ts_is_null(v) ? "null" : ts_is_func(v) ? "a function" : "a primitive",
+             level == TS_FIELD_FACT_OBJECT_OR_UNDEFINED ? " or undefined" : "");
     ts_throw_type_error_msg(msg);
   }
   if (ts_is_indexed_array_fast(v)) return;
