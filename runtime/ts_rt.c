@@ -10084,6 +10084,12 @@ static ts_mapset_iter_entry* mapset_iter_ensure(const ts_gc_header* h){
       if (ins >= 0) g_mapset_iter_tombs--;
       tab[at] = (ts_mapset_iter_entry){ h, NULL, 1u };
       g_mapset_iter_len++;
+      /* The entry is keyed by the cell's address and leaves with the cell (gc_free_cell_payload),
+         so the cell must be visited when it dies: a young Map or Set is not otherwise (its buffers
+         are payloads, nothing of it is finalized), its entry stayed, and the next collection made at
+         that address took the dead one's order ids for its own (a for..of that deleted an entry
+         visited another twice, and the dead order array was written through). */
+      gc_young_log_once((ts_gc_header*)h);
       return &tab[at];
     }
     if (k == h) return &tab[slot];
