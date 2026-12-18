@@ -20099,6 +20099,12 @@ class Exporter {
         const sym = this.symbolOf(node.name);
         if (sym) this.moduleScopeSyms.add(sym);
       }
+      // and an enum: a closure that read it after the block read undefined (the worker entries put a root module's
+      // body in such a block, its enums with it)
+      if (ts.isEnumDeclaration(node) && !ts.isSourceFile(node.parent) && !this.isErasedConstEnum(node)) {
+        const sym = this.symbolOf(node.name);
+        if (sym) this.moduleScopeSyms.add(sym);
+      }
       if (isFunctionLike(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node)) return;
       if (ts.isVariableDeclaration(node)) {
         const list = node.parent;
