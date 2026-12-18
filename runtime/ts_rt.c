@@ -24838,6 +24838,12 @@ static tsv ta_get_key(tsv obj, ts_key key){
   if (numeric) return idx < t->length ? ta_value(t, idx) : TS_UNDEFINED;
   tsv* own = find_slot((ts_object*)t, key, 0);
   if (own) return ta_slot_value(obj, *own);
+  /* A view whose prototype is not its kind's (a subclass's instance, a relinked view): what its chain defines comes
+     before the view's own answers (a subclass's `get length()` was never called) */
+  if (TS_RT_UNLIKELY(ts_obj_proto((ts_object*)t) != g_ta_proto[t->elem])){
+    tsv found;
+    if (lookup_prop_chain(obj, ts_next_proto((ts_object*)t), key, &found)) return found;
+  }
   if (key == g_ta_k_length) return ts_num_nonnan((double)t->length);
   if (key == g_ta_k_byte_length) return ts_num_nonnan((double)t->length * g_ta_size[t->elem]);
   if (key == g_ta_k_byte_offset) return ts_num_nonnan(t->out_of_bounds ? 0.0 : (double)t->byte_offset);

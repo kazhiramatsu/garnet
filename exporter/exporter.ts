@@ -7937,7 +7937,10 @@ class Exporter {
       const base = this.lowerExpr(ctx, node.expression);
       const dst = this.newLocal(ctx, this.refKindOf(node));
       const load = this.withClassHint(this.withSlots({ kind: "LoadField", dst, obj: base, field: this.internField(node.name.text) }, this.staticSlotHint(node.expression, node.name.text)), node.expression);
-      ctx.body.push(node.name.text === "length" ? this.withViewElem(load, node.expression) : load);
+      // (a typed array's length from its cell, unless a subclass of the program redefines `length`: a getter the cell's
+      // length ignored)
+      ctx.body.push(node.name.text === "length" && !this.overriddenBuiltinMembers().get("typedarray")?.has("length")
+        ? this.withViewElem(load, node.expression) : load);
       return dst;
     }
     if (ts.isElementAccessExpression(node)) {
@@ -13839,6 +13842,7 @@ class Exporter {
     const out = new Map<string, Set<string>>();
     this.overriddenBuiltinMembersCache = out;
     const kindOf: Record<string, string> = { Map: "map", Set: "set", WeakMap: "weakmap", WeakSet: "weakset", Array: "array" };
+    for (const name of TYPED_ARRAY_ELEMS.keys()) kindOf[name] = "typedarray";
     const builtinKind = (t: ts.Type): string | undefined => {
       const seen = new Set<ts.Type>();
       const walk = (u: ts.Type): string | undefined => {
