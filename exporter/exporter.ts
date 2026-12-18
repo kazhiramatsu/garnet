@@ -576,10 +576,24 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
     };
     const kept: string[] = head;
     const moved: string[] = [];
+    // The module's own interfaces and type aliases go into the entry's body with the classes they may name (kept at
+    // the top level, `interface Graph { root: TreeNode }` was "Cannot find name 'TreeNode'"), unless something
+    // staying at the top level (an exported type, a `declare`) may name them in turn.
+    const localTypes: string[] = [];
+    let typesStayAtTop = false;
     for (const st of sf.statements) {
+      if ((ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) &&
+          !modifier(st, ts.SyntaxKind.ExportKeyword) && !modifier(st, ts.SyntaxKind.DeclareKeyword)) {
+        localTypes.push(textOf(st));
+        continue;
+      }
       if (ts.isImportDeclaration(st) || ts.isImportEqualsDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) ||
           modifier(st, ts.SyntaxKind.DeclareKeyword) || (ts.isEnumDeclaration(st) && modifier(st, ts.SyntaxKind.ConstKeyword)) ||
-          (ts.isExportDeclaration(st) && st.isTypeOnly)) { kept.push(textOf(st)); continue; }
+          (ts.isExportDeclaration(st) && st.isTypeOnly)) {
+        if (!ts.isImportDeclaration(st) && !ts.isImportEqualsDeclaration(st) && !ts.isEnumDeclaration(st)) typesStayAtTop = true;
+        kept.push(textOf(st));
+        continue;
+      }
       if (ts.isExportDeclaration(st)) {
         if (st.exportClause && ts.isNamedExports(st.exportClause) && st.exportClause.elements.length === 0 && !st.moduleSpecifier) continue;
         reject(st, st.moduleSpecifier ? "re-exports a module" : "exports bindings (its top level is the worker's body, which nothing can import)");
@@ -590,6 +604,7 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
       if (awaitsAtTop(st)) reject(st, "awaits at its top level");
       moved.push(textOf(st));
     }
+    if (typesStayAtTop) kept.push(...localTypes); else moved.unshift(...localTypes);
     const call = inGraph.has(file) ? `if (!${isWorkerExpr}) ${name}();\n` : "";
     texts.set(file, `// garnet: the module's top level is the body of ${name}, a worker's entry (docs/node_compat_design.md)\n` +
       kept.map((l) => l + "\n").join("") + `export function ${name}(): void {\n` + moved.map((l) => l + "\n").join("") + `}\n` + call);
