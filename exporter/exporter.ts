@@ -458,7 +458,7 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
           }
           const entry = resolveEntry(sf, spec);
           if (entry === undefined) throw new Error(`UNSUPPORTED construct: new Worker(...) at ${where}: no module ${spec} beside ${sf.fileName}`);
-          sites.push({ file: sf, arg, entry });
+          sites.push({ file: sf, arg, entry: path.resolve(entry) });
         }
       }
       n.forEachChild(visit);
@@ -472,14 +472,17 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
   const edits = new Map<string, Edit[]>();
   const imports = new Map<string, Set<string>>();
   for (const site of sites) {
-    const list = edits.get(site.file.fileName) ?? [];
-    edits.set(site.file.fileName, list);
+    // (every file by its absolute path: a root named by a relative path was processed twice, once with its edits and
+    // once as the root, and the program read the first, without the root's guard)
+    const key = path.resolve(site.file.fileName);
+    const list = edits.get(key) ?? [];
+    edits.set(key, list);
     list.push({ start: site.arg.getStart(site.file), end: site.arg.end, text: `${nameOf(site.entry)} as unknown as string` });
-    if (site.entry !== site.file.fileName) {
+    if (site.entry !== key) {
       let rel = path.relative(path.dirname(site.file.fileName), site.entry).replace(/\\/g, "/").replace(/\.(ts|mts|tsx)$/, ".js");
       if (!rel.startsWith(".")) rel = "./" + rel;
-      const set = imports.get(site.file.fileName) ?? new Set<string>();
-      imports.set(site.file.fileName, set);
+      const set = imports.get(key) ?? new Set<string>();
+      imports.set(key, set);
       set.add(`import { ${nameOf(site.entry)} } from "${rel}";`);
     }
   }
@@ -494,7 +497,7 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
     return out + text.slice(pos, end);
   };
   const texts = new Map<string, string>();
-  const inGraph = new Set(program.getSourceFiles().map((f) => f.fileName));
+  const inGraph = new Set(program.getSourceFiles().map((f) => path.resolve(f.fileName)));
   const rootFiles = new Set(rootNames.map((r) => path.resolve(r)));
   const isWorkerExpr = "((globalThis as unknown as { __garnet?: { isWorker?: boolean } }).__garnet?.isWorker)";
   const modifier = (n: ts.Node, kind: ts.SyntaxKind): boolean =>
@@ -617,7 +620,30 @@ function programWithWorkerEntries(program: ts.Program, rootNames: string[], opti
     },
     readFile(fileName: string) { return texts.get(fileName) ?? texts.get(path.resolve(fileName)) ?? host.readFile(fileName); },
   });
-  return { program: ts.createProgram(rootNames, options, sub), host: sub };
+  const rewritten = ts.createProgram(rootNames, options, sub);
+  // The rewrite moves a module's statements, and must not change what they mean to the checker: a rewritten file with
+  // an error its source did not have is refused here, naming the rewrite. (The driver refuses ill-typed input, and the
+  // test runners' batch export does not check types: "Cannot find name 'Job'" for a type left outside the block that
+  // took its class went through every gate, Session 374.) The sources are checked as a program of their own with the
+  // worker modules among its roots (a module named only by `new Worker` is not imported); an error is told by its code
+  // and text, which the rewrite does not change (this program has no prelude yet: what lacks one is in both).
+  const baseline = entries.every((e) => program.getSourceFile(e) !== undefined) ? program : ts.createProgram([...rootNames, ...entries], options, host);
+  const errors = (p: ts.Program, f: ts.SourceFile): ts.Diagnostic[] =>
+    [...p.getSyntacticDiagnostics(f), ...p.getSemanticDiagnostics(f)].filter((d) => d.category === ts.DiagnosticCategory.Error);
+  const errorKey = (d: ts.Diagnostic): string => `${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`;
+  for (const file of texts.keys()) {
+    const after = rewritten.getSourceFile(file);
+    const before = baseline.getSourceFile(file);
+    if (after === undefined || before === undefined) continue;
+    const known = new Set(errors(baseline, before).map(errorKey));
+    const added = errors(rewritten, after).filter((d) => !known.has(errorKey(d)));
+    if (added.length > 0) {
+      const d = added[0];
+      throw new Error(`UNSUPPORTED construct: ${file}: garnet's rewrite of a module for its workers (docs/node_compat_design.md) ` +
+        `is ill-typed where the module is not: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`);
+    }
+  }
+  return { program: rewritten, host: sub };
 }
 
 // ---- JSX (docs/jsx_react_ssr_design.md "The automatic runtime") ------------------------------------
