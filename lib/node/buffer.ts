@@ -6,6 +6,7 @@
 // latin1, ascii, utf16le, base64, base64url and hex in TypeScript.
 import { host } from "./host";
 import { codedTypeError, codedRangeError, invalidArgType } from "./errors";
+import { DOMException } from "./web/dom_exception";
 
 export type BufferEncoding = "ascii" | "utf8" | "utf-8" | "utf16le" | "utf-16le" | "ucs2" | "ucs-2" | "base64" | "base64url" | "latin1" | "binary" | "hex";
 type Encoding = "utf8" | "utf16le" | "latin1" | "ascii" | "base64" | "base64url" | "hex";
@@ -568,7 +569,31 @@ export const kMaxLength = 4294967295;
 export const kStringMaxLength = 536870888;
 export const constants = { MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: kStringMaxLength };
 export const INSPECT_MAX_BYTES = 50;
-export function atob(data: string): string { return decodeBytes(encodeString(String(data), "base64"), "latin1", 0, encodeString(String(data), "base64").length); }
+/** atob: the forgiving-base64 decode (https://infra.spec.whatwg.org/#forgiving-base64), checked as Node checks it: ASCII
+ *  whitespace is skipped, any other character outside the alphabet, an `=` before the end or more than two of them,
+ *  and a length of one past a multiple of four are an InvalidCharacterError (the lenient decode answered garbage). */
+export function atob(data: string): string {
+  const input = `${data}`;
+  let count = 0, equals = 0;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    if (c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20) continue;
+    if (c === 0x3d) {
+      count++; equals++;
+      if (equals > 2) throw new DOMException("Invalid character", "InvalidCharacterError");
+      continue;
+    }
+    const alphabet = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2f;
+    if (!alphabet || equals) throw new DOMException("Invalid character", "InvalidCharacterError");
+    count++;
+  }
+  let rest = count % 4;
+  if (!rest) rest = (count - equals) % 4;
+  else if (equals) throw new DOMException("Invalid character", "InvalidCharacterError");
+  if (rest === 1) throw new DOMException("The string to be decoded is not correctly encoded.", "InvalidCharacterError");
+  const bytes = encodeString(input, "base64");
+  return decodeBytes(bytes, "latin1", 0, bytes.length);
+}
 export function btoa(data: string): string {
   const s = String(data);
   for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 255) throw codedTypeError("ERR_INVALID_CHAR", "Invalid character");
