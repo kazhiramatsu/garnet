@@ -108,7 +108,29 @@ Rust in §315; selfhost is kept as a performance metric).
 - **A cache keyed by a class word assumes one prototype chain per word.** A class in a function has a
   prototype per evaluation: an instance of a later evaluation carries `TS_CLS_RELINKED`
   (`ts_instance_of_evaluation`) and takes the full lookup, or a site's cache answers the first evaluation's
-  method (silent, Session 363).
+  method (silent, Session 363). `instanceof` by the class's interval is such a cache: a relinked instance, a class's
+  prototype object and what `new F()` makes behind a class prototype are outside the interval and behind the
+  prototype, so the interval answers for a sized instance and the chain walk for the rest (the interval alone
+  answered false, Session 373).
+- **What a side table keeps by a cell's address leaves with the cell, and a young cell dies unvisited.** Only the
+  logged young cells are visited at their death (`gc_young_log_once`: the kinds with something to release, a large
+  cell). A Map's iteration order ids went into a table keyed by the cell's address; the dead Map's entry stayed and
+  the next Map made at that address took it (a `for..of` visited an entry twice, silent, Session 373). Whatever
+  makes such an entry logs the cell.
+- **An assumption about the whole program is held where it would break, or it is a proof; and held is not yet
+  right.** The branch's freeze facts took the frozen test off a store on a flow analysis's word, and the flow
+  missed every route it had no rule for (33 programs, silent). The class fact came back with the runtime
+  refusing the freeze that would break it (`docs/frozen_classes_design.md`): wrong became loud. The reviewer
+  that had not written it then found valid programs that stop (an arena, a `deepFreeze` over a type guard), so
+  it is asked for, not the default: a check makes a guess safe, and only a program's own runs make it a good
+  guess for that program.
+- **A formula two paths must agree on is one function.** A Map's delete hashed a reference key in `sv0_hash`, its
+  insertion in `ts_ref_hash`: one expression written twice, until one of them changed its shift and delete missed
+  every object and symbol key of an indexed collection (silent, Session 373: vue's compiler kept a helper it had
+  removed).
+- **`TS_HDR_PUBLISHED` says "another heap's" under the isolates only.** In a process without them `publish` flags
+  the cell where it is, a young one included: a collector's filter that skips the flag in both builds frees the
+  graph under its owner (Session 373).
 - **A fact about a parameter needs every call that reaches the entry, the function's own calls among them.** An argument
   the first pass could not prove was skipped, so the integer entry of a recursive function took the one outside call's
   constant for the parameter (`gcd(1071, 462)` was 147, Session 363). What is assumed of a recursive call holds only as
@@ -116,11 +138,18 @@ Rust in §315; selfhost is kept as a performance metric).
   resolve enters too: a method called through an interface, read as a value or by a computed key, a function handed to
   `map`, passed a fraction to a parameter the resolved calls gave integers, and the generic entry cut it (silent,
   Session 372). A typed call site's arguments are in the join, every other entry tests its arguments and enters the
-  function's wide entry when one does not fit (`docs/param_facts_design.md`).
+  function's wide entry when one does not fit (`docs/param_facts_design.md`). Every kind of fact has its test in
+  that entry (`emit_direct_forwarder`) and its function a wide entry: the array and typed-array facts had neither,
+  and a method called by a computed key with undefined was a fault (Session 373). And a fact found by starting from
+  "every parameter is one" and removing what a round refutes is a fact at the fixed point only: a loop that stops
+  at a bound of rounds keeps what it had not reached yet (a parameter 33 calls down a chain, a fault; Session 373).
 - **Every value with the object selector is read before its kind is known.** Generated guards take `cls` and `shape` at
   their offsets from anything `ts_is_obj` admits, so a cell that does not begin with `ts_obj_common` keeps both words zero and
   says so in a `_Static_assert` (`TS_CELL_ZERO_WORDS`). A BigInt's first limb stood there: `1n instanceof A` was true (Session 363).
   What must leave such a cell out of an object test is `ts_is_prim_cell`; `ts_is_obj` alone says "selector", not "object".
+  The property path reads the map's length and index the same way: a cell `ts_is_propbag` admits covers the prefix's
+  extent (a Symbol's ended before the index word once the size classes went to 8 bytes: the next cell's header, a
+  fault; Session 373).
 - **The runtime is a native object beside the ThinLTO units: a declaration in `ts_rt.h` is all the C
   compiler knows of a runtime function** (`docs/c_for_the_compiler_design.md`, Session 367). A function
   every path of which throws is `TS_RT_NORETURN`; the out-of-line half of a test generated code makes in
@@ -251,6 +280,18 @@ Rust in §315; selfhost is kept as a performance metric).
   no `freeze` read or spelled out) emits no frozen test on typed stores; `O[k](instance)` with `k`
   computed at run time and `O` obtained through `.constructor` is a TypeError at the freeze (V8 freezes,
   Session 362).
+- `TSAOT_FROZEN_CLASSES=1` (the tsc-ts build asks for it; `docs/frozen_classes_design.md`, Session 373): a class
+  the freeze analysis found no freeze of has no frozen test on its typed stores, and the runtime refuses to
+  freeze an instance of it: `Object.freeze` and `publish` throw a TypeError that names the class, the end of an
+  arena stops the program (V8 freezes). The analysis is a guess that this check makes safe, not a proof, which
+  is why it is not the default: a valid program can meet the refusal (what an arena makes by a route the flow
+  loses, a `publish` in a program with a generic class). The flow facts beside it (a function that freezes
+  nothing, unfrozen parameters) cannot be checked at run time and are off, not sound as built
+  (`tests/open_cases/freeze_elision/`): `TSAOT_FROZEN_ELIDE_V2=1` is for a measurement, and so is
+  `TSAOT_INSTANCEOF_INTERVAL_ONLY=1` (`instanceof` by the class interval alone).
+- A function's `prototype` replaced through `Object.defineProperty(F, "prototype", { value: inst })` is not what
+  `new F()` links (`o instanceof Base` false where V8 says true; an assignment `F.prototype = inst` is honored, or
+  stops loudly in a program of closed receivers).
 - A class extending an expression, a built-in other than the Error kinds or a value, and a class whose
   methods or static initializers capture a function's locals, is a value made at run time
   (`docs/dynamic_classes_design.md`): nothing types its instances, they are read by key. `super()` inside an

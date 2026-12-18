@@ -16542,3 +16542,106 @@ were 0.872× and 0.861× for one thread and MT respectively. Against the old exe
 were 0.761× and 0.774×. Most of the absolute gain carries over to parallel execution.
 Zod still reports different counts between one thread (35) and automatic MT (36) in
 both tsc-ts and tsrs. The output stability check compares repeats at a given width.
+
+### Session 373 (27): the review of s373-perf (Checkpoints 5 to 19): red on GitHub from its first commit; what a cut-off review left; the fixes, and the increase they cost taken back where a fact can be held at run time
+
+Kaz (2026-12-18): "ブランチs373-perfをレビューして問題なければPR作成、mainへマージしてください。問題があるようなら修正してください", and
+after the first A/B of the fixes: "増えた分を削ってください". The work is on `review/s373-perf-fixes` (worktree `build/wt_rev`),
+which starts at the branch's tip `e45ee8e`.
+
+**The branch as it was.** 21 commits over main (`c3527b8`), by another agent, +132k lines. No hosted run of it was
+green, from `ada4cc7` on (`scripts/hosted_ci.sh status <commit>`):
+
+| suite | failure | since | cause |
+|---|---|---|---|
+| conf (4 profiles) | `classes/dynamic_base_empty`: `b instanceof Base` false | the first commit | `instanceof` by the class interval alone |
+| ci | `[default-opts] class allocations do not name their sites` | the first commit | the gate's pattern (the compact allocators name the site too) |
+| gc | ASan use-after-poison in the runtime test | `5e50777` | the test rooted five cells after allocating them |
+| conf | `regexp/regexp_protocol`: a fault | `2a78c6f` | a Symbol's cell ended before the map words a property read takes from it (8-byte size classes) |
+| misc | vue: one of eight checksums | `2a78c6f` | a Map's delete and its insertion hashed a reference key by two formulas |
+
+**The review.** `/code-review` at the session's effort: an orchestrator and 46 reviewers (emit_c.rs in 11 parts,
+soundness/freeze.rs in 9, ts_rt.c in 5, removed-behavior audits, cross-file audits). The account's usage limit ended
+all of them after 32 minutes: none reported. What they left were the programs they had written to check a suspicion,
+112 distinct ones, which the next session ran on three builds (main, the tip, the tip with the fixes so far;
+`build/wt_rev/build/review/`, the three-way runner `probe3.sh`): 38 wrong at the tip, right on main and not yet
+fixed; 17 that the first four fixes had fixed; 4 wrong on main as well; 48 right everywhere. Thirteen more were
+written while fixing. All but the ones listed under "open" print what V8 prints now.
+
+**The fixes** (one commit each, each with its fixture; all but the last two are regressions of the branch):
+
+1. runtime: a Symbol's cell covers the common prefix's map words (`symbol/symbol_read_as_property_bag`); and
+   `Object.isFrozen` / `isSealed` / `isExtensible` of a Symbol (wrong on main).
+2. runtime: one hash for a reference key: `sv0_hash` calls `ts_ref_hash` (`maps_sets/delete_reference_keys`).
+3. runtime: a Map or Set with an entry in the iteration table is logged, so its death is visited and the entry
+   leaves with it; the next collection at that address took the dead one's order ids, a `for..of` that deleted an
+   entry visited another twice and the delete wrote through the dead order array
+   (`maps_sets/iteration_table_of_a_dead_collection`: 343,169 wrong walks of 400,000).
+4. runtime: the minor collection's filter skips a published cell under the isolates only; without them `publish`
+   flags the cell where it is and the next minor collection freed the graph (`modules/published_graph_young`).
+5. runtime: a BigInt behind a key typed `{}` is a key by value in the typed probes (on main for a direct key; the
+   branch brought it to generic code; `maps_sets/bigint_behind_object_type_key`).
+6. tests: the runtime test's roots, the default-optimizations gate's pattern.
+7. analyzer: `x instanceof C` walks the chain where the class word is outside the interval, as on main, the
+   interval first (`classes/instanceof_{class_in_function,prototype_object,dynamic_derived}`).
+8. analyzer: the whole-program freeze facts off by default (33 programs: a frozen object's store went through),
+   nine routes as fixtures (`objects/frozen_store_*`), all of them in `tests/open_cases/freeze_elision/`.
+9. analyzer: a parameter's fact is a fixed point or nothing: the typed-array facts stopped at 16 rounds and the
+   parameter-object facts at 32 with what they had (NaN 20 calls down a chain, a fault 40 calls down;
+   `functions/deep_call_chain_param_facts`).
+10. analyzer: the generic entry tests an array or typed-array fact of a parameter and takes the wide entry
+    (`c[k](undefined)` was a fault; `classes/computed_key_array_argument`).
+11. analyzer: a typed-array loop's index read before the body defines it is no `i + off` index (it read
+    `a[i + 1]`, unclamped; `stdlib/typed_array_loop_carried_index`).
+12. analyzer: `typeof x === "bigint"` was the constant false (on main; `operators/typeof_bigint_test`).
+
+**What the fixes cost, and what came back.** tsc-ts, TypeScript 6.0.3 compiler project, one thread, plain builds
+(`scripts/tsc_ts_insn_ab.sh`, 5 to 9 rounds, outputs identical every time), against the tip:
+
+| tree | instructions | cycles |
+|---|---:|---:|
+| the fixes | +1.82% | +1.2 to +1.4% |
+| ... with the unsound flow facts on again (`TSAOT_FROZEN_ELIDE_V2=1`) | +1.10% | -0.3% |
+| the fixes, and tsc-ts built with the class fact, enforced (below): what is committed | +1.11% | +0.56% |
+| ... with the interval-only `instanceof` (`TSAOT_INSTANCEOF_INTERVAL_ONLY=1`, unsound) | +0.23% | +0.3% |
+
+- **The class fact, held at run time, for a program that asks** (`TSAOT_FROZEN_CLASSES=1`,
+  `docs/frozen_classes_design.md`): `never_frozen_classes` alone, with the runtime refusing to freeze an instance
+  of such a class (`Object.freeze` and `publish`: a TypeError that names the class; the end of an arena: the
+  program stops), and the exporter taking out of the set every class the static type of a freeze's argument
+  admits (`freezeArgs`). Frozen tests in tsc-ts's C 11,735 -> 4,292 (the flow facts: 2,135); no refusal in the
+  five projects in four modes. `scripts/build_tsc_ts_native.sh` asks for it; without the knob every store keeps
+  its test, as on main, and that is the default for a reason the next paragraph gives.
+- **The review of that change** (an agent that had not written it, 24 programs): no silent store. But valid
+  programs that stop: what a shared worker's arena makes by a route the flow loses (a default parameter, a table
+  filled on first use, a hook: there is no type to fall back on), a `deepFreeze` over a type guard, a class made
+  at run time, a `publish` in a program with a generic class. The type rule's gaps and two bugs of the flow are
+  fixed (a proven class read as "not undefined"; with `TSAOT_CLASS_INDEX=0` no table but the tests gone; a
+  publish that refused a cell it only kept), the arena's and the generic `publish` are not: so the fact is asked
+  for, `tests/frozen_classes_gate.sh` (in `gate.sh unit`) holds the refusal and the default. And how much of a
+  guess the flow is: it read constructors' function ids as class ids, so a `new K()` of a class value allocated
+  nothing; read right (`TSAOT_FROZEN_DYNAMIC_NEW=1`) 646 of tsc-ts's 681 classes go. The guess tsc-ts was
+  measured with is kept, the runtime's refusal is what stands behind it. The flow facts stay off: nothing at
+  run time can check them for less than the test they replace.
+- **`instanceof`** is what is left: +0.95% of the instructions, a compare and a branch on every test that fails
+  (is the word outside the interval a plain index, or one to walk), 3,682 tests in tsc-ts. The proofs on the true
+  side were measured with a walk that refuses a yes for a non-instance (-0.04%, not kept). The second compare goes
+  only with "nothing but an instance stands behind a class prototype" as a fact the runtime holds, a slice of its
+  own (the last section of the design note: the routes to stop, what `fn_prototype_assigned` covers already).
+
+**Verified.** `gate.sh local` with the new fixtures (default and strict) and the benchmark budgets; the fixtures
+under the proof-check build; the runtime tests plain and under ASan with a collection at every allocation; 44 Rust
+tests; `scripts/tsc_ts_up_same.sh` tip against the final build: 25/25 the same (five projects: fixed ranges, shared
+queue, one thread, four checkers, counts). The hosted run: see below.
+
+**Not reviewed.** No reviewer finished, so no part of the 132k lines has a completed review; what is fixed is what
+the hosted runs showed and what 46 reviewers had time to probe in half an hour. The density (a dozen distinct
+defects, most silent) says there is more. Where I would look first: the parameter-object facts (they read the
+callable flow's `has_proto_mutation` and `field_written_on_top`, which are computed only when the flow runs, and
+were written by the author of the freeze analysis); the bounded loops left in `soundness/` (all under the knob
+now); the isolates (`TS_ISO_MODE`: no reviewer of per-isolate state reported); the compact cells' extension table;
+the string builder and the Latin-1 narrowing.
+
+**Open, found on the way (all on main as well).** `Object.defineProperty(F, "prototype", { value: inst })` is not
+what `new F()` links (`o instanceof Base` false); `Object.getOwnPropertyNames` of a Map with an expando is empty;
+a number field read off a non-instance behind `any` is NaN where V8 has undefined (the known typed-mode trust).
