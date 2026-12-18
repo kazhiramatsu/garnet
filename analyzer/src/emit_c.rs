@@ -410,6 +410,9 @@ fn emit_program_with_string_plans(
     let _table = ClassTable::new(&program.classes);
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     set_class_dfs(&program.classes);
+    VIEWS_MAY_SHRINK.with(|v| {
+        v.set(program.fields.iter().any(|f| matches!(f.name.as_deref(), Some("transfer") | Some("transferToFixedLength") | Some("resize"))))
+    });
     set_param_class_hints(program);
     set_closed_receivers(program.closed_receivers.closed);
     set_closed_no_proto_escape(closed_receivers() && !program_uses_get_proto_of(program));
@@ -3340,7 +3343,16 @@ fn ta_hoist_enabled() -> bool {
             std::env::var("TSAOT_TA_HOIST").as_deref(),
             Ok("0") | Ok("false") | Ok("no") | Ok("off")
         )
-    })
+    }) && !VIEWS_MAY_SHRINK.with(|v| v.get())
+}
+thread_local! {
+    /// A view's length or bytes can go away under a running loop: the program names `transfer` or
+    /// `transferToFixedLength` (the bytes are freed, every view of the buffer is emptied) or `resize` (a
+    /// length-tracking view shrinks). A loop that hoists a view's length and data pointer and calls
+    /// something that does one of those read and wrote freed memory (silently; before s373-perf the hoisted
+    /// paths read `_tah->data`, NULL after a transfer, and faulted). Such a program keeps every access
+    /// per use. `grow` only lengthens a view, which a hoisted length answers by the slow path.
+    static VIEWS_MAY_SHRINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// TSAOT_IMUL_INLINE=0 keeps `Math.imul` a runtime call (the parity oracle).
