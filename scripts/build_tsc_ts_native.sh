@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build vercel-labs/tsc-ts (a TypeScript port of tsgo) with garnet, one thread:
+# Build vercel-labs/tsc-ts (a TypeScript port of tsgo) with Garnet.
+# TSAOT_THREADS=1 selects OS threads with independent isolates. This is the
+# default for the upstream entry on Apple Silicon. TSAOT_THREADS=0 selects fork.
 # benchmarks/tsc_ts_native/README.md, docs/tsc_ts_native_design.md.
 #   usage: scripts/build_tsc_ts_native.sh <tsc-ts checkout> [work-directory]
 # The checkout is left unchanged: its packages/tsc-ts/src is copied next to
@@ -9,8 +11,7 @@
 # reports; the README there). TSAOT_TSC_TS_PATCHES=0 builds the sources as
 # they are. TSAOT_TSC_TS_ENTRY=<dir> takes the garnet entry and its tsconfig
 # from <dir>/garnet and <dir>/tsconfig.json instead: another revision of tsc-ts
-# has another entry (benchmarks/tsc_ts_native/upstream is the one for
-# upstream's current sources, built without the patches).
+# has another entry (benchmarks/tsc_ts_native/upstream uses its own patches).
 # The build is profile-guided (docs/pgo_design.md): an instrumented build is
 # trained on the TypeScript compiler project (build/typescript_603) and the
 # profile, written to <work>/default.pgo, guides the final build. TSAOT_PGO=off
@@ -25,6 +26,14 @@ fi
 CHECKOUT="$(cd "$1" && pwd)"
 PKG="$CHECKOUT/packages/tsc-ts"
 test -f "$PKG/src/main.ts"
+# Keep the historical entry and custom worker configurations unchanged.
+# The upstream parser can reuse its threads and their published graphs for
+# checking. runtime_flags.sh selects the isolate ABI for both compilers.
+if [[ -z "${TSAOT_THREADS:-}" && -z "${TSAOT_ISO_MODE:-}" && -z "${TSAOT_ISOLATE:-}" &&
+      "${TSAOT_TSC_TS_ENTRY:-}" -ef "$ROOT/benchmarks/tsc_ts_native/upstream" &&
+      "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
+  export TSAOT_THREADS=1
+fi
 mkdir -p "${2:-$ROOT/build/tsc_ts_native}"
 WORK="$(cd "${2:-$ROOT/build/tsc_ts_native}" && pwd)"
 SOURCE="$WORK/source"
@@ -54,7 +63,7 @@ if [[ "${TSAOT_TSC_TS_PATCHES:-1}" != "0" ]]; then
   for patch_file in "$PATCH_DIR"/*.patch; do
     [[ -e "$patch_file" ]] || continue
     if ! patch --no-backup-if-mismatch -p3 -s -N -d "$SOURCE" < "$patch_file" > "$WORK/patch.log" 2>&1; then
-      echo "the tsc-ts patch $(basename "$patch_file") does not apply to $CHECKOUT (the patches are against c002e8e; TSAOT_TSC_TS_PATCHES=0 builds without them):" >&2
+      echo "the tsc-ts patch $(basename "$patch_file") does not apply to $CHECKOUT (check the entry's base revision; TSAOT_TSC_TS_PATCHES=0 builds without patches):" >&2
       cat "$WORK/patch.log" >&2
       exit 1
     fi
@@ -101,8 +110,12 @@ elif os.environ.get("TSAOT_NATIVE_COLD_O0") == "1":
 (file.parent.parent if units else file.parent).joinpath("optimization_exceptions.json").write_text(json.dumps(exceptions, indent=2) + "\n")
 file.write_text(code)
 PY
-CC="${TSAOT_HOST_CC:-cc -O2 -g -fno-omit-frame-pointer}"
-GEN_CC="${TSAOT_NATIVE_CC:-cc -O0 -g -fno-omit-frame-pointer}"
+# Keep optimizations enabled in the generated checker, including the PGO use
+# pass. units.sh still compiles cold functions and module initialization separately.
+DEFAULT_CC="cc -O2 -g -fomit-frame-pointer"
+if [[ "$(uname -s)" == Darwin ]]; then DEFAULT_CC="cc -O2 -gline-tables-only -fomit-frame-pointer"; fi
+CC="${TSAOT_HOST_CC:-$DEFAULT_CC}"
+GEN_CC="${TSAOT_NATIVE_CC:-$DEFAULT_CC}"
 TSAOT_USE_MIMALLOC="${TSAOT_USE_MIMALLOC:-1}"
 TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/runtime_flags.sh"
@@ -170,14 +183,16 @@ case "$PGO" in
     TRAIN="${TSAOT_PGO_TRAIN:-}"
     if [[ -z "$TRAIN" ]]; then
       TS_SRC="$ROOT/build/typescript_603/source"
-      # Without the record of its runs upstream's sources keep (TSC_TS_CACHE=0). (The second run had `--fast`
-      # while the benchmark's patches had that option: `patches/retired/0017`.)
+      # Bypass the disk cache for both runs. Train the fast checker as well
+      # when building the revision that includes that option.
+      CHECK_FLAGS="--checkers 1"
+      if [[ -f "$SOURCE/src/compiler/fast-mode.ts" ]]; then CHECK_FLAGS="--singleThreaded --fast"; fi
       LIB="${TSC_TS_LIB_DIR:-$(ls -d "$CHECKOUT"/node_modules/@scriptc/cli-*/dist/lib/typescript/lib 2>/dev/null | head -1)}"
       if [[ ! -f "$TS_SRC/src/compiler/tsconfig.json" || -z "$LIB" ]]; then
         echo "[pgo] no training workload at hand: the TypeScript compiler project ($TS_SRC/src/compiler) and its lib directory (TSC_TS_LIB_DIR, or the checkout's @scriptc package) are needed; set TSAOT_PGO_TRAIN='<command>' or TSAOT_PGO=off" >&2
         exit 1
       fi
-      TRAIN="cd '$TS_SRC' && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --outDir '$WORK/pgo/out' > /dev/null && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --noEmit > /dev/null"
+      TRAIN="cd '$TS_SRC' && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false --checkers 1 --outDir '$WORK/pgo/out' > /dev/null && TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR='$LIB' \"\$TSAOT_PGO_BIN\" -p src/compiler/tsconfig.json --composite false --incremental false --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false $CHECK_FLAGS --noEmit > /dev/null"
     fi
     native_build "$(tsaot_pgo_gen_flags "$WORK/pgo/raw")" "$WORK/tsc-ts.pgo-gen" "$WORK/pass_gen"
     echo "[pgo] training run: $TRAIN"

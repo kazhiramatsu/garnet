@@ -5,6 +5,13 @@ function fails(f: () => unknown): string { try { f(); return "ok"; } catch (e) {
 function hex(b: Uint8Array): string { return Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join(""); }
 function main(): void {
   const out: string[] = [];
+  // Widen Latin-1 across vector and tail boundaries at an odd offset.
+  const latin = "ab\x00\x80\xff135".repeat(10);
+  for (const room of [0, 1, 63, 64, 65, 66, 127, 128, 129, 133, 170]) {
+    const target = Buffer.alloc(176).fill(0x5a);
+    const written = target.write(latin, 3, room, "utf16le");
+    out.push([written, target.toString("hex")].join("|"));
+  }
   const b = Buffer.from("héllo wörld", "utf8");
   out.push([b.length, hex(b), b.toString(), b.toString("hex"), b.toString("base64"), b.toString("latin1").length, b.toString("utf8", 1, 3), Buffer.from("aGk=", "base64").toString(), Buffer.from("6869", "hex").toString(), Buffer.from("hi", "utf16le").toString("hex"), Buffer.from("ff00zz", "hex").length].join("|"));
   out.push([b instanceof Buffer, b instanceof Uint8Array, Buffer.isBuffer(b), Buffer.isBuffer(new Uint8Array(1)), Buffer.isBuffer("x"), Buffer.isEncoding("UTF-8"), Buffer.isEncoding("nope"), Buffer.byteLength("héllo"), Buffer.byteLength("aGk=", "base64"), Buffer.byteLength(b), typeof Buffer.poolSize].join("|"));

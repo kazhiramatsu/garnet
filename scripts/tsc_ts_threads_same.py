@@ -22,8 +22,9 @@ those patches as first written, which then reported nothing, with status 0, for 
   with one was left out of what is queued ahead, as one with a large library is), and of 4 MB that are one
   string literal each (a thread's load was its text in bytes: a megabyte is 1.5 ms of a literal and 20 ms of
   statements). In both the ninth thread took every chunk queued ahead, 36 of 44 files and 142 of 152, the
-  parse took 2.5 to 3.5 times as long, and in one the thread's region filled and it died: the busiest parse
-  thread's chunks of several files against an even share, and the files parsed on the main thread. And one
+  parse took 2.5 to 3.5 times as long, and in one the thread's region filled and it died. Check the files
+  parsed on the main thread and worker failures with the full ES2022 libraries. Separately check the
+  busiest parse thread against an even share with the library dependencies queued up front. And one
   such literal on four threads of which two load `lib.dom.d.ts` and `lib.webworker.d.ts` (the literal's
   thread left out as well, the fourth took every chunk);
 - every one of them with workers that cannot be forked (TSAOT_WORKER_FORK_FAIL, the runtime's test hook:
@@ -181,16 +182,21 @@ class Gate:
                 for extra in v[2:]:
                     print(f'      [{extra}]')
 
-    def both(self, name, make, args, extract=None, env=None, runs=1, **kw):
+    def both(self, name, make, args, extract=None, env=None, runs=1, check_trace=None, **kw):
         """ORACLE and CANDIDATE on trees of their own; `extract` adds something read off stdout and stderr. With
         `runs`, each runs that many times on its tree and the last run is the one compared (an incremental
-        program's second build)."""
+        program's second build). An invariant on the candidate trace must hold even when the
+        oracle has the same scheduling problem."""
         found = []
         for binary in (self.a.oracle, self.a.candidate):
             root = self.tree(name, make, **kw)
             for _ in range(runs):
                 code, out, err = run(binary, root, args, self.a.lib, env)
-            found.append((code, out) if extract is None else (code, extract(out, err)[0], extract(out, err)[1]))
+            found.append((code, out) if extract is None else (code, *extract(out, err)))
+        if check_trace is not None:
+            failure = check_trace(err)
+            if failure:
+                found[1] += (failure,)
         self.report(name, found[0], found[1])
 
     def candidate_as_oracle(self, name, make, args, variants, **kw):
@@ -208,23 +214,21 @@ def parsed_on_main(out, err):
 
 
 def parse_threads(takers):
-    """An extractor: the diagnostics; the files the main thread parsed, the parse threads that failed, and
-    whether the busiest parse thread's chunks of several files (the timeline's `chunk from pN: K files` with K
-    of 2 or more) are within one and a half times an even share over `takers` threads, and one. `takers` is
-    how many of the case's parse threads can take such chunks: all of them, less those with a large library.
-    A library or a large file is a chunk of its own, and which thread is free for the next of those is a
-    matter of timing; the chunks of several files are handed out while the config is read or before a build
-    info is, as the code decides."""
-    def extract(out, err):
+    """Limit multi-file chunks on the busiest worker to 1.5 times an even share plus one.
+    Workers blocked by large libraries are excluded from the number of available takers."""
+    def check(err):
         per = {}
         for m in re.finditer(r'chunk from p(\d+): (\d+) files', err):
             if int(m.group(2)) >= 2:
                 per[m.group(1)] = per.get(m.group(1), 0) + 1
         total = sum(per.values())
+        if total == 0:
+            return 'no multi-file chunk in the timeline'
         even = -(-total // takers)
-        spread = 'no chunk of several files in the timeline' if total == 0 else str(max(per.values()) <= 3 * even // 2 + 1)
-        return out, parsed_on_main(out, err)[1] + f', the busiest parse thread near an even share of the chunks of several files: {spread}'
-    return extract
+        limit = 3 * even // 2 + 1
+        if max(per.values()) > limit:
+            return f'multi-file chunks per worker {per}, limit {limit} for {takers} takers'
+    return check
 
 
 def checkers_line(out, err):
@@ -255,6 +259,16 @@ def main():
     timeline = {'TSC_TS_CHECKERS_TRACE': '1', 'TSC_TS_TIMELINE': '1', 'TSC_TS_PARSE_THREADS': '9'}
     four = dict(timeline, TSC_TS_PARSE_THREADS='4')
     rebuilt = dict(runs=2, mid=144, incremental=True, tsBuildInfoFile='./x.tsbuildinfo')
+
+    def roots(name, *, blocked=(), **kw):
+        env, takers = (four, 2) if blocked else (timeline, 9)
+        g.both(name, large_roots, PROJECT, parsed_on_main, env, libs=blocked + ('es2022',), **kw)
+        # An idle worker can load a dozen short ES2022 reference batches after all the root
+        # chunks have already been assigned. The timeline counts both. Repeat with the same
+        # roots and large libraries but a closed set of small libraries, all queued at startup.
+        g.both(name + ' [root distribution]', large_roots, PROJECT, parsed_on_main, env,
+               libs=blocked + ('es5', 'decorators', 'decorators.legacy'), check_trace=parse_threads(takers), **kw)
+
     cases = {
         'incremental_global_two_checkers': lambda: g.both('incremental_global_two_checkers', shared_module_with_a_global, PROJECT + ['--checkers', '2'], incremental=True),
         'incremental_global_default': lambda: g.both('incremental_global_default', shared_module_with_a_global, PROJECT, incremental=True),
@@ -266,11 +280,11 @@ def main():
         'errors_in_every_file': lambda: g.both('errors_in_every_file', errors_in_every_file, PROJECT, parsed_on_main, trace),
         'errors_in_every_file_no_fork': lambda: g.candidate_as_oracle('errors_in_every_file_no_fork', errors_in_every_file, PROJECT, fails),
         'bound_by_a_library': lambda: g.both('bound_by_a_library', bound_by_a_library, PROJECT + ['--extendedDiagnostics'], checkers_line),
-        'large_roots': lambda: g.both('large_roots', large_roots, PROJECT, parse_threads(9), timeline),
-        'large_roots_incremental': lambda: g.both('large_roots_incremental', large_roots, PROJECT, parse_threads(9), timeline, **rebuilt),
-        'literal_roots': lambda: g.both('literal_roots', large_roots, PROJECT, parse_threads(9), timeline, literal=4000000),
-        'literal_roots_incremental': lambda: g.both('literal_roots_incremental', large_roots, PROJECT, parse_threads(9), timeline, literal=4000000, **rebuilt),
-        'literal_four_threads': lambda: g.both('literal_four_threads', large_roots, PROJECT, parse_threads(2), four, literal=4000000, large=1, libs=('dom', 'webworker', 'es2022')),
+        'large_roots': lambda: roots('large_roots'),
+        'large_roots_incremental': lambda: roots('large_roots_incremental', **rebuilt),
+        'literal_roots': lambda: roots('literal_roots', literal=4000000),
+        'literal_roots_incremental': lambda: roots('literal_roots_incremental', literal=4000000, **rebuilt),
+        'literal_four_threads': lambda: roots('literal_four_threads', literal=4000000, large=1, blocked=('dom', 'webworker')),
         'large_roots_no_fork': lambda: g.candidate_as_oracle('large_roots_no_fork', large_roots, PROJECT, fails),
     }
     only = [n for n in a.only.split(',') if n]

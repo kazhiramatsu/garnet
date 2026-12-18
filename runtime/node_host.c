@@ -2621,7 +2621,23 @@ static tsv nh_write_string(tsv* a, int n){
   const uint8_t* b16 = x.data && (x.flags & TS_STR_FLAG_UTF16) ? (const uint8_t*)x.data : NULL;
   if (kind == 1){
     uint32_t units = room / 2u; if (units > x.len) units = x.len;
-    if (b8){ for (uint32_t i = 0; i < units; i++){ out[2*i] = b8[i]; out[2*i + 1] = 0; } }
+    if (b8){
+      uint32_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+      /* Widen before storing. Clang otherwise interleaves the bytes and
+         zeros with ST2, costly for the scanner's whole-file writes.
+         Byte stores also work at odd Buffer offsets. */
+      for (; i + 32u <= units; i += 32u){
+        uint8x16_t lo = vld1q_u8(b8 + i), hi = vld1q_u8(b8 + i + 16u);
+        uint8_t* dst = out + 2u*i;
+        vst1q_u8(dst,       vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(lo))));
+        vst1q_u8(dst + 16u, vreinterpretq_u8_u16(vmovl_high_u8(lo)));
+        vst1q_u8(dst + 32u, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(hi))));
+        vst1q_u8(dst + 48u, vreinterpretq_u8_u16(vmovl_high_u8(hi)));
+      }
+#endif
+      for (; i < units; i++){ out[2*i] = b8[i]; out[2*i + 1] = 0; }
+    }
     else if (b16){ memcpy(out, b16, (size_t)units * 2u); }
     else { for (uint32_t i = 0; i < units; i++){ uint16_t cu = ts_str_cu_at_view(x, i); out[2*i] = (uint8_t)cu; out[2*i + 1] = (uint8_t)(cu >> 8); } }
     w = units * 2u;

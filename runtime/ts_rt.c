@@ -7,7 +7,13 @@
 #include "json_core.c"
 #include "ts_ieee754.c"   /* Math's transcendental functions, V8's implementations */
 
+/* LLVM installs its own atexit writer in a profile-generating executable.
+   process.exit must run that writer, even when no runtime probes are active. */
+#ifdef TSAOT_PGO_GENERATE
+static int g_has_atexit_hooks = 1;
+#else
 static int g_has_atexit_hooks = 0;
+#endif
 int ts_has_atexit_hooks(void){ return g_has_atexit_hooks; }
 
 #if TS_ISO_MODE
@@ -147,9 +153,11 @@ static void gc_freed_reached(ts_gc_header* h){
 static size_t g_young_fresh_bytes = 0;
 static size_t g_young_cap_bytes = (size_t)16u * 1024u * 1024u;
 #endif
-/* Whether the environment chose the young budget (the cell count or the bytes) or the payload
-   budget: a shared worker then keeps it, instead of its own larger one (ts_worker_fork_ex). */
-static int g_young_budget_env = 0, g_payload_budget_env = 0;
+/* Any of these three limits triggers a collection. A caller can pin
+   each independently. The default pair is 16 MiB and 262144 cells. */
+#define GC_YOUNG_BYTES_PER_CELL 64u
+static int g_young_cells_env = 0, g_young_bytes_env = 0, g_payload_budget_env = 0;
+static int g_gc_trace = 0;
 /* Payload bytes (malloc'd element, property and table buffers) grown since
    the last minor collection. They are outside the cells' byte count, so a
    loop that only drops large containers would never trigger a collection
@@ -875,6 +883,11 @@ static char* gc_space_refill_z(gc_pclass* classes, uint8_t state, unsigned cls, 
   gc_block* b = &g_blocks[bi];
   if (!g_block_take_fresh){
     memset(b, 0, sizeof(*b));
+    /* A worker can return this block without a final collection. Its
+       allocation bits would let a conservative stack word keep and scan
+       an unallocated cell in the new size class. Sized runs can still
+       contain the previous owner's bytes until each cell is handed out. */
+    if (state == GC_BLK_CELL) memset(gc_alloc_bits(bi), 0, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS);
     memset(gc_block_bitmap(bi), 0, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS);
   }
   b->state = state; b->cls = (uint8_t)cls; b->epoch = g_payload_epoch;
@@ -1925,6 +1938,8 @@ static void ts_mem_stats_init(void){
 static void gc_config_init_once(void){
   prof_pc_init();
   ts_mem_stats_init();
+  const char* trace = getenv("TSAOT_GC_TRACE");
+  g_gc_trace = trace && trace[0] == '1';
   size_t yt = 262144u, yc = (size_t)16u * 1024u * 1024u, pb = 0, ft = (size_t)512u * 1024u * 1024u;
   {
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
@@ -1940,16 +1955,20 @@ static void gc_config_init_once(void){
   if (young && young[0]){
     char* end = NULL;
     unsigned long long v = strtoull(young, &end, 10);
-    if (end != young){ yt = (size_t)(v ? v : 1); g_young_budget_env = 1; }
+    if (end != young){ yt = (size_t)(v ? v : 1); g_young_cells_env = 1; }
   }
   const char* nbytes = getenv("TSAOT_GC_NURSERY_BYTES");
   if (nbytes && nbytes[0]){
     char* end = NULL;
     unsigned long long v = strtoull(nbytes, &end, 10);
-    if (end != nbytes && v){ yc = (size_t)v; g_young_budget_env = 1; }
+    if (end != nbytes && v){ yc = (size_t)v; g_young_bytes_env = 1; }
     if (yc < ((size_t)256u << 10)) yc = (size_t)256u << 10;
   }
-  pb = yc * 16u;
+  /* Increasing just the nursery used to leave the 16 MiB cell
+     trigger in place, even on workers with larger private heaps. */
+  if (!g_young_cells_env && yc / GC_YOUNG_BYTES_PER_CELL > yt)
+    yt = yc / GC_YOUNG_BYTES_PER_CELL;
+  pb = yc > SIZE_MAX / 16u ? SIZE_MAX : yc * 16u;
   const char* pbudget = getenv("TSAOT_GC_PAYLOAD_BUDGET_BYTES");
   if (pbudget && pbudget[0]){
     char* end = NULL;
@@ -4413,7 +4432,20 @@ static void ts_array_set_length(tsv arr, uint32_t newlen){
   array_ensure_cap(a, newlen);   /* [old, cap) already holds holes */
   a->len = newlen;
 }
+/* As with array literals, keep a short fixed-length Array(n)'s elements
+   in the cell. Growth copies them out in array_ensure_cap. The collector
+   gets the extent from the allocation, and array_uses_inline excludes
+   this tail from payload marking and card tracking. */
+#define TS_ARRAY_COMPACT_MAX 64u
 static tsv ts_new_array_impl(uint32_t len, int pretenured){
+  if (len > TS_ARRAY_INLINE_CAP && len <= TS_ARRAY_COMPACT_MAX){
+    size_t sz = ts_array_cell_bytes(len);
+    ts_array* a = pretenured ? gc_alloc_pretenured(sz, TS_KIND_ARRAY) : gc_alloc(sz, TS_KIND_ARRAY);
+    ts_array_init_header(a);
+    a->len = len; a->cap = len; a->data = ts_array_cell_elements(a);
+    array_fill_holes(a->data, len);
+    return ts_obj(a);
+  }
   ts_array* a = pretenured
     ? gc_alloc_pretenured(sizeof(ts_array), TS_KIND_ARRAY)
     : gc_alloc(sizeof(ts_array), TS_KIND_ARRAY);
@@ -4422,20 +4454,7 @@ static tsv ts_new_array_impl(uint32_t len, int pretenured){
   return ts_obj(a);
 }
 tsv ts_new_array(uint32_t len){ return ts_new_array_impl(len, 0); }
-/* An array whose elements live in the cell: one allocation for the cell and `len` slots (the regexp
-   result arrays, otherwise a cell plus an element payload each), for lengths above the base inline
-   capacity and within the small cells. array_uses_inline holds for it, so growth copies the elements
-   out and the collector marks no payload, as for a smaller inline array (shift moves the elements of an
-   inline array); the cell's size is its allocation's, which nothing recomputes from the kind. */
-#define TS_ARRAY_COMPACT_MAX 64u
-tsv ts_new_array_compact(uint32_t len){
-  if (len <= TS_ARRAY_INLINE_CAP || len > TS_ARRAY_COMPACT_MAX) return ts_new_array(len);
-  ts_array* a = gc_alloc(ts_array_cell_bytes(len), TS_KIND_ARRAY);
-  ts_array_init_header(a);
-  a->len = len; a->cap = len; a->data = ts_array_cell_elements(a);
-  array_fill_holes(a->data, len);
-  return ts_obj(a);
-}
+tsv ts_new_array_compact(uint32_t len){ return ts_new_array(len); }
 tsv ts_new_array_pretenured(uint32_t len){ return ts_new_array_impl(len, g_pretenure_ctors != 0); }
 /* An array literal's array (ts_rt.h): the elements stored by the allocation, one call where a
    literal paid an allocation and a checked store per element. Up to TS_ARRAY_INLINE_CAP elements in the base
@@ -7640,19 +7659,25 @@ static int ts_string_extendable_parent(tsv lhs, uint32_t result_flags,
   *parent_out = parent_v;
   return 1;
 }
-/* Whether concatenating onto `lhs` should promote to a growable BUFFER.
-   Only the live tail of an existing BUFFER (linear growth after overflow) or a
-   flat string that already went through two chained concats (CONCAT2) starts a
-   BUFFER; one-shot, two-shot, and forked concats stay single exact flat cells. */
-static inline int ts_string_wants_builder(tsv lhs){
+/* A complete view of a UTF-16 append buffer can keep its storage width. Looking for
+   a narrower representation in the growing prefix on every append is quadratic.
+   Shorter prefixes and slices still use their own contents to choose a width. */
+static inline int ts_string_is_buffer_tail(tsv lhs){
   if (!ts_is_heap_str(lhs)) return 0;
   const ts_string* s = ts_str_ptr_typed(lhs);
-  if (s->flags & TS_STR_FLAG_CONCAT2) return 1;
   if ((s->flags & TS_STR_FLAG_VIEW) && s->offset == 0 && ts_is_heap_str(s->parent)){
     const ts_string* p = ts_str_ptr_typed(s->parent);
     return (p->flags & TS_STR_FLAG_BUFFER) != 0 && s->len == p->len;
   }
   return 0;
+}
+/* Whether concatenating onto `lhs` should promote to a growable BUFFER.
+   Only the live tail of an existing BUFFER (linear growth after overflow) or a
+   flat string that already went through two chained concats (CONCAT2) starts a
+   BUFFER; one-shot, two-shot, and forked concats stay single exact flat cells. */
+static inline int ts_string_wants_builder(tsv lhs){
+  if (ts_is_heap_str(lhs) && (ts_str_ptr_typed(lhs)->flags & TS_STR_FLAG_CONCAT2)) return 1;
+  return ts_string_is_buffer_tail(lhs);
 }
 static inline uint32_t ts_string_next_concat_flag(tsv lhs){
   if (ts_is_heap_str(lhs) && (ts_str_ptr_typed(lhs)->flags & TS_STR_FLAG_CONCAT1))
@@ -8252,7 +8277,7 @@ static void ts_fmt_num(double d, char* buf, size_t n){
   if (d == 1.0/0.0) { snprintf(buf,n,"Infinity"); return; }
   if (d == -1.0/0.0) { snprintf(buf,n,"-Infinity"); return; }
   /* small integers: exact decimal via fast itoa */
-  if (d == (double)(long long)d && d < 9e15 && d > -9e15) { ts_i64_to_str((long long)d, buf); return; }
+  if (ts_fits_decimal_i64(d)) { ts_i64_to_str((long long)d, buf); return; }
   char out[64];
   int o = 0;
   if (d < 0){ out[o++] = '-'; d = -d; }
@@ -8778,7 +8803,7 @@ tsv ts_to_string_template(tsv v){
    results below the builder threshold take this path; longer ones keep the
    general path and its append history. docs/string_concat_fast_paths_design.md */
 static int ts_int_digits(double d, char* buf, uint32_t* len){
-  if (!(d == (double)(long long)d && d < 9e15 && d > -9e15)) return 0;
+  if (!ts_fits_decimal_i64(d)) return 0;
   *len = (uint32_t)ts_i64_to_str((long long)d, buf);
   return 1;
 }
@@ -8790,7 +8815,7 @@ static int ts_add_str_int_fast(tsv s, const char* digits, uint32_t nl, int digit
   uint32_t n = (uint32_t)n64;
   uint32_t flags = x.flags & TS_STR_FLAG_UTF16;
   int all_ascii = !!(x.flags & TS_STR_FLAG_ASCII);
-  if (flags && x.data && ts_str_utf16_range_latin1(x, 0, x.len, &all_ascii)) flags = 0;
+  if (flags && x.data && !ts_string_is_buffer_tail(s) && ts_str_utf16_range_latin1(x, 0, x.len, &all_ascii)) flags = 0;
   uint32_t cflag = digits_first ? TS_STR_FLAG_CONCAT1 : ts_string_next_concat_flag(s);
   RT_STAT_INC(concat_calls); RT_STAT_ADD(concat_bytes, n);
   if (all_ascii && n <= TS_SHORTSTR_MAX){
@@ -8832,7 +8857,7 @@ static int ts_add_str_digits_builder(tsv s, const char* digits, uint32_t nl, int
   uint32_t n = (uint32_t)n64;
   uint32_t flags = x.flags & TS_STR_FLAG_UTF16;
   int all_ascii = !!(x.flags & TS_STR_FLAG_ASCII);
-  if (flags && x.data && ts_str_utf16_range_latin1(x, 0, x.len, &all_ascii)) flags = 0;
+  if (flags && x.data && !ts_string_is_buffer_tail(s) && ts_str_utf16_range_latin1(x, 0, x.len, &all_ascii)) flags = 0;
   ts_strview dv = { digits, nl, 0, TS_STR_FLAG_ASCII, 0 };
   RT_STAT_INC(concat_calls); RT_STAT_ADD(concat_bytes, n);
   ts_gc_root(&s);
@@ -8937,7 +8962,7 @@ static tsv ts_str_add2(tsv sa, tsv sb){
       flags = 0;
     } else {
       int xa = !!(x.flags & TS_STR_FLAG_ASCII), ya = !!(y.flags & TS_STR_FLAG_ASCII);
-      int xl = !(x.flags & TS_STR_FLAG_UTF16) || (x.data && ts_str_utf16_range_latin1(x, 0, x.len, &xa));
+      int xl = !(x.flags & TS_STR_FLAG_UTF16) || (x.data && !ts_string_is_buffer_tail(sa) && ts_str_utf16_range_latin1(x, 0, x.len, &xa));
       int yl = !(y.flags & TS_STR_FLAG_UTF16) || (y.data && ts_str_utf16_range_latin1(y, 0, y.len, &ya));
       if (xl && yl){ flags = 0; all_ascii = xa && ya; }
     }
@@ -9197,7 +9222,7 @@ tsv ts_str_concat_many(tsv* args, int n){
     total += v.len;
     uint32_t vf = v.flags & TS_STR_FLAG_UTF16;
     int va = !!(v.flags & TS_STR_FLAG_ASCII);
-    if (vf && v.data && ts_str_utf16_range_latin1(v, 0, v.len, &va)) vf = 0;
+    if (vf && v.data && !ts_string_is_buffer_tail(parts[i]) && ts_str_utf16_range_latin1(v, 0, v.len, &va)) vf = 0;
     out_flags |= vf;
     all_ascii = all_ascii && va;
     if(total > TS_STR_MAX_LENGTH){
@@ -10574,11 +10599,27 @@ static uint64_t g_minor_collections = 0;   /* this process's young collections (
 /* The stack overflow's error is built on another stack (ts_fault), which the conservative scan cannot walk. */
 static int g_gc_hold;
 #endif
+/* Emit at the collection, since parked workers may never reach teardown.
+   All workers read the same monotonic clock. Log after timing the pause. */
+static void gc_trace_pause(const char* kind, const char* limit, double start){
+  const double elapsed = fork_trace_now_ms() - start;
+  fprintf(stderr, "[gc] pid=%d worker=%d kind=%s start_ms=%.3f pause_ms=%.3f young_bytes=%zu limit=%s\n",
+          (int)getpid(), ts_worker_thread_id(), kind, start, elapsed, g_young_cap_bytes, limit);
+}
 void ts_gc_collect_young(void){
   if (TS_RT_UNLIKELY(g_gc_hold || g_arena_depth)) return;
   gc_alloc_count_all();
+  /* Record the first exhausted limit in gc_before_alloc's order, before
+     the cycle resets its counters. An explicit collection can have none. */
+  const char* limit = "none";
+  if (g_gc_trace){
+    limit = g_young_new_since_minor >= g_young_threshold ? "cells" :
+            g_young_fresh_bytes >= g_young_cap_bytes ? "bytes" :
+            g_payload_fresh_bytes >= g_payload_budget_bytes ? "payload" : "none";
+  }
   g_payload_fresh_bytes = 0;
   if (!g_young_new_since_minor && !g_young_log_len){ g_young_fresh_bytes = 0; gc_alloc_restart(); return; }
+  const double start = g_gc_trace ? fork_trace_now_ms() : 0;
   g_minor_collections++;
   g_gc_collecting = 1;
   RT_STAT_INC(minor_gc); RT_STAT_GC_T0;
@@ -10717,9 +10758,12 @@ void ts_gc_collect_young(void){
   g_gc_collecting = 0;
   G0_PHASE(g0_minor_ns, 5);
   RT_STAT_GC_T1;
+  if (g_gc_trace) gc_trace_pause("young", limit, start);
 }
 void ts_gc_collect(void){
   if (TS_RT_UNLIKELY(g_gc_hold || g_arena_depth)) return;
+  const double start = g_gc_trace ? fork_trace_now_ms() : 0;
+  const char* limit = g_gc_trace && g_heap_bytes >= g_full_threshold_bytes ? "heap" : "none";
   RT_STAT_INC(full_gc); RT_STAT_GC_T0;
   G0_T0;
   gc_alloc_count_all();
@@ -10807,6 +10851,7 @@ void ts_gc_collect(void){
   g_gc_collecting = 0;
   G0_PHASE(g0_full_ns, 5);
   RT_STAT_GC_T1;
+  if (g_gc_trace) gc_trace_pause("full", limit, start);
 }
 
 tsv ts_dynamic_method_unsupported(void){
@@ -14465,12 +14510,8 @@ double ts_math_min2(double a, double b){
 double ts_math_cbrt(double x){ return ts_m_cbrt(x); }
 /* Math.clz32: count leading zeros of ToUint32(x). */
 double ts_math_clz32(double x){
-  uint32_t u;
-  if (x != x || x == 0.0) u = 0;            /* NaN/0 -> ToUint32 = 0 -> 32 */
-  else { double m = fmod(x, 4294967296.0); if (m < 0) m += 4294967296.0; u = (uint32_t)m; }
-  if (u == 0) return 32;
-  int n = 0; while (!(u & 0x80000000u)){ u <<= 1; n++; }
-  return (double)n;
+  uint32_t u = ts_to_uint32(x);
+  return u ? (double)__builtin_clz(u) : 32.0;
 }
 double ts_math_imul(double a, double b){
   uint32_t ua = ts_to_uint32(a);
@@ -18068,7 +18109,7 @@ static void json_num(jbuf* b, double d){
   if (d!=d || d==1.0/0.0 || d==-1.0/0.0){ jb_putz(b,"null"); return; } /* NaN/Inf -> null */
   /* Fast path: integers (the common case) go straight into the buffer via itoa,
      skipping the temp-buffer + strlen round trip. */
-  if (d == (double)(long long)d && d < 9e15 && d > -9e15){
+  if (ts_fits_decimal_i64(d)){
     if (b->len + 21 > b->cap) jb_grow(b, b->len + 21);
     b->len += (size_t)ts_i64_to_str((long long)d, b->p + b->len);
     return;
@@ -18079,7 +18120,7 @@ static void json_num(jbuf* b, double d){
 }
 double ts_json_num_len(double d){
   if (d!=d || d==1.0/0.0 || d==-1.0/0.0) return 4.0; /* null */
-  if (d == (double)(long long)d && d < 9e15 && d > -9e15) {
+  if (ts_fits_decimal_i64(d)) {
     long long x = (long long)d;
     if (x >= 0 && x < 1000000LL) {
       if (x < 10) return 1.0;
@@ -31248,7 +31289,8 @@ static void ts_iso_end_shared_phase(uint32_t new_young_mb);
 #endif
 static tsv garnet_end_shared_phase_fn(tsv* a, int n){
 #if TS_ISO_MODE
-  uint32_t young_mb = (n > 0 && ts_is_num(a[0]) && ts_to_num(a[0]) > 0.0) ? (uint32_t)ts_to_num(a[0]) : 0u;
+  double mb = (n > 0 && ts_is_num(a[0])) ? ts_to_num(a[0]) : 0.0;
+  uint32_t young_mb = (mb > 0.0 && mb <= UINT32_MAX) ? (uint32_t)mb : 0u;
   ts_iso_end_shared_phase(young_mb);
 #else
   (void)a; (void)n;
@@ -32151,6 +32193,25 @@ static void ts_iso_inbox_wait(int timeout_ms){
   (void)ts_iso_inbox_drain();
 }
 
+/* A short-lived private phase can request the same nursery budget as a worker
+   at startup. Keep the environment's limits and the full collection trigger.
+   The main isolate retains a separate bound on out-of-line payloads. */
+static void ts_iso_young_budget(ts_iso_full* iso, uint32_t young_mb){
+  if (!young_mb || g_young_bytes_env) return;
+  iso->young_cap_bytes = (size_t)young_mb << 20;
+  if (!g_young_cells_env) iso->young_threshold = iso->young_cap_bytes / GC_YOUNG_BYTES_PER_CELL;
+  if (!g_payload_budget_env){
+    if (iso->is_worker) iso->payload_budget_bytes = iso->young_cap_bytes * 16u;
+    else if (iso->young_cap_bytes > iso->payload_budget_bytes) iso->payload_budget_bytes = iso->young_cap_bytes;
+  }
+}
+
+static void ts_iso_trace_budget(const ts_iso_full* iso){
+  fprintf(stderr, "[gc] pid=%d worker=%d kind=budget shared=%d young_bytes=%zu young_cells=%zu payload_bytes=%zu full_bytes=%zu\n",
+          (int)getpid(), iso->thread_id, iso->region_mode, iso->young_cap_bytes, iso->young_threshold,
+          iso->payload_budget_bytes, iso->full_threshold_bytes);
+}
+
 static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb, int tid, ts_thread_worker* self_w){
   /* Wire public fast-path pointers */
   iso->pub.object_proto = TS_NULL;
@@ -32264,18 +32325,12 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
   iso->payload_budget_bytes = g_dflt_payload_budget_bytes;
   iso->full_threshold_bytes = g_dflt_full_threshold_bytes;
   iso->full_threshold_forced = g_dflt_full_threshold_forced;
-  if (shared && !g_young_budget_env && !young_mb){
-    iso->young_threshold *= TS_SHARED_WORKER_YOUNG_FACTOR;
+  if (shared && !g_young_bytes_env && !young_mb){
+    if (!g_young_cells_env) iso->young_threshold *= TS_SHARED_WORKER_YOUNG_FACTOR;
     iso->young_cap_bytes *= TS_SHARED_WORKER_YOUNG_FACTOR;
     if (!g_payload_budget_env) iso->payload_budget_bytes = iso->young_cap_bytes * 16u;
   }
-  if (young_mb && !g_young_budget_env){
-    size_t bpc = iso->young_cap_bytes / iso->young_threshold;
-    if (!bpc) bpc = 64u;
-    iso->young_cap_bytes = (size_t)young_mb << 20;
-    iso->young_threshold = iso->young_cap_bytes / bpc;
-    if (!g_payload_budget_env) iso->payload_budget_bytes = iso->young_cap_bytes * 16u;
-  }
+  ts_iso_young_budget(iso, young_mb);
   if (self_w != NULL){
     if (shared){
       iso->full_threshold_bytes = SIZE_MAX;
@@ -32290,6 +32345,7 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
       }
     }
   }
+  if (g_gc_trace) ts_iso_trace_budget(iso);
 }
 
 static void ts_iso_seal_init_blocks(ts_iso_full* iso){
@@ -32390,6 +32446,11 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
 
 static void ts_iso_end_shared_phase(uint32_t new_young_mb){
   if (g_arena_depth) ts_abort_msg("cannot end shared phase inside an active arena");
+  ts_iso_young_budget(ISO(), new_young_mb);
+  if (!g_region_mode){
+    if (g_gc_trace && new_young_mb) ts_iso_trace_budget(ISO());
+    return;
+  }
   /* Exit shared-region / arena mode and drop the run log without triggering a
      concurrent minor GC (which would contend with main-thread publish and
      fragment c->scan). Detach only bump cursors currently pointing into pub!=0
@@ -32397,6 +32458,7 @@ static void ts_iso_end_shared_phase(uint32_t new_young_mb){
      (enabling cage payloads in gc_owned_alloc and immediate gc_payload_free). */
   gc_alloc_count_all();
   g_region_mode = 0;
+  if (g_gc_trace) ts_iso_trace_budget(ISO());
   g_runs_on = 0;
   g_runs_len = 0;
   free(g_runs); g_runs = NULL; g_runs_cap = 0;
@@ -32413,14 +32475,6 @@ static void ts_iso_end_shared_phase(uint32_t new_young_mb){
         }
       }
     }
-  }
-  if (new_young_mb && !g_young_budget_env){
-    ts_iso_full* iso = ISO();
-    size_t bpc = iso->young_threshold ? (iso->young_cap_bytes / iso->young_threshold) : 64u;
-    if (!bpc) bpc = 64u;
-    iso->young_cap_bytes = (size_t)new_young_mb << 20;
-    iso->young_threshold = iso->young_cap_bytes / bpc;
-    if (!g_payload_budget_env) iso->payload_budget_bytes = iso->young_cap_bytes * 16u;
   }
 }
 
@@ -33106,8 +33160,9 @@ static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftr
          collections, 14% of its instructions, to free 3 MB of a 61 MB region). Sixteen times the
          young budget, unless the environment chose one (the stress gates' one-cell budget stays). */
       gc_config_init();
-      if (!g_young_budget_env && !young_mb){
-        g_young_threshold *= TS_SHARED_WORKER_YOUNG_FACTOR; g_young_cap_bytes *= TS_SHARED_WORKER_YOUNG_FACTOR;
+      if (!g_young_bytes_env && !young_mb){
+        if (!g_young_cells_env) g_young_threshold *= TS_SHARED_WORKER_YOUNG_FACTOR;
+        g_young_cap_bytes *= TS_SHARED_WORKER_YOUNG_FACTOR;
         if (!g_payload_budget_env) g_payload_budget_bytes = g_young_cap_bytes * 16u;
       }
     }
@@ -33118,11 +33173,9 @@ static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftr
        budget, when set, stays (the stress gates'). */
     if (young_mb){
       gc_config_init();
-      if (!g_young_budget_env){
-        size_t bytes_per_cell = g_young_cap_bytes / g_young_threshold;
-        if (!bytes_per_cell) bytes_per_cell = 64u;
+      if (!g_young_bytes_env){
         g_young_cap_bytes = (size_t)young_mb << 20;
-        g_young_threshold = g_young_cap_bytes / bytes_per_cell;
+        if (!g_young_cells_env) g_young_threshold = g_young_cap_bytes / GC_YOUNG_BYTES_PER_CELL;
         if (!g_payload_budget_env) g_payload_budget_bytes = g_young_cap_bytes * 16u;
       }
     }

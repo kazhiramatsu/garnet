@@ -44570,21 +44570,12 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 s.push_str(&format!("  d{} = {};\n", dst.0, expr));
                 return;
             }
-            // `x % nonzeroIntConst` where x is a double (not provably int): JS `%`
-            // is fmod, but fmod is a non-inlinable libcall and dominates hot loops.
-            // Emit an inline integral fast-path: when x is finite and integral
-            // (x == (long long)x), use trap-free integer `%` (divisor is a known
-            // nonzero int); else fall back to fmod for exact float/NaN/Inf semantics.
+            // A number of unknown range can still wrap with a single subtraction.
+            // Coerce the left operand first, including an object's valueOf hook.
             if op == "%" && ctx.nonzero_int_const.contains(&rhs.0) {
-                // numc (ToNumber) not num (ts_to_num): a boxed string/object operand
-                // must coerce (ToPrimitive/parse), matching the general `%` path below
-                // and the other bitwise/arith ops. Unboxed operands render `d{id}` for
-                // both, so the hot `x % C` loop path is unchanged.
                 let (l, r) = (ctx.numc_double(lhs.0), ctx.numc_double(rhs.0));
                 let tmp = format!("_md{}", dst.0);
-                s.push_str(&format!(
-                    "  double {t} = (double)({l}); double {t}b = (double)({r}); if (isfinite({t}) && {t} == (double)(long long){t}) {{ long long {t}i = ((long long){t} % (long long){t}b); {t} = ({t}i == 0 && (signbit({t}) || {t} < 0.0)) ? -0.0 : (double){t}i; }} else {{ {t} = fmod({t}, {t}b); }}\n",
-                    t = tmp, l = l, r = r));
+                let _ = writeln!(s, "  double {tmp} = (double)({l}); {tmp} = ts_rem_const_int({tmp}, (double)({r}));");
                 if ctx.int_local.contains(&dst.0) {
                     s.push_str(&format!("  d{} = (long long){};\n", dst.0, tmp));
                 } else {

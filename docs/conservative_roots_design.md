@@ -170,3 +170,22 @@ the granules' bits of `[acc, ptr)`, a word move per 64 granules
 class gives; the settle after the collection (`gc_alloc_bits_settle`, alloc
 &= marks) keeps the survivors' starts alone. Old and large cells set their
 bits when allocated and a death clears them, as before.
+
+## Blocks reused by a worker
+
+When an isolate exits, its unpublished blocks can return to the shared free
+list without a final collection. The next owner can assign the block to a
+different size class. An allocation bit left by the first owner can then
+identify a free slot as a live cell during a conservative stack scan.
+The slot can contain arbitrary data from the previous owner because a
+sized run initializes its cells as it hands them out. Treating those bytes
+as an object header can make the marker follow an invalid pointer.
+
+`gc_space_refill_z` clears both the mark bitmap and the allocation bitmap
+when a reused block becomes a cell block. It does this before handing out
+the first cell, outside the cage lock. Fresh blocks start with zeroed
+bitmaps. A refill from a partially occupied block preserves its survivors.
+
+`runtime/ts_worker_gc_test.c` runs two isolates in sequence. It checks
+addresses that both workers really used and verifies that the new owner's
+allocation cursor separates allocated cells from unused slots.

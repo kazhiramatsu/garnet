@@ -28,6 +28,7 @@ function main(): void {
   console.log(acc.total, acc.odd, fib(20), words.join(","), /w(\d+)/.exec(words[3])![1], built.exec(words[2])![1]);
 }
 main();
+process.exit(0);
 TS
 build() { # name [driver flags...]: builds into $W/<name>/work, stderr in $W/<name>.err
   local n="$1"; shift
@@ -44,6 +45,11 @@ grep -q "profile-guided" "$W/plain.err" && bad "the plain build claims a profile
 # training writes default.pgo next to the entry file and applies it
 if build pgo --pgo-train '"$TSAOT_PGO_BIN" > /dev/null'; then
   [[ -f "$P/default.pgo" ]] && ok "default.pgo written next to the entry file" || bad "no $P/default.pgo"
+  if $(tsaot_pgo_profdata) show "$P/default.pgo" | grep -Eq 'Total functions: [1-9]'; then
+    ok "process.exit flushed function profiles"
+  else
+    bad "process.exit produced no function profiles"
+  fi
   grep -q "profile-guided: $P/default.pgo" "$W/pgo.err" && ok "the trained build applies the profile" || { bad "the trained build does not say it applies the profile"; tail -3 "$W/pgo.err"; }
   expect_output pgo
   # the run-time regexp: recorded, compiled to a matcher, bound by content (docs/regexp_vm_design.md)
@@ -67,6 +73,13 @@ if build u1 --units --pgo-train '"$TSAOT_PGO_BIN" > /dev/null; "$TSAOT_PGO_BIN" 
   [[ "$n3" -gt "$n2" ]] && ok "a changed profile recompiles the units" || bad "a changed profile hit the cache ($n2 -> $n3 objects)"
   expect_output u3
 else bad "--units --pgo-train"; head -5 "$W/u1.err"; fi
+mkdir -p "$W/empty"
+: > "$W/empty/empty.profraw"
+if tsaot_pgo_merge "$W/empty" "$W/empty.pgo" 2> "$W/empty.err"; then
+  bad "empty raw profiles were accepted"
+else
+  grep -q 'are empty' "$W/empty.err" && ok "empty raw profiles rejected" || bad "unexpected profile error"
+fi
 # a training run that never runs the program
 if build f --pgo-train 'true'; then bad "a training run without a profile succeeded"; else
   grep -q "no profile" "$W/f.err" && ok "a training run without a profile fails loudly" || { bad "the failure's message"; tail -3 "$W/f.err"; }

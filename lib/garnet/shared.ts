@@ -25,8 +25,9 @@ declare global {
 }
 
 /**
- * Transitions a shared worker out of shared-arena mode into private isolate mode,
- * collecting dead young state from the shared phase and detaching published blocks.
+ * Detaches a shared worker from its published blocks for private work.
+ * On an already private isolate this only requests the optional nursery
+ * budget in MiB. Explicit GC environment settings have priority.
  */
 export function endSharedPhase(youngMb?: number): void {
   if (__garnet.endSharedPhase !== undefined) __garnet.endSharedPhase(youngMb);

@@ -30,7 +30,8 @@ emit_ts() {
 }
 
 cat > "$tmp/nofetch.ts" <<'TS'
-console.log("no fetch");
+export const enum MessageType { Request = 1, Response = 4 }
+console.log(MessageType.Request, MessageType["Response"]);
 TS
 emit_ts nofetch
 if grep -q 'TSAOT_NEEDS_FETCH' "$tmp/nofetch.c"; then
@@ -49,6 +50,7 @@ fi
 tsaot_prepare_regexp_objs "$tmp/nofetch.c" "$tmp"
 tsaot_prepare_unicode_objs "$tmp/nofetch.c" "$tmp"
 $CC "$tmp/nofetch.c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -Iruntime -lm $TSAOT_LDLIBS -o "$tmp/nofetch"
+[[ "$("$tmp/nofetch")" == "1 4" ]]
 
 cat > "$tmp/fetch.ts" <<'TS'
 async function main(): Promise<void> {
@@ -80,6 +82,10 @@ tsaot_prepare_unicode_objs "$tmp/fetch.c" "$tmp"
 $CC "$tmp/fetch.c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS -Iruntime -lm $TSAOT_FETCH_LDLIBS $TSAOT_LDLIBS -o "$tmp/fetch.bin"
 
 cat > "$tmp/fetch_value.ts" <<'TS'
+export const enum Name { fetch = 3, Request = 4 }
+console.log(Name.fetch, Name.Request);
+const globals = globalThis;
+console.log(typeof globals.Request);
 const f = globalThis["fetch"];
 console.log(typeof f);
 TS

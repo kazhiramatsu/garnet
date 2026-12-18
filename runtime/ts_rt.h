@@ -369,6 +369,23 @@ static inline double ts_to_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_to_num o
 #define ts_raw_word(w) ((tsv)((uint64_t)(w) ^ TS_NUM_XOR))
 #define ts_raw_word_value(v) ((uint64_t)(v) ^ TS_NUM_XOR)
 /* value representation definitions: end */
+
+/* The emitter has proved that the divisor is a nonzero integer. For a
+   wrapped counter the dividend often needs at most one subtraction.
+   That subtraction is exact even for fractions (d <= x < 2*d). Preserve
+   a dividend of -0 and the sign of an exact multiple's remainder. */
+static inline double ts_rem_const_int(double x, double divisor){
+  const double d = fabs(divisor);
+  if (x >= 0.0 && x < 2.0 * d) return x >= d ? x - d : x;
+  /* Check the range before a float-to-integer conversion. Using the
+     magnitude of the divisor also avoids INT64_MIN % -1. */
+  if (x >= -0x1p63 && x < 0x1p63 && d < 0x1p63 && (double)(int64_t)x == x){
+    int64_t r = (int64_t)x % (int64_t)d;
+    return r ? (double)r : copysign(0.0, x);
+  }
+  return fmod(x, divisor);
+}
+
 /* JS ToInt32 / ToUint32 (ECMA-262): NaN/Inf -> 0; truncate toward zero; reduce
    modulo 2^32; interpret as signed/unsigned 32-bit. Used by bitwise operators. */
 /* ToInt32 / ToUint32 of a value outside the exact range: NaN and infinities
@@ -3105,9 +3122,14 @@ double ts_json_stringify_len(tsv v);
 double ts_json_stringify_indent_len(tsv v, tsv space);
 double ts_json_num_len(double d);
 double ts_json_string_len(tsv v);
+/* INT64_MAX rounds up to 2^63 as a Number. Test the range before casting.
+   Larger values need shortest-decimal formatting even if they fit in i64. */
+static inline int ts_fits_decimal_i64(double d){
+  return d < 9e15 && d > -9e15 && d == (double)(long long)d;
+}
 static inline double ts_json_num_len_fast(double d) {
   if (d!=d || d==1.0/0.0 || d==-1.0/0.0) return 4.0;
-  if (d == (double)(long long)d && d < 9e15 && d > -9e15) {
+  if (ts_fits_decimal_i64(d)) {
     long long x = (long long)d;
     if (x >= 0 && x < 1000000LL) {
       if (x < 10) return 1.0;

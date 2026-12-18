@@ -12,6 +12,10 @@ function main(): void {
   // runtime-computed large integers (exercises ts_fmt_num, not the constant path)
   let a = 1e10;
   console.log(a * a * 12, (1e11) * (1e10));
+  // Both the JSON size estimate and the writer must check the range before
+  // converting to int64. Number(INT64_MAX) rounds up to 2 ** 63.
+  const json = JSON.stringify([a * a, 2 ** 63, -(2 ** 63), Number.MAX_VALUE, Infinity, NaN]);
+  console.log(json.length, json);
   console.log(String(123456789012345680000), `${1e20}`, (5e20).toString());
 }
 main();

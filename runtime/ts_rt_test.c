@@ -551,6 +551,30 @@ static uint32_t test_prop_hash(ts_key key){
   return x ^ (x >> 16);
 }
 
+static int utf16_buffer_tails(void){
+  const uint16_t units[] = { 0x6f22, 0xd83d, 0xde00, 'x', 0, 0xd800 };
+  tsv piece = ts_string_from_code_units(units, 6); ts_gc_root(&piece);
+  tsv value = piece; ts_gc_root(&value);
+  for (int i = 1; i < 1024; i++) value = ts_add(value, piece);
+  tsv prefix = value; ts_gc_root(&prefix);
+  uint32_t len = ts_str_len_typed(prefix);
+  int ok = len == 6144 && (ts_str_ptr(prefix)->flags & TS_STR_FLAG_VIEW);
+  value = ts_str_add_i64(value, 42);
+  tsv parts[] = {value, ts_new_string("!", 1), piece};
+  value = ts_str_concat_many(parts, 3);
+  tsv forked = ts_add(prefix, ts_new_string("?", 1)); ts_gc_root(&forked);
+  ts_gc_collect_young();
+  ok = ok && ts_str_len_typed(prefix) == len && ts_str_len_typed(forked) == len+1 &&
+       ts_str_charcodeat_i64_typed(forked, len) == '?' && ts_str_len_typed(value) == len+9 &&
+       ts_str_charcodeat_i64_typed(value, len) == '4' && ts_str_charcodeat_i64_typed(value, len+1) == '2' &&
+       ts_str_charcodeat_i64_typed(value, len+2) == '!' &&
+       ts_strict_eq(ts_str_slice_units(value, len+3, 6), piece);
+  for (uint32_t i = 0; i < len && ok; i++)
+    ok = ts_str_charcodeat_i64_typed(prefix, i) == units[i%6];
+  ts_gc_unroot(4);
+  return ok;
+}
+
 static int nested_string_slices(void){
   uint16_t units[64];
   for (int i = 0; i < 64; i++) units[i] = (uint16_t)(0x400 + i);
@@ -867,6 +891,11 @@ int main(){
   CK("num neg", ts_to_num(ts_num(-7.25))==-7.25);
   CK("num zero", ts_to_num(ts_num(0))==0);
   CK("num big", ts_to_num(ts_num(1e308))==1e308);
+  CK("clz32 zero and nonfinite", ts_math_clz32(-0.0)==32 && ts_math_clz32(NAN)==32
+      && ts_math_clz32(INFINITY)==32 && ts_math_clz32(-INFINITY)==32);
+  CK("clz32 truncates before reducing", ts_math_clz32(-0.5)==32 && ts_math_clz32(-2147483648.5)==0
+      && ts_math_clz32(4294967297.75)==31 && ts_math_clz32(-4294967296.25)==32);
+  CK("clz32 signed masks", ts_math_clz32(16)==27 && ts_math_clz32(-1)==0);
   /* immediates distinct from numbers */
   CK("undef!=num", !ts_is_num(TS_UNDEFINED) && ts_is_undef(TS_UNDEFINED));
   CK("null", ts_is_null(TS_NULL) && !ts_is_num(TS_NULL));
@@ -1225,6 +1254,44 @@ int main(){
     CK("array property map starts absent", lazy);
     CK("array shaped properties survive young GC", saved);
     CK("array dictionary properties survive full GC", dict);
+  }
+
+  /* Array(n) and pretenured Array(n) can keep their initial slots in
+     the cell. Exercise both size boundaries and the move to a payload. */
+  {
+    const uint32_t lengths[] = { 2, 3, 4, 15, 63, 64, 65 };
+    ts_key key = ts_intern_field("arrayChild", 10);
+    int holes = 1, moved = 1, sparse = 1;
+    for (int old = 0; old < 2; old++){
+      for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++){
+        uint32_t n = lengths[i];
+        tsv a = old ? ts_new_array_pretenured(n) : ts_new_array(n);
+        ts_gc_root(&a);
+        ts_array* cell = ts_ptr(a);
+        holes &= cell->len == n;
+        for (uint32_t j = 0; j < n; j++) holes &= cell->data[j] == TS_ARRAY_HOLE;
+        ts_gc_collect_young();
+        tsv obj = ts_new_object(); ts_gc_root(&obj);
+        ts_set(obj, key, ts_num(n));
+        ts_array_set(a, n - 1, obj);
+        ts_gc_unroot(1);
+        ts_gc_collect_young();
+        moved &= ts_is_undef(ts_array_shift(a));
+        ts_array_push(a, ts_num(42));
+        ts_array_push(a, ts_num(43));
+        ts_gc_collect();
+        moved &= ts_to_num(ts_get(ts_array_get(a, n - 2), key)) == n &&
+                 ts_to_num(ts_array_pop(a)) == 43 && ts_to_num(ts_array_pop(a)) == 42;
+        ts_array_set(a, 1000000u, ts_num(99));
+        ts_gc_collect();
+        sparse &= ts_to_num(ts_array_get(a, 1000000u)) == 99 &&
+                  ts_to_num(ts_get(ts_array_get(a, n - 2), key)) == n;
+        ts_gc_unroot(1);
+      }
+    }
+    CK("Array(n) initializes every slot to a hole", holes);
+    CK("Array(n) preserves objects across shift, growth and collections", moved);
+    CK("Array(n) preserves objects on conversion to sparse storage", sparse);
   }
 
   /* Frame slots are direct GC roots in both young and full collections. */
@@ -1936,6 +2003,9 @@ int main(){
     tsv empty = ts_new_string("", 0);
     tsv expect = ts_new_string(i64_cases[i].text, (uint32_t)strlen(i64_cases[i].text));
     ts_gc_root(&expect);
+    CK("JSON number length rounds before formatting", ts_json_num_len((double)n) == strlen(i64_cases[i].text)
+       && ts_json_num_len_fast((double)n) == strlen(i64_cases[i].text));
+    CK("JSON number writer agrees with length", ts_strict_eq(ts_json_stringify(ts_num((double)n)), expect));
     tsv result = ts_str_add_i64(empty, n);
     CK("string + i64 rounds as a JS number", ts_strict_eq(result, expect));
     result = ts_i64_add_str(n, empty);
@@ -1944,6 +2014,8 @@ int main(){
     CK("builder + i64 rounds as a JS number", ts_strict_eq(result, expect));
     ts_gc_unroot(1);
   }
+  int utf16_tail_ok = utf16_buffer_tails();
+  CK("UTF-16 append, saved prefix and branch survive collection", utf16_tail_ok);
   int slices_ok = nested_string_slices();
   CK("nested slices point directly to storage and copy small windows", slices_ok);
   int replace_short_ok = replace_unit_metrics_match(ts_new_string("a-+a", 4));

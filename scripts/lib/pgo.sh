@@ -50,7 +50,7 @@ tsaot_pgo_use_flags() {
 }
 
 tsaot_pgo_gen_flags() {
-  echo "-fprofile-generate=$1"
+  echo "-fprofile-generate=$1 -DTSAOT_PGO_GENERATE=1"
 }
 
 tsaot_pgo_merge() {
@@ -61,7 +61,17 @@ tsaot_pgo_merge() {
     echo "[pgo] the training run wrote no profile into $dir (did it run the instrumented executable, \$TSAOT_PGO_BIN?)" >&2
     return 1
   fi
-  $pd merge -output="$out" "${raws[@]}"
+  # llvm-profdata accepts empty files and produces a valid-looking index
+  # with zero functions. This happens if the program exits via _exit.
+  local raw
+  for raw in "${raws[@]}"; do
+    if [[ -s "$raw" ]]; then
+      $pd merge -output="$out" "${raws[@]}"
+      return $?
+    fi
+  done
+  echo "[pgo] all raw profiles in $dir are empty. Check that the training executable flushes its profile at exit." >&2
+  return 1
 }
 
 tsaot_pgo_train() {

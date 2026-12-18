@@ -1,7 +1,7 @@
 # tsc-ts as upstream has it now, under garnet
 
-Since Session 372 the tuning is done on upstream's current tsc-ts (vercel-labs/tsc-ts `8c3ea91`, version
-0.2.0, TypeScript 7.1.1-rc), the version tsrs is of (7.1.0-beta): `docs/TODO.md`, Session 372. The benchmark's
+Since Session 372 the tuning uses vercel-labs/tsc-ts `8c3ea91` (version 0.2.0, TypeScript 7.1.1-rc).
+The comparison binary is tsrs 7.1.0-beta.tsrs3. See Session 372 in `docs/TODO.md`. The benchmark's
 earlier base, `c002e8e` (7.0.2) with the twenty patches of `../patches`, stays as it is for reference.
 
 This directory is the garnet entry for those sources (`garnet/`, `tsconfig.json`) and the changes to them
@@ -9,15 +9,25 @@ This directory is the garnet entry for those sources (`garnet/`, `tsconfig.json`
 
     git -C build/tsc-ts fetch origin
     git -C build/tsc-ts worktree add --detach "$PWD/build/tsc-ts-up" 8c3ea91
-    TSAOT_TSC_TS_ENTRY="$PWD/benchmarks/tsc_ts_native/upstream" TSAOT_PGO=off TSAOT_UNITS_JOBS=3 \
-      TSAOT_NATIVE_CC='cc -O2 -gline-tables-only -fomit-frame-pointer' \
-      scripts/build_tsc_ts_native.sh build/tsc-ts-up build/up
+    export TSAOT_TSC_TS_ENTRY="$PWD/benchmarks/tsc_ts_native/upstream"
+    TSAOT_PGO=off scripts/build_tsc_ts_native.sh build/tsc-ts-up build/up-plain
 
-`TSAOT_PGO=off`: the comparison is a plain build against tsrs without a profile. Without it the build is
-profile-guided as the benchmark's (trained on the compiler project's check; give it `TSC_TS_LIB_DIR`, the
-worktree has no libraries of its own): a bonus, 10 to 15% (Session 372: the compiler project 200 to 174 ms,
-one thread 655 to 559). `TSAOT_TSC_TS_PATCHES=0` builds upstream's sources as they are (the entry runs them
-too: `runEntry` ignores the arguments it does not have).
+On Apple Silicon this entry defaults to OS threads with per-thread isolates. Set
+`TSAOT_THREADS=0` to use fork. On other platforms the default remains fork and
+`TSAOT_THREADS=1` selects OS threads. The historical entry keeps its own defaults.
+Use a fresh output directory for each build. `TSAOT_TSC_TS_PATCHES=0` runs the
+upstream sources without the patch series.
+
+For the default profile-guided build, first set `TSC_TS_LIB_DIR` to the directory containing
+`lib.es5.d.ts` and prepare [the TypeScript compiler workload](../../../README.md). Run the following
+in the same shell.
+
+    TSAOT_PGO=train scripts/build_tsc_ts_native.sh build/tsc-ts-up build/up-pgo
+    xcrun llvm-profdata show build/up-pgo/default.pgo
+
+On macOS, check that the profile has functions and nonzero execution counts. Training runs an emit and
+a single-threaded `--fast --noEmit` check of the compiler. The generating executable flushes LLVM's
+profile on exit. The optimized executable retains the quick exit path.
 
 The entry calls upstream's `runEntry` with garnet's workers: parse threads are shared workers, a checker gets
 a young budget its run fits in, the threads of a kind are started together (`Worker.startTogether`), and a
@@ -26,10 +36,23 @@ pass-through (the API server's), `Int32` a number.
 
 ## Measuring
 
-- **Against tsrs, lined up** (the same libraries, plain builds, the same shapes of a run):
-  `scripts/tsc_ts_vs_tsrs.py --tsc-ts up=build/up/tsc-ts --static up`. A build reads its libraries from
-  `TSC_TS_LIB_DIR`; the script gives it the directory tsrs embeds its own from (TypeScript 7.1.0-beta's),
-  which is what makes the two report the same diagnostics on the compiler project and playwright.
+- **Compare both builds to tsrs without PGO** using the same libraries. Set `TSRS` to the tsrs executable
+  and `TSC_TS_LIB_DIR` to the exact directory tsrs embeds. The benchmark needs macOS `/usr/bin/time -l`.
+
+      python3 scripts/tsc_ts_vs_tsrs.py --tsrs "$TSRS" --lib "$TSC_TS_LIB_DIR" \
+        --tsc-ts plain=build/up-plain/tsc-ts --tsc-ts pgo=build/up-pgo/tsc-ts \
+        --fast --shape 'every core' --rounds 21 --json build/up-fast.json
+
+  Omit `--shape` for the one-thread and four-checker comparisons too. Add `--static plain` to
+  measure fixed ranges, or `--tsc-rs /path/to/tsc-rs` for the Rust compiler using `TSRS_FAST`.
+  Its single-threaded checker ignores that preset. Each timed sample is a new process. The report
+  includes exit codes, hashes of stdout and stderr, and a separate comparison of diagnostic headers.
+  Matching library versions alone does not guarantee equivalent diagnostics. Counts and peak RSS
+  come from separate runs so printing extended diagnostics does not inflate the wall times.
+  Use `--shuffle-seed 19` to shuffle the order within rounds reproducibly. The JSON records
+  positions, the median of paired time ratios, and the number of rounds faster than tsrs.
+  Each variant's `p95_ms` is the nearest-rank 95th percentile of its timed samples, including
+  any retries. For fewer than 20 samples this is the maximum.
 - **`TSC_TS_CACHE=0` in every measured run.** Upstream's tsc-ts keeps a record of a project's runs
   (`~/Library/Caches/tsc-ts`) and a later run may adopt a configuration the record's samples show faster: a
   measurement must not depend on the runs before it, nor leave records behind.
@@ -180,6 +203,111 @@ reports something else with it (a `finally` that takes a type an answered frame 
 cases and what an exact form needs. The lesson for the gates: a memo's own verification walks what it
 checks, and so cannot see what an answered walk fails to leave behind; and projects do not have the shapes.
 
+### `0041` Faster parallel checks and recovery of diagnostics
+
+The automatic `--fast` plan groups small directory subtrees using sorted path prefixes,
+estimates check work from syntax and imports, and lets an idle checker take a file from
+another range's tail. The estimate counts JSX attribute lists like call argument lists.
+A donor has at most one helper on ordinary 4–15 checker pools.
+The first file in each range stays with its owner. This lets each checker measure
+its own generic types even if a different thread starts first.
+On small projects with more than four checkers and fewer than 250 files to check,
+the planner also keeps some wrappers on their original checker. A file that imports
+a much larger module or a re-export can force another checker to repeat the full
+cost of resolving that dependency. This rule applies to whole-file schedules only.
+The file budget includes a final partial group of 24 files. A pinned checker count keeps
+the ordinary fixed-range assignment and order. The automatic plan can place a recursive
+instantiation on a different checker, so compare depth-limit diagnostics at the actual
+width in use. Use `TSC_TS_CHECK_DYNAMIC=0` to disable transfers and
+`TSC_TS_FAST_LOCALITY=0` to select the ordinary planner.
+
+When checking declarations in a one-shot `--fast --noEmit` run, the automatic
+planner can divide a generated external declaration module between checkers.
+It must have at least 500,000 UTF-16 code units, at least 40% of a checker's
+estimated load, and only declarations at the top level. The default library
+stays whole. The owner keeps the first range and other checkers start the
+remaining ranges alongside their heavy files. Each range ends at a statement
+boundary. If any range reports a diagnostic, a new checker checks the entire
+file before applying comment directives. A limit in a split round triggers a
+fixed-range retry. Set `TSC_TS_RANGES=0` to compare against whole files.
+
+Directory prefetch also respects subtree exclusions such as
+`generated.v1/**/*` when the directory itself matches an include pattern.
+The regular walk still decides which files to include, including explicit
+entries in `files`.
+
+After an instantiation limit, a checker continues its own range in order and
+stops taking files. In the automatic plan, a transfer between two other
+checkers no longer forces a second pass. Once multiple checkers reach limits,
+helpers can take only the light files at the end of a range. A helper that
+hits a limit still triggers a fixed-range retry. The cutoff uses half the mean
+placement weight of files with weighted syntax. Small, syntactically dense
+files whose cold dependencies outweigh the file also stay with their owners.
+Pinned ranges and shared statements keep whole-program recovery after a transfer.
+
+Checker caches are private except for variance results for published binder symbols.
+The shared table distinguishes reusable answers from measurements kept only for
+comparison. For invariant or independent parameters, both the original measurement
+and its reuse must be at the top level of a variance calculation.
+For a cycle of distinct generics, reuse requires covariance with structural fallback
+throughout the cycle. Conflicting answers force a fixed-range retry with independent
+checkers. `TSC_TS_SHARED_VARIANCES=0` disables both sharing and conflict detection.
+To diagnose order-sensitive programs, compare against `TSC_TS_CHECK_DYNAMIC=0`
+at the same checker count.
+
+Ambiguous star exports are resolved in program order before reporting. Each
+star records the end of its contributions so only ambiguous names need a list
+of duplicate declarations. Deferring a declaration's members still uses the
+parser's grammar to collect syntax errors and dependencies. For wide generic props
+the checker compares matches in target order, retaining required-property diagnostics.
+
+The OS-thread runtime collects each private heap on its owning worker. Published
+graphs survive local collections. Reassigning a cell block clears the previous
+worker's allocation bits before the new owner uses it, even when that worker
+exited without a final collection. `TSAOT_GC_TRACE=1` logs per-worker budgets and
+young and full pauses to stderr on a common clock. The pause times can overlap.
+Keep tracing off when timing the process. The one-shot, single-threaded
+`--fast --noEmit` checker can expand its young generation after parsing, with limits
+based on resident memory, available memory and a 768 MiB ceiling. The larger budget
+can increase peak RSS. This adjustment leaves the workers and the full collection
+trigger alone.
+
+Each of three limits can trigger a young collection. `TSAOT_GC_NURSERY_BYTES`
+sets the byte limit. Above 16 MiB the implicit cell limit scales at one cell per
+64 bytes, so 256 MiB allows 4,194,304 cells. `TSAOT_GC_YOUNG_THRESHOLD` sets
+the exact cell limit and leaves automatic worker byte budgets in effect.
+`TSAOT_GC_PAYLOAD_BUDGET_BYTES` separately limits allocations for backing buffers.
+When multiple limits are reached, the trace records the first one tested.
+A collection without an exhausted limit is marked `limit=none`.
+
+    python3 tests/tsc_ts_fast.py build/up-pgo/tsc-ts --gc
+
+To compare GC budgets, label the same executable twice. Each `--nursery-mib` setting
+applies only to its label. `--gc-trace` takes one extra untimed sample per tsc-ts
+variant. The JSON includes the budget changes, young and full collection counts,
+counts by limit, peak concurrent collections, longest pause and sum across workers. Overlapping
+pauses make the sum unsuitable as a measure of elapsed time. A missing trace
+is recorded as `null`.
+
+Use `--checker-trace 5` to collect five additional untimed runs of each parallel
+tsc-ts variant. Inspect `checker_traces` in the JSON for each round's worker times,
+files, statement ranges, and any retry due to an instantiation limit or a variance
+conflict. An interrupted round can be missing some workers. These traces run
+separately from `--gc-trace` and cannot identify which timed sample retried.
+On Garnet, `TSAOT_CPUS` overrides the reported processor count. It does not pin
+workers to cores or change tsrs's processor count.
+
+    python3 scripts/tsc_ts_vs_tsrs.py --tsrs "$TSRS" --lib "$TSC_TS_LIB_DIR" \
+      --tsc-ts auto=build/up-pgo/tsc-ts --tsc-ts small=build/up-pgo/tsc-ts \
+      --nursery-mib small=16 --gc-trace --checker-trace 5 --shuffle-seed 19 --rounds 21 \
+      --fast --shape 'every core' --json build/up-gc.json
+
+For a separate check on larger programs, select `--projects effect,next,vscode`. The paths
+are the `tsconfig.bench-noemit.json` files in `effect.noindex/packages/effect` and
+`next.js/packages/next`, and `vscode/src/tsconfig.bench-stable.json`, under `BENCH` in the
+script. VS Code can require several GiB per invocation. The default suite remains the five
+projects above. Allow for differences in diagnostics between compiler versions.
+
 ## Checking a patch
 
 A patch must leave every output as it was:
@@ -200,6 +328,11 @@ A patch must leave every output as it was:
   (the `Checkers:` line); and each with workers that cannot be forked (`TSAOT_WORKER_FORK_FAIL`), where the
   patched build must print what upstream prints undisturbed. For a patch that changes how the threads
   start, end or share. The build before the corrections differs in 7 of its 21 runs.
+  The five root scheduling cases still compare diagnostics, exits, worker failures and main-thread
+  parsing with ES2022. Each also repeats the same roots with ES5 and its two decorator libraries
+  queued at startup, keeping the large DOM and worker libraries in the four-thread case. This isolates
+  root scheduling from batches of short library references discovered late. The candidate must stay
+  within 1.5 times an even share of multi-file chunks plus one, even if the oracle exceeds that limit.
 - `scripts/tsc_ts_fs_same.py <upstream's build> <the patched build> --lib <libraries>`: 24 small trees that
   differ in their file system only (an import in another case or normal form, names that are not plain, a
   null byte in an import, in `files` and in `include`, a directory entered and not read, links to a file, a

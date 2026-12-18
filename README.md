@@ -221,8 +221,9 @@ has built Garnet. The profile-guided build needs Clang and `llvm-profdata`
    tsconfig, writes the C as units, builds an instrumented executable, trains
    it on the workload from step 2 with one checker, and builds the final
    executable with that profile. It takes two to three minutes on this machine
-   and writes `build/tsc_ts_native/tsc-ts`. The default C flags are `-O0` for
-   debugging builds, so pass the measured ones:
+   and writes `build/tsc_ts_native/tsc-ts`. The script now defaults to
+   `-O2` for both generated code and the runtime. These commands spell out
+   the measured flags for macOS.
 
    ```bash
    TSAOT_NATIVE_CC='cc -O2 -gline-tables-only -fomit-frame-pointer' \
@@ -231,6 +232,9 @@ has built Garnet. The profile-guided build needs Clang and `llvm-profdata`
    TSAOT_PGO=off TSAOT_NATIVE_CC='cc -O2 -gline-tables-only -fomit-frame-pointer' \
      bash scripts/build_tsc_ts_native.sh tsc-ts build/tsc_ts_native_plain
    ```
+
+   For the TypeScript 7.1 release candidate with `--fast` and OS threads,
+   follow the [upstream benchmark instructions](benchmarks/tsc_ts_native/upstream/README.md).
 
 4. Run it. The lib files come from scriptc's package inside the tsc-ts
    checkout.

@@ -897,6 +897,18 @@ function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions
   const namedGlobals = (prog: ts.Program, exclude: string | undefined): Set<string> => {
     const ck = prog.getTypeChecker();
     const found = new Set<string>();
+    // A const enum access folds to a primitive. MessageType.Request and
+    // MessageType.Response, for instance, cannot refer to the fetch globals.
+    // Keep the conservative rule for unresolved accesses and global aliases.
+    const noteProperty = (n: ts.PropertyAccessExpression | ts.ElementAccessExpression, name: string): void => {
+      if (found.has(name)) return;
+      if (!ts.isOptionalChain(n)) {
+        try {
+          if (ck.getConstantValue(n) !== undefined) return;
+        } catch { /* Incomplete programs can lack a resolved symbol. */ }
+      }
+      found.add(name);
+    };
     for (const f of prog.getSourceFiles()) {
       if (f.isDeclarationFile || prog.isSourceFileDefaultLibrary(f) || prog.isSourceFileFromExternalLibrary(f)) continue;
       if (exclude !== undefined && f.fileName === exclude) continue;
@@ -912,8 +924,9 @@ function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions
       const visit = (n: ts.Node): void => {
         // a property named like a global (`globalThis.btoa`, `g.URL` through an alias of the
         // global object, `globalThis["performance"]`) counts too: conservative, and cheap
-        if (ts.isPropertyAccessExpression(n) && named(n.name.text)) found.add(n.name.text);
-        else if (ts.isElementAccessExpression(n) && ts.isStringLiteral(n.argumentExpression) && named(n.argumentExpression.text)) found.add(n.argumentExpression.text);
+        if (ts.isPropertyAccessExpression(n) && named(n.name.text)) noteProperty(n, n.name.text);
+        else if (ts.isElementAccessExpression(n) && ts.isStringLiteral(n.argumentExpression) && named(n.argumentExpression.text))
+          noteProperty(n, n.argumentExpression.text);
         if (ts.isIdentifier(n) && NODE_PRELUDE_GLOBALS.has(n.text) && !found.has(n.text) &&
             !((ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) ||
                ts.isPropertyDeclaration(n.parent) || ts.isMethodDeclaration(n.parent) || ts.isPropertySignature(n.parent) ||

@@ -16377,3 +16377,168 @@ with the review's two fixes, green on the hosted run): it lands by its author. A
   - (1) **Heap / footprint & kernel `_exit()` + page-fault tax (`10–25ms` on `vue`/`playwright`/`zod`)**: investigate the `556k` `s0` runtime array allocations on `zod` (`~134 MB` `ts_array` + `~110 MB` payloads) and `331k` on `playwright`, plus shrinking top checker classes (`InstantiatedSymbol` 88 B, `TypeReference` 112 B, `ObjectType` 104 B);
   - (2) **Parse + Check remaining CPU gap (`parse +8..19ms`, `check +15..34ms` on `vue`/`hono`/`zod`/`playwright`)**: profile `up-s114` MT/1T hotspots (`Scanner`, `Parser`, `getTypeAtFlowNodeWorker`, `instantiateTypeWithAlias`, `relations`, `Map`/`Set` operations) and `hono` critical path (`c0` owning both `types.ts` and `hono-base.ts`);
   - (3) **`emit_c.rs` structured C emission cleanup**: continue migrating remaining ad-hoc C string building in `analyzer/src/emit_c.rs` onto `c_tmpl.rs`.
+
+### Session 373 (Checkpoint 19, Wave 31) Parallel checking, worker GC and diagnostics
+
+The upstream build applies `0041-wave-31-fast-checker-and-diagnostics.patch` after Wave 30. See
+[the benchmark instructions](../benchmarks/tsc_ts_native/upstream/README.md) for build commands and switches.
+
+- **Worker heaps.** The threaded runtime collects each isolate on its owning thread. A worker can
+  release a block without a last collection. On a cell block's next assignment we now clear the
+  previous allocation bits as well as the marks, before a conservative scan can inspect stale headers.
+  Two sequential workers exposed 2,000 stale slots out of 2,000 probes before the fix and zero after.
+  See [the block reuse test](../runtime/ts_worker_gc_test.c).
+- **GC limits.** Increasing the byte limit used to leave a second trigger at 262,144 cells.
+  A 256 MiB nursery can now use 4,194,304 cells. Each explicit setting for bytes, cells or backing
+  stores wins independently, also across the transition from parsing to checking. An opt-in trace
+  records overlapping pauses per worker. The one-shot single-threaded fast check can raise its
+  budget after parsing if there is enough memory. Peak memory can increase.
+- **Scheduling.** Adapted the prefix grouping, syntax weights and cost of moving imports from
+  `tsc-rs`. Count the last partial group of 24 files in the automatic checker budget. Estimate
+  JSX props like call arguments. Let idle checkers take files from the end of a range, keeping its
+  first file and, on small projects, wrappers likely to need expensive dependencies with the owner.
+  Limit further transfers after an instantiation limit and recover on fixed ranges when needed.
+  Large external declaration modules can use statement ranges with whole-file diagnostic recovery.
+- **Checker.** Reuse direct type substitutions, contextual types, variance and repeated relations.
+  Retain instantiation counts on substitutions. Only publish completed variance calculations for
+  shared binder symbols. Restrict recursive and nested measurements and retry conflicts with
+  independent checkers. Reuse the flow memo's replay storage within a walk.
+- **Diagnostics.** Parse deferred declaration members with the normal grammar so syntax errors,
+  JSDoc and dependencies survive. Preserve member and union order, check ambiguous star exports
+  in program order and avoid lazy recursion through mapped constraints. Keep the indexed access
+  guards and active inference mapper semantics. On Hono, deferring the library's declarations
+  could lower the symbol count while increasing total work.
+- **Native build.** On Darwin arm64 the upstream entry defaults to OS threads. The generating
+  executable now flushes LLVM profiles at exit. Before this fix a merged profile could contain
+  zero functions. Train on compiler emit and the fast single-threaded no-emit path. Folded enum
+  properties no longer pull in the fetch host by name. Widen Latin-1 strings for UTF-16 writes
+  with NEON, skip repeated width scans on a live UTF-16 append buffer, and keep short fixed-length
+  arrays' elements in the cell.
+- **Numeric code generation.** The local gate exposed a pre-existing `int_kernel` time of
+  about 547 ms against a 520 ms limit. The control and candidate originally emitted identical
+  C for it. For remainder by a nonzero integer constant, use an exact subtraction in the
+  first positive wrap interval. Preserve signed zero and coercion, check the range before
+  integer conversion, and fall back to `fmod`. This brought the kernel to about 225 ms.
+  It has little bearing on the MT results. UBSan also caught conversion before range checks
+  when formatting numbers such as the rounded value of INT64_MAX. Guard runtime and inline formatting
+  paths and use ToUint32 for `Math.clz32`.
+
+**MT measurements.** Apple M5, 4 performance and 6 efficiency cores, 32 GiB. Each observation
+starts a new process against a warm filesystem. Use `--noEmit --incremental false --pretty false`
+with fast mode, `TSC_TS_CACHE=0` and the tsrs standard libraries for tsc-ts. The units are ms.
+The following are 41 interleaved, shuffled rounds per project (seed 19). The original Wave 30
+executable had PGO off. The control is the same TypeScript source rebuilt with Wave 31's
+native toolchain, runtime and training procedure. The compiler project overlaps the training set.
+The two Rust builds are tsrs 7.1.0-beta.tsrs3 without PGO and the tsc-rs R82 candidate.
+
+| Project | Wave 30 | Control PGO | Wave 31 PGO | Wave 31 plain | tsrs | tsc-rs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| compiler | 124.2 | 110.5 | 106.3 | 119.6 | 126.5 | 116.7 |
+| vue | 163.3 | 145.8 | 126.8 | 139.2 | 129.5 | 114.2 |
+| hono | 56.5 | 51.4 | 43.4 | 47.7 | 44.1 | 40.5 |
+| zod | 251.1 | 228.6 | 193.9 | 210.3 | 196.6 | 186.4 |
+| playwright | 188.4 | 171.0 | 138.8 | 151.7 | 139.4 | 133.8 |
+
+Geometric mean of per-project median time ratios, Wave 31 PGO over Wave 30 0.781×,
+over the control 0.866×, over tsrs 0.955× and over tsc-rs 1.032×.
+With PGO off in both builds the ratio to tsrs is 1.051×.
+
+Adding 59 two-way rounds with seed 41 gives 100 runs per tool and project. The pooled
+geometric mean ratio to tsrs is 0.951×. Small differences can reverse across runs.
+RSS in MiB is from a separate counted invocation. Outputs count distinct combinations
+of exit status, stdout and stderr for Wave 31 PGO. TypeScript versions differ. Compared
+to tsc-ts, tsrs also reports one TS2322 on Vue and two TS7031 on Hono in ordinary mode.
+These projects exercise diagnostics as well as successful checks.
+
+| Project | Wave 31 PGO | tsrs | Ratio | Wins / 100 | Peak MiB | tsrs MiB | Outputs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| compiler | 104.3 | 124.5 | 0.838 | 100 | 537 | 149 | 1 |
+| vue | 123.5 | 126.2 | 0.979 | 75 | 655 | 264 | 1 |
+| hono | 42.8 | 44.0 | 0.972 | 72 | 260 | 109 | 1 |
+| zod | 191.9 | 196.6 | 0.976 | 66 | 1086 | 514 | 1 |
+| playwright | 139.2 | 139.4 | 0.998 | 49 | 822 | 369 | 1 |
+
+A separate experiment (13 rounds per arm, seeds 20 and 33) changes one setting at a time.
+Four checkers still allow parallel parsing. Fixed disables transfers at the automatic width.
+The 16 MiB column keeps transfers and sets the nursery byte budget.
+
+| Project | Auto checkers | 1 thread | 4 checkers | Auto | Fixed | 16 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| compiler | 10 | 328.0 | 120.3 | 102.4 | 142.8 | 118.6 |
+| vue | 10 | 449.7 | 158.2 | 117.9 | 130.8 | 128.3 |
+| hono | 8 | 108.0 | 47.0 | 40.4 | 44.3 | 42.5 |
+| zod | 10 | 672.1 | 236.9 | 189.4 | 217.3 | 223.3 |
+| playwright | 10 | 522.9 | 181.0 | 137.3 | 146.0 | 151.5 |
+
+Single-thread time divided by automatic MT time is 3.380×. The MT ratio to fixed work
+assignment is 0.865× and to 16 MiB is 0.896×. With a count probe on the
+original runtime, **both original and new automatic MT runs had zero collections** on all
+five projects. Increasing the default worker budget cannot explain the observed MT speedup.
+For the explicit 256 MiB override, median young collections fell from 8/10/4/25/14 to zero
+(five runs per project). In a separate 17-round comparison changing the GC code alone, the
+time ratio at that explicit setting was 0.913×. Collection probes ran outside timed rounds.
+
+**Validation.** The clean patch sequence on `8c3ea91209` matched the development sources.
+The PGO and plain thread builds both passed the 62 fast-path checks (including GC) and all
+25 ordinary comparisons. The candidate's normal and fast modes each matched the original
+ordinary diagnostics and exit codes on 12,444 individual TypeScript inputs in strict
+single-thread mode. The two-checker differential run on TypeScript 6.0 matched 6,537/6,537.
+These are file-level comparisons, without the TypeScript test harness's directive handling.
+The filesystem comparison matched 43 cases, with an unsupported name skipped in two modes on this host.
+The upstream source type-check used the Node typings and declarations for Garnet's host
+extensions. Unextended Node typings report the same nine errors in the baseline and candidate.
+
+GC thresholds from 32,768 to 262,144 and the automatic setting gave identical diagnostics
+in 40 checks over the five projects. The variance tests matched the independent checkers in
+750 cyclic and 160 nested cases. A further 300 randomized runs with forced young collections
+produced one output and no crashes. The arena checks, recursion cases, runtime tests (including
+ASan and UBSan), PGO, fetch, 44 Rust tests, eight unit suites and 66 bundler cases passed.
+
+The local gate completed all 102 benchmark budgets, basic smoke tests and the
+`buffer|remainder_const|large_int_format` differential checks in both modes. Over three million
+remainder inputs also matched `fmod` under UBSan. The hosted CI suite was not run.
+
+**Measuring parser work.** An ES2022 reference chain gave an idle worker eleven four-file
+batches in about 5 ms after the root chunks had already been assigned. The old test counted
+those as uneven root placement. In a 30-round incremental check the distribution predicate
+was true 6 times for Wave 30 and 2 times for Wave 31. The diagnostics, main-thread file counts
+and parse worker failures matched in every run. Preloading the library set passed the predicate
+27/27 times but increased the incremental median from 65.8 to 66.6 ms and increased the
+five-project median time ratio by about 0.25% in two trials. The preloading change was discarded.
+
+The [thread comparison](../scripts/tsc_ts_threads_same.py) keeps the ES2022 cases and repeats
+each with the ES5 and decorator libraries available together. The same DOM and WebWorker
+libraries still occupy two of four threads in the blocked-worker case. The candidate must
+meet the original distribution bound even if the oracle fails it. Over 25 rounds on each
+of the five shapes, both Wave 30 and Wave 31 stayed within the bound 125/125 times.
+The original comparison disagreed on the mixed distribution for one case against Wave 30
+and four against unpatched upstream. The revised comparison passed 35/35 against each,
+including the full ES2022 diagnostic comparisons. Checks with synthetic traces also
+confirmed rejection of missing and skewed input, including a one-chunk overrun.
+
+**Larger programs.** `scripts/tsc_ts_vs_tsrs.py --projects effect,next,vscode` runs these
+separately. They are excluded from the five-project ratios above. The same fast MT settings
+were used, seed 37. Times are medians in ms. RSS and diagnostic counts give Wave 31 / tsrs.
+
+| Project | Files | Rounds | Wave 30 | Control PGO | Wave 31 PGO | tsrs | RSS MiB | Diagnostics |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Effect | 689 | 11 | 5430.3 | 239.4 | 237.3 | 200.8 | 1144 / 399 | 2 / 3 |
+| Next.js | 2872 | 11 | 434.4 | 382.4 | 282.9 | 263.8 | 1440 / 574 | 4 / 6 |
+| VS Code | 10270 | 7 | SIGILL | SIGILL | 1335.8 | 1078.8 | 5906 / 1842 | 359 / 371 |
+
+Effect's speedup already appears with the new native build and runtime, which avoid rescanning
+a growing UTF-16 buffer. VS Code was timed separately against tsrs after both old-source builds
+terminated on signal 4 in parallel mode. The candidate matched the original single-threaded
+ordinary stdout and exit status in all three projects. They also matched across 54 runs using
+4 or 10 reported CPUs and the automatic, 32 MiB and 128 MiB nursery settings. VS Code's automatic
+MT trace had one 0.9 ms main-thread collection. The 128 MiB traces showed up to ten concurrent
+worker collections. Peak RSS, single-thread throughput and these larger projects remain behind
+tsrs. For the five original projects, Playwright's 49/100 wins do not establish a clear lead.
+
+**Scaling.** Another 13 rounds with the same four builds in both shapes (seed 51)
+gave single-thread time divided by automatic parallel time of 3.49× on Wave 30, 3.39× on
+the control, 3.43× on Wave 31 and 3.03× on tsrs. Wave 31's time ratios to the control
+were 0.872× and 0.861× for one thread and MT respectively. Against the old executable they
+were 0.761× and 0.774×. Most of the absolute gain carries over to parallel execution.
+Zod still reports different counts between one thread (35) and automatic MT (36) in
+both tsc-ts and tsrs. The output stability check compares repeats at a given width.
