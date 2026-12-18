@@ -10156,6 +10156,8 @@ fn wide_entry_sigs(
             .get(&f.id.0)
             .is_some_and(|m| f.params.iter().any(|p| m.get(&p.0).is_some_and(|fact| *fact != NumFact::unknown())))
             || pof.params.get(&f.id.0).is_some_and(|s| !s.is_empty())
+            // (object or undefined: `non_nullish_narrowing_for` takes it for an object after an undefined test)
+            || pof.mu_params.get(&f.id.0).is_some_and(|s| !s.is_empty())
             || pof.unfrozen_params.get(&f.id.0).is_some_and(|s| !s.is_empty())
             // (an array's or a typed array's: the generic entry tests those as well, `emit_direct_forwarder`)
             || arr_facts.params.get(&f.id.0).is_some_and(|m| !m.is_empty())
@@ -10288,6 +10290,7 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
         let mut fits: Vec<String> = Vec::new();
         let pof = PARAM_OBJECTS.read().unwrap();
         let obj_params = pof.params.get(&f.id.0);
+        let mu_params = pof.mu_params.get(&f.id.0);
         let unfrozen_params = pof.unfrozen_params.get(&f.id.0);
         let arr_facts = ARRAY_FACTS.read().unwrap();
         let ta_facts = TA_FACTS.read().unwrap();
@@ -10324,6 +10327,13 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
             }
             let need_obj = obj_params.is_some_and(|s| s.contains(&p.0));
             let need_unfrozen = unfrozen_params.is_some_and(|s| s.contains(&p.0));
+            // An object or undefined (`mu_params`): the direct body takes the parameter for an object once a test
+            // has left undefined out, so a null or a primitive from a call the join did not see (a computed key,
+            // `m.get(k)!`) was read as a cell (a fault where V8 throws a TypeError).
+            if !need_obj && i >= ncap && mu_params.is_some_and(|s| s.contains(&p.0)) {
+                let k = i - ncap;
+                fits.push(format!("(nargs <= {k} || ts_is_obj(args[{k}]) || ts_is_undef(args[{k}]))"));
+            }
             if need_obj || need_unfrozen {
                 let value = if i < ncap { format!("_env[{}]", i) } else { format!("args[{}]", i - ncap) };
                 if need_obj && need_unfrozen {
