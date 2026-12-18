@@ -16793,3 +16793,33 @@ generated code's samples. Next, in the order I would take them: the OS-thread bu
 cycles), the generic families' representation (why the family's methods fell to the slow path), the comment emission
 (3% over five functions, already worked on by Session 373's waves).
 
+
+### Session 374 (3): the README rewritten around what Garnet is for, with measured numbers (Kaz: "READMEを書き直してください"; "このプロジェクトの目的とメリット、ユーザーがすぐに使い始められるように"; "パフォーマンスについては計測したものをのせて"; "tsrsとも比較してね")
+
+The README (728 lines, much of it out of date: no Node.js APIs, no dynamic `import()`, BigInt, `using`, WeakRef,
+DataView or the set methods rejected, a hello world of 640 KB, October's numbers) is now 307 lines: why Garnet, a
+quick start, the measured performance, what works today and the known differences. Every feature claim was checked
+by compiling a probe (decorators and `accessor` fields are still rejected, `Intl` is a run-time ReferenceError, a
+package published as JavaScript is rejected, one that ships TypeScript sources compiles; hello world is 1.3 MB).
+
+Measured for it (`scripts/compare_typecheck.py`, results in `benchmarks/results/typecheck-2026-12-19.json`): five
+projects type-checked with `--noEmit`, 11 shuffled rounds, three shapes, eight builds: Garnet's build of the fork,
+with and without a profile; upstream tsc-ts `8c3ea91` built by Garnet (with and without), by scriptc 0.5.1 and as
+JavaScript on Node.js 25.2.1; tsgo 7.1.1-rc (built from the commit tsc-ts ports); tsrs 7.1.0-beta.tsrs3 without PGO.
+- Same program: Node.js takes 4.0-6.3x Garnet's time on one thread, 8.4-15.7x as each starts (Node's tsc-ts checks on
+  one thread there; with four checkers it is slower). scriptc 0.96-1.05x on one thread, 1.02-1.18x with checkers.
+- The fork's build: tsgo 1.20-1.56x on one thread, about 2x with checkers; tsrs is the fastest on one thread
+  (0.82-0.97x Garnet's time), 1.03-1.22x with four checkers, 1.23-1.43x as each starts. A profile is worth 8-18%.
+- Memory: Garnet's builds use 1.7-2.4x tsrs's and 1.7-1.9x scriptc's peak on one thread.
+- Startup: hello world 2.7 ms against Node's 38 ms (`scripts/compare_startup.py`).
+
+Found on the way:
+- scriptc 0.5.1 does not compile the fork: the patches' chained Set calls (`set.add(a).add(b)`) are SC2020 in
+  binder.ts, checker-modules.ts and parser.ts (4 sites). The scriptc column is upstream's source, so it is.
+- On macOS scriptc optimizes with tsc-ts's committed profile, which matches 39% of the functions (scriptc collects
+  profiles on Linux only): the README says so beside the numbers.
+- The benchmark's entry does not build unmodified upstream any more (`TSAOT_TSC_TS_PATCHES=0`, which
+  `benchmarks/tsc_ts_native/upstream/README.md` documents): it handles the `check-wait` threads of a patch.
+  `scripts/tsc_ts_upstream_entry.py` writes the entry without them; a copy of the entry needs `TSAOT_THREADS=1`.
+- On Zod tsc-ts (every runtime) and tsrs report four errors tsgo 7.1.1-rc does not (two TS5115, two TS2344), with
+  tsgo's lib files as well.

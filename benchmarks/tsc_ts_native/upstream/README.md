@@ -15,11 +15,14 @@ This directory is the garnet entry for those sources (`garnet/`, `tsconfig.json`
 On Apple Silicon this entry defaults to OS threads with per-thread isolates. Set
 `TSAOT_THREADS=0` to use fork. On other platforms the default remains fork and
 `TSAOT_THREADS=1` selects OS threads. The historical entry keeps its own defaults.
-Use a fresh output directory for each build. `TSAOT_TSC_TS_PATCHES=0` runs the
-upstream sources without the patch series.
+Use a fresh output directory for each build. `TSAOT_TSC_TS_PATCHES=0` applies no patch, but this entry
+handles the `check-wait` threads of the series and does not type-check against upstream's sources alone: for those,
+`python3 scripts/tsc_ts_upstream_entry.py <dir>` writes the entry without them, and the build takes
+`TSAOT_TSC_TS_ENTRY=<dir> TSAOT_THREADS=1 TSAOT_TSC_TS_PATCHES=0` (a copy of the entry gets fork workers unless
+`TSAOT_THREADS=1` asks for the threads).
 
 For the default profile-guided build, first set `TSC_TS_LIB_DIR` to the directory containing
-`lib.es5.d.ts` and prepare [the TypeScript compiler workload](../../../README.md). Run the following
+`lib.es5.d.ts` and prepare [the TypeScript compiler workload](../../../README.md#performance) ("Reproducing the measurements"). Run the following
 in the same shell.
 
     TSAOT_PGO=train scripts/build_tsc_ts_native.sh build/tsc-ts-up build/up-pgo
