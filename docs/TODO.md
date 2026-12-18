@@ -16668,3 +16668,80 @@ list under "Not reviewed"); the `instanceof` slice (`docs/frozen_classes_design.
 the generic `publish`'s refusals, which Kaz's soundness checker would turn into proofs for `Object.freeze` and into
 a typed call graph for the arena (his question of 2026-12-18, answered in the session: sound for all three, precise
 for `Object.freeze` and for `new K()` through a typed table, to be seen for `publish(program)`).
+
+### Session 374: the review of what s373-perf brought into main, completed theme by theme
+
+Kaz: "レビューを実行して". The review Session 373 (27) could not finish (46 reviewers at once, cut off by the usage
+limit before any reported) was run again on `main` at `1c87ee4`, against `c3527b8`, by eight reviewers one theme each
+and two at a time at most, each with the same brief (`build/review374/BRIEF.md` in the review's worktree: the rules,
+the probe scripts against the tree, the old main and the old tip, the report's form). The themes: the facts that take
+a test away from a typed access (T1), function entries and frames (T2), arrays, typed arrays and numbers (T3), the
+exporter's new lowering and the C templates and units (T4), the OS-thread workers (R1), the collector and allocator
+(R2), the cells and collections (R3), the strings (R4). Every finding was reproduced here before it was fixed, each
+fix has a fixture that fails on main, and 28 commits on `s374-review-fixes` carry them.
+
+**Regressions of s373-perf, fixed.**
+- Parameter and field facts (T1): the generic entry did not test the object-or-undefined parameter fact (`mu_params`),
+  and such a function had no wide entry: a null through a call by key was read as a cell (a fault). The facts of a
+  field's contents (`object_fields`, `mu_fields`, `range_mu_fields`) were refuted by StoreFields only, and
+  `Object.assign(c, { f: null })` or `Reflect.set` stored past them (a fault at the next read): they are asked for now
+  (`TSAOT_OBJECT_FIELDS=1`, which checks such a store where it runs, as the array fields do), being worth 0.04% of
+  tsc-ts. A wide body trusted its callees' return facts and stored untested arguments into fields with facts: the
+  return facts are cleared before the wide bodies are written, and their stores of such fields go through the
+  runtime's checking store. `compute_safe_subclasses` cut at 24 rounds kept what it had not refuted (by reading).
+- Typed arrays (T3): a loop hoisted a view's length and data pointer across calls that can detach or shrink its
+  buffer; freed bytes were read and written (ASan: heap-use-after-free; main faulted on NULL). A program that names
+  `transfer`, `transferToFixedLength` or `resize` hoists no view.
+- The OS-thread workers (R1, R4): an exiting worker never finalized the cells of its open runs, so its entries in the
+  process-wide compact-extension table outlived its blocks and the next isolate freed through them (worker_nested
+  aborted under the threads; a fault in the main thread after a worker's exit); two threads appended in place to one
+  published `+=` tail; a published function's lazy prototype was made by a reader in its own heap and written into
+  the shared cell; `Buffer.byteLength` wrote its cache into shared strings; `terminate()` never reached a worker
+  blocked in `Atomics.wait`, and a parent that exited joined such a child forever.
+- The exporter (T4): a const enum's member through `?.` (`E?.A`) read the erased object and a -0 member threw; a
+  worker-starting root module's own types stayed outside the block that took its classes ("Cannot find name").
+- The gate that let the last one through: the test runners' batch export checks no types (90 fixtures are ill-typed
+  under its options, most of them a lib setting: a cleanup of its own), so a rewrite of the user's source that breaks
+  its types passed every suite. The worker entries' rewrite now refuses itself when it leaves a module ill-typed.
+  And no suite ran the threads at all: `scripts/gate.sh threads` (a hosted suite of its own) runs the worker fixtures
+  under `TSAOT_THREADS=1`, `tests/threads/` holds what only the threads can do.
+
+**On main before s373-perf as well, fixed (silent unless said).** A property key from ASCII text in two-byte storage
+named another key; a write through a frozen class instance or array on the prototype chain made an own property; a
+Map, Set or Array subclass's override was skipped through the builtin's type; a typed-array subclass's `get length()`
+was skipped; an array's own `[Symbol.iterator]` was skipped by `for..of`; a subclass's setter-only accessor did not
+end the ancestor getter's resolution; an own property defined on an instance did not shadow its class's getter; a
+method put on a class prototype after a site had called the inherited one was not seen (the method caches check the
+holder's shape alone; the relink epoch moves now); an enum's computed member read the members it names as 0, without
+a reverse mapping; an enum declared in a block was not captured; the strict profile took an options-bag type for
+"not nullish"; a worker module's own types stayed outside its entry (loud); `atob` decoded what is not base64.
+
+**Cost.** tsc-ts (the compiler project, one thread, `scripts/tsc_ts_insn_ab.sh` against main's build): +0.25% of
+its instructions, cycles within the noise (-0.03%); mostly the generic entries' new test and wide entries. Its
+outputs are the same in 25 of 25 comparisons (`scripts/tsc_ts_up_same.sh`: five projects, five modes).
+
+**Verified.** `gate.sh local` with the 20 new conformance fixtures, default and strict, and the benchmark budgets;
+the touched categories (classes, objects, maps_sets, functions, strings, arrays, iteration, types, stdlib, node, and
+others) default and strict; `scripts/gate.sh threads`; 44 Rust tests; every commit builds alone (cargo check, the
+exporter's tsc, the runtime's syntax in both modes).
+
+**Open (recorded, not fixed).**
+- The threads: a worker in a synchronous loop that never returns is not interrupted by `terminate()`; a growable
+  SharedArrayBuffer's length is each isolate's cell; a cross-thread `Atomics.waitAsync` never resolves; an object made
+  with `Object.create(p)` and published keeps `p` mutable and shared (a race if the owner writes it);
+  `TSAOT_PUBLISH_PROTECT=1` protects nothing under the isolates (the CLAUDE.md advice to run new workloads under it
+  holds for the fork workers only).
+- The collector (R2, no defect found): the payload freelist the branch added is almost untested by the GC-stress
+  knobs (`TSAOT_GC_ZAP` turns it off, a collection at every allocation empties it), and ZAP and PROTECT log every
+  young cell, which hides the "side table outlives an unvisited young cell" class from those runs. A conformance run
+  at the default thresholds under `TSAOT_GC_PROTECT=1` would cover the first; not added (a hosted suite's time).
+- Suspicions without a trigger: a stack-allocated compact instance's side-table entry is never removed when its frame
+  dies (R3); the `*_pure_try` array reads accept `i < cap`, sound while `[len, cap)` holds holes, which the compact
+  array cells were not checked for (T2); `ts_str_replace_literal_metric3` adds 0 for a `charCodeAt` past the result
+  (R4); a view whose prototype is replaced with one defining `length` still answers its own length on the typed path.
+- `console.log` of a class instance with a null prototype names it `Object` (Node names the class).
+- Not reached by any reviewer: the freeze analysis (opt-in, `docs/frozen_classes_design.md`); `infer_typed_array_facts`
+  and `infer_array_facts` internals; `program_numeric_accessors`; `compute_const_string_sets`; the regexp engine;
+  inspect.c's Map/Set iterator preview; the module initialization's split under ThinLTO on a large program; node_host's
+  VFS prefetch threads.
+

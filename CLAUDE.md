@@ -104,11 +104,18 @@ Rust in §315; selfhost is kept as a performance metric).
   memory for every process that maps it: a cache written into its cell is every reader's, and an id of one
   process (a string's property key) names something else in the next (silent, Session 372; the hash and a
   collection's order before it, `docs/published_graphs_design.md`). `TSAOT_PUBLISH_PROTECT=1` makes such a
-  write a fault: run it on a new workload, not only on the one the gates know.
+  write a fault: run it on a new workload, not only on the one the gates know (fork workers only: it protects nothing
+  under the isolates). Under the OS-thread workers the same holds for a published cell and another isolate's
+  (`ts_string_cell_mine`): an append in place, a cache in a string's words, a lazily made prototype (the publisher
+  makes it now) were each a race or a dangling cell (Session 374); and an exiting isolate finalizes every cell it
+  made, its open runs' included, before its blocks go back (a process-wide table keyed by address kept their entries,
+  and the next isolate freed through them). `scripts/gate.sh threads` runs the worker fixtures under the threads.
 - **A cache keyed by a class word assumes one prototype chain per word.** A class in a function has a
   prototype per evaluation: an instance of a later evaluation carries `TS_CLS_RELINKED`
   (`ts_instance_of_evaluation`) and takes the full lookup, or a site's cache answers the first evaluation's
-  method (silent, Session 363). `instanceof` by the class's interval is such a cache: a relinked instance, a class's
+  method (silent, Session 363). A cache that found its answer up the chain checks the holder it found, not what lies
+  between: a method put on a subclass's prototype after a site had called the inherited one was not seen (silent,
+  Session 374); a property added to a class prototype moves the relink epoch the caches are filled in. `instanceof` by the class's interval is such a cache: a relinked instance, a class's
   prototype object and what `new F()` makes behind a class prototype are outside the interval and behind the
   prototype, so the interval answers for a sized instance and the chain walk for the rest (the interval alone
   answered false, Session 373).
@@ -140,7 +147,9 @@ Rust in §315; selfhost is kept as a performance metric).
   Session 372). A typed call site's arguments are in the join, every other entry tests its arguments and enters the
   function's wide entry when one does not fit (`docs/param_facts_design.md`). Every kind of fact has its test in
   that entry (`emit_direct_forwarder`) and its function a wide entry: the array and typed-array facts had neither,
-  and a method called by a computed key with undefined was a fault (Session 373). And a fact found by starting from
+  and a method called by a computed key with undefined was a fault (Session 373); the object-or-undefined fact neither
+  (Session 374). A wide body is entered with what failed those tests: it uses no fact proved from the direct bodies
+  (its callees' returns; a field's contents, whose stores it makes through the runtime's checking store). And a fact found by starting from
   "every parameter is one" and removing what a round refutes is a fact at the fixed point only: a loop that stops
   at a bound of rounds keeps what it had not reached yet (a parameter 33 calls down a chain, a fault; Session 373).
 - **Every value with the object selector is read before its kind is known.** Generated guards take `cls` and `shape` at
@@ -150,6 +159,10 @@ Rust in §315; selfhost is kept as a performance metric).
   The property path reads the map's length and index the same way: a cell `ts_is_propbag` admits covers the prefix's
   extent (a Symbol's ended before the index word once the size classes went to 8 bytes: the next cell's header, a
   fault; Session 373).
+- **The test runners' batch export checks no types.** A program the driver refuses as ill-typed passes the conformance
+  and bundler suites (90 fixtures are ill-typed under the batch's options). A rewrite of the user's source must refuse
+  itself when it leaves a module ill-typed, as the worker entries' does (their root module's types went through every
+  gate, Session 374).
 - **The runtime is a native object beside the ThinLTO units: a declaration in `ts_rt.h` is all the C
   compiler knows of a runtime function** (`docs/c_for_the_compiler_design.md`, Session 367). A function
   every path of which throws is `TS_RT_NORETURN`; the out-of-line half of a test generated code makes in
@@ -236,7 +249,9 @@ Rust in §315; selfhost is kept as a performance metric).
   in a program of closed receivers (Session 373, `docs/receiver_proofs_design.md` "Array fields"); a store
   the compiler does not see (a computed key, `Object.assign`, `Reflect.set` on a value whose type hides the
   class) of a value that is no array into it throws a TypeError naming the field (V8 stores the value).
-  `TSAOT_ARRAY_FIELDS=0` turns it off.
+  `TSAOT_ARRAY_FIELDS=0` turns it off. `TSAOT_OBJECT_FIELDS=1` asks for the same of a field every store of which is
+  an object (or an object or undefined): a store the compiler does not see of another value is a TypeError naming the
+  field. It is not the default (Session 374: such stores were faults at the next read, and the fact is 0.04% of tsc-ts).
 - An ordinary (non-const) enum's member with a constant value is read as that constant at every
   `E.A` / `E["A"]` site (Session 355), as TypeScript inlines const enum members: a write to the enum
   object through `any` (`(E as any).A = 5`) is not seen by those reads, and a read before the enum's
@@ -273,6 +288,10 @@ Rust in §315; selfhost is kept as a performance metric).
 - `Promise.prototype.finally` called on a thenable that is not a promise is a garnet TypeError (V8
   builds its thenFinally / catchFinally for any receiver); then and catch on other receivers follow V8
   (Session 358).
+- Under the OS-thread workers (`TSAOT_THREADS=1`) `terminate()` reaches a worker at its event loop or in
+  `Atomics.wait`, not in a synchronous loop that never returns; a growable SharedArrayBuffer's length is each
+  isolate's; a cross-thread `Atomics.waitAsync` does not resolve; an unbounded `Atomics.wait` in a fork worker is a
+  TypeError (nothing can notify it). Fixtures of the threads alone are in `tests/threads/`.
 - `node:async_hooks` provides `AsyncLocalStorage` and `AsyncResource` (docs/async_context_design.md):
   `createHook`, `executionAsyncId` and the other tracing ids are not provided (an import of them is a
   compile-time error), and an EventEmitter's listeners run in the emitting caller's context.
