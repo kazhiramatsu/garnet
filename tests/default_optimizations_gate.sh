@@ -102,7 +102,9 @@ env \
   -u TSAOT_PRETENURE \
   -u TSAOT_SITE_PRETENURE \
   "$ROOT/garnet" -o "$work/sites.c" "$site_fixture" >>"$build_log" 2>&1
-grep -qE 'ts_new_sized_site(_in)?\(' "$work/sites.c" || {   # the in-line bump names the site too (docs/alloc_fast_path_design.md)
+# (the in-line bump names the site too, docs/alloc_fast_path_design.md; a class whose instances are
+# compact cells allocates through ts_new_compact_site / ts_new_compact_proto_site, which take the site as well)
+grep -qE 'ts_new_(sized|compact)(_proto)?_site(_in)?\(' "$work/sites.c" || {
   echo "[default-opts] FAIL: class allocations do not name their sites by default"
   exit 1
 }

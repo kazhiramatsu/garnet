@@ -2746,8 +2746,12 @@ int main(){
        sizeof(ts_array) == 48 && sizeof(ts_map) == 64 && sizeof(ts_set_t) == 48 && sizeof(ts_string) == 32);
     CK("Array.prototype is an Array inheriting from Object.prototype",
        ts_is_array(ap) && ts_strict_eq(ts_get_proto(ap), ts_object_proto()));
-    tsv a = ts_new_array(0), m = ts_new_map(), wm = ts_new_weakmap(), s = ts_new_set(), ws = ts_new_weakset();
-    ts_gc_root(&a); ts_gc_root(&m); ts_gc_root(&wm); ts_gc_root(&s); ts_gc_root(&ws);
+    /* (each rooted before the next is allocated: under TSAOT_GC_YOUNG_THRESHOLD=1 every allocation collects) */
+    tsv a = ts_new_array(0); ts_gc_root(&a);
+    tsv m = ts_new_map(); ts_gc_root(&m);
+    tsv wm = ts_new_weakmap(); ts_gc_root(&wm);
+    tsv s = ts_new_set(); ts_gc_root(&s);
+    tsv ws = ts_new_weakset(); ts_gc_root(&ws);
     int def_ok = ts_strict_eq(ts_get_proto(a), ts_array_proto())
               && ts_strict_eq(ts_get_proto(m), ts_map_proto())
               && ts_strict_eq(ts_get_proto(wm), ts_weakmap_proto())
