@@ -1802,10 +1802,12 @@ static int prop_key_is_array_index(uint32_t key, uint32_t* idx);
 static int g_gc_config_inited = 0;
 #endif
 static const char* ts_class_name_of_word(uint32_t w);
+static void ts_mem_stats_prefix_estimate(void);
 /* TSAOT_MEM_STATS=<level>, at exit (docs/TODO.md, Session 374 (5) and (6)): 1 the cage's resident pages by block state
    and by owner, the cells by kind, size class and class, the ArrayBuffers' bytes and how many of them are resident;
    2 adds arrays by length and allocation site, strings and closures; 3 adds what each isolate holds of its own and
-   what is published, every isolate's own cells by class and their payloads by the owner's kind. TSAOT_MEM_STATS_GC=1
+   what is published, every isolate's own cells by class and their payloads by the owner's kind; 4 adds what the live
+   cells would take with an object prefix 8 bytes shorter (docs/cell_header_design.md, H3). TSAOT_MEM_STATS_GC=1
    collects this isolate first, TSAOT_MEM_STATS_PAUSE=<s> then holds the process for vmmap or footprint. */
 static void ts_mem_stats_dump(void){
   if (!g_cage_base) return;
@@ -2172,6 +2174,7 @@ static void ts_mem_stats_dump(void){
     free(okind); free(ocls); free(ocnt);
   }
 #endif
+  if (ev && atoi(ev) >= 4) ts_mem_stats_prefix_estimate();
   /* TSAOT_MEM_STATS_PAUSE=<s>: stay that long after the dump, for vmmap or footprint on the process as it ends */
   const char* pause_s = getenv("TSAOT_MEM_STATS_PAUSE");
   if (pause_s && atoi(pause_s) > 0){
@@ -19168,6 +19171,84 @@ static void register_class_meta_impl(uint32_t class_id, size_t size, tsv proto, 
     uint32_t w = g_class_index_tab[class_id];
     if (w > 0u && w < g_class_proto_by_word_n) g_class_proto_by_word[w] = proto;
   }
+}
+/* TSAOT_MEM_STATS=4: what the live cells would take with an object prefix 8 bytes shorter (docs/cell_header_design.md,
+   H3): each cell's request (a class instance's struct, an array's cell with its in-cell elements, a collection's
+   fixed cell, the prefix kinds' known sizes) against its size class now and with 8 fewer bytes. */
+static void ts_mem_stats_prefix_estimate(void){
+  if (!g_cage_base) return;
+  enum { K_COMPACT, K_PLAIN, K_ARRAY, K_MAP, K_SET, K_FUNC, K_TYPED, K_OTHEROBJ, K_STRING, K_N };
+  static const char* const kn[K_N] = {"class instances", "plain objects", "arrays", "maps", "sets", "functions",
+                                      "typed arrays and buffers", "other objects", "strings"};
+  uint64_t cells[K_N] = {0}, now[K_N] = {0}, after[K_N] = {0}, unknown[K_N] = {0};
+  uint64_t* cls_save = (uint64_t*)calloc(4096u, sizeof(uint64_t));
+  uint64_t* cls_cnt = (uint64_t*)calloc(4096u, sizeof(uint64_t));
+  for (uint32_t bi = 0; bi < g_cage_frontier; bi++){
+    gc_block* b = &g_blocks[bi];
+    if (b->state != GC_BLK_CELL || b->cls >= GC_PAYLOAD_NCLASS) continue;
+    uint32_t sz = g_pclass_size[b->cls], ncells = (uint32_t)(GC_BLOCK_BYTES / sz);
+    char* base = gc_block_base(bi);
+    for (uint32_t i = 0; i < ncells; i++){
+      ts_gc_header* h = (ts_gc_header*)(base + (size_t)i * sz);
+      uint8_t k = h->kind;
+      if (k == 0 || h->gen == GC_GEN_FREED) continue;
+      size_t req = 0; int kk;
+      uint32_t word = 0;
+      switch (k){
+        case TS_KIND_OBJECT: {
+          const ts_object* o = (const ts_object*)h;
+          if (o->shape & TS_SHAPE_COMPACT_BIT){
+            kk = K_COMPACT;
+            word = o->cls & ~TS_CLS_RELINKED;
+            uint32_t c = (word && word != TS_CLS_PROTO && word < g_class_of_word_n) ? g_class_of_word[word] : 0u;
+            if (c && c - 1u < g_class_meta_cap && g_class_size) req = g_class_size[c - 1u];
+          } else kk = K_PLAIN;
+          break;
+        }
+        case TS_KIND_ARRAY: {
+          kk = K_ARRAY;
+          const ts_array* a = (const ts_array*)h;
+          const tsv* inl = (const tsv*)((const char*)a + offsetof(ts_array, inline_data));
+          req = (a->data == inl && a->cap > TS_ARRAY_INLINE_CAP) ? ts_array_cell_bytes(a->cap) : sizeof(ts_array);
+          break;
+        }
+        case TS_KIND_MAP: kk = K_MAP; req = sizeof(ts_map); break;
+        case TS_KIND_SET: kk = K_SET; req = sizeof(ts_set_t); break;
+        case TS_KIND_FUNC: kk = K_FUNC; req = sizeof(ts_func); break;
+        case TS_KIND_TYPEDARRAY: kk = K_TYPED; req = sizeof(ts_typedarray); break;
+        case TS_KIND_ARRAYBUFFER: kk = K_TYPED; req = sizeof(ts_arraybuffer); break;
+        case TS_KIND_STRING: kk = K_STRING; break;
+        default: kk = K_OTHEROBJ; break;
+      }
+      cells[kk]++; now[kk] += sz;
+      if (!req || req > sz || req < 16u || kk == K_STRING || kk == K_PLAIN || kk == K_OTHEROBJ){ unknown[kk]++; after[kk] += sz; continue; }
+      size_t r8 = req - 8u;
+      uint32_t c8 = g_pclass_size[g_pclass_of[(r8 + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT]];
+      if (c8 > sz) c8 = sz;
+      after[kk] += c8;
+      if (kk == K_COMPACT && word < 4096u && cls_save && cls_cnt){ cls_save[word] += sz - c8; cls_cnt[word]++; }
+    }
+  }
+  uint64_t tn = 0, ta = 0;
+  for (int i = 0; i < K_N; i++){ tn += now[i]; ta += after[i]; }
+  fprintf(stderr, "[mem_stats] prefix -8 B: cells %.1f MB -> %.1f MB (%.1f MB less)\n", tn / 1048576.0, ta / 1048576.0, (tn - ta) / 1048576.0);
+  for (int i = 0; i < K_N; i++) if (cells[i])
+    fprintf(stderr, "[mem_stats]   %-26s %9llu cells %8.1f MB -> %8.1f MB (%.1f MB less; %llu not estimated)\n", kn[i],
+            (unsigned long long)cells[i], now[i] / 1048576.0, after[i] / 1048576.0, (now[i] - after[i]) / 1048576.0,
+            (unsigned long long)unknown[i]);
+  if (cls_save && cls_cnt){
+    fprintf(stderr, "[mem_stats]   class instances by saving:");
+    for (int r = 0; r < 12; r++){
+      int best = -1; uint64_t bv = 0;
+      for (int c = 0; c < 4096; c++) if (cls_save[c] > bv){ bv = cls_save[c]; best = c; }
+      if (best < 0 || !bv) break;
+      const char* nm = ts_class_name_of_word((uint32_t)best);
+      fprintf(stderr, " %s=%.1fMB/%llu", nm ? nm : "?", bv / 1048576.0, (unsigned long long)cls_cnt[best]);
+      cls_save[best] = 0;
+    }
+    fprintf(stderr, "\n");
+  }
+  free(cls_save); free(cls_cnt);
 }
 void ts_register_class_meta(uint32_t class_id, size_t size, tsv proto, ts_class_field* fields, int nfields){
   register_class_meta_impl(class_id, size, proto, fields, nfields, 0);
