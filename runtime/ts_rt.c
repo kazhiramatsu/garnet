@@ -2034,9 +2034,35 @@ static void ts_mem_stats_dump(void){
     uint64_t* ucnt = (uint64_t*)calloc(4096u, sizeof(uint64_t));
     uint64_t ukind[32] = {0}, upay = 0, ularge = 0, ucells = 0;
     uint64_t upay_arr = 0, upay_arr_used = 0, upay_arr_n = 0, upay_arr_slack = 0, upay_map = 0, upay_map_used = 0, upay_map_n = 0, upay_set = 0;
+    uint64_t ppay_arr = 0, ppay_map = 0, ppay_set = 0, ppay_blocks = 0;
     for (uint32_t bi = 0; okind && ocls && ocnt && bi < front; bi++){
       gc_block* b = &g_blocks[bi];
       if (b->state == GC_BLK_FREE) continue;
+      if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)){
+        /* what the published cells' payloads hold, against the published payload blocks */
+        if (b->state == GC_BLK_PAYLOAD) ppay_blocks += GC_BLOCK_BYTES;
+        else if (b->state == GC_BLK_CELL && b->cls < GC_PAYLOAD_NCLASS){
+          uint32_t usz = g_pclass_size[b->cls], un = (uint32_t)(GC_BLOCK_BYTES / usz);
+          char* ub = gc_block_base(bi);
+          for (uint32_t i = 0; i < un; i++){
+            ts_gc_header* h = (ts_gc_header*)(ub + (size_t)i * usz);
+            if (h->kind == 0 || h->gen == GC_GEN_FREED) continue;
+            if (h->kind == TS_KIND_ARRAY){
+              const ts_array* a = (const ts_array*)h;
+              const tsv* inl = (const tsv*)((const char*)a + offsetof(ts_array, inline_data));
+              if (a->data && a->data != inl && gc_payload_in_cage(a->data)) ppay_arr += a->cap * 8u;
+            } else if (h->kind == TS_KIND_MAP){
+              const ts_map* m = (const ts_map*)h;
+              if (m->keys && gc_payload_in_cage(m->keys)) ppay_map += (uint64_t)m->cap * 20u;
+              if (m->index && m->index_cap && gc_payload_in_cage(m->index)) ppay_map += (uint64_t)m->index_cap * 4u;
+            } else if (h->kind == TS_KIND_SET){
+              const ts_set_t* st = (const ts_set_t*)h;
+              if (st->elems && gc_payload_in_cage(st->elems)) ppay_set += (uint64_t)st->cap * 12u;
+              if (st->index_cap && st->index && gc_payload_in_cage(st->index)) ppay_set += (uint64_t)st->index_cap * 4u;
+            }
+          }
+        }
+      }
       if (ucls && ucnt && !__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)){
         if (b->state == GC_BLK_PAYLOAD) upay += GC_BLOCK_BYTES;
         else if (b->state != GC_BLK_CELL || b->cls >= GC_PAYLOAD_NCLASS) ularge += GC_BLOCK_BYTES;
@@ -2097,6 +2123,8 @@ static void ts_mem_stats_dump(void){
       fprintf(stderr, "\n[mem_stats] unpublished payloads: arrays %.1fMB cap (%.1fMB used, %.1fMB in half-empty, %llu arrays), maps %.1fMB (%.1fMB used, %llu maps), sets %.1fMB",
               upay_arr / 1048576.0, upay_arr_used / 1048576.0, upay_arr_slack / 1048576.0, (unsigned long long)upay_arr_n,
               upay_map / 1048576.0, upay_map_used / 1048576.0, (unsigned long long)upay_map_n, upay_set / 1048576.0);
+      fprintf(stderr, "\n[mem_stats] published payloads: blocks %.1fMB; held by arrays %.1fMB, maps %.1fMB, sets %.1fMB",
+              ppay_blocks / 1048576.0, ppay_arr / 1048576.0, ppay_map / 1048576.0, ppay_set / 1048576.0);
       fprintf(stderr, "\n[mem_stats] unpublished classes:");
       for (int r = 0; r < 60; r++){
         int best = -1; uint64_t bv = 0;
