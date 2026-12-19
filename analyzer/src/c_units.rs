@@ -320,6 +320,8 @@ fn classify(text: String) -> Result<Item, String> {
         || t.starts_with("enum ")
         || t.starts_with("TS_AOT_INLINE")
         || t.starts_with("TS_AOT_HINT")
+        // a class struct's layout assertion (a static assertion: no code, every unit may see it)
+        || t.starts_with("TS_CLASS_LAYOUT_ASSERT(")
     {
         return Ok(Item::Header(text));
     }

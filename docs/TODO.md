@@ -17003,3 +17003,28 @@ template of a per-evaluation class has no integrity bits, which `classes/class_p
 checks against V8); the plain stores take the integrity bits from the word their probe loaded (`ts_obj_integrity_plain`,
 built). Measurements wait (Kaz): slice 2 (gen's encoding), slice 3 (the state byte) and the rest are built and gated
 first, and their A/Bs and the peak are measured when the machine is free.
+
+### Session 374 (11): H3 built through slice 5b; the measurements wait for a free machine
+
+Kaz: "別セッションで実装がすすんでいるので計測は後回しでOKです", then on alignment: "これをミスるとキャッシュミスが多発します".
+`docs/cell_header_design.md`, "H3", has each slice as built:
+
+- Slice 2 (`11a5eb9`): gen's encoding, non-heap 3 and freed 2 (the barrier's tests single bits); the frozen emitter's
+  template names the non-heap generation.
+- Slice 3 (`31a74a9`): the state byte (gen, mark, every object kind's ext, compact and integrity bits mirrored from the
+  shape word); a new cell's state is one store (the unzeroed runs keep the previous occupant's header); the shared
+  publish walkers' writes atomic; the checking build compares the copies.
+- Slice 4 (`80f8109`): the site ordinals (each class's compact sites a block of runtime ids, the ordinal in the header's
+  byte 2, `TS_CLASS_SITE_BASE`), `ts_cell_site` by kind (strings and the other kinds have none).
+- Slice 5 (`083850c`, `4c26fcd`, `fc4a307`): the class word through accessors; the class word into the header's
+  bytes 4-7 and the per-kind word after the shape word, every prefix still 16 bytes; then a compact class instance's
+  prefix at 8 bytes (arrays, Maps and Sets keep 16), compact instances only with the class index, and the classes of
+  24, 56, 88 and 120 bytes padded by 8 so that none spans more cache lines per cell than before (Symbol stays 64).
+
+Every slice passed the runtime's unit tests, the header gates and the GC, class, object, collection, Symbol and Proxy
+fixtures locally, also under the checking build (`-DTS_VALUE_CHECK`: the mirror, the ordinal's site, a compact
+instance's body read as a word) with a minor collection every 64 allocations; the hosted run was green in all eleven
+suites through slice 5a; slice 5b's first run failed the three suites that build in units (the unit split did not
+know the class structs' layout assertions, now header items) and passed the rest. Not done yet: tsc-ts built on the branch (its 25 output comparisons), its peak in the three
+shapes on five projects, the instructions and cycles of one thread against `1d55bec` (with and without
+`TSAOT_LINE_PAD=0`), and the lines per cell of the live census.
