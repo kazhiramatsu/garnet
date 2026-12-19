@@ -197,6 +197,19 @@ static inline void gc_note_payload(size_t bytes){
 #include <sys/mman.h>
 #include <sys/resource.h>
 static size_t sab_mapped_bytes(uint32_t n);
+/* An ArrayBuffer of this many bytes or more is mapped pages of its own (`ts_arraybuffer.mapped`, ta_new_buffer_max). */
+#define TS_AB_MAPPED_MIN ((uint32_t)1u << 20)
+static inline size_t ab_mapped_len(uint32_t n){
+  size_t page = (size_t)getpagesize(), len = n ? n : 1u;
+  return (len + page - 1u) / page * page;
+}
+/* An ArrayBuffer's own (not shared) bytes go back where they came from. */
+static inline void ab_bytes_free(ts_arraybuffer* b){
+  if (!b->bytes) return;
+  if (b->mapped) munmap(b->bytes, ab_mapped_len(b->max_byte_length));
+  else free(b->bytes);
+  b->mapped = 0;
+}
 static int publish_protect_on(void);
 static int fork_trace_on(void);
 static double fork_trace_now_ms(void);
@@ -10632,11 +10645,11 @@ static void gc_free_cell_payload(ts_gc_header* h){
         ts_sab_store* st = ts_sab_store_from_bytes(ab->bytes);
         if (__atomic_fetch_sub(&st->refs, 1u, __ATOMIC_ACQ_REL) == 1u) free(st);
       } else {
-        free(ab->bytes);
+        ab_bytes_free(ab);
       }
     }
 #else
-    if (ab->shared) munmap(ab->bytes, sab_mapped_bytes(ab->resizable ? ab->max_byte_length : ab->byte_length)); else free(ab->bytes);
+    if (ab->shared) munmap(ab->bytes, sab_mapped_bytes(ab->resizable ? ab->max_byte_length : ab->byte_length)); else ab_bytes_free(ab);
 #endif
     ab->bytes = NULL; props_release_dead((ts_object*)ab);
   }
@@ -23071,6 +23084,7 @@ static tsv ta_new_buffer_max(double length, double max, int shared){
   ta_protos_init();
   uint32_t n = max >= 0 ? (uint32_t)max : (uint32_t)length;
   uint8_t* bytes;
+  uint8_t mapped = 0;
   if (shared){
 #if TS_ISO_MODE
     size_t alloc_sz = sizeof(ts_sab_store) + (n ? (size_t)n : 1u);
@@ -23089,6 +23103,14 @@ static tsv ta_new_buffer_max(double length, double max, int shared){
     if (m == MAP_FAILED) ts_throw_range_error_msg("Array buffer allocation failed");
     bytes = (uint8_t*)m;
 #endif
+  } else if (n >= TS_AB_MAPPED_MIN){
+    /* A large buffer gets pages of its own: the system's zero pages are resident only where written (a
+       scanner's copy of a text it loads by blocks, a table filled from one end), where calloc may hand out
+       memory it zeroes whole; and its pages go back to the system when the buffer dies. */
+    void* m = mmap(NULL, ab_mapped_len(n), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) ts_throw_range_error_msg("Array buffer allocation failed");
+    bytes = (uint8_t*)m;
+    mapped = 1;
   } else {
     bytes = (uint8_t*)calloc(n ? n : 1, 1);
     if (!bytes) ts_throw_range_error_msg("Array buffer allocation failed");
@@ -23101,7 +23123,7 @@ static tsv ta_new_buffer_max(double length, double max, int shared){
   g_heap_bytes += n;   /* after the allocation: a collection resets the count */
   if (TS_RT_UNLIKELY(g_heap_bytes >= g_full_threshold_bytes)) gc_alloc_limits_force();   /* run the trigger at the next cell */
   b->bytes = bytes; b->byte_length = (uint32_t)length; b->shared = (uint8_t)(shared ? 1 : 0);
-  b->resizable = max >= 0; b->detached = 0; b->max_byte_length = n;
+  b->resizable = max >= 0; b->detached = 0; b->max_byte_length = n; b->mapped = mapped;
   b->o.h.flags |= TS_HDR_SIDECAR;
   b->o.shape = TS_SHAPE_EMPTY;
   tsv bv = ts_obj(b);
@@ -23890,7 +23912,7 @@ static tsv ab_transfer(tsv* a, int n, int fixed, const char* what){
   ts_arraybuffer* o = (ts_arraybuffer*)ts_ptr(out);
   uint32_t keep = b->byte_length < o->byte_length ? b->byte_length : o->byte_length;
   if (keep) memcpy(o->bytes, b->bytes, keep);
-  free(b->bytes);
+  ab_bytes_free(b);
   b->bytes = NULL; b->byte_length = 0; b->detached = 1;
   ab_refresh_views(self);
   ts_gc_unroot(1);

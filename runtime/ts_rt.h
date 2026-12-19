@@ -1817,8 +1817,10 @@ typedef struct ts_arraybuffer {
   uint8_t shared;
   uint8_t resizable;        /* made with maxByteLength: `bytes` holds that many, it never moves */
   uint8_t detached;
+  uint8_t mapped;           /* `bytes` are pages of their own (a large buffer), unmapped when it goes */
   uint32_t max_byte_length;
 } ts_arraybuffer;
+_Static_assert(sizeof(ts_arraybuffer) == sizeof(ts_sized_head) + 24, "an ArrayBuffer's flags fill the word before its maximum");
 typedef struct ts_typedarray {
   ts_sized_head o;
   uint8_t* data;            /* bytes + byte_offset of the buffer */
