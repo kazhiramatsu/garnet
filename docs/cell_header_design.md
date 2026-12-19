@@ -569,7 +569,7 @@ typedef ts_gc_header ts_compact_head;   /* a class instance: its fields start at
 ### Slices and verification
 
 1. Accessors only (no layout change; the generated code byte-identical where it does not read these fields): `mark`
-   and `gen` through `ts_hdr_gen`/`ts_hdr_set_gen`/`ts_hdr_marked`, the object bits through the object accessors,
+   and `gen` through `ts_hdr_mark`/`ts_hdr_gen` and their setters, the object bits through the object accessors,
    the extent through the registry. A/B neutral.
 2. `state`: mark, gen and the five object bits in one byte; plain objects' shape where it is. Still 16 bytes.
 3. The site ordinals: the emitter numbers them, the collector reads `class_sites[cls] + site`; measured against the
@@ -580,6 +580,18 @@ typedef ts_gc_header ts_compact_head;   /* a class instance: its fields start at
 Each slice: the conformance suite default, strict and under the proof-check build; the GC stress and its knobs
 (hosted); the threads suite; tsc-ts's 25 comparisons (`tsc_ts_up_same.sh`), its instructions and cycles on one
 thread, and its peak in the three shapes on five projects; the walk above against the measured peak.
+
+### Slice 1 as built: mark and gen
+
+Every read and write of `mark` and `gen` in the runtime (187 sites in `ts_rt.c`, `ts_rt.h` and `node_host.c`, 16 in
+the runtime's tests) goes through `ts_hdr_mark`, `ts_hdr_gen`, their setters and `ts_hdr_claim_mark` (the shared publish
+walker's atomic claim). They are macros over the fields for now: as inline functions they changed three inlining
+decisions in the build without isolates (the allocation of `ts_new_object_impl`'s pretenured path among them); as
+macros the runtime's code is the same as before in the four builds compared (`TS_ISO_MODE` 0 and 3, the statistics
+build, the stack-check build: the disassembly of `ts_rt.c` at `-O2` is identical). The fields keep their names, so the
+generated code (the stack instances' initializers write them) and the frozen emitter's templates are unchanged until
+the state byte. `-DTS_HDR_ACCESSORS_ONLY` hides the names, and `tests/header_access_gate.sh` (in the runtime tests)
+compiles the runtime and its tests that way. The object bits and the extent wait for the review.
 
 ### Found while designing, and open for the review
 

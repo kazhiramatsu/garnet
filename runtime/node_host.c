@@ -1706,7 +1706,7 @@ static tsv nh_utf8_length(tsv* a, int n){
   if (cell && TS_RT_UNLIKELY(g_region_mode)){
     /* the worker caches in a cell it has not published yet (a young cell: a publish makes its cells old) */
     tsv own_total = nh_utf8_length_walk(v);
-    if (cell->h.gen == TS_GEN_YOUNG && !(cell->flags & TS_STR_FLAG_KEY) && ts_to_num(own_total) <= 4294967295.0){
+    if (ts_hdr_gen(&cell->h) == TS_GEN_YOUNG && !(cell->flags & TS_STR_FLAG_KEY) && ts_to_num(own_total) <= 4294967295.0){
       cell->offset = (uint32_t)ts_to_num(own_total); cell->flags |= TS_STR_FLAG_UTF8LEN;
     }
     return own_total;

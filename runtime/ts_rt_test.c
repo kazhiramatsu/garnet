@@ -910,7 +910,7 @@ int main(){
   ts_setup_error_protos();
   tsv bigint_type = ts_typeof(ts_bigint_literal("1"));
   CK("typeof bigint has a static string cell", ts_is_heap_str(bigint_type) &&
-      ((const ts_gc_header*)ts_ptr(bigint_type))->gen == TS_GEN_NONHEAP);
+      ts_hdr_gen((const ts_gc_header*)ts_ptr(bigint_type)) == TS_GEN_NONHEAP);
   int allocation_gc_ok = allocation_gc_regression();
   CK("closure storage and array/map dirty cards under automatic GC", allocation_gc_ok);
   tsv iterator_map = ts_new_map(); ts_gc_root(&iterator_map);
@@ -1322,7 +1322,7 @@ int main(){
      young references must still participate in the remembered set. */
   tsv pre_owner=ts_new_object_pretenured(); ts_gc_root(&pre_owner);
   CK("pretenured object starts old",
-     ((ts_gc_header*)ts_ptr(pre_owner))->gen==TS_GEN_OLD);
+     ts_hdr_gen((ts_gc_header*)ts_ptr(pre_owner))==TS_GEN_OLD);
   tsv pre_child=ts_new_object();
   ts_set(pre_child,481001u,ts_num(82));
   ts_set(pre_owner,481002u,pre_child);
@@ -1343,7 +1343,7 @@ int main(){
   ts_gc_root(&pre_fn);
   ts_gc_unroot(1);
   CK("pretenured closure starts old",
-     ((ts_gc_header*)ts_ptr(pre_fn))->gen==TS_GEN_OLD);
+     ts_hdr_gen((ts_gc_header*)ts_ptr(pre_fn))==TS_GEN_OLD);
   ts_gc_collect_young();
   tsv pre_capture_after=((ts_func*)ts_ptr(pre_fn))->env[0];
   CK("pretenured closure keeps young capture",
@@ -1580,7 +1580,7 @@ int main(){
   tsv minor_weak_map=ts_new_weakmap(); ts_gc_root(&minor_weak_map);
   ts_gc_collect(); /* promote the rooted container */
   CK("weakmap container promoted",
-     ((ts_gc_header*)ts_ptr(minor_weak_map))->gen==TS_GEN_OLD);
+     ts_hdr_gen((ts_gc_header*)ts_ptr(minor_weak_map))==TS_GEN_OLD);
   tsv minor_weak_key=ts_new_object(); ts_gc_root(&minor_weak_key);
   tsv minor_weak_key_h=minor_weak_key; /* stale-reference probe for the freed check */
   tsv minor_weak_value=ts_new_object();
@@ -1592,7 +1592,7 @@ int main(){
      ts_ptr(minor_weak_value)!=NULL &&
      ts_to_num(ts_get(ts_weakmap_get(minor_weak_map,minor_weak_key),483005u))==86);
   int weak_key_remained_young =
-    ((ts_gc_header*)ts_ptr(minor_weak_key))->gen==TS_GEN_YOUNG;
+    ts_hdr_gen((ts_gc_header*)ts_ptr(minor_weak_key))==TS_GEN_YOUNG;
   ts_gc_unroot(1);
   /* With allocation-per-GC stress the key may already have aged into OLD
      before this point. A minor deliberately cannot collect an old key, so use
@@ -1612,8 +1612,8 @@ int main(){
   tsv old_weak_key_h=old_weak_key;
   ts_gc_collect();
   CK("weakmap key and container promoted",
-     ((ts_gc_header*)ts_ptr(old_key_map))->gen==TS_GEN_OLD &&
-     ((ts_gc_header*)ts_ptr(old_weak_key))->gen==TS_GEN_OLD);
+     ts_hdr_gen((ts_gc_header*)ts_ptr(old_key_map))==TS_GEN_OLD &&
+     ts_hdr_gen((ts_gc_header*)ts_ptr(old_weak_key))==TS_GEN_OLD);
   tsv young_ephemeron_value=ts_new_object();
   tsv young_ephemeron_value_h=young_ephemeron_value;
   ts_set(young_ephemeron_value,483011u,ts_num(87));
@@ -1664,7 +1664,7 @@ int main(){
   CK("weakset minor live key retained",
      ts_ptr(minor_set_key)!=NULL && ts_weakset_has(minor_weak_set,minor_set_key));
   int weakset_key_remained_young =
-    ((ts_gc_header*)ts_ptr(minor_set_key))->gen==TS_GEN_YOUNG;
+    ts_hdr_gen((ts_gc_header*)ts_ptr(minor_set_key))==TS_GEN_YOUNG;
   ts_gc_unroot(1);
   if (weakset_key_remained_young) ts_gc_collect_young();
   else ts_gc_collect();
@@ -1894,7 +1894,7 @@ int main(){
   tsv registry_probe_key=ts_symbol_key_for(registry_again);
   CK("symbol registry slots take the pointer form",
      ts_strict_eq(registry_again,registry_probe) &&
-     ((ts_gc_header*)ts_ptr(registry_again))->gen==TS_GEN_OLD &&
+     ts_hdr_gen((ts_gc_header*)ts_ptr(registry_again))==TS_GEN_OLD &&
      (ts_payload(registry_again) & 1u)==0 &&
      ts_is_str(registry_probe_key) && (ts_payload(registry_probe_key) & 1u)==0);
   ts_gc_unroot(1);
@@ -2222,7 +2222,7 @@ int main(){
     for (int i = 0; i < 200; i++){
       tsv x = ts_new_sized_site(size, site, proto);
       if (i == 0)   /* before anything else allocates (the stress gate collects at every allocation) */
-        young_first = ((ts_gc_header*)ts_ptr(x))->gen == TS_GEN_YOUNG
+        young_first = ts_hdr_gen((ts_gc_header*)ts_ptr(x)) == TS_GEN_YOUNG
           && ((ts_gc_header*)ts_ptr(x))->spare == site
           && ts_strict_eq(((ts_object*)ts_ptr(x))->proto, proto);
       ts_gc_root(&x);
@@ -2242,8 +2242,8 @@ int main(){
     ts_set(holder, (ts_key)(4242), young_val);
     ts_gc_unroot(1);
     tsv young_proto_h = ((ts_object*)ts_ptr(tenured))->proto;
-    int old_alloc = ((ts_gc_header*)ts_ptr(tenured))->gen == TS_GEN_OLD
-      && ((ts_gc_header*)ts_ptr(holder))->gen == TS_GEN_OLD;
+    int old_alloc = ts_hdr_gen((ts_gc_header*)ts_ptr(tenured)) == TS_GEN_OLD
+      && ts_hdr_gen((ts_gc_header*)ts_ptr(holder)) == TS_GEN_OLD;
     ts_gc_collect_young();
     tsv expect = ts_new_string("kept by an old cell", 19); ts_gc_root(&expect);
     int barrier_ok = ts_gc_debug_cell_live(young_proto_h)
@@ -2253,9 +2253,9 @@ int main(){
     for (int i = 0; i < 300; i++) (void)ts_new_sized_site(size, site, proto);   /* old garbage */
     ts_gc_collect();
     tsv after = ts_new_sized_site(size, site, proto);
-    int reverted = ((ts_gc_header*)ts_ptr(after))->gen == TS_GEN_YOUNG;
+    int reverted = ts_hdr_gen((ts_gc_header*)ts_ptr(after)) == TS_GEN_YOUNG;
     tsv other = ts_new_sized_site(size, site + 1u, proto);   /* an untouched site starts young */
-    int other_young = ((ts_gc_header*)ts_ptr(other))->gen == TS_GEN_YOUNG;
+    int other_young = ts_hdr_gen((ts_gc_header*)ts_ptr(other)) == TS_GEN_YOUNG;
     int kept_ok = ts_array_len(keep) == 200u && ts_gc_debug_cell_live(first);
     CK("site pretenuring: young first, tenured after a surviving window", young_first && old_alloc);
     CK("site pretenuring: an old cell keeps its young prototype and property", barrier_ok);
@@ -2332,7 +2332,7 @@ int main(){
     for (uint32_t i = 0; i < 12u; i++) ts_set(big, (ts_key)(492000u + i), ts_num((double)i));
     ts_gc_collect_young();
     bo = (ts_object*)ts_ptr(big);
-    int promoted = bo->h.gen == TS_GEN_OLD && ts_obj_is_sized(bo) && ts_obj_sized_bytes(bo) == w300;
+    int promoted = ts_hdr_gen(&bo->h) == TS_GEN_OLD && ts_obj_is_sized(bo) && ts_obj_sized_bytes(bo) == w300;
     /* young values into the struct field and into dictionary entries past the
        first card, an absent delete, a slot barrier: the extent stays */
     tsv yv = ts_new_string("young field value", 17); ts_gc_root(&yv);

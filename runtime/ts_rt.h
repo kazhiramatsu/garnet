@@ -454,8 +454,17 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
        TS_KIND_PROMISE = 10, TS_KIND_CORO = 11, TS_KIND_ACCESSOR = 12, TS_KIND_SYMBOL = 13, TS_KIND_PROXY = 14,
        TS_KIND_BIGINT = 15,
        TS_KIND_LAST = TS_KIND_BIGINT };
+#ifdef TS_HDR_ACCESSORS_ONLY
+#define TS_HDR_MARK_FIELD mark_hidden_
+#define TS_HDR_GEN_FIELD gen_hidden_
+#else
+#define TS_HDR_MARK_FIELD mark
+#define TS_HDR_GEN_FIELD gen
+#endif
 typedef struct ts_gc_header {
-  uint8_t kind, mark, gen;
+  /* The runtime reads and writes `mark` and `gen` through ts_hdr_mark / ts_hdr_gen and their setters alone
+     (docs/cell_header_design.md, H3); -DTS_HDR_ACCESSORS_ONLY hides the names (tests/header_access_gate.sh). */
+  uint8_t kind, TS_HDR_MARK_FIELD, TS_HDR_GEN_FIELD;
   uint8_t flags;   /* TS_HDR_REMEMBERED, TS_HDR_SIZED */
   /* One 32-bit word so positional initializers of static cells (string
      literals) keep their shape: spare = the allocation site id
@@ -507,6 +516,15 @@ typedef struct ts_gc_header {
    its body starts at offset 8. */
 _Static_assert(sizeof(ts_gc_header) == 8, "the cell header is 8 bytes");
 enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 2 };
+/* The collector's mark and the cell's generation (young, old, non-heap; the collector's freed state) of a
+   ts_gc_header*. Macros over the fields for now, so that the runtime compiles to the code it had: inline
+   functions changed three inlining decisions without TS_ISO_MODE (docs/cell_header_design.md, H3). */
+#define ts_hdr_gen(h) ((h)->TS_HDR_GEN_FIELD)
+#define ts_hdr_set_gen(h, g) ((void)((h)->TS_HDR_GEN_FIELD = (g)))
+#define ts_hdr_mark(h) ((h)->TS_HDR_MARK_FIELD)
+#define ts_hdr_set_mark(h, m) ((void)((h)->TS_HDR_MARK_FIELD = (m)))
+/* A shared publish walker claims a cell by setting its mark (publish_visit): nonzero when another had. */
+#define ts_hdr_claim_mark(h) __atomic_exchange_n(&(h)->TS_HDR_MARK_FIELD, (uint8_t)1, __ATOMIC_RELAXED)
 TS_RT_SLOW_CALL void ts_gc_remember(ts_gc_header* h);
 
 /* ---- heap refs (docs/gc_v2_design.md §6.8, slice D2) ----
@@ -2562,7 +2580,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit && (!as || as[site].state != TS_SITE_TENURED))){
       c->ptr = p + csz;
       ts_sized_head* sh = (ts_sized_head*)p;
-      sh->h.kind = TS_KIND_OBJECT; sh->h.mark = 0; sh->h.gen = TS_GEN_YOUNG; sh->h.flags = 0; sh->h.spare = (uint16_t)site;
+      sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; sh->h.spare = (uint16_t)site;
       ts_hdr_init_sized(&sh->h, size);   /* the flags and the extent (constants here) */
       sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
       if (as){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -2594,7 +2612,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
-      ch->h.kind = TS_KIND_OBJECT; ch->h.mark = 0; ch->h.gen = (uint8_t)old; ch->h.flags = 0;
+      ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ch->h.pin_word = 0; ch->h.spare = (uint16_t)site;
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
@@ -2619,7 +2637,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
-      ch->h.kind = TS_KIND_OBJECT; ch->h.mark = 0; ch->h.gen = (uint8_t)old; ch->h.flags = 0;
+      ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ch->h.pin_word = 0; ch->h.spare = 0;
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
@@ -2645,15 +2663,15 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
   char* p = cl->ptr;
   if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)cl->limit)){
     if (TS_RT_UNLIKELY(old && n > 0u)){
-      if ((n >= 1u && ts_is_heap_ref(a) && ts_payload(a) && ((const ts_gc_header*)(uintptr_t)ts_payload(a))->gen == TS_GEN_YOUNG) ||
-          (n >= 2u && ts_is_heap_ref(b) && ts_payload(b) && ((const ts_gc_header*)(uintptr_t)ts_payload(b))->gen == TS_GEN_YOUNG) ||
-          (n >= 3u && ts_is_heap_ref(c) && ts_payload(c) && ((const ts_gc_header*)(uintptr_t)ts_payload(c))->gen == TS_GEN_YOUNG) ||
-          (n >= 4u && ts_is_heap_ref(d) && ts_payload(d) && ((const ts_gc_header*)(uintptr_t)ts_payload(d))->gen == TS_GEN_YOUNG))
+      if ((n >= 1u && ts_is_heap_ref(a) && ts_payload(a) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(a)) == TS_GEN_YOUNG) ||
+          (n >= 2u && ts_is_heap_ref(b) && ts_payload(b) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(b)) == TS_GEN_YOUNG) ||
+          (n >= 3u && ts_is_heap_ref(c) && ts_payload(c) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(c)) == TS_GEN_YOUNG) ||
+          (n >= 4u && ts_is_heap_ref(d) && ts_payload(d) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(d)) == TS_GEN_YOUNG))
         goto slow;
     }
     cl->ptr = p + csz;
     ts_array* arr = (ts_array*)p;
-    arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.gen = (uint8_t)old; arr->o.h.spare = (uint16_t)site;
+    arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_set_gen(&arr->o.h, (uint8_t)old); arr->o.h.spare = (uint16_t)site;
     ts_array_init_header(arr);
     arr->len = n; arr->cap = cap;
     arr->data = ts_array_cell_elements(arr);
@@ -3622,7 +3640,7 @@ TS_RT_ALWAYS_INLINE void ts_init_fn_stack_full(ts_func* f, ts_code code, tsv* en
                                                uint8_t flags, uint16_t arity, const char* name){
   memset(f, 0, sizeof(*f));
   f->o.h.kind = TS_KIND_FUNC;
-  f->o.h.gen = TS_GEN_NONHEAP;
+  ts_hdr_set_gen(&f->o.h, TS_GEN_NONHEAP);
   f->o.h.flags = TS_HDR_SIDECAR;
   f->o.proto = g_function_proto_v;
   f->code = (void*)code;
@@ -3684,7 +3702,7 @@ static inline void ts_write_barrier(tsv owner, tsv value){
   uint64_t op = ts_payload(owner), vp = ts_payload(value);
   if (!op || !vp) return;
   ts_gc_header* oh = (ts_gc_header*)(uintptr_t)op;
-  if (oh->gen != TS_GEN_OLD || ((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
+  if (ts_hdr_gen(oh) != TS_GEN_OLD || ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
   ts_gc_remember(oh);
 }
 /* The barrier for a store into a cell the store already untagged (a typed
@@ -3692,13 +3710,13 @@ static inline void ts_write_barrier(tsv owner, tsv value){
    generation first, one byte, since most owners are young and a stack cell
    is NONHEAP; only an old owner looks at the value. */
 static inline void ts_write_barrier_hdr(ts_gc_header* oh, tsv value){
-  if (TS_RT_LIKELY(oh->gen != TS_GEN_OLD)) return;
+  if (TS_RT_LIKELY(ts_hdr_gen(oh) != TS_GEN_OLD)) return;
   /* a remembered class instance is scanned whole at the next young collection, whatever the value */
   if ((oh->flags & (TS_HDR_REMEMBERED | TS_HDR_SIZED)) == (TS_HDR_REMEMBERED | TS_HDR_SIZED)) return;
   if (!ts_is_heap_ref(value)) return;
   uint64_t vp = ts_payload(value);
   if (!vp) return;
-  if (((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
+  if (ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
   ts_gc_remember(oh);
 }
 /* The barrier for a write whose slot is known (docs/remembered_slots_design.md):
@@ -3735,11 +3753,11 @@ static inline void ts_write_barrier_ptr(tsv owner, tsv* p, tsv value){
   /* the callers store into a slot of `owner`, an object they probed: its
      generation first (a stack cell is NONHEAP), the value only for an old one */
   ts_gc_header* oh = (ts_gc_header*)ts_obj_ptr(owner);
-  if (TS_RT_LIKELY(oh->gen != TS_GEN_OLD)) return;
+  if (TS_RT_LIKELY(ts_hdr_gen(oh) != TS_GEN_OLD)) return;
   if (!ts_is_heap_ref(value)) return;
   uint64_t vp = ts_payload(value);
   if (!vp) return;
-  if (((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
+  if (ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
   if (TSAOT_NONHEAP_BARRIER) ts_write_barrier_at_slow(oh, p);
   else ts_write_barrier_at(oh, p);
 }
@@ -4126,7 +4144,7 @@ TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized_lazy(
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_lit_store_slow(tsv obj, uint32_t i, tsv v);
 TS_RT_ALWAYS_INLINE void ts_lit_store(tsv obj, uint32_t i, tsv v){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
-  if (TS_RT_LIKELY(o->h.gen != TS_GEN_OLD && i < o->h.inline_cap && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
+  if (TS_RT_LIKELY(ts_hdr_gen(&o->h) != TS_GEN_OLD && i < o->h.inline_cap && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
     ts_obj_inline_vals(o)[i] = v;
     return;
   }
@@ -5423,7 +5441,7 @@ TS_RT_SLOW_CALL void ts_array_remember(ts_array* a, uint32_t index, tsv value);
    young collection scans the card whatever the value; otherwise the out-of-line half. */
 #define TS_CONTAINER_CARD_SHIFT 6u
 static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
-  if (TS_RT_LIKELY(a->o.h.gen != TS_GEN_OLD)) return;
+  if (TS_RT_LIKELY(ts_hdr_gen(&a->o.h) != TS_GEN_OLD)) return;
   if (a->o.h.flags & TS_HDR_REMEMBERED){
     if (a->o.h.hdr_spare & TS_ARRAY_DIRTY_ALL) return;
     if (a->data != a->inline_data){
@@ -5439,7 +5457,7 @@ static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
      check in the call and its return, Session 372). */
   if (!ts_is_heap_ref(v)) return;
   uint64_t vp = ts_payload(v);
-  if (!vp || ((const ts_gc_header*)(uintptr_t)vp)->gen != TS_GEN_YOUNG) return;
+  if (!vp || ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
   ts_array_remember(a, u, v);
 }
 static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){
