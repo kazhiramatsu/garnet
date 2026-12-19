@@ -801,6 +801,18 @@ programs whose C changed byte-identical). When the word moves into the header, t
 `ts_object*` and `ts_compact_head*` alike, two unrelated struct types whose same-offset fields clang's type-based
 alias analysis may take for two objects (the lesson of `field_struct`).
 
+### Slice 5a as built: the move, every prefix still 16 bytes
+
+The header is `kind`, `state`, `csite`, `flags` and the class word (bytes 4-7), for every kind; an object prefix
+continues with its shape word (8-11) and its per-kind word (`ts_kword`, 12-15), then what it had (a plain object's
+prototype and map at 16 and 24, a sized head's prototype and sidecar). A compact class instance is still 16 bytes,
+its shape word and per-kind word where every other object's are. The cells that embed no prefix (Symbol, BigInt,
+Proxy, a coroutine) keep zero where the shape word and the per-kind word are (`TS_CELL_ZERO_WORDS`), and the class
+word, now the header's, is zero in them. Every access goes through one struct view: the class word through
+`ts_gc_header`, the shape word and the per-kind word through `ts_obj_head`, whatever the prefix's own type. The
+accessors were all that changed (the emitter's output is the same text as after slice 4); the sizes and offsets are
+asserted.
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and

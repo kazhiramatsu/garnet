@@ -481,25 +481,32 @@ typedef struct ts_gc_header {
      class instance's allocation site's ordinal among its class's (0: none), which only its kind reads. */
   uint8_t kind, TS_HDR_STATE_FIELD, TS_HDR_CSITE_FIELD;
   uint8_t flags;   /* TS_HDR_REMEMBERED, TS_HDR_SIZED */
-  /* One 32-bit word so positional initializers of static cells (string
-     literals) keep their shape: spare = the allocation site id
-     (docs/site_pretenuring_design.md). A plain object keeps the number of
-     its in-object value slots after the ts_object header in inline_cap
-     (object model v2, slice A3) and its remembered dirty card range in
-     hdr_spare; a sized class instance (TS_HDR_SIZED) keeps its struct
-     extent there instead, in words after the ts_object header (inline_cap
-     the low byte, hdr_spare the high one; docs/cell_header_design.md);
-     an array (TS_KIND_ARRAY) keeps its shift() prefix `front` in inline_cap
-     and its packed sparse/readonly/dirty-card flags in hdr_spare.
-     No other kind reads them. The runtime reads and writes the word through the ts_kw_* accessors below, and
-     a cell's site where its kind is not known through ts_cell_site (docs/cell_header_design.md, H3: every kind
-     but a compact class instance will keep the word in its body, and a compact instance its site's ordinal in
-     the header). */
-  union {
-    uint32_t TS_HDR_KWORD_FIELD;
-    struct { uint16_t TS_HDR_SITE_FIELD; uint8_t TS_HDR_CAP_FIELD; uint8_t TS_HDR_SPARE_FIELD; };
-  };
+  /* The class word of every kind the object selector admits (the class index word, TS_CLS_PROTO,
+     TS_CLS_RELINKED; 0 for a cell of no class), read through ts_obj_cls: this one struct view, whatever the
+     prefix's type, since the generated interval tests read it before they know the kind. */
+  uint32_t TS_OBJ_CLS_FIELD;
 } ts_gc_header;
+/* The per-kind word, an object prefix's bytes 12-15 after its shape word: spare = the allocation site id
+   (docs/site_pretenuring_design.md). A plain object keeps the number of its in-object value slots after the
+   ts_object header in inline_cap (object model v2, slice A3) and its remembered dirty card range in hdr_spare; a
+   sized class instance (TS_HDR_SIZED) keeps its struct extent there instead, in words after the prefix
+   (inline_cap the low byte, hdr_spare the high one; docs/cell_header_design.md); an array keeps its shift()
+   prefix `front` in inline_cap and its packed sparse/readonly/dirty-card flags in hdr_spare; a Set its weak and
+   iteration bits in hdr_spare. No other kind reads them. The runtime reads and writes the word through the
+   ts_kw_* accessors below, and a cell's site where its kind is not known through ts_cell_site. */
+typedef union ts_kword {
+  uint32_t TS_HDR_KWORD_FIELD;
+  struct { uint16_t TS_HDR_SITE_FIELD; uint8_t TS_HDR_CAP_FIELD; uint8_t TS_HDR_SPARE_FIELD; };
+} ts_kword;
+/* The first 16 bytes of every object kind's prefix, the one struct view the shape and per-kind word accessors
+   read them through (the prefixes' own types differ: clang's type-based alias analysis takes same-offset fields
+   of unrelated structs for two objects). */
+typedef struct ts_obj_head {
+  ts_gc_header h;
+  uint32_t TS_OBJ_SHAPE_FIELD;
+  ts_kword kw;
+} ts_obj_head;
+#define TS_OBJ_HEAD(p) ((ts_obj_head*)(void*)(p))
 /* The flags byte: in the remembered set (for exactly one cycle; every
    remembered-set reset masks this bit alone); a sized
    class instance whose extent the two bytes above hold; an object whose
@@ -573,15 +580,15 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
    the kinds' helpers say it: ts_array_front, gc_cards_*, ts_hdr_init_sized and the like). Macros over the fields
    for now. ts_cell_site is a cell's allocation site where the reader does not know its kind (the collector's
    survival counts), ts_cell_set_site the site a runtime allocator notes on a cell of any kind (gc_site_note). */
-#define ts_kw_clear(h) ((void)((h)->TS_HDR_KWORD_FIELD = 0))
-#define ts_kw_site(h) ((h)->TS_HDR_SITE_FIELD)
-#define ts_kw_set_site(h, s) ((void)((h)->TS_HDR_SITE_FIELD = (s)))
-#define ts_kw_cap(h) ((h)->TS_HDR_CAP_FIELD)
-#define ts_kw_set_cap(h, v) ((void)((h)->TS_HDR_CAP_FIELD = (v)))
-#define ts_kw_spare(h) ((h)->TS_HDR_SPARE_FIELD)
-#define ts_kw_set_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD = (v)))
-#define ts_kw_or_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD |= (v)))
-#define ts_kw_and_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD &= (v)))
+#define ts_kw_clear(h) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_KWORD_FIELD = 0))
+#define ts_kw_site(h) (TS_OBJ_HEAD(h)->kw.TS_HDR_SITE_FIELD)
+#define ts_kw_set_site(h, s) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SITE_FIELD = (s)))
+#define ts_kw_cap(h) (TS_OBJ_HEAD(h)->kw.TS_HDR_CAP_FIELD)
+#define ts_kw_set_cap(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_CAP_FIELD = (v)))
+#define ts_kw_spare(h) (TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD)
+#define ts_kw_set_spare(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD = (v)))
+#define ts_kw_or_spare(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD |= (v)))
+#define ts_kw_and_spare(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD &= (v)))
 #define ts_cell_set_site(h, s) ts_kw_set_site(h, s)
 /* A compact class instance's site, which its allocators write: the runtime id, and the site's ordinal among its
    class's sites (docs/cell_header_design.md, H3), whose block of ids the generated code registers
@@ -810,7 +817,7 @@ static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
   if (TS_RT_UNLIKELY((h->TS_HDR_STATE_FIELD & TS_STATE_OBJ_BITS) != TS_STATE_OF_SHAPE(w)))
     ts_abort_msg("TS_VALUE_CHECK: a cell's state bits and its shape word's disagree");
 }
-#define TS_SHAPE_MIRROR(o) ts_shape_mirror_check(&(o)->h, (o)->TS_OBJ_SHAPE_FIELD)
+#define TS_SHAPE_MIRROR(o) ts_shape_mirror_check(&(o)->h, TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
 #else
 #define TS_SHAPE_MIRROR(o) ((void)0)
 #endif
@@ -820,30 +827,30 @@ static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
 #define ts_shape_frozen(o) ts_shape_state_bits(o, TS_OBJ_FROZEN_BIT)
 #define ts_shape_integrity(o) (TS_SHAPE_MIRROR(o), (uint32_t)((o)->h.TS_HDR_STATE_FIELD >> 5))
 #define ts_shape_bits(o, m) ts_shape_state_bits(o, m)   /* several of the compact, ext and integrity bits */
-#define ts_shape_integrity_plain(o) ((o)->TS_OBJ_SHAPE_FIELD >> 29)
-#define ts_shape_id(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
-#define ts_shape_word(o) ((o)->TS_OBJ_SHAPE_FIELD)
-#define ts_shape_word_plain(o) ((o)->TS_OBJ_SHAPE_FIELD)
+#define ts_shape_integrity_plain(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD >> 29)
+#define ts_shape_id(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
+#define ts_shape_word(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
+#define ts_shape_word_plain(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
 /* An object prefix's class word (the interval index, TS_CLS_PROTO, TS_CLS_RELINKED), read and written through
    these alone (H3 moves it into the header's bytes 4-7, one struct view for every kind). Macros for now. */
-#define ts_obj_cls(o) ((o)->TS_OBJ_CLS_FIELD)
-#define ts_obj_set_cls(o, w) ((void)((o)->TS_OBJ_CLS_FIELD = (w)))
-#define ts_obj_or_cls(o, b) ((void)((o)->TS_OBJ_CLS_FIELD |= (b)))
+#define ts_obj_cls(o) (((ts_gc_header*)(void*)(o))->TS_OBJ_CLS_FIELD)
+#define ts_obj_set_cls(o, w) ((void)(((ts_gc_header*)(void*)(o))->TS_OBJ_CLS_FIELD = (w)))
+#define ts_obj_or_cls(o, b) ((void)(((ts_gc_header*)(void*)(o))->TS_OBJ_CLS_FIELD |= (b)))
 /* A compact class instance (kind OBJECT with the compact bit): the cell H3 gives no shape word. Arrays, Maps and
    Sets carry the compact bit too and keep their word, so a test of the bit alone does not say it. */
 #define ts_obj_is_compact_instance(o) ((o)->h.kind == TS_KIND_OBJECT && ts_shape_compact(o))
 /* writes: the whole word (a new cell's, a hidden class's change) and its bits into the state byte; the hidden
    class alone (the state bits stay); bits set (the ext bit, the integrity bits) and cleared, in both copies */
-#define ts_shape_store(o, w) ({ __typeof__(o) _so = (o); uint32_t _sw = (uint32_t)(w); _so->TS_OBJ_SHAPE_FIELD = _sw; \
+#define ts_shape_store(o, w) ({ __typeof__(o) _so = (o); uint32_t _sw = (uint32_t)(w); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD = _sw; \
     _so->h.TS_HDR_STATE_FIELD = (uint8_t)((_so->h.TS_HDR_STATE_FIELD & TS_STATE_GC_BITS) | TS_STATE_OF_SHAPE(_sw)); (void)0; })
 #define ts_shape_set_id(o, id) ({ __typeof__(o) _so = (o); \
-    _so->TS_OBJ_SHAPE_FIELD = (_so->TS_OBJ_SHAPE_FIELD & ~TS_SHAPE_MAX) | ((uint32_t)(id) & TS_SHAPE_MAX); (void)0; })
-#define ts_shape_set_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); _so->TS_OBJ_SHAPE_FIELD |= _sb; \
+    TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD = (TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD & ~TS_SHAPE_MAX) | ((uint32_t)(id) & TS_SHAPE_MAX); (void)0; })
+#define ts_shape_set_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD |= _sb; \
     _so->h.TS_HDR_STATE_FIELD |= TS_STATE_OF_SHAPE(_sb); (void)0; })
-#define ts_shape_clear_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); _so->TS_OBJ_SHAPE_FIELD &= ~_sb; \
+#define ts_shape_clear_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD &= ~_sb; \
     _so->h.TS_HDR_STATE_FIELD &= (uint8_t)~TS_STATE_OF_SHAPE(_sb); (void)0; })
 /* a shared publish walker's set of bits in a cell it has claimed (the state byte atomically: ts_hdr_claim_mark) */
-#define ts_shape_set_bits_shared(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); _so->TS_OBJ_SHAPE_FIELD |= _sb; \
+#define ts_shape_set_bits_shared(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD |= _sb; \
     ts_hdr_state_or_shared(&_so->h, TS_STATE_OF_SHAPE(_sb)); (void)0; })
 /* Shape-owned key and attribute vectors (object_model_v2_design.md, slice
    A2b). A shaped object (shape != 0) stores only values, 8 bytes each; its
@@ -1000,7 +1007,7 @@ typedef struct { ts_gc_header h; tsv getter; tsv setter; uint8_t g_this, s_this;
    Symbol.match })` looks for the value's own `toJSON`). The cell therefore covers ts_obj_common's
    extent, and the words where an object keeps its map's length and index stay zero (gc_alloc
    zero-fills; asserted below), so that map reads empty. */
-typedef struct { ts_gc_header h; uint32_t cls, shape; uint32_t sym_id; uint32_t wksym; tsv description; uint8_t registered; uint8_t pad_[3]; uint32_t map_len_zero; uint32_t* map_index_zero; } ts_symbol;
+typedef struct { ts_gc_header h; uint32_t shape, kw_zero; uint32_t sym_id; uint32_t wksym; tsv description; uint8_t registered; uint8_t pad_[3]; uint32_t map_len_zero; uint32_t* map_index_zero; } ts_symbol;
 /* Common object header shared by ALL "object-like" GC values (unified object
    model, see docs/unified_object_model.md). Every object kind (plain object,
    class instance, Array, Map, Set, Function, ...) begins with this prefix so the
@@ -1031,12 +1038,12 @@ typedef struct ts_obj_common {
      so a cell that does not embed this prefix (a Symbol, a Proxy, a coroutine)
      keeps both offsets zero (`cls`, `shape` in those structs, asserted there;
      gc_alloc zero-fills): any other bytes there are a class index by chance. */
-  uint32_t TS_OBJ_CLS_FIELD;
   /* Low 27 bits are hidden-class identity (TS_SHAPE_MAX). Bit 27 is
      TS_SHAPE_HAS_EXT_BIT, bit 28 is TS_SHAPE_COMPACT_BIT, and bits 29..31
      store integrity flags (frozen, non-extensible, sealed). The runtime reads and
      writes it through the ts_shape_* accessors alone (docs/cell_header_design.md, H3). */
   uint32_t TS_OBJ_SHAPE_FIELD;
+  ts_kword kw;
   tsv proto;                   /* prototype chain handle (object/function or null) */
   /* The property map, in place. The runtime reads it through obj_map /
      obj_map_plain (docs/cell_header_design.md, H2; tests/propmap_access_gate.sh);
@@ -1046,7 +1053,7 @@ typedef struct ts_obj_common {
     struct { ts_prop* props; uint32_t cap, len; uint32_t* prop_index; };
   };
 } ts_obj_common;
-#define TS_CELL_ZERO_WORDS(T) (offsetof(T, cls) == offsetof(ts_obj_common, TS_OBJ_CLS_FIELD) && offsetof(T, shape) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD))
+#define TS_CELL_ZERO_WORDS(T) (offsetof(T, shape) == offsetof(ts_obj_head, TS_OBJ_SHAPE_FIELD) && offsetof(T, kw_zero) == offsetof(ts_obj_head, kw))
 _Static_assert(TS_CELL_ZERO_WORDS(ts_symbol), "a Symbol answers the class and shape words with zero");
 /* (the index word stood past the 40-byte cell once the size classes went to 8 bytes: the lookup read the
    next cell's header as the index and faulted, tests/conformance/exhaustive/regexp/regexp_protocol.ts) */
@@ -1077,30 +1084,32 @@ typedef struct ts_obj_common ts_object;
    collections, functions, typed arrays, and frozen-emitter class structs. */
 typedef struct ts_sized_head {
   ts_gc_header h;
-  uint32_t TS_OBJ_CLS_FIELD;
   uint32_t TS_OBJ_SHAPE_FIELD;
+  ts_kword kw;
   tsv proto;
   ts_propmap* dyn;
 } ts_sized_head;
 _Static_assert(sizeof(ts_sized_head) == 32, "a sidecar prefix is 32 bytes");
 _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) &&
-               offsetof(ts_sized_head, TS_OBJ_CLS_FIELD) == offsetof(ts_obj_common, TS_OBJ_CLS_FIELD) &&
-               offsetof(ts_sized_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD),
-               "both prefixes share the header, prototype, class word and shape");
-/* A compact class instance's prefix (16 bytes): header, class word and shape
-   at the same offsets as ts_obj_common / ts_sized_head. Its default prototype
+               offsetof(ts_sized_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_head, TS_OBJ_SHAPE_FIELD) &&
+               offsetof(ts_sized_head, kw) == offsetof(ts_obj_head, kw) &&
+               offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_head, TS_OBJ_SHAPE_FIELD) &&
+               offsetof(ts_obj_common, kw) == offsetof(ts_obj_head, kw),
+               "the prefixes share the header (and its class word), the shape word, the per-kind word and the prototype");
+/* A compact class instance's prefix (16 bytes): the header (its class word at bytes 4-7), the shape word and the
+   per-kind word at the same offsets as ts_obj_common / ts_sized_head (ts_obj_head). Its default prototype
    is looked up by `cls` and any rare own dynamic properties or custom prototype
    live in the compact extension side table (guarded by TS_SHAPE_HAS_EXT_BIT). */
 typedef struct __attribute__((aligned(8))) ts_compact_head {
   ts_gc_header h;
-  uint32_t TS_OBJ_CLS_FIELD;
   uint32_t TS_OBJ_SHAPE_FIELD;
+  ts_kword kw;
 } ts_compact_head;
 _Static_assert(sizeof(ts_compact_head) == 16 && _Alignof(ts_compact_head) == 8,
                "a compact class instance's prefix is 16 bytes, 8-byte aligned");
-_Static_assert(offsetof(ts_compact_head, TS_OBJ_CLS_FIELD) == offsetof(ts_obj_common, TS_OBJ_CLS_FIELD) &&
-               offsetof(ts_compact_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD),
-               "compact prefix shares the header, class word and shape");
+_Static_assert(offsetof(ts_compact_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_head, TS_OBJ_SHAPE_FIELD) &&
+               offsetof(ts_compact_head, kw) == offsetof(ts_obj_head, kw) && sizeof(ts_obj_head) == 16,
+               "the compact prefix shares the header, the shape word and the per-kind word");
 /* An object's property map. Any object: obj_map, which for a sidecar object
    without a sidecar yet answers the shared empty map (read-only memory: a
    write through it faults; writers take obj_map_w). Only kinds whose map
@@ -2068,7 +2077,7 @@ static inline int ts_array_is_array(tsv v){
    emitter); any other pays nothing. */
 /* `cls` and `shape`: never written, zero as gc_alloc leaves them (ts_obj_common: generated code reads the two words before
    it knows the cell's kind). The first limb stood there, so `1n instanceof A` was true. */
-typedef struct ts_bigint { ts_gc_header h; uint32_t cls, shape; uint32_t len, neg; uint64_t limb[]; } ts_bigint;
+typedef struct ts_bigint { ts_gc_header h; uint32_t shape, kw_zero; uint32_t len, neg; uint64_t limb[]; } ts_bigint;
 _Static_assert(TS_CELL_ZERO_WORDS(ts_bigint), "a BigInt answers the class and shape words with zero");
 static inline int ts_is_bigint(tsv v){ return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_BIGINT; }
 /* a primitive in a cell: what the tests for an object must leave out */
@@ -5959,7 +5968,7 @@ int         ts_handlers_count(void);
    (ts_obj_common's note). */
 typedef struct ts_proxy {
   ts_gc_header h;
-  uint32_t cls, shape;
+  uint32_t shape, kw_zero;
   tsv target;
   tsv handler;
   uint8_t revoked;
@@ -6007,7 +6016,7 @@ enum {
 #define TS_CORO_EH_INLINE 2   /* the in-frame handler and finally slots; deeper nesting grows them (ts_coro_eh_push_slot) */
 typedef struct ts_coro {
   ts_gc_header h;
-  uint32_t cls, shape;       /* zero (ts_obj_common's note): a generator object is a program's value */
+  uint32_t shape, kw_zero;   /* zero (ts_obj_common's note): a generator object is a program's value */
   int state;
   int rejected;
   tsv (*resume)(tsv);
