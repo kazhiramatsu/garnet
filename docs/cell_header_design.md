@@ -672,6 +672,15 @@ instances' allocators `ts_compact_set_site`: the three that slice 4 makes dispat
 the byte writes to its helpers by the accessors' names. The code is the same in the five builds compared (the four
 above and the statistics build without isolates).
 
+The static cells' headers (`TS_TYPEOF_STATIC`, `TS_TAG_STATIC`, every string literal the Rust emitter writes) are
+`TS_HDR_STATIC_INIT(kind)`, a designated initializer, and the gate refuses a positional one outside the frozen
+emitter's templates. After the second review: the plain stores (`ts_set_pic_try`, the static-slot stores) read
+the integrity bits through `ts_obj_integrity_plain`, from the word their probe loaded; `ts_obj_is_compact_instance` is
+the one test for the cell without a word (arrays, Maps and Sets carry the compact bit too); the young filter's
+big-endian branch, which the little-endian gate never compiled, and the GC stress's `lazy_async_finalize.c` go through
+the accessors, and the gate compiles the latter. The runtime's objects, and the 38 class fixtures' programs under the
+two headers, are byte-identical.
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and

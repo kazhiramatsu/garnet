@@ -24,7 +24,7 @@ static void check_spill(size_t bytes, int finally_first, int promote){
   assert(g_young_log_len == before + (bytes > GC_PAYLOAD_SMALL_MAX));
   if (promote){
     ts_gc_collect_young();
-    assert(c->h.gen == TS_GEN_OLD && !(c->h.flags & TS_HDR_YOUNG_LOGGED));
+    assert(ts_hdr_gen(&c->h) == TS_GEN_OLD && !(c->h.flags & TS_HDR_YOUNG_LOGGED));
   }
   for (int pass = 0; pass < 2; pass++){
     for (int i = 0; i < 9; i++){

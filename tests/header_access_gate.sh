@@ -25,5 +25,17 @@ done
 check ts_rt_test.c -DTSAOT_ENABLE_FETCH=1
 check ts_worker_gc_test.c -DTS_ISO_MODE=1 -DTSAOT_ENABLE_FETCH=1
 check ts_sc_test.c -DTSAOT_STACK_CHECK -DTSAOT_ENABLE_FETCH=1
+# (the GC stress's own test includes the runtime)
+if ! out="$("$CC_CHECK" -fsyntax-only -ferror-limit=20 -DTS_HDR_ACCESSORS_ONLY -fsanitize=address "$ROOT/tests/lazy_async_finalize.c" 2>&1)"; then
+  echo "[header-access] FAIL: tests/lazy_async_finalize.c does not compile with the fields hidden:" >&2
+  printf '%s\n' "$out" | grep 'error:' | head -10 >&2
+  fail=1
+fi
+# a static cell's header by TS_HDR_STATIC_INIT, not by position (the frozen emitter's templates keep theirs until
+# the layout changes: the minimal fix the frozen-source rule allows comes with it)
+if grep -nE '\{\{? *TS_KIND_[A-Z_]+ *,' "$ROOT"/runtime/*.c "$ROOT"/runtime/*.h "$ROOT"/runtime/regexp/*.c "$ROOT/analyzer/src/emit_c.rs" >&2; then
+  echo "[header-access] FAIL: a positional header initializer (use TS_HDR_STATIC_INIT)" >&2
+  fail=1
+fi
 [ "$fail" = 0 ] || exit 1
 echo "[header-access] PASS: the runtime reads mark, gen and the shape word through the accessors alone"

@@ -8853,7 +8853,7 @@ tsv ts_symbol_tostring(tsv sym){
    "string"` is one of the most frequent dispatch forms in compiler code. */
 #define TS_TYPEOF_STATIC(name, text, n) \
   static struct { ts_gc_header h; uint32_t len, hash, flags, offset; tsv parent; char data[n + 1]; } \
-    name = { { TS_KIND_STRING, 0, TS_GEN_NONHEAP, 0, 0 }, n, 0u, \
+    name = { TS_HDR_STATIC_INIT(TS_KIND_STRING), n, 0u, \
              TS_STR_FLAG_ASCII | TS_STR_FLAG_STATIC, 0u, TS_UNDEFINED, text };
 TS_TYPEOF_STATIC(g_typeof_number, "number", 6)
 TS_TYPEOF_STATIC(g_typeof_string, "string", 6)
@@ -10034,7 +10034,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_slow_impl(ts_gc_header* h, gc_mark_mode m
   else gc_scan_cell_generic(h, mode, depth + 1);
 }
 __attribute__((noinline, cold)) static void gc_mark_check_freed_cold(ts_gc_header* h, uint32_t hw){
-  if (((hw >> TS_HDR_WORD_GEN_SHIFT) & 0xFFu) == GC_GEN_FREED) gc_freed_reached(h);
+  if (ts_hdr_word_gen(hw) == GC_GEN_FREED) gc_freed_reached(h);
 }
 __attribute__((noinline)) static void gc_mark_visit_slow_young_cell(ts_gc_header* h, int depth){
   uint8_t kind = h->kind;
@@ -10120,15 +10120,15 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
       /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have gen's bit 1 clear; only NONHEAP(2)/FREED(3) set it. */
       if (TS_RT_UNLIKELY(hw & (2u << TS_HDR_WORD_GEN_SHIFT))) gc_mark_check_freed_cold(h, hw);
 #ifdef TSAOT_RT_STATS
-      if (((hw >> TS_HDR_WORD_GEN_SHIFT) & 0xFFu) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
+      if (ts_hdr_word_gen(hw) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
 #endif
       return;
     }
 #else
-    if (TS_RT_LIKELY(h->mark || h->gen != TS_GEN_YOUNG || (h->flags & GC_YOUNG_FILTER_PUBLISHED))){
-      if (TS_RT_UNLIKELY(h->gen == GC_GEN_FREED)) gc_freed_reached(h);
+    if (TS_RT_LIKELY(ts_hdr_mark(h) || ts_hdr_gen(h) != TS_GEN_YOUNG || (h->flags & GC_YOUNG_FILTER_PUBLISHED))){
+      if (TS_RT_UNLIKELY(ts_hdr_gen(h) == GC_GEN_FREED)) gc_freed_reached(h);
 #ifdef TSAOT_RT_STATS
-      if (h->gen == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
+      if (ts_hdr_gen(h) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
 #endif
       return;
     }
@@ -22623,7 +22623,7 @@ static int objproto_tostring_is_error(tsv v){
 }
 #define TS_TAG_STATIC(name, text, n) \
   static struct { ts_gc_header h; uint32_t len, hash, flags, offset; tsv parent; char data[n + 1]; } \
-    name = { { TS_KIND_STRING, 0, TS_GEN_NONHEAP, 0, 0 }, n, 0u, TS_STR_FLAG_ASCII | TS_STR_FLAG_STATIC, 0u, TS_UNDEFINED, text };
+    name = { TS_HDR_STATIC_INIT(TS_KIND_STRING), n, 0u, TS_STR_FLAG_ASCII | TS_STR_FLAG_STATIC, 0u, TS_UNDEFINED, text };
 TS_TAG_STATIC(g_tag_undefined, "[object Undefined]", 18)
 TS_TAG_STATIC(g_tag_null, "[object Null]", 13)
 TS_TAG_STATIC(g_tag_regexp, "[object RegExp]", 15)

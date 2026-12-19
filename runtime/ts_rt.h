@@ -529,6 +529,10 @@ typedef struct ts_gc_header {
    its body starts at offset 8. */
 _Static_assert(sizeof(ts_gc_header) == 8, "the cell header is 8 bytes");
 enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 2 };
+/* A static cell's header (the string literals, the runtime's static strings): non-heap, unmarked, its other bytes
+   zero. Designated, because a positional initializer of the header's five members would still compile after the
+   bytes are reordered, with another meaning (H3; tests/header_access_gate.sh refuses one). */
+#define TS_HDR_STATIC_INIT(k) { .kind = (k), .TS_HDR_GEN_FIELD = TS_GEN_NONHEAP }
 /* The collector's mark and the cell's generation (young, old, non-heap; the collector's freed state) of a
    ts_gc_header*. Macros over the fields for now, so that the runtime compiles to the code it had: inline
    functions changed three inlining decisions without TS_ISO_MODE (docs/cell_header_design.md, H3). */
@@ -563,6 +567,7 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 2 };
 #define TS_HDR_WORD_GEN_SHIFT 16
 #define TS_HDR_WORD_FLAGS_SHIFT 24
 #define ts_hdr_load_word(h, w) memcpy(&(w), (h), 4)
+#define ts_hdr_word_gen(w) (((w) >> TS_HDR_WORD_GEN_SHIFT) & 0xFFu)
 TS_RT_SLOW_CALL void ts_gc_remember(ts_gc_header* h);
 
 /* ---- heap refs (docs/gc_v2_design.md §6.8, slice D2) ----
@@ -777,6 +782,9 @@ enum { TS_SHAPE_NONE = 0, TS_SHAPE_EMPTY = 1, TS_SHAPE_MAX = (1u << 27) - 1u };
 #define ts_shape_id(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
 #define ts_shape_word(o) ((o)->TS_OBJ_SHAPE_FIELD)
 #define ts_shape_word_plain(o) ((o)->TS_OBJ_SHAPE_FIELD)
+/* A compact class instance (kind OBJECT with the compact bit): the cell H3 gives no shape word. Arrays, Maps and
+   Sets carry the compact bit too and keep their word, so a test of the bit alone does not say it. */
+#define ts_obj_is_compact_instance(o) ((o)->h.kind == TS_KIND_OBJECT && ts_shape_compact(o))
 /* writes: the whole word (a new cell's, a hidden class's change); bits set (the ext bit, the integrity bits)
    and cleared */
 #define ts_shape_store(o, w) ((void)((o)->TS_OBJ_SHAPE_FIELD = (w)))
@@ -1075,6 +1083,9 @@ static inline ts_propmap* obj_map_plain(const ts_object* o){
 }
 static inline uint32_t ts_obj_shape_id(const ts_object* o){ return ts_shape_id(o); }
 static inline uint32_t ts_obj_integrity(const ts_object* o){ return ts_shape_integrity(o); }
+/* The same of an object the path has found to have a shape word of its own, read from that word (the plain
+   stores have loaded it for their probe: H3's `state` would be one more load there). */
+static inline uint32_t ts_obj_integrity_plain(const ts_object* o){ return ts_shape_integrity(o); }
 /* A typed direct store's test of its receiver (docs/published_graphs_design.md,
    "Enforcement"): the frozen bit of the shape word, read from the tagged
    value the store untags anyway. Sealed and non-extensible instances keep
@@ -4122,7 +4133,7 @@ TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_i
 #if TSAOT_PIC_STORE_FAST
   if (TS_RT_LIKELY(p && (flags & (TS_PROP_WRITABLE | TS_PROP_ACCESSOR | TS_PROP_INT32)) == TS_PROP_WRITABLE)){
     ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (TS_RT_LIKELY(!(ts_obj_integrity(o) & 1u))){
+    if (TS_RT_LIKELY(!(ts_obj_integrity_plain(o) & 1u))){
       TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
       *p = value;
       ts_write_barrier_ptr(obj, p, value);
@@ -4132,7 +4143,7 @@ TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_i
 #else
   if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
     ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (!(ts_obj_integrity(o) & 1u)){
+    if (!(ts_obj_integrity_plain(o) & 1u)){
       if (!(flags & TS_PROP_INT32)){
         TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
         *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
@@ -4468,12 +4479,12 @@ TS_RT_ALWAYS_INLINE int ts_set_static_try(tsv obj, ts_key key, uint32_t slot, ts
   if (ts_static_write_slots(obj, key, slot, TS_STATIC_SLOT_LIMIT, TS_STATIC_SLOT_LIMIT, value, ic)) return 1;
 #else
   tsv* p = ts_static_slot_probe(obj, key, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
+  if (p && !(ts_obj_integrity_plain((ts_object*)ts_obj_ptr(obj)) & 1u)){
     TS_RT_STAT_STATIC(set_hit);
     *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
   }
   { tsv* q = ts_static_slot_probe(obj, key | TS_PROBE_INT_TAG, slot, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
+    if (q && !(ts_obj_integrity_plain((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
 #endif
   TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
   return 0;
@@ -4487,12 +4498,12 @@ TS_RT_ALWAYS_INLINE int ts_set_static2_try(tsv obj, ts_key key, uint32_t s1, uin
   if (ts_static_write_slots(obj, key, s1, s2, TS_STATIC_SLOT_LIMIT, value, ic)) return 1;
 #else
   tsv* p = ts_static_slot_probe2(obj, key, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
+  if (p && !(ts_obj_integrity_plain((ts_object*)ts_obj_ptr(obj)) & 1u)){
     TS_RT_STAT_STATIC(set_hit);
     *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
   }
   { tsv* q = ts_static_slot_probe2(obj, key | TS_PROBE_INT_TAG, s1, s2, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
+    if (q && !(ts_obj_integrity_plain((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
 #endif
   TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
   return 0;
@@ -4506,12 +4517,12 @@ TS_RT_ALWAYS_INLINE int ts_set_static3_try(tsv obj, ts_key key, uint32_t s1, uin
   if (ts_static_write_slots(obj, key, s1, s2, s3, value, ic)) return 1;
 #else
   tsv* p = ts_static_slot_probe3(obj, key, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic);
-  if (p && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u)){
+  if (p && !(ts_obj_integrity_plain((ts_object*)ts_obj_ptr(obj)) & 1u)){
     TS_RT_STAT_STATIC(set_hit);
     *p = value; ts_write_barrier_ptr(obj, p, value); return 1;
   }
   { tsv* q = ts_static_slot_probe3(obj, key | TS_PROBE_INT_TAG, s1, s2, s3, TS_PROP_ACCESSOR | TS_PROP_WRITABLE, TS_PROP_WRITABLE, ic); int32_t _iv;
-    if (q && !(ts_obj_integrity((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
+    if (q && !(ts_obj_integrity_plain((ts_object*)ts_obj_ptr(obj)) & 1u) && ts_int32_exact(value, &_iv)){ TS_RT_STAT_STATIC(set_hit); ts_int_slot_store(q, _iv); return 1; } }
 #endif
   TS_RT_STAT_STATIC(set_miss); TS_RT_STAT_STATIC_MISS_KEY(g_ts_key_static_set_miss, key);
   return 0;
