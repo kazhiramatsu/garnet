@@ -457,6 +457,7 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
 #ifdef TS_HDR_ACCESSORS_ONLY
 #define TS_HDR_STATE_FIELD state_hidden_
 #define TS_HDR_CSITE_FIELD csite_hidden_
+#define TS_OBJ_CLS_FIELD cls_hidden_
 #define TS_OBJ_SHAPE_FIELD shape_hidden_
 #define TS_HDR_KWORD_FIELD pin_word_hidden_
 #define TS_HDR_SITE_FIELD spare_hidden_
@@ -465,6 +466,7 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
 #else
 #define TS_HDR_STATE_FIELD state
 #define TS_HDR_CSITE_FIELD csite
+#define TS_OBJ_CLS_FIELD cls
 #define TS_OBJ_SHAPE_FIELD shape
 #define TS_HDR_KWORD_FIELD pin_word
 #define TS_HDR_SITE_FIELD spare
@@ -822,6 +824,11 @@ static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
 #define ts_shape_id(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
 #define ts_shape_word(o) ((o)->TS_OBJ_SHAPE_FIELD)
 #define ts_shape_word_plain(o) ((o)->TS_OBJ_SHAPE_FIELD)
+/* An object prefix's class word (the interval index, TS_CLS_PROTO, TS_CLS_RELINKED), read and written through
+   these alone (H3 moves it into the header's bytes 4-7, one struct view for every kind). Macros for now. */
+#define ts_obj_cls(o) ((o)->TS_OBJ_CLS_FIELD)
+#define ts_obj_set_cls(o, w) ((void)((o)->TS_OBJ_CLS_FIELD = (w)))
+#define ts_obj_or_cls(o, b) ((void)((o)->TS_OBJ_CLS_FIELD |= (b)))
 /* A compact class instance (kind OBJECT with the compact bit): the cell H3 gives no shape word. Arrays, Maps and
    Sets carry the compact bit too and keep their word, so a test of the bit alone does not say it. */
 #define ts_obj_is_compact_instance(o) ((o)->h.kind == TS_KIND_OBJECT && ts_shape_compact(o))
@@ -1024,7 +1031,7 @@ typedef struct ts_obj_common {
      so a cell that does not embed this prefix (a Symbol, a Proxy, a coroutine)
      keeps both offsets zero (`cls`, `shape` in those structs, asserted there;
      gc_alloc zero-fills): any other bytes there are a class index by chance. */
-  uint32_t cls;
+  uint32_t TS_OBJ_CLS_FIELD;
   /* Low 27 bits are hidden-class identity (TS_SHAPE_MAX). Bit 27 is
      TS_SHAPE_HAS_EXT_BIT, bit 28 is TS_SHAPE_COMPACT_BIT, and bits 29..31
      store integrity flags (frozen, non-extensible, sealed). The runtime reads and
@@ -1039,7 +1046,7 @@ typedef struct ts_obj_common {
     struct { ts_prop* props; uint32_t cap, len; uint32_t* prop_index; };
   };
 } ts_obj_common;
-#define TS_CELL_ZERO_WORDS(T) (offsetof(T, cls) == offsetof(ts_obj_common, cls) && offsetof(T, shape) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD))
+#define TS_CELL_ZERO_WORDS(T) (offsetof(T, cls) == offsetof(ts_obj_common, TS_OBJ_CLS_FIELD) && offsetof(T, shape) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD))
 _Static_assert(TS_CELL_ZERO_WORDS(ts_symbol), "a Symbol answers the class and shape words with zero");
 /* (the index word stood past the 40-byte cell once the size classes went to 8 bytes: the lookup read the
    next cell's header as the index and faulted, tests/conformance/exhaustive/regexp/regexp_protocol.ts) */
@@ -1070,14 +1077,14 @@ typedef struct ts_obj_common ts_object;
    collections, functions, typed arrays, and frozen-emitter class structs. */
 typedef struct ts_sized_head {
   ts_gc_header h;
-  uint32_t cls;
+  uint32_t TS_OBJ_CLS_FIELD;
   uint32_t TS_OBJ_SHAPE_FIELD;
   tsv proto;
   ts_propmap* dyn;
 } ts_sized_head;
 _Static_assert(sizeof(ts_sized_head) == 32, "a sidecar prefix is 32 bytes");
 _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) &&
-               offsetof(ts_sized_head, cls) == offsetof(ts_obj_common, cls) &&
+               offsetof(ts_sized_head, TS_OBJ_CLS_FIELD) == offsetof(ts_obj_common, TS_OBJ_CLS_FIELD) &&
                offsetof(ts_sized_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD),
                "both prefixes share the header, prototype, class word and shape");
 /* A compact class instance's prefix (16 bytes): header, class word and shape
@@ -1086,12 +1093,12 @@ _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) 
    live in the compact extension side table (guarded by TS_SHAPE_HAS_EXT_BIT). */
 typedef struct __attribute__((aligned(8))) ts_compact_head {
   ts_gc_header h;
-  uint32_t cls;
+  uint32_t TS_OBJ_CLS_FIELD;
   uint32_t TS_OBJ_SHAPE_FIELD;
 } ts_compact_head;
 _Static_assert(sizeof(ts_compact_head) == 16 && _Alignof(ts_compact_head) == 8,
                "a compact class instance's prefix is 16 bytes, 8-byte aligned");
-_Static_assert(offsetof(ts_compact_head, cls) == offsetof(ts_obj_common, cls) &&
+_Static_assert(offsetof(ts_compact_head, TS_OBJ_CLS_FIELD) == offsetof(ts_obj_common, TS_OBJ_CLS_FIELD) &&
                offsetof(ts_compact_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD),
                "compact prefix shares the header, class word and shape");
 /* An object's property map. Any object: obj_map, which for a sidecar object
@@ -1262,7 +1269,7 @@ void ts_proof_check_object(tsv v, const char* fn, int param);
 void ts_proof_check_unfrozen(tsv v, const char* fn, int param);
 void ts_proof_check_ta(tsv v, int fact, const char* fn, int local);
 static inline int ts_typed_outside(tsv v, uint32_t lo, uint32_t span){
-  return !ts_is_obj(v) || (uint32_t)(((const ts_object*)ts_obj_ptr(v))->cls - lo) >= span;
+  return !ts_is_obj(v) || (uint32_t)(ts_obj_cls(((const ts_object*)ts_obj_ptr(v))) - lo) >= span;
 }
 /* A borrowed method's `this` that is not an instance of the class its `this.m()` was resolved from
    (docs/foreign_receivers_design.md, "Direct calls on a borrowed `this`"): a class without struct fields has plain
@@ -1651,7 +1658,7 @@ tsv ts_method_lookup_sized_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* 
 TS_RT_ALWAYS_INLINE int ts_method_site_hit(tsv recv, const ts_method_site_ic* sic, tsv* out){
   if (TS_TOP16(recv) == TS_SEL_OBJECT){
     const ts_sized_head* o = (const ts_sized_head*)ts_obj_ptr(recv);
-    if (o->cls == sic->cls && sic->cls != 0u && ts_obj_is_sized((const ts_object*)o)){
+    if (ts_obj_cls(o) == sic->cls && sic->cls != 0u && ts_obj_is_sized((const ts_object*)o)){
       tsv v;
       if (sic->kind == TS_MSIC_FIELD){
         memcpy(&v, (const char*)o + sic->slot, sizeof v);
@@ -2700,7 +2707,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
       ts_sized_head* sh = (ts_sized_head*)p;
       sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; ts_kw_set_site(&sh->h, (uint16_t)site);
       ts_hdr_init_sized(&sh->h, size);   /* the flags and the extent (constants here) */
-      sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
+      sh->proto = proto; ts_obj_set_cls(sh, 0); ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
       if (as){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
       return ts_obj(sh);
     }
@@ -2733,7 +2740,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
       ts_hdr_init_compact(&ch->h, size);
-      ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
+      ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
       return ts_obj(ch);
     }
@@ -2758,7 +2765,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
       ts_hdr_init_compact(&ch->h, size);
-      ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
+      ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       return ts_obj(ch);
     }
   }
@@ -3955,7 +3962,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
 TS_RT_ALWAYS_INLINE const ts_prop_ic_entry* ts_prop_ic_probe_sized_inline(
     const ts_object* o, ts_key key, const ts_prop_ic* ic){
   if (!(ic->absent_depth & TS_PIC_SIZED_FLAG) || !ts_obj_is_sized(o)) return NULL;
-  uint32_t w = o->cls | TS_PIC_SIZED_TAG;
+  uint32_t w = ts_obj_cls(o) | TS_PIC_SIZED_TAG;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
@@ -3992,7 +3999,7 @@ TS_RT_ALWAYS_INLINE uint32_t ts_prop_key_hash(ts_key key){
    the table holds none (or the receiver is not a plain sized instance). */
 TS_RT_ALWAYS_INLINE const ts_class_word_cache_entry* ts_class_word_cache_entry_for(const ts_object* o, ts_key key){
   if (!ts_obj_is_sized(o)) return NULL;
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO) return NULL;
   const ts_class_word_cache_entry* e = &g_class_word_cache[((w * 0x9E3779B1u) ^ ts_prop_key_hash(key)) & (TS_CLASS_WORD_CACHE_SIZE - 1u)];
   if (e->cls != w || e->key != key || e->epoch != g_ts_class_layout_epoch) return NULL;
@@ -4138,7 +4145,7 @@ static inline int ts_int32_exact(tsv v, int32_t* out){
 static inline void ts_instance_of_evaluation(tsv inst){
   ts_object* o = (ts_object*)ts_obj_ptr(inst);
   tsv p = ts_obj_proto(o);
-  if (ts_is_obj(p) && TS_RT_UNLIKELY(((ts_object*)ts_obj_ptr(p))->h.flags & TS_HDR_LATER_EVAL)) o->cls |= TS_CLS_RELINKED;
+  if (ts_is_obj(p) && TS_RT_UNLIKELY(((ts_object*)ts_obj_ptr(p))->h.flags & TS_HDR_LATER_EVAL)) ts_obj_or_cls(o, TS_CLS_RELINKED);
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline(
     tsv obj, ts_key key, ts_prop_ic* ic){

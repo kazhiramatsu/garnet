@@ -2099,7 +2099,7 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
         let recv_expr = if plan.sig.is_some() { ctx.val(argv[0]) } else { "_a[0]".to_string() };
         let _ = writeln!(
             s,
-            "    {{ ts_object* _vo = ts_is_obj({recv}) ? (ts_object*)ts_obj_ptr({recv}) : NULL; uint32_t _vk = _vo ? _vo->cls - {lo}u : UINT32_MAX;",
+            "    {{ ts_object* _vo = ts_is_obj({recv}) ? (ts_object*)ts_obj_ptr({recv}) : NULL; uint32_t _vk = _vo ? ts_obj_cls(_vo) - {lo}u : UINT32_MAX;",
             recv = recv_expr,
             lo = plan.lo,
         );
@@ -2129,7 +2129,7 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
     }
     let _ = writeln!(
         s,
-        "    {{ ts_object* _vo = ts_is_obj(_a[0]) ? (ts_object*)ts_obj_ptr(_a[0]) : NULL; uint32_t _vk = _vo ? _vo->cls - {lo}u : UINT32_MAX; void* _vf = (_vk < {span}u{relinked}{shadow}) ? {t}[_vk] : NULL;",
+        "    {{ ts_object* _vo = ts_is_obj(_a[0]) ? (ts_object*)ts_obj_ptr(_a[0]) : NULL; uint32_t _vk = _vo ? ts_obj_cls(_vo) - {lo}u : UINT32_MAX; void* _vf = (_vk < {span}u{relinked}{shadow}) ? {t}[_vk] : NULL;",
         lo = plan.lo,
         span = plan.span,
         relinked = relink_guard(),
@@ -11509,7 +11509,7 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                                                 };
                                                 let _ = writeln!(
                                                     s,
-                                                    "  {{ ts_object* _vo = ts_is_obj({recv}) ? (ts_object*)ts_obj_ptr({recv}) : NULL; uint32_t _vk = _vo ? _vo->cls - {lo}u : UINT32_MAX; if (TS_RT_UNLIKELY(!(_vk < {span}u{relinked}{shadow}))) {{ {leave} }} {ret_ty} _er; if (TS_RT_UNLIKELY(!{epure_call})) {{ {leave} }} {set_s} }}",
+                                                    "  {{ ts_object* _vo = ts_is_obj({recv}) ? (ts_object*)ts_obj_ptr({recv}) : NULL; uint32_t _vk = _vo ? ts_obj_cls(_vo) - {lo}u : UINT32_MAX; if (TS_RT_UNLIKELY(!(_vk < {span}u{relinked}{shadow}))) {{ {leave} }} {ret_ty} _er; if (TS_RT_UNLIKELY(!{epure_call})) {{ {leave} }} {set_s} }}",
                                                     recv = recv_expr,
                                                     lo = plan.lo,
                                                     span = plan.span,
@@ -28001,7 +28001,7 @@ fn private_check_expr(obj: &str, spec: &str) -> String {
     });
     match interval {
         Some((lo, span)) => format!(
-            "(TS_RT_LIKELY(ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u) ? TS_UNDEFINED : ({check}({o}, {key}u), TS_UNDEFINED))",
+            "(TS_RT_LIKELY(ts_is_obj({o}) && (uint32_t)(ts_obj_cls((ts_object*)ts_obj_ptr({o})) - {lo}u) < {span}u) ? TS_UNDEFINED : ({check}({o}, {key}u), TS_UNDEFINED))",
             o = obj,
             check = if cold_paths_enabled() { "ts_private_check_cold" } else { "ts_private_check" }
         ),
@@ -28077,14 +28077,14 @@ fn receiver_guard_ex(
         Some(HintGuard::Range { lo, span }) => {
             if obj_proven {
                 format!(
-                    "(uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) >= {span}u",
+                    "(uint32_t)(ts_obj_cls((ts_object*)ts_obj_ptr({o})) - {lo}u) >= {span}u",
                     o = obj,
                     lo = lo,
                     span = span
                 )
             } else {
                 format!(
-                    "!ts_is_obj({o}) || (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) >= {span}u",
+                    "!ts_is_obj({o}) || (uint32_t)(ts_obj_cls((ts_object*)ts_obj_ptr({o})) - {lo}u) >= {span}u",
                     o = obj,
                     lo = lo,
                     span = span
@@ -29501,7 +29501,7 @@ fn emit_unrolled_prototypes(s: &mut String, program: &Program, wksym: &BTreeMap<
         );
         if class_index_enabled() {
             // a class prototype's mark (TS_CLS_PROTO, ts_rt.h)
-            let _ = writeln!(s, "  ((ts_object*)ts_obj_ptr(CLASS_PROTO[{}]))->cls = TS_CLS_PROTO;", c.id.0);
+            let _ = writeln!(s, "  ts_obj_set_cls((ts_object*)ts_obj_ptr(CLASS_PROTO[{}]), TS_CLS_PROTO);", c.id.0);
         }
     }
     // Link each prototype to its parent's prototype, forming a real JS
@@ -39891,7 +39891,7 @@ fn candidate_fields(ctx: &Ctx, cands: &[u32], field: u32, obj: u32, dst: Option<
 }
 
 fn cand_test(o: &str, f: &CandField) -> String {
-    format!("ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u", o = o, lo = f.lo, span = f.span)
+    format!("ts_is_obj({o}) && (uint32_t)(ts_obj_cls((ts_object*)ts_obj_ptr({o})) - {lo}u) < {span}u", o = o, lo = f.lo, span = f.span)
 }
 
 /// Opens a read's candidates: `if (an instance of D1) dst = its field; else if ...; else {`, the
@@ -40347,11 +40347,11 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             let o = format!("_sco{}", dst.0);
                             let _ = writeln!(s, "  {{ {0}* {1} = ({0}*)ts_sc_alloc(sizeof({0}), {2}u, __func__);", cn, o, site.0);
                             if compact {
-                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; ts_hdr_init_state(&{0}->header.h, TS_GEN_NONHEAP); ts_hdr_init_compact(&{0}->header.h, sizeof({1})); {0}->header.cls={2}u; ts_shape_store(&{0}->header, {3});", o, cn, cls_word, shape);
+                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; ts_hdr_init_state(&{0}->header.h, TS_GEN_NONHEAP); ts_hdr_init_compact(&{0}->header.h, sizeof({1})); ts_obj_set_cls(&{0}->header, {2}u); ts_shape_store(&{0}->header, {3});", o, cn, cls_word, shape);
                             } else {
                                 let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; ts_hdr_init_state(&{0}->header.h, TS_GEN_NONHEAP); ts_hdr_init_sized(&{0}->header.h, sizeof({1})); {0}->header.proto={2}; ts_shape_store(&{0}->header, {3});", o, cn, proto_expr, shape);
                                 if class_index_enabled() {
-                                    let _ = writeln!(s, "  {}->header.cls={}u;", o, cls_word);
+                                    let _ = writeln!(s, "  ts_obj_set_cls(&{}->header, {}u);", o, cls_word);
                                 }
                             }
                             if !boxed.is_empty() {
@@ -40374,11 +40374,11 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             format!("  {1} sobj{0} = {{0}};", dst.0, cn)
                         };
                         if compact {
-                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; ts_hdr_init_state(&sobj{1}.header.h, TS_GEN_NONHEAP); ts_hdr_init_compact(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.cls={3}u; ts_shape_store(&sobj{1}.header, {4});", decl, dst.0, cn, cls_word, shape);
+                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; ts_hdr_init_state(&sobj{1}.header.h, TS_GEN_NONHEAP); ts_hdr_init_compact(&sobj{1}.header.h, sizeof({2})); ts_obj_set_cls(&sobj{1}.header, {3}u); ts_shape_store(&sobj{1}.header, {4});", decl, dst.0, cn, cls_word, shape);
                         } else {
                             let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; ts_hdr_init_state(&sobj{1}.header.h, TS_GEN_NONHEAP); ts_hdr_init_sized(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.proto={3}; ts_shape_store(&sobj{1}.header, {4});", decl, dst.0, cn, proto_expr, shape);
                             if class_index_enabled() {
-                                let _ = writeln!(s, "  sobj{}.header.cls={}u;", dst.0, cls_word);
+                                let _ = writeln!(s, "  ts_obj_set_cls(&sobj{}.header, {}u);", dst.0, cls_word);
                             }
                         }
                         if !boxed.is_empty() {
@@ -40437,7 +40437,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                 let _ = writeln!(s, "  hobj{}->header.proto={};", dst.0, proto_expr);
                             }
                             if class_index_enabled() {
-                                let _ = writeln!(s, "  hobj{}->header.cls={}u;", dst.0, cls_word);
+                                let _ = writeln!(s, "  hobjts_obj_set_cls(&{}->header, {}u);", dst.0, cls_word);
                                 if proto.is_some() {
                                     let _ = writeln!(s, "  ts_instance_of_evaluation({});", dst_name);
                                 }
@@ -42144,7 +42144,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         if instanceof_interval_only() {
                             // (an experiment, `instanceof_interval_only`: not sound)
                             format!(
-                                "(ts_is_obj({o}) && (uint32_t)(((ts_object*)ts_obj_ptr({o}))->cls - {lo}u) < {span}u)",
+                                "(ts_is_obj({o}) && (uint32_t)(ts_obj_cls((ts_object*)ts_obj_ptr({o})) - {lo}u) < {span}u)",
                                 o = o,
                                 lo = lo,
                                 span = span,
@@ -42161,7 +42161,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                 // another class's instance (no), and a word that is none (no class, a prototype
                                 // object's mark, a relinked instance) is walked.
                                 format!(
-                                    "(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; (uint32_t)(_ci - {lo}u) < {span}u ? 1 : ({plain} ? 0 : {walk}); }}))",
+                                    "(ts_is_obj({o}) && ({{ uint32_t _ci = ts_obj_cls((ts_object*)ts_obj_ptr({o})); (uint32_t)(_ci - {lo}u) < {span}u ? 1 : ({plain} ? 0 : {walk}); }}))",
                                     o = o,
                                     lo = lo,
                                     span = span,
@@ -42170,7 +42170,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                                 )
                             } else {
                             format!(
-                                "(ts_is_obj({o}) && ({{ uint32_t _ci = ((ts_object*)ts_obj_ptr({o}))->cls; {in_range} ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
+                                "(ts_is_obj({o}) && ({{ uint32_t _ci = ts_obj_cls((ts_object*)ts_obj_ptr({o})); {in_range} ? (uint32_t)(_ci - {lo}u) < {span}u : {walk}; }}))",
                                 o = o,
                                 lo = lo,
                                 span = span,

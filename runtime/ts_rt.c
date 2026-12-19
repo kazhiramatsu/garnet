@@ -1920,7 +1920,7 @@ static void ts_mem_stats_dump(void){
           } else ab_res[bk] += n;
         }
         if (k == TS_KIND_OBJECT){
-          uint32_t oc = ((const ts_object*)h)->cls;
+          uint32_t oc = ts_obj_cls(((const ts_object*)h));
           if (oc < 4096u){ obj_cls_cnt[oc]++; obj_cls_bytes[oc] += sz; }
         } else if (detail && k == TS_KIND_ARRAY){
           const ts_array* a = (const ts_array*)h;
@@ -2090,7 +2090,7 @@ static void ts_mem_stats_dump(void){
             if (h->kind == 0 || ts_hdr_gen(h) == GC_GEN_FREED) continue;
             ucells += usz;
             if (h->kind < 32u) ukind[h->kind] += usz;
-            if (h->kind == TS_KIND_OBJECT){ uint32_t oc = ((const ts_object*)h)->cls; if (oc < 4096u){ ucls[oc] += usz; ucnt[oc]++; } }
+            if (h->kind == TS_KIND_OBJECT){ uint32_t oc = ts_obj_cls(((const ts_object*)h)); if (oc < 4096u){ ucls[oc] += usz; ucnt[oc]++; } }
             else if (h->kind == TS_KIND_ARRAY){
               const ts_array* a = (const ts_array*)h;
               const tsv* inl = (const tsv*)((const char*)a + offsetof(ts_array, inline_data));
@@ -2128,7 +2128,7 @@ static void ts_mem_stats_dump(void){
         ocells[x] += sz;
         if (k < 32u) okind[x * 32u + k] += sz;
         if (k == TS_KIND_OBJECT){
-          uint32_t oc = ((const ts_object*)h)->cls;
+          uint32_t oc = ts_obj_cls(((const ts_object*)h));
           if (oc < 4096u){ ocls[(size_t)x * 4096u + oc] += sz; ocnt[(size_t)x * 4096u + oc]++; }
         }
       }
@@ -2818,7 +2818,7 @@ static inline uint16_t ts_cell_site(const ts_gc_header* h){
     const ts_compact_head* ch = (const ts_compact_head*)h;
     uint32_t ord = ts_hdr_csite(h);
     if (ord && ts_shape_compact(ch)){
-      uint32_t w = ch->cls & ~TS_CLS_RELINKED;
+      uint32_t w = ts_obj_cls(ch) & ~TS_CLS_RELINKED;
       if (w < g_class_site_base_n){
         uint16_t id = (uint16_t)(g_class_site_base[w] + ord);
 #ifdef TS_VALUE_CHECK
@@ -3293,7 +3293,7 @@ static inline tsv ts_compact_default_proto(const ts_object* o){
       return ts_proto_ref(p) ? p : TS_NULL;
     }
     default: {
-      tsv p = ts_class_default_proto_of_word(o->cls);
+      tsv p = ts_class_default_proto_of_word(ts_obj_cls(o));
       return !ts_is_undef(p) ? p : TS_NULL;
     }
   }
@@ -3325,7 +3325,7 @@ tsv ts_obj_default_proto_slow(const ts_object* o){
     case TS_KIND_FUNC: return ts_proto_ref(g_function_proto_v) ? g_function_proto_v : TS_NULL;
     case TS_KIND_REGEXP: return ts_proto_ref(g_regexp_proto_v) ? g_regexp_proto_v : TS_NULL;
     case TS_KIND_OBJECT: {
-      uint32_t w = o->cls & ~TS_CLS_RELINKED;
+      uint32_t w = ts_obj_cls(o) & ~TS_CLS_RELINKED;
       if (w > 0u && w < g_class_proto_by_word_n){
         tsv p = g_class_proto_by_word[w];
         if (ts_proto_ref(p)) return p;
@@ -3635,7 +3635,7 @@ static inline int obj_may_be_proto(tsv obj){
   if (ts_is_func(obj)) return 1;
   if (!ts_is_obj(obj)) return 0;
   const ts_object* o = (const ts_object*)ts_ptr(obj);
-  return (o->h.flags & TS_HDR_IS_PROTO) != 0 || o->cls == TS_CLS_PROTO;
+  return (o->h.flags & TS_HDR_IS_PROTO) != 0 || ts_obj_cls(o) == TS_CLS_PROTO;
 }
 tsv ts_set_proto(tsv obj, tsv proto){
   if (g_has_proxies && ts_is_proxy(obj)) return ts_proxy_set_proto(obj, proto);
@@ -3702,14 +3702,14 @@ void ts_register_never_frozen_classes(const uint8_t* tab, uint32_t n){
 }
 static inline int ts_never_frozen_cell(const ts_gc_header* h){
   if (TS_RT_LIKELY(!g_never_frozen_words) || h->kind != TS_KIND_OBJECT) return 0;
-  uint32_t w = ((const ts_object*)h)->cls & ~TS_CLS_RELINKED;      /* (a prototype object's mark is past the table) */
+  uint32_t w = ts_obj_cls(((const ts_object*)h)) & ~TS_CLS_RELINKED;      /* (a prototype object's mark is past the table) */
   return w < g_never_frozen_n && g_never_frozen_words[w];
 }
 static const char* ts_class_name_of_word(uint32_t w);
 /* "an instance of class C, which ..." for the refusals' messages */
 #define TS_NEVER_FROZEN_WHAT_MAX 240
 static const char* ts_never_frozen_what(const ts_gc_header* h, char buf[TS_NEVER_FROZEN_WHAT_MAX]){
-  const char* nm = h ? ts_class_name_of_word(((const ts_object*)h)->cls) : NULL;
+  const char* nm = h ? ts_class_name_of_word(ts_obj_cls(((const ts_object*)h))) : NULL;
   snprintf(buf, TS_NEVER_FROZEN_WHAT_MAX, "an instance of class %s, which the program was compiled never to freeze (a freeze the compiler did not see; TSAOT_FROZEN_CLASSES=0 compiles without the assumption)", nm ? nm : "<anonymous>");
   return buf;
 }
@@ -3733,7 +3733,7 @@ void ts_proof_check_class(tsv v, uint32_t lo, uint32_t span, const char* fn, int
       holds = "a plain object";
       if (ts_obj_is_sized(o)){
         /* (an instance of a later evaluation of its class has the class's layout: the flag aside) */
-        w = o->cls & ~TS_CLS_RELINKED;
+        w = ts_obj_cls(o) & ~TS_CLS_RELINKED;
         if (w != 0u && (uint32_t)(w - lo) < span) return;
         holds = ts_class_name_of_word(w);
         if (!holds) holds = "an instance of an unnamed class";
@@ -3858,7 +3858,7 @@ static int chain_holds_class_part(tsv link){
   for (int n = 0; ts_proto_ref(link); n++){
     if (!ts_is_obj(link) || n > 4096) return 1;
     const ts_object* p = (const ts_object*)ts_ptr(link);
-    if (chain_link_exotic(p) || p->cls == TS_CLS_PROTO || ts_obj_is_sized(p)) return 1;
+    if (chain_link_exotic(p) || ts_obj_cls(p) == TS_CLS_PROTO || ts_obj_is_sized(p)) return 1;
     link = ts_obj_proto(p);
   }
   return 0;
@@ -3937,9 +3937,9 @@ tsv ts_set_proto_user(tsv obj, tsv proto){
     tsv cur_proto = ts_obj_proto(o);
     if (cur_proto == proto) return obj;   /* no change of chain */
     if (obj_may_be_proto(obj) && g_class_relink_epoch < TS_RELINK_EPOCH_EXHAUSTED) g_class_relink_epoch++;
-    if (o->cls == TS_CLS_PROTO){
+    if (ts_obj_cls(o) == TS_CLS_PROTO){
       if (cur_proto != g_object_proto_v || chain_holds_class_part(proto)) TS_SET_PROT(g_class_relinked, g_class_relinked_any);
-    } else if (o->cls) o->cls |= TS_CLS_RELINKED;
+    } else if (ts_obj_cls(o)) ts_obj_or_cls(o, TS_CLS_RELINKED);
     else if ((o->h.flags & TS_HDR_IS_PROTO) && chain_holds_class_part(proto)) TS_SET_PROT(g_class_relinked, g_class_relinked_any);
   }
   tsv r = ts_set_proto(obj, proto);
@@ -4221,7 +4221,7 @@ static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
     sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0;
     ts_kw_clear(&sh->h);
     ts_hdr_init_sized(&sh->h, size);   /* the flag and the extent, through the helper */
-    sh->proto = TS_UNDEFINED; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
+    sh->proto = TS_UNDEFINED; ts_obj_set_cls(sh, 0); ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
     if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_once(&sh->h);
     RT_STAT_INC(young_alloc);
     return ts_obj((ts_object*)sh);
@@ -4229,7 +4229,7 @@ static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
   ts_sized_head* o = gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
   if (old_classes == g_cclass_old_sized){
     o->h.flags = 0; ts_kw_clear(&o->h);
-    o->proto = TS_UNDEFINED; o->cls = 0; o->dyn = NULL;
+    o->proto = TS_UNDEFINED; ts_obj_set_cls(o, 0); o->dyn = NULL;
   }
   /* The flag and the extent before anything can remember the cell (the
      site path's prototype barrier). */
@@ -4273,7 +4273,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
         sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0;
         ts_kw_clear(&sh->h); ts_kw_set_site(&sh->h, (uint16_t)site);
         ts_hdr_init_sized(&sh->h, size);
-        sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
+        sh->proto = proto; ts_obj_set_cls(sh, 0); ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
         if (s && site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
         return ts_obj(sh);
       }
@@ -4287,7 +4287,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
         sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_OLD); sh->h.flags = 0;
         ts_kw_clear(&sh->h); ts_kw_set_site(&sh->h, (uint16_t)site);
         ts_hdr_init_sized(&sh->h, size);
-        sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
+        sh->proto = proto; ts_obj_set_cls(sh, 0); ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
         ts_write_barrier_hdr(&sh->h, proto);
         s->allocs++; TS_SITE_STAT_TOTAL(s);
         return ts_obj(sh);
@@ -4312,7 +4312,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
     tsv v = ts_new_object_impl(old_classes != NULL, TS_EMPTY_CLASS_SLOTS);
     ts_object* o = (ts_object*)ts_obj_ptr(v);
     o->proto = ts_proto_ref(eff_proto) ? eff_proto : TS_NULL;
-    o->cls = cls_word;
+    ts_obj_set_cls(o, cls_word);
     if (old_classes) ts_write_barrier(v, o->proto);
     return v;
   }
@@ -4326,7 +4326,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
     ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, TS_GEN_YOUNG); ch->h.flags = 0;
     ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
     ts_hdr_init_compact(&ch->h, size);
-    ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
+    ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
     if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_once(&ch->h);
     RT_STAT_INC(young_alloc);
   } else {
@@ -4335,7 +4335,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
       ch->h.flags = 0; ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
     }
     ts_hdr_init_compact(&ch->h, size);
-    ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
+    ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
   }
   tsv v = ts_obj((ts_object*)ch);
   if (TS_RT_UNLIKELY(!ts_is_undef(proto_override))){
@@ -4382,7 +4382,7 @@ static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, 
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, TS_GEN_OLD); ch->h.flags = 0;
       ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
       ts_hdr_init_compact(&ch->h, size);
-      ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
+      ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       s->allocs++; TS_SITE_STAT_TOTAL(s);
       return ts_obj(ch);
     }
@@ -4413,7 +4413,7 @@ tsv ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word, uint32_t 
         ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
         ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
         ts_hdr_init_compact(&ch->h, size);
-        ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
+        ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
         if (s && site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
         return ts_obj(ch);
       }
@@ -5769,7 +5769,7 @@ static ts_pref props_append_f(ts_object* o, ts_key key, uint32_t next_shape, uin
      check the holder's shape alone, so after `Tri.prototype.area = f` a site that had called Shape's `area` on a Tri
      kept calling it. They hold for the relink epoch they were filled in, which moves here. (A relinked instance and
      a dynamic class's take the full lookup.) */
-  if (TS_RT_UNLIKELY(o->cls == TS_CLS_PROTO) && g_class_relink_epoch < TS_RELINK_EPOCH_EXHAUSTED)
+  if (TS_RT_UNLIKELY(ts_obj_cls(o) == TS_CLS_PROTO) && g_class_relink_epoch < TS_RELINK_EPOCH_EXHAUSTED)
     g_class_relink_epoch++;
   int shaped = obj_shaped(o);
   if (shaped && next_shape == TS_SHAPE_NONE){ obj_to_dictionary(o); shaped = 0; }
@@ -6383,8 +6383,8 @@ static const char* ts_obj_ctor_name_for_message(tsv obj){
   const ts_object* o = (const ts_object*)ts_ptr(obj);
   /* a sized instance on its allocation class's chain: the registered name
      (its prototype's `constructor` may not have been realized yet) */
-  if (ts_obj_is_sized(o) && !(o->cls & TS_CLS_RELINKED)){
-    const char* cn = ts_class_name_of_word(o->cls);
+  if (ts_obj_is_sized(o) && !(ts_obj_cls(o) & TS_CLS_RELINKED)){
+    const char* cn = ts_class_name_of_word(ts_obj_cls(o));
     if (cn) return cn;
   }
   tsv ctor = ts_get(obj, ts_intern_field("constructor", 11));   /* as inspect_ctor_prefix reads it */
@@ -7161,7 +7161,7 @@ void ts_setup_prototypes_table(tsv* class_proto, tsv object_proto, int set_cls_p
     tsv* slot = &class_proto[classes[i].class_id];
     *slot = ts_new_proto_pretenured();
     ts_gc_root(slot);
-    if (set_cls_proto) ((ts_object*)ts_obj_ptr(*slot))->cls = TS_CLS_PROTO;
+    if (set_cls_proto) ts_obj_set_cls(((ts_object*)ts_obj_ptr(*slot)), TS_CLS_PROTO);
   }
   const char* knob = getenv("TSAOT_PROTO_BATCH_SHAPE");
   uint32_t* slots = nmethods && (!knob || strcmp(knob, "0")) ? calloc(nmethods, sizeof(*slots)) : NULL;
@@ -19245,7 +19245,7 @@ static void ts_mem_stats_prefix_estimate(int collected){
           const ts_object* o = (const ts_object*)h;
           if (ts_shape_compact(o)){
             kk = K_COMPACT;
-            word = o->cls & ~TS_CLS_RELINKED;
+            word = ts_obj_cls(o) & ~TS_CLS_RELINKED;
             uint32_t c = (word && word != TS_CLS_PROTO && word < g_class_of_word_n) ? g_class_of_word[word] : 0u;
             if (c && c - 1u < g_class_meta_cap && g_class_size) req = g_class_size[c - 1u];
           } else kk = K_PLAIN;
@@ -19329,7 +19329,7 @@ static tsv ts_clone_class_proto(uint32_t class_id){
   tmpl = (ts_object*)ts_ptr(tmplv);
   p->proto = tmpl->proto;
   ts_shape_store(p, ts_shape_word_plain(tmpl));
-  p->cls = tmpl->cls;   /* a class prototype's mark */
+  ts_obj_set_cls(p, ts_obj_cls(tmpl));   /* a class prototype's mark */
   if (obj_map_plain(tmpl)->len){
     obj_map_plain(p)->cap = obj_map_plain(tmpl)->len;
     obj_map_plain(p)->len = obj_map_plain(tmpl)->len;
@@ -19432,7 +19432,7 @@ static void construct_relink(tsv inst, tsv target){
        its allocation class, as for a program's own Object.setPrototypeOf */
     if (ts_is_obj(inst)){
       ts_object* io = (ts_object*)ts_ptr(inst);
-      if (ts_obj_is_sized(io) && io->cls && io->cls != TS_CLS_PROTO) io->cls |= TS_CLS_RELINKED;
+      if (ts_obj_is_sized(io) && ts_obj_cls(io) && ts_obj_cls(io) != TS_CLS_PROTO) ts_obj_or_cls(io, TS_CLS_RELINKED);
     }
   }
   ts_gc_unroot(1);
@@ -19607,11 +19607,11 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
   if (TS_RT_UNLIKELY(retargeted)) ts_gc_unroot(1);
   else proto = ((ts_func*)ts_ptr(ctorv))->prototype_prop;
   tsv eff_proto = ts_proto_ref(proto) ? proto : g_class_proto_tab[cid];
-  if (cid < g_class_index_n) ((ts_object*)ts_obj_ptr(inst))->cls = cls_word;
+  if (cid < g_class_index_n) ts_obj_set_cls(((ts_object*)ts_obj_ptr(inst)), cls_word);
   ts_obj_set_proto_raw((ts_object*)ts_obj_ptr(inst), eff_proto);
   if (cid < g_class_index_n){
     ts_instance_of_evaluation(inst);
-    if (retargeted && ts_obj_is_sized((ts_object*)ts_obj_ptr(inst))) ((ts_object*)ts_obj_ptr(inst))->cls |= TS_CLS_RELINKED;
+    if (retargeted && ts_obj_is_sized((ts_object*)ts_obj_ptr(inst))) ts_obj_or_cls(((ts_object*)ts_obj_ptr(inst)), TS_CLS_RELINKED);
   }
   /* Boxed fields start as undefined and numeric ones at zero (a young
      instance's run is not zeroed, docs/alloc_inline_design.md); generated
@@ -19791,7 +19791,7 @@ static void typed_slow_check_borrow(tsv fn, tsv thisArg){
     ts_object* t = (ts_object*)ts_ptr(thisArg);
     tsv tp = ts_obj_proto(t);
     /* an instance of a later evaluation of the class carries the flag for the caches' sake, not for a chain of another shape */
-    int relinked = (t->cls & TS_CLS_RELINKED) && !(ts_is_obj(tp) && (((ts_object*)ts_ptr(tp))->h.flags & TS_HDR_LATER_EVAL));
+    int relinked = (ts_obj_cls(t) & TS_CLS_RELINKED) && !(ts_is_obj(tp) && (((ts_object*)ts_ptr(tp))->h.flags & TS_HDR_LATER_EVAL));
     if (ts_obj_is_sized(t) && !relinked &&
         (proto_chain_includes(tp, home) || proto_chain_has_class_of(tp, home))) return;
   }
@@ -19829,7 +19829,7 @@ static ts_class_reg* class_reg_for_proto(tsv proto){
 /* The prototype whose registered layout a sized instance carries: its own,
    or for an instance relinked by the program, its allocation class's. */
 static tsv layout_proto_of(const ts_object* o){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
 #if TS_ISO_MODE
   /* Under OS-thread isolates, a sized instance published by another isolate may
      carry that isolate's per-evaluation cloned prototype; its C struct layout is
@@ -19867,7 +19867,7 @@ ts_class_word_cache_entry g_class_word_cache[TS_CLASS_WORD_CACHE_SIZE];
 static int class_field_lookup_by_proto(ts_object* o, ts_key key, size_t* off, int* numeric);
 static int class_field_lookup(ts_object* o, ts_key key, size_t* off, int* numeric){
   if (!o || !ts_obj_is_sized(o) || !g_class_reg_index_cap) return 0;
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (TS_RT_LIKELY(w != 0u && !(w & TS_CLS_RELINKED) && w != TS_CLS_PROTO)){
     uint32_t slot = ((w * 0x9E3779B1u) ^ ts_prop_key_hash(key)) & (TS_CLASS_WORD_CACHE_SIZE - 1u);
     ts_class_word_cache_entry* e = &g_class_word_cache[slot];
@@ -20049,7 +20049,7 @@ static void class_reg_by_word_reset(void){
   free(g_class_reg_by_word); g_class_reg_by_word = NULL; g_class_reg_by_word_n = 0;
 }
 static ts_class_reg* class_reg_for_sized(ts_object* o){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   /* only an indexed class word names one class: word 0 (a class without an
      index entry, the tests' instances), a relinked instance and a prototype
      keep the probe */
@@ -20072,7 +20072,7 @@ static ts_class_reg* class_reg_for_sized(ts_object* o){
    ask for every class instance they visit); the first sight of a word, a word without an index
    and a relinked instance take the call. */
 TS_RT_ALWAYS_INLINE ts_class_reg* class_reg_for_sized_in(ts_object* o){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (TS_RT_LIKELY(w != 0 && !(w & TS_CLS_RELINKED) && w < g_class_reg_by_word_n)){
     ts_class_reg* r = g_class_reg_by_word[w];
     if (TS_RT_LIKELY((uintptr_t)r > (uintptr_t)CLASS_REG_NONE)) return ts_obj_sized_bytes(o) >= r->min_size ? r : NULL;
@@ -21777,7 +21777,7 @@ static int obj_abandon_layout(tsv obj){
   gc_hdr_unsize(&o->h);
   m->props = d; m->len = n; m->cap = n ? (n < 4u ? 4u : n) : 0u; m->prop_index = NULL;
   ts_obj_set_shape(o, TS_SHAPE_NONE);
-  o->cls = 0; ts_hdr_csite(&o->h) = 0;
+  ts_obj_set_cls(o, 0); ts_hdr_csite(&o->h) = 0;
   if (ts_hdr_gen(&o->h) == TS_GEN_OLD) gc_cards_all(&o->h);   /* slots renumbered */
   if (n >= TS_PROP_INDEX_MIN) prop_index_rebuild(o, n);
   prop_add_epoch_bump();
@@ -26735,7 +26735,7 @@ tsv ts_method_lookup_sized(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field
    with no struct field of the key, so a non-relinked instance of the class without own dynamic
    properties reads the holder's slot. */
 static int sized_inherited_cached(ts_object* o, ts_key key, tsv* out){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO) return 0;
   const ts_method_cache_entry* e = &g_method_cache[((w * 0x9E3779B1u) ^ prop_key_hash(key)) & (TS_METHOD_CACHE_SIZE - 1u)];
   if (e->cls == w && e->key == key && e->holder && e->epoch == g_class_relink_epoch){
@@ -26748,7 +26748,7 @@ static int sized_inherited_cached(ts_object* o, ts_key key, tsv* out){
   return 0;
 }
 static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (!ts_obj_is_sized(o) || w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO) return 0;
   if (sized_inherited_cached(o, key, out)) return 1;
   ts_method_cache_entry* e = &g_method_cache[((w * 0x9E3779B1u) ^ prop_key_hash(key)) & (TS_METHOD_CACHE_SIZE - 1u)];
@@ -26770,7 +26770,7 @@ static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out)
 tsv ts_method_lookup_sized_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field_ic, ts_prop_ic* proto_ic, ts_method_site_ic* sic){
   if (TS_TOP16(recv) == TS_SEL_OBJECT){
     ts_object* o = (ts_object*)ts_ptr(recv);
-    uint32_t w = o->cls;
+    uint32_t w = ts_obj_cls(o);
     if (ts_obj_is_sized(o) && w != 0u && !(w & TS_CLS_RELINKED) && w != TS_CLS_PROTO && !(g_has_proxies && ts_is_proxy(recv))){
       size_t off; int numeric; int has_field = 0;
       const ts_class_word_cache_entry* fe = ts_class_word_cache_entry_for(o, fkey);
@@ -27028,8 +27028,8 @@ static void prop_ic_fill(ts_prop_ic* ic, ts_object* o, ts_key key, ts_pref p){
    value's first use), which adds words; a registered word's layout never
    changes, so an entry keyed by the word stays valid. */
 static void prop_ic_fill_sized_site(ts_prop_ic* ic, ts_object* o, ts_key key, size_t offset, int numeric){
-  if (!ic || ic->megamorphic || (o->cls & TS_CLS_RELINKED) || o->cls == 0u || offset > TS_PIC_SLOT_MASK) return;
-  uint32_t w = o->cls | TS_PIC_SIZED_TAG;
+  if (!ic || ic->megamorphic || (ts_obj_cls(o) & TS_CLS_RELINKED) || ts_obj_cls(o) == 0u || offset > TS_PIC_SLOT_MASK) return;
+  uint32_t w = ts_obj_cls(o) | TS_PIC_SIZED_TAG;
   uint32_t slot = (uint32_t)offset | ((uint32_t)numeric << TS_PIC_FLAGS_SHIFT);
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
     ts_prop_ic_entry* e = &ic->entries[i];
@@ -27351,7 +27351,7 @@ static inline ts_sized_absent_entry* sized_absent_slot(uint32_t w, ts_key key){
 /* the entry's check without the own-dynamic-property test (call-free: the leaf read keeps it in
    line for an instance without dynamic properties) */
 static inline int sized_absent_cached_core(const ts_object* o, ts_key key){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO) return 0;   /* a relink moves the addition epoch */
   const ts_sized_absent_entry* e = sized_absent_slot(w, key);
   if (e->cls != w || e->key != key || e->epoch != g_prop_add_epoch) return 0;
@@ -27371,7 +27371,7 @@ static int sized_absent_cached(ts_object* o, ts_key key){
   return 1;
 }
 static void sized_absent_fill(ts_object* o, ts_key key){
-  uint32_t w = o->cls;
+  uint32_t w = ts_obj_cls(o);
   if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO) return;
   if (!g_negative_pic || key >= TS_USERSYM_KEY_BASE || !prop_epoch_live()) return;
   uint32_t chain_shape[3]; uint32_t depth = 0;
@@ -28358,7 +28358,7 @@ static tsv proxy_trap_cached(tsv handler, int ti){
   ts_object* h = (ts_object*)ts_ptr(handler);
   tsv trap;
   if (e->holder){
-    if (h->h.kind != TS_KIND_OBJECT || !ts_obj_is_sized(h) || h->cls != e->word || ts_obj_has_ext(h)) return TS_UNDEFINED;
+    if (h->h.kind != TS_KIND_OBJECT || !ts_obj_is_sized(h) || ts_obj_cls(h) != e->word || ts_obj_has_ext(h)) return TS_UNDEFINED;
     ts_object* ho = (ts_object*)ts_ptr(e->holder);
     if (ts_shape_word(ho) != e->holder_shape) return TS_UNDEFINED;
     trap = *ts_obj_slot_ptr(ho, e->slot);
@@ -28374,7 +28374,7 @@ static void proxy_trap_fill(tsv handler, int ti, ts_key key){
   if (h->h.kind != TS_KIND_OBJECT) return;
   ts_trap_cache_entry* e = &g_trap_cache[ti];
   if (ts_obj_is_sized(h)){
-    uint32_t w = h->cls;
+    uint32_t w = ts_obj_cls(h);
     if (w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO || ts_obj_has_ext(h)) return;
     for (ts_object* p = ts_next_proto(h); p; p = ts_next_proto(p)){
       if (chain_link_exotic(p) || p->h.kind != TS_KIND_OBJECT) return;
@@ -32198,7 +32198,7 @@ static void msg_encode(msg_enc* e, tsv v){
       ts_obj_common* o = (ts_obj_common*)h;
       tsv proto = ts_obj_proto((const ts_object*)h);
       int null_proto = (proto == TS_NULL);
-      if ((h->flags & (TS_HDR_SIZED | TS_HDR_SIDECAR)) || o->cls || (!null_proto && proto != g_object_proto_v))
+      if ((h->flags & (TS_HDR_SIZED | TS_HDR_SIDECAR)) || ts_obj_cls(o) || (!null_proto && proto != g_object_proto_v))
         msg_fail_enc(e, "an object that is not a plain object (a class instance, or one with another prototype)");
       msg_put_u8(e, null_proto ? MSG_OBJECT_NULL : MSG_OBJECT);
       size_t count_at = e->len; msg_put_u32(e, 0);

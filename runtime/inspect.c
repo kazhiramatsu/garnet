@@ -346,8 +346,8 @@ static int ins_keys_has(tsv keys, const char* name){
 static char* ins_ctor_name(tsv v){
   if (ts_is_obj(v)){
     const ts_object* o = (const ts_object*)ts_ptr(v);
-    if (o->h.kind == TS_KIND_OBJECT && ts_obj_is_sized(o) && !(o->cls & TS_CLS_RELINKED)){
-      const char* nm = ts_class_name_of_word(o->cls);
+    if (o->h.kind == TS_KIND_OBJECT && ts_obj_is_sized(o) && !(ts_obj_cls(o) & TS_CLS_RELINKED)){
+      const char* nm = ts_class_name_of_word(ts_obj_cls(o));
       if (nm && *nm) return strdup(nm);
     }
   }

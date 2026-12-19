@@ -791,6 +791,16 @@ read. A converted instance's ordinal is cleared; `gc_site_note` beside `ts_new_c
 compact cell and leaves a field-less class's plain instance the id alone. The logs and the statistics print the
 runtime id. Still 16 bytes: the 16-bit id stays in a compact instance's header until slice 5 takes it out.
 
+### Slice 5, the preparation: the class word through accessors
+
+The class word is read and written through `ts_obj_cls`, `ts_obj_set_cls` and `ts_obj_or_cls` (63 runtime sites,
+the Rust emitter's interval tests, dispatches and stack initializers), and `TS_HDR_ACCESSORS_ONLY` hides the member.
+Macros over the member now, so the code is the same (`ts_rt.c` byte-identical in four builds, the 17 class fixtures'
+programs whose C changed byte-identical). When the word moves into the header, the accessors take it through
+`ts_gc_header*`, one struct view for every kind: today the runtime and the generated code reach it through
+`ts_object*` and `ts_compact_head*` alike, two unrelated struct types whose same-offset fields clang's type-based
+alias analysis may take for two objects (the lesson of `field_struct`).
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and

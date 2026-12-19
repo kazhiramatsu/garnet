@@ -2603,7 +2603,7 @@ static tsv nh_relink(tsv* a, int n){
   tsv obj = nh_arg(a, n, 0), proto = nh_arg(a, n, 1);
   if (!ts_is_obj(obj)) ts_throw_type_error_msg("relink: the object must be an object");
   ts_object* o = (ts_object*)ts_ptr(obj);
-  if (o->cls != 0) ts_throw_type_error_msg("relink: a class instance or a class prototype keeps its chain");
+  if (ts_obj_cls(o) != 0) ts_throw_type_error_msg("relink: a class instance or a class prototype keeps its chain");
   if (ts_is_obj(proto) && proto_chain_has_struct_class(proto)) ts_throw_type_error_msg("relink: the prototype chain reaches a class with fields");
   if (!ts_is_obj(proto) && !ts_is_null(proto)) ts_throw_type_error_msg("relink: the prototype must be an object or null");
   ts_set_proto(obj, proto);

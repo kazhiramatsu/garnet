@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The runtime reads and writes a cell's mark and generation through ts_hdr_mark, ts_hdr_gen and their setters,
-# and an object prefix's shape word through the ts_shape_* accessors (runtime/ts_rt.h), never through the fields:
+# The runtime reads and writes a cell's header (its state byte, its per-kind word, its site ordinal) and an object
+# prefix's class word and shape word through their accessors (ts_hdr_*, ts_kw_*, ts_obj_cls, ts_shape_*:
+# runtime/ts_rt.h), never through the fields:
 # H3 (docs/cell_header_design.md) puts mark, gen and the shape's bits in one byte, and the accessors are then all
 # that has to change. -DTS_HDR_ACCESSORS_ONLY hides the fields' names, and the runtime and its tests must compile
 # without them. The Rust emitter writes them through the same accessors; the frozen emitter's templates still name
@@ -13,7 +14,7 @@ check() { # <file> <defines...>
   local f="$1" out
   shift
   if ! out="$("$CC_CHECK" -fsyntax-only -ferror-limit=20 -DTS_HDR_ACCESSORS_ONLY "$@" -I"$ROOT/runtime" "$ROOT/runtime/$f" 2>&1)"; then
-    echo "[header-access] FAIL: $f ($*) does not compile with mark, gen and the shape word hidden:" >&2
+    echo "[header-access] FAIL: $f ($*) does not compile with the header's fields hidden:" >&2
     printf '%s\n' "$out" | grep 'error:' | head -10 >&2
     fail=1
   fi
@@ -38,4 +39,4 @@ if grep -nE '\{\{? *TS_KIND_[A-Z_]+ *,' "$ROOT"/runtime/*.c "$ROOT"/runtime/*.h 
   fail=1
 fi
 [ "$fail" = 0 ] || exit 1
-echo "[header-access] PASS: the runtime reads mark, gen and the shape word through the accessors alone"
+echo "[header-access] PASS: the runtime reads the header, the class word and the shape word through the accessors alone"
