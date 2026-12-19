@@ -410,6 +410,7 @@ fn emit_program_with_string_plans(
     let _table = ClassTable::new(&program.classes);
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
     set_class_dfs(&program.classes);
+    set_site_ids(program, &strat);
     VIEWS_MAY_SHRINK.with(|v| {
         v.set(program.fields.iter().any(|f| matches!(f.name.as_deref(), Some("transfer") | Some("transferToFixedLength") | Some("resize"))))
     });
@@ -2283,12 +2284,26 @@ fn emit_class_descriptors(s: &mut String, program: &Program) {
         }
         w.line_fmt(format_args!("static const uint8_t CLASS_NEVER_FROZEN_TAB[{}] = {{{}}};", n, tab.join(",")));
     }
+    // the class words' blocks of site ids (`SiteIds`): a compact instance's site is its class's base plus its ordinal
+    let class_site_base: Vec<(u32, u32)> = SITE_IDS.with(|c| c.borrow().class_base.iter().map(|(w, b)| (*w, *b)).collect());
+    let class_sites_n = class_site_base.iter().map(|(w, _)| *w).max().map_or(0, |w| w + 1);
+    if class_sites_n > 0 {
+        let mut tab = vec![0u32; class_sites_n as usize];
+        for (wd, base) in &class_site_base {
+            tab[*wd as usize] = *base;
+        }
+        let tab: Vec<String> = tab.iter().map(|b| b.to_string()).collect();
+        w.line_fmt(format_args!("static const uint16_t TS_CLASS_SITE_BASE[{}] = {{{}}};", class_sites_n, tab.join(",")));
+    }
     let reg_meta_fn = if compact_head_enabled() {
         "ts_register_class_meta_compact"
     } else {
         "ts_register_class_meta"
     };
     w.fn_def("static void ts_register_classes(void)", |w| {
+        if class_sites_n > 0 {
+            w.line_fmt(format_args!("ts_register_class_sites(TS_CLASS_SITE_BASE, {}u);", class_sites_n));
+        }
         if index_tab {
             let n = program.classes.iter().map(|c| c.id.0).max().unwrap_or(0) + 1;
             w.line_fmt(format_args!("ts_register_class_indices(CLASS_INDEX_TAB, {}u);", n));
@@ -3453,17 +3468,136 @@ fn site_pretenure_enabled() -> bool {
     })
 }
 
-/// The runtime id of a heap allocation site (the IR site + 1; the runtime
-/// table holds 65535), or None for a site that allocates as before: a
-/// stack or statically pretenured one, one past the table, or every site
-/// when the feedback is off.
+/// The runtime ids of the heap allocation sites (docs/cell_header_design.md, H3 slice 4): each class's compact
+/// instance sites first, in class word order, as a block of ids its instances name by their ordinal (the site of
+/// ordinal k has the id `base[word] + k`; the 255th and later share the 255th), then every other site the runtime
+/// counts (object and array literals, the sized instances') in IR order. The runtime table holds 65535.
+struct SiteIds {
+    /// IR site -> (runtime id, ordinal: 0 for a site that is no compact instance's)
+    ids: BTreeMap<u32, (u32, u32)>,
+    /// class word -> the id before its block's first
+    class_base: BTreeMap<u32, u32>,
+}
+
+thread_local! {
+    static SITE_IDS: std::cell::RefCell<std::rc::Rc<SiteIds>> =
+        std::cell::RefCell::new(std::rc::Rc::new(SiteIds { ids: BTreeMap::new(), class_base: BTreeMap::new() }));
+}
+
+const TS_ALLOC_SITE_MAX: u32 = 65535;
+const TS_CLASS_SITE_ORD_MAX: u32 = 255;
+
+/// A site the runtime's feedback counts: a heap allocation (not a stack or statically pretenured one), with the
+/// feedback on.
+fn alloc_site_counted(st: AllocStrategy) -> bool {
+    site_pretenure_enabled() && !matches!(st, AllocStrategy::Stack | AllocStrategy::PretenuredHeap)
+}
+
+fn set_site_ids(program: &Program, strat: &BTreeMap<u32, AllocStrategy>) {
+    // a compact instance's site by its class word; a site seen with two words (a clone of its function for
+    // another class) counts as any other site, by its 16-bit id alone
+    let mut word_of: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+    let mut other: BTreeSet<u32> = BTreeSet::new();
+    fn walk(body: &[Inst], strat: &BTreeMap<u32, AllocStrategy>, word_of: &mut BTreeMap<u32, Option<u32>>, other: &mut BTreeSet<u32>) {
+        for inst in body {
+            match inst {
+                Inst::AllocObject { site, class_id, .. } => {
+                    let st = strat.get(&site.0).copied().unwrap_or(AllocStrategy::Heap);
+                    if !alloc_site_counted(st) {
+                        continue;
+                    }
+                    let word = match class_id {
+                        Some(c) if compact_head_enabled() && class_index_enabled() => Some(class_index_word(c.0)).filter(|w| *w != 0),
+                        _ => None,
+                    };
+                    match word {
+                        Some(w) => {
+                            let e = word_of.entry(site.0).or_insert(Some(w));
+                            if *e != Some(w) {
+                                *e = None;
+                            }
+                        }
+                        None => {
+                            other.insert(site.0);
+                        }
+                    }
+                }
+                Inst::AllocArray { site, .. } => {
+                    let st = strat.get(&site.0).copied().unwrap_or(AllocStrategy::Heap);
+                    if alloc_site_counted(st) {
+                        other.insert(site.0);
+                    }
+                }
+                Inst::Loop { cond_body, body, .. } => {
+                    walk(cond_body, strat, word_of, other);
+                    walk(body, strat, word_of, other);
+                }
+                Inst::If { then_body, else_body, .. } => {
+                    walk(then_body, strat, word_of, other);
+                    walk(else_body, strat, word_of, other);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    walk(try_body, strat, word_of, other);
+                    walk(catch_body, strat, word_of, other);
+                    walk(finally_body, strat, word_of, other);
+                }
+                _ => {}
+            }
+        }
+    }
+    for f in &program.functions {
+        walk(&f.body, strat, &mut word_of, &mut other);
+    }
+    let mut by_word: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (site, w) in &word_of {
+        match w {
+            Some(w) => by_word.entry(*w).or_default().push(*site),
+            None => {
+                other.insert(*site);
+            }
+        }
+    }
+    let mut ids: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut class_base: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut next = 1u32;
+    for (w, sites) in &by_word {
+        let n = (sites.len() as u32).min(TS_CLASS_SITE_ORD_MAX);
+        if next + n - 1 > TS_ALLOC_SITE_MAX {
+            for site in sites {
+                other.insert(*site);
+            }
+            continue;
+        }
+        let base = next - 1;
+        class_base.insert(*w, base);
+        for (k, site) in sites.iter().enumerate() {
+            let ord = (k as u32 + 1).min(TS_CLASS_SITE_ORD_MAX);
+            ids.insert(*site, (base + ord, ord));
+        }
+        next = base + n + 1;
+    }
+    for site in &other {
+        if next > TS_ALLOC_SITE_MAX {
+            break;
+        }
+        ids.insert(*site, (next, 0));
+        next += 1;
+    }
+    SITE_IDS.with(|c| *c.borrow_mut() = std::rc::Rc::new(SiteIds { ids, class_base }));
+}
+
+/// The runtime id of a heap allocation site (`SiteIds`), or None for a site that allocates as before: a stack or
+/// statically pretenured one, one past the table, or every site when the feedback is off.
 fn alloc_site_id(site: u32, st: AllocStrategy) -> Option<u32> {
-    const TS_ALLOC_SITE_MAX: u32 = 65535;
-    if !site_pretenure_enabled() || matches!(st, AllocStrategy::Stack | AllocStrategy::PretenuredHeap) {
+    if !alloc_site_counted(st) {
         return None;
     }
-    let id = site.checked_add(1)?;
-    (id <= TS_ALLOC_SITE_MAX).then_some(id)
+    SITE_IDS.with(|c| c.borrow().ids.get(&site).map(|e| e.0))
+}
+
+/// A compact instance site's ordinal among its class's sites (0 for none).
+fn alloc_site_ord(site: u32) -> u32 {
+    SITE_IDS.with(|c| c.borrow().ids.get(&site).map_or(0, |e| e.1))
 }
 
 /// TSAOT_UNDEF_FIELDS=0 skips the `undefined` initialization of boxed class
@@ -40266,9 +40400,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             if let Some(id) = alloc_site_id(site.0, st) {
                                 if has_default_proto {
                                     let f = if inline_alloc_enabled() { "ts_new_compact_site_in" } else { "ts_new_compact_site" };
-                                    let _ = writeln!(s, "  {} = {}(sizeof({}), {}u, {}u);", dst_name, f, cn, id, cls_word);
+                                    let _ = writeln!(s, "  {} = {}(sizeof({}), {}u, {}u, {}u);", dst_name, f, cn, id, cls_word, alloc_site_ord(site.0));
                                 } else {
-                                    let _ = writeln!(s, "  {} = ts_new_compact_proto_site(sizeof({}), {}u, {}u, {});", dst_name, cn, id, cls_word, proto_expr);
+                                    let _ = writeln!(s, "  {} = ts_new_compact_proto_site(sizeof({}), {}u, {}u, {}u, {});", dst_name, cn, id, cls_word, alloc_site_ord(site.0), proto_expr);
                                 }
                                 let _ = writeln!(s, "  {{ {}* hobj{} = ({}*)ts_obj_ptr({});", cn, dst.0, cn, dst_name);
                             } else if st == AllocStrategy::PretenuredHeap && has_default_proto && inline_alloc_enabled() {

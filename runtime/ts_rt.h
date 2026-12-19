@@ -456,6 +456,7 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
        TS_KIND_LAST = TS_KIND_BIGINT };
 #ifdef TS_HDR_ACCESSORS_ONLY
 #define TS_HDR_STATE_FIELD state_hidden_
+#define TS_HDR_CSITE_FIELD csite_hidden_
 #define TS_OBJ_SHAPE_FIELD shape_hidden_
 #define TS_HDR_KWORD_FIELD pin_word_hidden_
 #define TS_HDR_SITE_FIELD spare_hidden_
@@ -463,6 +464,7 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
 #define TS_HDR_SPARE_FIELD hdr_spare_hidden_
 #else
 #define TS_HDR_STATE_FIELD state
+#define TS_HDR_CSITE_FIELD csite
 #define TS_OBJ_SHAPE_FIELD shape
 #define TS_HDR_KWORD_FIELD pin_word
 #define TS_HDR_SITE_FIELD spare
@@ -473,8 +475,9 @@ typedef struct ts_gc_header {
   /* `state` holds the cell's generation (bits 0-1), the collector's mark (bit 2) and, for every object kind, the
      shape word's ext, compact and integrity bits (3-7, TS_STATE_*), which the object's shape word repeats
      (docs/cell_header_design.md, H3). The runtime reads and writes it through the ts_hdr_* and ts_shape_*
-     accessors alone; -DTS_HDR_ACCESSORS_ONLY hides the name (tests/header_access_gate.sh). Byte 2 is zero. */
-  uint8_t kind, TS_HDR_STATE_FIELD, hdr_pad_;
+     accessors alone; -DTS_HDR_ACCESSORS_ONLY hides the name (tests/header_access_gate.sh). `csite` is a compact
+     class instance's allocation site's ordinal among its class's (0: none), which only its kind reads. */
+  uint8_t kind, TS_HDR_STATE_FIELD, TS_HDR_CSITE_FIELD;
   uint8_t flags;   /* TS_HDR_REMEMBERED, TS_HDR_SIZED */
   /* One 32-bit word so positional initializers of static cells (string
      literals) keep their shape: spare = the allocation site id
@@ -577,10 +580,13 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
 #define ts_kw_set_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD = (v)))
 #define ts_kw_or_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD |= (v)))
 #define ts_kw_and_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD &= (v)))
-#define ts_cell_site(h) ts_kw_site(h)
 #define ts_cell_set_site(h, s) ts_kw_set_site(h, s)
-/* a compact class instance's site, which its allocators write (H3: its ordinal among its class's sites) */
-#define ts_compact_set_site(h, s) ts_kw_set_site(h, s)
+/* A compact class instance's site, which its allocators write: the runtime id, and the site's ordinal among its
+   class's sites (docs/cell_header_design.md, H3), whose block of ids the generated code registers
+   (ts_register_class_sites): the id is the class's base plus the ordinal. The collector reads ts_cell_site (ts_rt.c). */
+#define ts_compact_set_site(h, s, ord) ((void)(ts_kw_set_site(h, s), (h)->TS_HDR_CSITE_FIELD = (uint8_t)(ord)))
+#define ts_hdr_csite(h) ((h)->TS_HDR_CSITE_FIELD)
+void ts_register_class_sites(const uint16_t* base_by_word, uint32_t n);
 /* The minor collection's filter (ts_rt.c, the young marker's visit) loads the first four bytes as one
    little-endian word: the state byte is its byte 1 (mark and gen its low three bits), the flags byte 3. */
 #define TS_HDR_WORD_MARK_GEN ((uint32_t)TS_STATE_GC_BITS << 8)
@@ -2705,14 +2711,14 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
 }
 tsv  ts_new_compact(size_t size, uint32_t cls_word, tsv proto);
 tsv  ts_new_compact_pretenured(size_t size, uint32_t cls_word, tsv proto);
-tsv  ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word);
-tsv  ts_new_compact_proto_site(size_t size, uint32_t site, uint32_t cls_word, tsv proto);
+tsv  ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word, uint32_t ord);
+tsv  ts_new_compact_proto_site(size_t size, uint32_t site, uint32_t cls_word, uint32_t ord, tsv proto);
 void ts_compact_set_proto_init(tsv obj, tsv proto);
 /* A generated compact class allocation (16-byte ts_compact_head): bump-pointer
    inline for both young and tenured sites without proto or dyn stores, setting
    cls_word and TS_SHAPE_COMPACT_BIT in place. When !g_tenured_inline or in debug
    modes, g_cclass_old_sized's limit equals ptr so tenured sites fall back cleanly. */
-TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint32_t cls_word){
+TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint32_t cls_word, uint32_t ord){
   if (size > sizeof(ts_compact_head) && size <= 512u && (size - sizeof(ts_compact_head)) % sizeof(tsv) == 0 && cls_word != 0u){
     size_t csz = ts_gc_small_csz(size);
     unsigned cls = ts_gc_small_cls(size);
@@ -2725,14 +2731,14 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
-      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site);
+      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
       return ts_obj(ch);
     }
   }
-  tsv r = ts_new_compact_site(size, site, cls_word);
+  tsv r = ts_new_compact_site(size, site, cls_word, ord);
   if (!ts_is_obj(r)) __builtin_unreachable();
   return r;
 }
@@ -2750,7 +2756,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
-      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0);
+      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       return ts_obj(ch);

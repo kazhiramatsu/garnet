@@ -777,6 +777,20 @@ Checked: the runtime's unit tests and gates; the basic tier, the GC and class fi
 build over the GC, class, object, `Object.*`, `defineProperty`, array and collection fixtures (422, default and
 strict). The rest is hosted, and the A/B waits (Kaz).
 
+### Slice 4 as built: the site ordinals
+
+The emitter numbers the heap allocation sites before it emits (`SiteIds`): each class's compact-instance sites first,
+in class-word order, as a block of runtime ids (the site of ordinal k is `base[word] + k`, the 255th and later sharing
+the 255th), then every other site the runtime counts (object and array literals, the sized instances') in IR order;
+a site seen with two class words counts as an other site. The compact allocators take the ordinal as a constant and
+write it into the header's byte 2 (`csite`) beside the 16-bit id; the generated `TS_CLASS_SITE_BASE` (by class word)
+is registered with the classes (`ts_register_class_sites`). The collector's `ts_cell_site` takes a compact instance's
+site from its ordinal and its class's base, a plain object's, a sized instance's and an array's from the 16-bit id,
+and gives every other kind none (review N1); the checking build compares the ordinal's id with the 16-bit id at every
+read. A converted instance's ordinal is cleared; `gc_site_note` beside `ts_new_compact_impl` writes the ordinal of a
+compact cell and leaves a field-less class's plain instance the id alone. The logs and the statistics print the
+runtime id. Still 16 bytes: the 16-bit id stays in a compact instance's header until slice 5 takes it out.
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and
