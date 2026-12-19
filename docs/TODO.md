@@ -16983,3 +16983,23 @@ Slice 1, mark and gen (`1a5b079`): every access by name through `ts_hdr_mark` / 
 `-O2` is identical in four builds; `tests/header_access_gate.sh` compiles the runtime with the names hidden. The
 filter's masks are now beside the header (the code the same). Next in slice 1: the shape word, the per-kind words, the
 static initializers; the revised design goes back to its reviewer first.
+
+### Session 374 (10): H3 slice 1 built; the second review (Kaz: "別セッションで実装がすすんでいるので計測は後回しでOKです")
+
+Slice 1 is built, every part compiling to the same code: mark and gen (`1a5b079`), the shape word (`2eea419`: bit
+tests, the hidden class, the whole word for a cache or a receiver of any kind, a plain form, the writes; the Rust
+emitter's shadow guards and stack initializers too), the header's per-kind word (`03cf567`: `ts_kw_*`, and the three
+uses whose meaning slice 4 makes depend on the kind), the static headers (`ebbd7ea`: `TS_HDR_STATIC_INIT`, a
+designated initializer, in the runtime and the emitter). `tests/header_access_gate.sh` compiles the runtime, its tests
+and the GC stress's own test with the fields hidden and refuses a positional header initializer;
+`tests/header_bytes_gate.sh` keeps the byte writes to their helpers by the accessors' names. The checks: `ts_rt.c`'s
+objects byte-identical in four or five builds at each step, the 38 class fixtures' generated programs byte-identical,
+`gate.sh local` once (the class fixtures, the benchmark budgets).
+
+The second review (same reviewer, `e1b86f9`) found the revision sound in its choices, and three major problems the
+design now answers: the site's reader must list the kinds that carry a site (a string's hash read as one would push
+sites back to young); the shape writers write both copies (a prototype's clone copied its template's whole word; the
+template of a per-evaluation class has no integrity bits, which `classes/class_prototype_integrity_per_evaluation.ts`
+checks against V8); the plain stores take the integrity bits from the word their probe loaded (`ts_obj_integrity_plain`,
+built). Measurements wait (Kaz): slice 2 (gen's encoding), slice 3 (the state byte) and the rest are built and gated
+first, and their A/Bs and the peak are measured when the machine is free.

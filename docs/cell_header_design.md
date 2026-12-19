@@ -464,8 +464,9 @@ instructions, collections, peak memory); the selfhost milestone.
 
 ## H3: a class instance's prefix at 8 bytes
 
-Session 374. Status: measured, designed, reviewed once (an agent that did not write it: three blocking, six major
-and five minor findings; the design below answers them, the last subsection lists them); slice 1 in progress.
+Session 374. Status: measured, designed, reviewed twice by an agent that did not write it (first three blocking, six
+major and five minor findings; then three major and eight minor; the design below answers them, the last subsection
+lists them); slice 1 built.
 Follows H1 and H2 above and the compact prefix of Session 373 (Wave 9: a class instance's `ts_sized_head`, 32 bytes,
 became `ts_compact_head`, 16, its prototype found by its class word and its rare own properties in the compact
 extension table). Kaz: "オブジェクトのサイズを減らすなど基本的なところは見直せないですか", then "計測と設計から始めてください".
@@ -537,44 +538,72 @@ typedef struct ts_gc_header {    /* 8 bytes, every cell */
 |---|---|---|
 | a compact class instance (kind OBJECT, `state` compact) | its fields | 8 + fields (16 + fields now) |
 | a plain object, a sized instance (`ts_sized_head`), every other object kind | the shape word (8-11); the site (12-13), `inline_cap` (14), `hdr_spare` (15) | as now |
-| Symbol, BigInt, Proxy, coroutine | zero where an object's shape word is, and `state`'s object bits zero (`TS_CELL_ZERO_WORDS`) | as now |
+| Symbol, BigInt, Proxy, coroutine | zero where an object's shape word is (`TS_CELL_ZERO_WORDS`); `state`'s object bits zero but a generator object's integrity bits, which a freeze sets (a Symbol's can be skipped: `Object.isFrozen` answers true for one) | as now |
 | strings and the other kinds the object selector does not admit | as now after the 8-byte header | as now |
 
 - **The class word moves to bytes 4-7 for every kind**, because the interval tests read it before they know the
   kind.
 - **`state`'s five object bits are every object kind's, and a body's shape word repeats them.** A test of one bit
   (the frozen test of a typed store, a shadow guard, `ts_obj_proto`'s compact test, an integrity test) reads
-  `state` for any kind, one load and one bit as the shape word's test is now. A cache compares the whole word, the
-  bits included, as now, through `ts_obj_shape_word(o)`: the body's word, or for a compact class instance, which has
-  none, the word its `state` bits make with the hidden class `TS_SHAPE_NONE`, which no cache holds. A path that has
-  already found a plain object (not sized, not a sidecar) reads the body's word itself (`ts_obj_shape_word_plain`),
-  as H2's paths read `obj_map_plain`: H2 measured what a needless test costs there (+0.3% instructions, +0.8% cycles
-  of a compile). The two copies are written together (at creation; by the ext setters; by `ts_obj_add_integrity`, the
-  arena's freeze and the handover's unfreeze), and a checking build compares them at every read. A
-  `ts_obj_set_shape` on a compact class instance writes nothing (of its twelve callers only `obj_abandon_layout`
-  reaches one, with NONE).
+  `state` for any kind, one load and one bit as the shape word's test is now, except where the path has loaded the
+  body's word for its probe: the plain stores (`ts_set_pic_try`, the static-slot stores) take the integrity bits from
+  that word (`ts_obj_integrity_plain`), where `state` would be one more load on the hottest plain store. A cache
+  compares the whole word, the bits included, as now, through `ts_obj_shape_word(o)`: the body's word, or for a
+  compact class instance, which has none, the word its `state` bits make with the hidden class `TS_SHAPE_NONE`, today's
+  word for such a cell (`prop_ic_fill_shape` records an unsized receiver's word, a compact cell's among them, and
+  `prop_ic_probe_own` validates such a receiver's cached slot by the key it holds, not by the word). The one test for that cell is
+  `ts_obj_is_compact_instance` (kind OBJECT and the compact bit): arrays, Maps and Sets carry the bit and keep their
+  word, and a test of the bit alone would drop their shape transitions. A path that has already found a plain object
+  (not sized, not a sidecar) reads the body's word itself (`ts_obj_shape_word_plain`), as H2's paths read
+  `obj_map_plain`: H2 measured what a needless test costs there (+0.3% instructions, +0.8% cycles of a compile); the
+  reads that come before the kind test now (the fixed probe's identity, the static-slot stores, `object_copy_whole`,
+  `ts_obj_adopt_layout`) move after it, whose bytes are in the header word they load anyway. The two copies are
+  written together: `ts_shape_store`, `ts_shape_set_bits` and `ts_shape_clear_bits` write both (at creation; the ext
+  setters; `ts_obj_add_integrity`; the arena's sized-run freeze, which becomes `ts_obj_add_integrity`; the rejected
+  publish's undo, the one writer that clears an integrity bit), and a checking build compares them at every read. A
+  class prototype's clone for a later evaluation (`ts_clone_class_proto`) copies its template's word through
+  `ts_shape_store`, so its copies agree; the template of a class evaluated per call is never a program's value (each
+  evaluation takes a clone), so it has no integrity bits to copy, as the V8 comparison
+  `classes/class_prototype_integrity_per_evaluation.ts` checks. A `ts_obj_set_shape` on a compact class instance
+  writes nothing (of its eleven calls only `obj_abandon_layout`'s reaches one, with NONE).
 - **A compact class instance has a class word.** With `TSAOT_CLASS_INDEX=0` the emitter and `ts_construct` make
   sized instances (`ts_sized_head`), as `ts_new_sized` does for the unit tests and the frozen emitter; a conversion
-  by `delete` sets the word to 0 and leaves the cell unsized, its struct area dead, as now.
+  by `delete` sets the word to 0 and leaves the cell unsized, its struct area dead, as now. With the index on every
+  class has one (the exporter breaks extends cycles), and the allocators enforce it: `ts_new_compact_impl`'s branch
+  for word 0 takes the sized allocator.
 - **The extent.** A compact instance's is its allocation class's struct size, by the word with `TS_CLS_RELINKED`
   masked; a converted instance has none; a sized instance keeps it in its body. The readers: the marker, where an
   indexed word already names the registration and the size test holds by construction (a relinked or word-0 cell
   takes the probe and the test, as now: H1's third review found what the test guards); the layout checks, the class
   field cache and the location cache, which are slow paths and read the registry.
 - **The site ordinal.** The emitter numbers each class's allocation sites from 1 and gives them contiguous runtime
-  ids: the site of ordinal k has the id `class_sites[class] + k`. 0 is none, as the 16-bit site's 0 is now (the
-  runtime's allocations without a site, the pretenured paths, stack instances; `obj_abandon_layout` sets it). The
-  collector finds a compact instance's site as `class_sites[class of (cls & ~TS_CLS_RELINKED)] + site`, every other
-  kind's in its body, by the kind and the compact bit, not by the word (a field-less class's instance is a plain
-  object with a word). `gc_site_note`, which the runtime's site-taking allocators call with a runtime id, writes the
-  difference into a compact instance and the id into every other cell. A class allocated at more than 255 sites gives
-  the sites past its 254th one runtime id, so its allocation counts and its survivals meet at one entry. (tsc-ts: 858
-  classes with sites, the most 62, `NodeList`.)
+  ids: the site of ordinal k has the id `class_sites[class] + k`; the classes' blocks come first and every other
+  site's id after them, so the two never meet, and the logs and the statistics, which print an id less one as the IR
+  site, print it through the emitter's map. 0 is none, as the 16-bit site's 0 is now (the runtime's allocations
+  without a site, the pretenured paths, stack instances; `obj_abandon_layout` sets it; `gc_site_note` writes 0 for the
+  id 0 the allocators clamp to). The kinds that carry a site are listed, and every other kind has none: a compact
+  instance by its ordinal, `class_sites[class of (cls & ~TS_CLS_RELINKED)] + site`; a plain object, a sized instance
+  and an array in their bodies; a string, a Symbol, a BigInt or any other kind 0, which the header gives them now
+  (promotion and the old sweep read every kind's site: a body's bytes 12-13 are a string's hash, and a site read
+  there would push sites back to young). `ts_cell_site` dispatches on the kind and the compact bit, not on the word
+  (a field-less class's instance is a plain object with a word). `gc_site_note`, which the runtime's site-taking
+  allocators call with a runtime id, writes the difference into a compact instance and the id into every other cell;
+  the inline allocators take the ordinal as the emitter's constant, so they load no table. A class allocated at more
+  than 255 sites gives the sites past its 254th one runtime id, so its allocation counts and its survivals meet at one
+  entry. (tsc-ts: 858 classes with sites, the most 62, `NodeList`.)
 - **gen's encoding keeps the barrier's tests single bits.** The barrier of every typed boxed store tests the owner
-  first: "old" is bit 0 set and bit 1 clear (two branches where there is a compare and a branch now); "the value is
-  young" is bit 0 clear (a freed value reads young, which `gc_remember` tests again), one bit where there is a
-  compare with zero now. The filter's word becomes `hw & (0x0700 | PUBLISHED << 16)` with the freed test on bit 1 of
-  byte 1, its cost unchanged.
+  first: "old" is bit 0 set and bit 1 clear (two branches where there is a compare and a branch now; on x86 two
+  tests where one compare with memory does it, and the A/B is the development machine's ARM64); "the value is young"
+  is bit 0 clear, one bit where there is a compare with zero now (a freed value reads young there and is remembered
+  for nothing: the barrier alone may take the single bit, every other test of young stays exact). The filter's word
+  becomes `hw & (0x0700 | PUBLISHED << 16)` with the freed test on bit 1 of byte 1, its cost unchanged. No reader
+  orders or indexes by non-heap and freed (the tests `> TS_GEN_OLD` and `<= TS_GEN_OLD` take the two alike), and
+  the literal 2s are in the emitters and the tests, named since slice 1.
+- **The card range** is a plain object's alone: `gc_cards_*` select a kind-OBJECT cell that is not sized, which
+  takes in a converted instance and a header-only one, both compact cells whose bytes 8-15 are fields in H3; they
+  select by `!ts_obj_is_compact_instance` too, and `gc_remember` tests sized before it reads the byte.
+- **The per-kind word's clearing** (`ts_kw_clear`, ten allocators) zeroes bytes 4-7 now, the class word's bytes in
+  H3: it clears the body's word, and a compact instance's allocators clear nothing past the header.
 - **The fork build's shared publish walkers** (`publish_walk_shared`, up to four on one process's cells) claim a cell
   by its mark: in `state` the claim is an atomic fetch-or, and every later write of the claimer to `state` (the
   integrity bits, the mark, the gen) an atomic read-modify-write, so the C model has no race. The OS-thread build's
@@ -596,7 +625,8 @@ typedef struct ts_gc_header {    /* 8 bytes, every cell */
   and `tests/header_access_gate.sh` do); the static initializers designated, and a gate that no positional one is
   left; the packed filter; `TS_CELL_ZERO_WORDS` over the class word, the shape word's offset and `state`'s object
   bits; `ts_array_adopt_layout`, whose whole-word comparison with `TS_SHAPE_EMPTY` has failed since Wave 9 made
-  arrays compact and would start to succeed (fixed and tested before).
+  arrays compact (the body's word keeps the compact bit under the mirror, so it stays dead: its fix is a change of
+  its own, with its own A/B).
 - Not changed: the size classes, the collector's bitmaps and runs, the value representation, the published graphs'
   protocol.
 
@@ -629,7 +659,8 @@ typedef struct ts_gc_header {    /* 8 bytes, every cell */
    padded to 16 bytes (their fields where they are): every kind moves, and the A/B is neutral or the move is wrong.
    5b: the padding off, `ts_compact_head` at 8 bytes, the generated structs; the memory measurement.
 
-Each slice: the conformance suite default, strict and under the proof-check build; the runtime's unit tests (they
+Each slice: the conformance suite default, strict and under the proof-check build; the frozen emitter's parity
+(`scripts/emitc_diff.sh`) where its templates change; the runtime's unit tests (they
 read `spare`, the extent bytes and `ts_obj_sized_bytes` of word-0 instances); the hiding gates and
 `tests/header_bytes_gate.sh` (its helper list moves with the bytes); the GC stress and its knobs (hosted); the threads
 suite, a forced shared publish (`TSAOT_PUBLISH_SHARE_BYTES`, `TSAOT_PUBLISH_SHARE_AFTER`), `TSAOT_PUBLISH_PROTECT=1`
@@ -711,3 +742,20 @@ where the design above answers:
 - Minor: the shared publish walker writes `state` after its claim (atomic writes); a compact instance's hidden class
   is NONE, its extension entry has no shape (the wording above); Sets' bits in `hdr_spare` (the table);
   `ts_array_adopt_layout`'s dead path (fixed first); `TS_CELL_ZERO_WORDS`'s reach (the table).
+
+The second pass, from the code at `e1b86f9`, found the revision sound in its main choices, and:
+
+- Major: the site's reader took every kind's body (a string's hash read as a site would push sites back to young
+  for good, silently). The kinds that carry a site are listed, every other kind's is 0.
+- Major: a clone of a class prototype copied its template's whole word, which a body-only write would leave
+  disagreeing with `state`. The shape writers write both copies; the template of a per-evaluation class has no
+  integrity bits, which a new V8 comparison checks.
+- Major (performance): a test of one bit in `state` would add a load to the plain stores, which have loaded the body's
+  word. `ts_obj_integrity_plain` (built).
+- Minor: one test for the compact class instance (`ts_obj_is_compact_instance`, built); the site writes (0 for 0,
+  the allocators' direct writes, the ordinal as a constant, the ids' disjointness, the logs' `id - 1`); the card
+  range of compact cells and `gc_remember`'s order; the gate's gaps (the young filter's big-endian branch, the GC
+  stress's test, a literal 2, the filter's `& 0xFF`: built); a generator object's integrity bits; wording (what
+  matches a compact cell's word, what `gc_remember` tests again, the barrier's single bit, `ts_array_adopt_layout`,
+  x86); the word-0 invariant enforced at the allocator; the reads before the kind test, which move after it.
+
