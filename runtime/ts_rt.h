@@ -457,9 +457,11 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
 #ifdef TS_HDR_ACCESSORS_ONLY
 #define TS_HDR_MARK_FIELD mark_hidden_
 #define TS_HDR_GEN_FIELD gen_hidden_
+#define TS_OBJ_SHAPE_FIELD shape_hidden_
 #else
 #define TS_HDR_MARK_FIELD mark
 #define TS_HDR_GEN_FIELD gen
+#define TS_OBJ_SHAPE_FIELD shape
 #endif
 typedef struct ts_gc_header {
   /* The runtime reads and writes `mark` and `gen` through ts_hdr_mark / ts_hdr_gen and their setters alone
@@ -732,6 +734,26 @@ enum { TS_SHAPE_NONE = 0, TS_SHAPE_EMPTY = 1, TS_SHAPE_MAX = (1u << 27) - 1u };
      map / custom prototype live in the compact extension table. */
 #define TS_SHAPE_HAS_EXT_BIT 0x08000000u
 #define TS_SHAPE_COMPACT_BIT 0x10000000u
+/* The shape word of an object prefix (ts_obj_common, ts_sized_head, ts_compact_head, and the cells that embed
+   one), read and written through these alone (docs/cell_header_design.md, H3: a compact class instance will keep
+   its bits in the header's state byte and have no word). Macros over the field for now, so that the runtime
+   compiles to the code it had. A bit's test reads the bit; ts_shape_word is the whole word, of any object,
+   which a cache keys and compares; ts_shape_word_plain the same where the path has found an object with a
+   shape word of its own (anything but a compact class instance: a plain object, an array, a collection), as
+   obj_map_plain is to obj_map. The bit tests answer the masked bits, as the expressions they replace did. */
+#define ts_shape_compact(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_COMPACT_BIT)
+#define ts_shape_ext(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_HAS_EXT_BIT)
+#define ts_shape_frozen(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_OBJ_FROZEN_BIT)
+#define ts_shape_integrity(o) ((o)->TS_OBJ_SHAPE_FIELD >> 29)
+#define ts_shape_bits(o, m) ((o)->TS_OBJ_SHAPE_FIELD & (m))   /* several of the compact, ext and integrity bits */
+#define ts_shape_id(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
+#define ts_shape_word(o) ((o)->TS_OBJ_SHAPE_FIELD)
+#define ts_shape_word_plain(o) ((o)->TS_OBJ_SHAPE_FIELD)
+/* writes: the whole word (a new cell's, a hidden class's change); bits set (the ext bit, the integrity bits)
+   and cleared */
+#define ts_shape_store(o, w) ((void)((o)->TS_OBJ_SHAPE_FIELD = (w)))
+#define ts_shape_set_bits(o, b) ((void)((o)->TS_OBJ_SHAPE_FIELD |= (b)))
+#define ts_shape_clear_bits(o, b) ((void)((o)->TS_OBJ_SHAPE_FIELD &= ~(b)))
 /* Shape-owned key and attribute vectors (object_model_v2_design.md, slice
    A2b). A shaped object (shape != 0) stores only values, 8 bytes each; its
    keys and flags are the vectors of its shape, indexed by slot. Dictionary
@@ -921,8 +943,9 @@ typedef struct ts_obj_common {
   uint32_t cls;
   /* Low 27 bits are hidden-class identity (TS_SHAPE_MAX). Bit 27 is
      TS_SHAPE_HAS_EXT_BIT, bit 28 is TS_SHAPE_COMPACT_BIT, and bits 29..31
-     store integrity flags (frozen, non-extensible, sealed). */
-  uint32_t shape;
+     store integrity flags (frozen, non-extensible, sealed). The runtime reads and
+     writes it through the ts_shape_* accessors alone (docs/cell_header_design.md, H3). */
+  uint32_t TS_OBJ_SHAPE_FIELD;
   tsv proto;                   /* prototype chain handle (object/function or null) */
   /* The property map, in place. The runtime reads it through obj_map /
      obj_map_plain (docs/cell_header_design.md, H2; tests/propmap_access_gate.sh);
@@ -932,7 +955,7 @@ typedef struct ts_obj_common {
     struct { ts_prop* props; uint32_t cap, len; uint32_t* prop_index; };
   };
 } ts_obj_common;
-#define TS_CELL_ZERO_WORDS(T) (offsetof(T, cls) == offsetof(ts_obj_common, cls) && offsetof(T, shape) == offsetof(ts_obj_common, shape))
+#define TS_CELL_ZERO_WORDS(T) (offsetof(T, cls) == offsetof(ts_obj_common, cls) && offsetof(T, shape) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD))
 _Static_assert(TS_CELL_ZERO_WORDS(ts_symbol), "a Symbol answers the class and shape words with zero");
 /* (the index word stood past the 40-byte cell once the size classes went to 8 bytes: the lookup read the
    next cell's header as the index and faulted, tests/conformance/exhaustive/regexp/regexp_protocol.ts) */
@@ -964,14 +987,14 @@ typedef struct ts_obj_common ts_object;
 typedef struct ts_sized_head {
   ts_gc_header h;
   uint32_t cls;
-  uint32_t shape;
+  uint32_t TS_OBJ_SHAPE_FIELD;
   tsv proto;
   ts_propmap* dyn;
 } ts_sized_head;
 _Static_assert(sizeof(ts_sized_head) == 32, "a sidecar prefix is 32 bytes");
 _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) &&
                offsetof(ts_sized_head, cls) == offsetof(ts_obj_common, cls) &&
-               offsetof(ts_sized_head, shape) == offsetof(ts_obj_common, shape),
+               offsetof(ts_sized_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD),
                "both prefixes share the header, prototype, class word and shape");
 /* A compact class instance's prefix (16 bytes): header, class word and shape
    at the same offsets as ts_obj_common / ts_sized_head. Its default prototype
@@ -980,12 +1003,12 @@ _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) 
 typedef struct __attribute__((aligned(8))) ts_compact_head {
   ts_gc_header h;
   uint32_t cls;
-  uint32_t shape;
+  uint32_t TS_OBJ_SHAPE_FIELD;
 } ts_compact_head;
 _Static_assert(sizeof(ts_compact_head) == 16 && _Alignof(ts_compact_head) == 8,
                "a compact class instance's prefix is 16 bytes, 8-byte aligned");
 _Static_assert(offsetof(ts_compact_head, cls) == offsetof(ts_obj_common, cls) &&
-               offsetof(ts_compact_head, shape) == offsetof(ts_obj_common, shape),
+               offsetof(ts_compact_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD),
                "compact prefix shares the header, class word and shape");
 /* An object's property map. Any object: obj_map, which for a sidecar object
    without a sidecar yet answers the shared empty map (read-only memory: a
@@ -999,10 +1022,10 @@ TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) tsv ts_obj_compact_proto_slow(const ts_object* 
 #if TS_ISO_MODE
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) tsv ts_obj_default_proto_slow(const ts_object* o);
 #endif
-static inline int ts_obj_is_compact(const ts_object* o){ return (o->shape & TS_SHAPE_COMPACT_BIT) != 0; }
-static inline int ts_obj_has_ext(const ts_object* o){ return (o->shape & TS_SHAPE_HAS_EXT_BIT) != 0; }
+static inline int ts_obj_is_compact(const ts_object* o){ return (ts_shape_compact(o)) != 0; }
+static inline int ts_obj_has_ext(const ts_object* o){ return (ts_shape_ext(o)) != 0; }
 static inline tsv ts_obj_proto(const ts_object* o){
-  if (TS_RT_UNLIKELY(o->shape & TS_SHAPE_COMPACT_BIT)) return ts_obj_compact_proto_slow(o);
+  if (TS_RT_UNLIKELY(ts_shape_compact(o))) return ts_obj_compact_proto_slow(o);
   tsv p = o->proto;
 #if TS_ISO_MODE
   if (TS_RT_UNLIKELY(p == TS_UNDEFINED)) return ts_obj_default_proto_slow(o);
@@ -1022,19 +1045,19 @@ static inline ts_propmap* obj_map_plain(const ts_object* o){
 #endif
   return (ts_propmap*)&o->map;
 }
-static inline uint32_t ts_obj_shape_id(const ts_object* o){ return o->shape & TS_SHAPE_MAX; }
-static inline uint32_t ts_obj_integrity(const ts_object* o){ return o->shape >> 29; }
+static inline uint32_t ts_obj_shape_id(const ts_object* o){ return ts_shape_id(o); }
+static inline uint32_t ts_obj_integrity(const ts_object* o){ return ts_shape_integrity(o); }
 /* A typed direct store's test of its receiver (docs/published_graphs_design.md,
    "Enforcement"): the frozen bit of the shape word, read from the tagged
    value the store untags anyway. Sealed and non-extensible instances keep
    their declared fields writable, as in JS. */
 #define TS_OBJ_FROZEN_BIT 0x20000000u
-static inline int ts_store_frozen(tsv v){ return (((const ts_object*)ts_obj_ptr(v))->shape & TS_OBJ_FROZEN_BIT) != 0; }
+static inline int ts_store_frozen(tsv v){ return (ts_shape_frozen(((const ts_object*)ts_obj_ptr(v)))) != 0; }
 static inline void ts_obj_set_shape(ts_object* o, uint32_t shape){
-  o->shape = (o->shape & ~TS_SHAPE_MAX) | (shape & TS_SHAPE_MAX);
+  ts_shape_store(o, (ts_shape_word(o) & ~TS_SHAPE_MAX) | (shape & TS_SHAPE_MAX));
 }
 static inline void ts_obj_add_integrity(ts_object* o, uint32_t flags){
-  o->shape |= (flags & 7u) << 29;
+  ts_shape_set_bits(o, (flags & 7u) << 29);
 }
 /* In-object value slots (docs/object_model_v2_design.md, slice A3): a plain
    object allocated with inline capacity keeps its first inline_cap property
@@ -1060,7 +1083,7 @@ static inline int ts_obj_is_sized(const ts_object* o){
    extent words after the header (inline_cap low, hdr_spare high). Exact,
    as the allocation's size was: layouts and the location cache compare it. */
 static inline size_t ts_obj_sized_bytes(const ts_object* o){
-  size_t head = (o->shape & TS_SHAPE_COMPACT_BIT) ? sizeof(ts_compact_head) : sizeof(ts_sized_head);
+  size_t head = (ts_shape_compact(o)) ? sizeof(ts_compact_head) : sizeof(ts_sized_head);
   return head + sizeof(tsv) * ((size_t)o->h.inline_cap | (size_t)o->h.hdr_spare << 8);
 }
 /* The extent the two header bytes can describe: 65,535 words after the
@@ -1551,9 +1574,9 @@ TS_RT_ALWAYS_INLINE int ts_method_site_hit(tsv recv, const ts_method_site_ic* si
         const ts_prop* pr = &d->props[sic->slot];
         if (pr->key != sic->key || (pr->flags & TS_PROP_ACCESSOR)) return 0;
         v = pr->val;
-      } else if (sic->epoch == g_class_relink_epoch && !(o->shape & TS_SHAPE_HAS_EXT_BIT)){
+      } else if (sic->epoch == g_class_relink_epoch && !(ts_shape_ext(o))){
         const ts_object* hd = (const ts_object*)ts_obj_ptr(sic->holder);
-        if (hd->shape != sic->holder_shape) return 0;
+        if (ts_shape_word(hd) != sic->holder_shape) return 0;
         v = *ts_obj_slot_ptr((ts_object*)hd, sic->slot);
       } else return 0;
       if (ts_is_func(v)){ *out = v; return 1; }
@@ -1787,7 +1810,7 @@ _Static_assert(sizeof(ts_array) == 48, "small arrays fit the 48-byte cell class"
    still use shapes via the compact extension table. */
 static inline void ts_array_init_header(ts_array* a){
   a->o.h.flags |= TS_HDR_SIDECAR;
-  a->o.shape = TS_SHAPE_COMPACT_BIT | TS_SHAPE_EMPTY;
+  ts_shape_store(&a->o, TS_SHAPE_COMPACT_BIT | TS_SHAPE_EMPTY);
 }
 #define TS_ARRAY_HOLE TS_BOX(TS_SEL_SHORTSTR, 0x4152484Fu)
 static inline int array_is_hole(tsv v){ return v == TS_ARRAY_HOLE; }
@@ -2590,7 +2613,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
       ts_sized_head* sh = (ts_sized_head*)p;
       sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; sh->h.spare = (uint16_t)site;
       ts_hdr_init_sized(&sh->h, size);   /* the flags and the extent (constants here) */
-      sh->proto = proto; sh->cls = 0; sh->shape = TS_SHAPE_NONE; sh->dyn = NULL;
+      sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
       if (as){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
       return ts_obj(sh);
     }
@@ -2623,7 +2646,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ch->h.pin_word = 0; ch->h.spare = (uint16_t)site;
       ts_hdr_init_compact(&ch->h, size);
-      ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
+      ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
       return ts_obj(ch);
     }
@@ -2648,7 +2671,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ch->h.pin_word = 0; ch->h.spare = 0;
       ts_hdr_init_compact(&ch->h, size);
-      ch->cls = cls_word; ch->shape = TS_SHAPE_COMPACT_BIT;
+      ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       return ts_obj(ch);
     }
   }
@@ -3789,7 +3812,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
      Session 350), so that validation is the second test, not the last. */
   {
     ts_prop_ic_entry* e0 = &ic->entries[0];
-    if (e0->shape == o->shape){
+    if (e0->shape == ts_shape_word(o)){
       *flags = (uint8_t)(e0->slot >> TS_PIC_FLAGS_SHIFT);
       TS_RT_STAT_SLOT(o, e0->slot & TS_PIC_SLOT_MASK);
       TS_RT_STAT_PIC_ENTRY(0);
@@ -3809,7 +3832,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
 #endif
   for (uint32_t i = 1; i < TS_PROP_IC_SIZE; i++){
     ts_prop_ic_entry* e = &ic->entries[i];
-    if (e->shape == o->shape){
+    if (e->shape == ts_shape_word(o)){
       *flags = (uint8_t)(e->slot >> TS_PIC_FLAGS_SHIFT);
       TS_RT_STAT_SLOT(o, e->slot & TS_PIC_SLOT_MASK);
       TS_RT_STAT_PIC_ENTRY(i);
@@ -4000,7 +4023,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_object_layout_site_in(ts_lit_layout* L, uint32_t 
       c->ptr = p + csz;
       ts_object* o = (ts_object*)p;
       o->h.kind = TS_KIND_OBJECT; o->h.spare = (uint16_t)site; gc_hdr_init_plain(&o->h, n);
-      o->proto = g_object_proto_v; o->shape = sh; obj_map_plain(o)->len = n;
+      o->proto = g_object_proto_v; ts_shape_store(o, sh); obj_map_plain(o)->len = n;
       tsv* slots = (tsv*)(p + sizeof(ts_object));
       /* relaxed atomic stores: a plain fill loop became a memset_pattern16 call at every site
          (90 calls in vue's binary for three or four slots); these unroll to n stores */
@@ -4298,7 +4321,7 @@ TS_RT_ALWAYS_INLINE int ts_static_write_slots(tsv obj, ts_key key, uint32_t s1, 
                                               tsv value, const ts_prop_ic* ic){
   if (TS_RT_UNLIKELY(TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
-  uint32_t shape = o->shape;
+  uint32_t shape = ts_shape_word(o);
   if (TS_RT_UNLIKELY(o->h.kind != TS_KIND_OBJECT || (o->h.flags & TS_HDR_SIDECAR) || (shape & TS_OBJ_FROZEN_BIT))) return 0;
   const ts_key* keys = g_ts_probe_wkeys + (size_t)(shape & TS_SHAPE_MAX) * TS_STATIC_SLOT_LIMIT;
   uint32_t slot;
@@ -4331,7 +4354,7 @@ static inline int ts_static_store_integer_at(ts_object* o, uint32_t slot, ts_key
 TS_RT_ALWAYS_INLINE int ts_set_static_int_try(tsv obj, ts_key key, uint32_t slot, long long value, const ts_prop_ic* ic){
   if (TS_RT_LIKELY(TS_TOP16(obj) == TS_SEL_OBJECT)){
     ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    uint32_t shape = o->shape;
+    uint32_t shape = ts_shape_word(o);
     if (TS_RT_LIKELY(o->h.kind == TS_KIND_OBJECT && !(o->h.flags & TS_HDR_SIDECAR) && !(shape & TS_OBJ_FROZEN_BIT))){
       const ts_key* keys = g_ts_probe_wkeys + (size_t)(shape & TS_SHAPE_MAX) * TS_STATIC_SLOT_LIMIT;
       if (ts_static_store_integer_at(o, slot, keys[slot], key, value)){
@@ -5642,7 +5665,7 @@ extern int g_array_iter_patched;   /* Array.prototype[Symbol.iterator] replaced 
 #endif
 static inline int ts_forof_plain_array(tsv v){
   if (!ts_is_indexed_array_fast(v) || g_array_iter_patched_any) return 0;
-  return !(((const ts_array*)ts_obj_ptr(v))->o.shape & TS_SHAPE_HAS_EXT_BIT);
+  return !(ts_shape_ext(&(((const ts_array*)ts_obj_ptr(v))->o)));
 }
 static inline tsv ts_forof_open_inline(tsv v){ return ts_forof_plain_array(v) ? v : ts_forof_open(v); }
 static inline tsv ts_forof_open_limit_inline(tsv v, double limit){ return ts_forof_plain_array(v) ? v : ts_forof_open_limit(v, limit); }
@@ -5760,7 +5783,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_dyn_inline(tsv obj, ts_key key, ts_pro
   if (o->h.kind != TS_KIND_OBJECT || (o->h.flags & TS_HDR_SIDECAR) || ts_obj_shape_id(o) == TS_SHAPE_NONE) return NULL;
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
     const ts_prop_ic_entry* e = &ic->entries[i];
-    if (e->key == key && e->shape == o->shape){ *flags = (uint8_t)(e->slot >> TS_PIC_FLAGS_SHIFT); return ts_obj_slot_ptr_plain(o, e->slot & TS_PIC_SLOT_MASK); }
+    if (e->key == key && e->shape == ts_shape_word(o)){ *flags = (uint8_t)(e->slot >> TS_PIC_FLAGS_SHIFT); return ts_obj_slot_ptr_plain(o, e->slot & TS_PIC_SLOT_MASK); }
   }
   return NULL;
 }

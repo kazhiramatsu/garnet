@@ -2093,7 +2093,7 @@ fn format_vtable_direct_args(ctx: &Ctx, sig: &DirectSig, argv: &[u32]) -> String
 /// or a subclass calls its class's implementation; anything else (or after a
 /// prototype was relinked) takes the prototype lookup that follows.
 fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst: &Option<LocalId>) {
-    let shadow = if shadow_guard_enabled() { " && !(_vo->shape & TS_SHAPE_HAS_EXT_BIT)" } else { "" };
+    let shadow = if shadow_guard_enabled() { " && !ts_shape_ext(_vo)" } else { "" };
     if let Some(f) = plan.single_fn {
         let recv_expr = if plan.sig.is_some() { ctx.val(argv[0]) } else { "_a[0]".to_string() };
         let _ = writeln!(
@@ -11363,7 +11363,7 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
                                                 && entry_text_pure(&set_s, full)
                                             {
                                                 let shadow = if shadow_guard_enabled() {
-                                                    " && !(_vo->shape & TS_SHAPE_HAS_EXT_BIT)"
+                                                    " && !ts_shape_ext(_vo)"
                                                 } else {
                                                     ""
                                                 };
@@ -40213,9 +40213,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             let o = format!("_sco{}", dst.0);
                             let _ = writeln!(s, "  {{ {0}* {1} = ({0}*)ts_sc_alloc(sizeof({0}), {2}u, __func__);", cn, o, site.0);
                             if compact {
-                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; {0}->header.h.gen=2; ts_hdr_init_compact(&{0}->header.h, sizeof({1})); {0}->header.cls={2}u; {0}->header.shape={3};", o, cn, cls_word, shape);
+                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; ts_hdr_set_gen(&{0}->header.h, TS_GEN_NONHEAP); ts_hdr_init_compact(&{0}->header.h, sizeof({1})); {0}->header.cls={2}u; ts_shape_store(&{0}->header, {3});", o, cn, cls_word, shape);
                             } else {
-                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; {0}->header.h.gen=2; ts_hdr_init_sized(&{0}->header.h, sizeof({1})); {0}->header.proto={2}; {0}->header.shape={3};", o, cn, proto_expr, shape);
+                                let _ = writeln!(s, "  {0}->header.h.kind=TS_KIND_OBJECT; ts_hdr_set_gen(&{0}->header.h, TS_GEN_NONHEAP); ts_hdr_init_sized(&{0}->header.h, sizeof({1})); {0}->header.proto={2}; ts_shape_store(&{0}->header, {3});", o, cn, proto_expr, shape);
                                 if class_index_enabled() {
                                     let _ = writeln!(s, "  {}->header.cls={}u;", o, cls_word);
                                 }
@@ -40240,9 +40240,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             format!("  {1} sobj{0} = {{0}};", dst.0, cn)
                         };
                         if compact {
-                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; sobj{1}.header.h.mark=0; sobj{1}.header.h.gen=2; ts_hdr_init_compact(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.cls={3}u; sobj{1}.header.shape={4};", decl, dst.0, cn, cls_word, shape);
+                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; ts_hdr_set_mark(&sobj{1}.header.h, 0); ts_hdr_set_gen(&sobj{1}.header.h, TS_GEN_NONHEAP); ts_hdr_init_compact(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.cls={3}u; ts_shape_store(&sobj{1}.header, {4});", decl, dst.0, cn, cls_word, shape);
                         } else {
-                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; sobj{1}.header.h.mark=0; sobj{1}.header.h.gen=2; ts_hdr_init_sized(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.proto={3}; sobj{1}.header.shape={4};", decl, dst.0, cn, proto_expr, shape);
+                            let _ = writeln!(s, "{0} sobj{1}.header.h.kind=TS_KIND_OBJECT; ts_hdr_set_mark(&sobj{1}.header.h, 0); ts_hdr_set_gen(&sobj{1}.header.h, TS_GEN_NONHEAP); ts_hdr_init_sized(&sobj{1}.header.h, sizeof({2})); sobj{1}.header.proto={3}; ts_shape_store(&sobj{1}.header, {4});", decl, dst.0, cn, proto_expr, shape);
                             if class_index_enabled() {
                                 let _ = writeln!(s, "  sobj{}.header.cls={}u;", dst.0, cls_word);
                             }

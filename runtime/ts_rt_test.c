@@ -798,7 +798,7 @@ static void test_shape_chains(void){
      ts_to_num(ts_get(p, base + 99)) == 2099.0);
   ts_set(p, base + 100, ts_num(7));
     g_sc_results[5] = (ts_to_num(ts_get(p, base + 100)) == 7 && ts_is_undef(ts_get(p, base + 101)) &&
-     ((ts_object*)ts_ptr(p))->shape != ((ts_object*)ts_ptr(o))->shape);
+     ts_shape_word(((ts_object*)ts_ptr(p))) != ts_shape_word(((ts_object*)ts_ptr(o))));
   ts_gc_unroot(3);
 }
 /* Both table paths must publish the same keys and probes, including an overwrite
@@ -1000,9 +1000,9 @@ int main(){
   ts_set(shape_b, shape_a_key, ts_num(2)); ts_set(shape_b, shape_x_key, ts_num(20));
   ts_set(shape_rev, shape_x_key, ts_num(30)); ts_set(shape_rev, shape_a_key, ts_num(3));
   CK("shape sequence shared",
-     ((ts_object*)ts_ptr(shape_a))->shape == ((ts_object*)ts_ptr(shape_b))->shape);
+     ts_shape_word(((ts_object*)ts_ptr(shape_a))) == ts_shape_word(((ts_object*)ts_ptr(shape_b))));
   CK("shape insertion order distinct",
-     ((ts_object*)ts_ptr(shape_a))->shape != ((ts_object*)ts_ptr(shape_rev))->shape);
+     ts_shape_word(((ts_object*)ts_ptr(shape_a))) != ts_shape_word(((ts_object*)ts_ptr(shape_rev))));
   ts_prop_ic shared_shape_ic=TS_PROP_IC_INIT;
   CK("pic shared shape first",
      ts_to_num(ts_get_pic_checked_inline(shape_a, shape_x_key, &shared_shape_ic))==10);
@@ -2308,7 +2308,7 @@ int main(){
     tsv small = ts_new_sized(w3); ts_gc_root(&small);
     ts_object* so = (ts_object*)ts_ptr(small);
     int small_ok = ts_obj_is_sized(so) && so->h.inline_cap == 3u && so->h.hdr_spare == 0u
-      && ts_obj_sized_bytes(so) == w3 && so->shape == TS_SHAPE_NONE;
+      && ts_obj_sized_bytes(so) == w3 && ts_shape_word(so) == TS_SHAPE_NONE;
     tsv header_only = ts_new_sized(sizeof(ts_sized_head)); ts_gc_root(&header_only);
     int header_only_ok = !ts_obj_is_sized((ts_object*)ts_ptr(header_only));
     /* the helper itself, as stack instances use it: no extent, no flag */

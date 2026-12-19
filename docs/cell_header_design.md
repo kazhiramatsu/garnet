@@ -637,7 +637,7 @@ and `TSAOT_ARENA_CHECK=1`; from slice 5b an ASan run (header-only stack instance
 emitter's selfhost build; tsc-ts's 25 comparisons (`tsc_ts_up_same.sh`), its instructions and cycles on one thread,
 and its peak in the three shapes on five projects; the walk above against the measured peak.
 
-### Slice 1 as built: mark and gen
+### Slice 1 as built: mark, gen and the shape word
 
 Every access to `mark` and `gen` by name in the runtime (187 sites in `ts_rt.c`, `ts_rt.h` and `node_host.c`, 16 in
 its tests) goes through `ts_hdr_mark`, `ts_hdr_gen`, their setters and `ts_hdr_claim_mark` (the shared publish
@@ -652,6 +652,16 @@ Two forms reach the two bytes without a name, and the gate does not see them (th
 collection's filter, which loads kind, mark, gen and flags as one word (its masks are now `TS_HDR_WORD_*` beside the
 header, the code unchanged), and the positional initializers of static cells (`TS_TYPEOF_STATIC`, `TS_TAG_STATIC`,
 every string literal the emitters write). Both change in slice 3.
+
+The shape word of an object prefix (ts_obj_common, ts_sized_head, ts_compact_head) goes through `ts_shape_*`
+(127 sites in the runtime and 8 in its tests): a test of one bit or several (`ts_shape_compact`, `_ext`, `_frozen`,
+`_integrity`, `_bits`: 35), the hidden class (`ts_shape_id`, in `ts_obj_shape_id` alone), the whole word
+(`ts_shape_word`, 45, for a cache's key and compare or a receiver of any kind) or its plain form
+(`ts_shape_word_plain`, 9: after the inline probes' plain test, after `obj_shaped`, a class prototype's template, an
+array), the writes (`ts_shape_store`, `_set_bits`, `_clear_bits`: 33) and the layout asserts' `offsetof` (4). The Rust emitter writes the shadow guards and the stack instances' initializers through the same
+accessors and names the non-heap generation (`TS_GEN_NONHEAP`, not 2). `TS_HDR_ACCESSORS_ONLY` hides the member too.
+The code is the same: `ts_rt.c`'s disassembly in the four builds, and the 18 conformance programs whose generated C
+changed (38 class fixtures, default and stack-check emission) compile to the same objects.
 
 ### The review (Session 374)
 
