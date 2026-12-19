@@ -16903,3 +16903,38 @@ times within the noise; outputs the same in 25 of 25.
    tsc-ts: a long tail, each a few MB.
 Together perhaps 50-70 MB off the default run: tsgo's ten checkers (336 MB) are within reach, its default (four
 checkers, 287 MB) is not without fewer checkers or data shared between them (Kaz to decide: both cost time).
+
+### Session 374 (7): what was tried after `0045`, and what each gave (Kaz: "進めてください。チェッカー数の調整もしていいですが、遅くなることは避けてください")
+
+Measured on the compiler project as in (6); each item a build and a measurement before anything was kept.
+- **Landed: large ArrayBuffers are pages of their own** (runtime, `ts_arraybuffer.mapped`): 1 MB and more is mmap'd,
+  resident only where written, munmap'd at its death or transfer. The lazy JSDoc scanner's 6 MB zeroed buffer was all
+  resident on one thread (calloc zeroed reused memory): one thread's large buffers 12.0 -> 8.7 MB resident, peak 280.7 ->
+  278.9 MB; the threaded shapes within the noise. Fixture `gc/large_array_buffers`.
+- **Dropped: the rescanning scanners sharing the pool's copy** (the range scanner and the grammar checker giving their
+  copy back after each use, the pool remembering its text): no memory (the second large buffer on one thread was the
+  JSDoc scanner's, not theirs) and no instructions (+0.02%, eleven rounds).
+- **Dropped before building: payloads reused inside an arena.** What an arena's parse frees (array and map growth) is
+  0.7 MB on the compiler project, 0.5 on Hono: the published payload blocks the published collections do not hold
+  (15.8 of 19.9 MB) are blocks' unused tails, not resident.
+- **Not changed: the parse threads' fixed cost** (4.9 MB a thread: the sealed module initialization 2.3 MB, the
+  `ts_iso_full` caches 672 of 1312 KB resident, the inline caches 304 of 768 KB, the rest the allocator and tables).
+  Smaller caches for a shared worker save nothing at the default run's peak (its parse threads become its checkers and
+  need them), 2.5 MB with four checkers. Making class prototypes' method functions lazy (10 K function cells an isolate,
+  made by `ts_setup_prototypes_table` at every isolate's start: about 1 MB an isolate) needs every read of a prototype to
+  materialize first (7,339 `CLASS_PROTO` uses in the units): a missed path is a silent undefined. Not attempted.
+- **Not changed: the checker count.** Hono checks as fast with four checkers as with ten (54 / 53 ms, 298 / 368 MB): its
+  check waits on one checker whose single file resolves the project's heavy types (`bun/ssg.ts`, 706 bytes, 22 ms), a
+  first-use cost the plan's text-based costs cannot see. The compiler project is faster with every checker added (4: 135
+  ms, 8: 121, 10: 116): a static rule would slow one of them down.
+- **More collections in the checkers**: a 4 MB nursery takes 7% off four checkers' peak for 15% of wall time, nothing
+  off ten; a checker's data is nearly all alive (its caches), and its collections stop its own thread.
+- The checkers' largest single items, ten checkers: four 2,130-entry maps and two arrays a checker for the
+  `Diagnostics` object literal's type (tsgo builds the same), relation caches pre-sized at 240 KB, dense `LinkTable`
+  pages (2 KB each, 2-3 K of them) and `CompactLinkPage` positions (256 B each, 47 K, 42% with seven values or fewer).
+
+State of the branch against `1d55bec` (11 rounds, outputs the same in 25 of 25): one thread's instructions -0.10%,
+cycles +0.24% (load average 6.8), wall the same; the compiler project's peak 296 -> 279 MB on one thread, 465 -> 428 MB
+with four checkers, 542 -> 525 MB as it starts. What is left is a long tail of a few MB each (the link pages, the
+transient inference objects that a checker never collects, the per-isolate tables) or a change of design (module
+initialization shared by the isolates, data shared by the checkers).
