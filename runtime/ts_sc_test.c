@@ -13,7 +13,7 @@ static tsv g_outer = TS_UNDEFINED;  /* the catching activation's own cell */
 /* What the emitted code does for a Stack class instance in check mode. */
 static tsv new_cell(uint32_t site, const char* fn, double v){
   Cell2* o = (Cell2*)ts_sc_alloc(sizeof(Cell2), site, fn);
-  o->header.h.kind = TS_KIND_OBJECT; ts_hdr_set_gen(&o->header.h, TS_GEN_NONHEAP);
+  o->header.h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&o->header.h, TS_GEN_NONHEAP);
   ts_hdr_init_sized(&o->header.h, sizeof(Cell2));
   o->header.proto = TS_NULL; ts_shape_store(&o->header, TS_SHAPE_NONE);
   o->f0 = ts_num(v); o->f1 = TS_UNDEFINED;

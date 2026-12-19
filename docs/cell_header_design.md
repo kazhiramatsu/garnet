@@ -721,6 +721,34 @@ generation as 2, which now means freed, and names it (the minimal fix the frozen
 unit tests, the gates and the GC fixtures pass; the A/B waits with the next slices' (Kaz: the machine is another
 session's for now).
 
+### Slice 3 as built: the state byte
+
+The header is `kind`, `state`, a zero byte, `flags`, the per-kind word; the class word and the shape word stay at
+bytes 8-15, so the prefix is still 16 bytes. `state` holds gen (bits 0-1), the mark (2) and every object kind's ext
+(3), compact (4), frozen (5), non-extensible (6) and sealed (7): the shape word's bits 27-31 shifted down by 24, so one
+shift maps either copy to the other (the design had compact and ext the other way round).
+
+- `ts_hdr_gen`, `ts_hdr_mark` and their setters read and write the byte; a new cell's header takes
+  `ts_hdr_init_state`, one store (21 allocators, the emitters' stack instances). A cell of the unzeroed runs keeps
+  its previous occupant's header until it is written, so a read-modify-write there would have carried a dead
+  cell's frozen or ext bit into the new one.
+- The barrier tests single bits (`ts_hdr_is_old`, `ts_hdr_barrier_young`) in the header's inline paths: the field
+  store's, the slot store's, the array element store's, the literal stores.
+- The fork build's shared publish walkers claim a cell with an atomic fetch-or of the mark, and the claimer's later
+  writes of the byte (the frozen bit, young to old) are atomic too; it leaves the mark its claim set.
+- The shape's bit tests read `state`; `ts_shape_store`, `ts_shape_set_bits` and `ts_shape_clear_bits` write both
+  copies, `ts_shape_set_id` the hidden class alone. The checking build (`-DTS_VALUE_CHECK`) compares the copies at
+  each test of a bit and stops on a difference (a write of one copy stops at the next test, checked).
+- The young filter's word: mark and gen are byte 1's low three bits (`0x0700`), the freed test its bit 9, the flags
+  byte 3 as before.
+- The frozen emitter's templates take `TS_HDR_STATIC_INIT`, `ts_hdr_init_state` and `ts_shape_store`, the minimal fix
+  the frozen-source rule allows: their positional initializers would have read young, and their `mark` and `gen`
+  fields are gone.
+
+Checked: the runtime's unit tests and gates; the basic tier, the GC and class fixtures (234, default); the checking
+build over the GC, class, object, `Object.*`, `defineProperty`, array and collection fixtures (422, default and
+strict). The rest is hosted, and the A/B waits (Kaz).
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and

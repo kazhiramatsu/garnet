@@ -2741,7 +2741,7 @@ TS_RT_ALWAYS_INLINE void* gc_alloc(size_t sz, uint8_t kind){
   RT_STAT_INC(kind_alloc[kind]); RT_STAT_ADD(kind_bytes[kind], sz);
   int large = sz > GC_PAYLOAD_SMALL_MAX;
   ts_gc_header* h = (ts_gc_header*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(sz) : gc_small_cell(g_cclass, sz, 0));
-  h->kind=kind; ts_hdr_set_gen(h, TS_GEN_YOUNG);
+  h->kind=kind; ts_hdr_init_state(h, TS_GEN_YOUNG);
   if (TS_RT_UNLIKELY(((g_young_log_kinds >> kind) & 1u) || large)) gc_young_log_once(h);
   RT_STAT_INC(young_alloc);
   return h;
@@ -2763,7 +2763,7 @@ static inline void* gc_alloc_pretenured_from(gc_pclass* classes, size_t sz, uint
     h = (ts_gc_header*)gc_small_cell(classes, sz, 1);
   }
   RT_STAT_INC(alloc_count); RT_STAT_ADD(alloc_bytes, sz);
-  h->kind=kind; ts_hdr_set_gen(h, TS_GEN_OLD);
+  h->kind=kind; ts_hdr_init_state(h, TS_GEN_OLD);
   RT_STAT_INC(pretenured_alloc);
   return h;
 }
@@ -4184,7 +4184,7 @@ static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
        where cells are zeroed when handed out (ASan) */
     ts_sized_head* sh = (ts_sized_head*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(size)
                                          : gc_small_cell(GC_CELL_RUNS_ZEROED ? g_cclass_sized : g_cclass, size, 0));
-    sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0;
+    sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0;
     ts_kw_clear(&sh->h);
     ts_hdr_init_sized(&sh->h, size);   /* the flag and the extent, through the helper */
     sh->proto = TS_UNDEFINED; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
@@ -4194,7 +4194,7 @@ static tsv ts_new_sized_impl(size_t size, gc_pclass* old_classes){
   }
   ts_sized_head* o = gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
   if (old_classes == g_cclass_old_sized){
-    ts_hdr_set_mark(&o->h, 0); o->h.flags = 0; ts_kw_clear(&o->h);
+    o->h.flags = 0; ts_kw_clear(&o->h);
     o->proto = TS_UNDEFINED; o->cls = 0; o->dyn = NULL;
   }
   /* The flag and the extent before anything can remember the cell (the
@@ -4236,7 +4236,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
         RT_STAT_INC(kind_alloc[TS_KIND_OBJECT]); RT_STAT_ADD(kind_bytes[TS_KIND_OBJECT], size);
         RT_STAT_INC(young_alloc);
         ts_sized_head* sh = (ts_sized_head*)p;
-        sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0;
+        sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0;
         ts_kw_clear(&sh->h); ts_kw_set_site(&sh->h, (uint16_t)site);
         ts_hdr_init_sized(&sh->h, size);
         sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
@@ -4250,7 +4250,7 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
       if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
         c->ptr = p + csz;
         ts_sized_head* sh = (ts_sized_head*)p;
-        sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_OLD); sh->h.flags = 0;
+        sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_OLD); sh->h.flags = 0;
         ts_kw_clear(&sh->h); ts_kw_set_site(&sh->h, (uint16_t)site);
         ts_hdr_init_sized(&sh->h, size);
         sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
@@ -4289,7 +4289,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
     int large = size > GC_PAYLOAD_SMALL_MAX;
     ch = (ts_compact_head*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(size)
                             : gc_small_cell(GC_CELL_RUNS_ZEROED ? g_cclass_sized : g_cclass, size, 0));
-    ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, TS_GEN_YOUNG); ch->h.flags = 0;
+    ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, TS_GEN_YOUNG); ch->h.flags = 0;
     ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0);
     ts_hdr_init_compact(&ch->h, size);
     ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -4298,7 +4298,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
   } else {
     ch = (ts_compact_head*)gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
     if (old_classes == g_cclass_old_sized){
-      ts_hdr_set_mark(&ch->h, 0); ch->h.flags = 0; ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0);
+      ch->h.flags = 0; ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0);
     }
     ts_hdr_init_compact(&ch->h, size);
     ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -4338,7 +4338,7 @@ static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, 
     if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
-      ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, TS_GEN_OLD); ch->h.flags = 0;
+      ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, TS_GEN_OLD); ch->h.flags = 0;
       ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -4369,7 +4369,7 @@ tsv ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word){
           RT_STAT_INC(young_alloc);
         }
         ts_compact_head* ch = (ts_compact_head*)p;
-        ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
+        ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
         ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site);
         ts_hdr_init_compact(&ch->h, size);
         ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -4804,7 +4804,7 @@ static TS_RT_SLOW_CALL tsv ts_new_array_lit4_site_slow(uint32_t n, tsv a, tsv b,
     if ((uintptr_t)p + csz <= (uintptr_t)pc->limit){
       pc->ptr = p + csz;
       ts_array* arr = (ts_array*)p;
-      arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_set_gen(&arr->o.h, TS_GEN_OLD); ts_kw_set_site(&arr->o.h, (uint16_t)site);
+      arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_init_state(&arr->o.h, TS_GEN_OLD); ts_kw_set_site(&arr->o.h, (uint16_t)site);
       ts_array_init_header(arr);
       arr->len = n; arr->cap = cap;
       arr->data = ts_array_cell_elements(arr);
@@ -4841,7 +4841,7 @@ tsv ts_new_array_lit4_site(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site
           RT_STAT_INC(young_alloc);
         }
         ts_array* arr = (ts_array*)p;
-        arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_set_gen(&arr->o.h, (uint8_t)old); ts_kw_set_site(&arr->o.h, (uint16_t)site);
+        arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_init_state(&arr->o.h, (uint8_t)old); ts_kw_set_site(&arr->o.h, (uint16_t)site);
         ts_array_init_header(arr);
         arr->len = n; arr->cap = cap;
         arr->data = ts_array_cell_elements(arr);
@@ -8309,7 +8309,7 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
           RT_STAT_INC(kind_alloc[TS_KIND_STRING]); RT_STAT_ADD(kind_bytes[TS_KIND_STRING], req);
           RT_STAT_INC(young_alloc);
           ts_string* out = (ts_string*)p;
-          out->h.kind = TS_KIND_STRING; ts_hdr_set_gen(&out->h, TS_GEN_YOUNG);
+          out->h.kind = TS_KIND_STRING; ts_hdr_init_state(&out->h, TS_GEN_YOUNG);
           out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_ASCII;
           out->parent = TS_UNDEFINED; out->offset = 0;
           ts_copy_small(out->data, sp->data + start, len);
@@ -8337,7 +8337,7 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
             RT_STAT_INC(kind_alloc[TS_KIND_STRING]); RT_STAT_ADD(kind_bytes[TS_KIND_STRING], req);
             RT_STAT_INC(young_alloc);
             ts_string* out = (ts_string*)p;
-            out->h.kind = TS_KIND_STRING; ts_hdr_set_gen(&out->h, TS_GEN_YOUNG);
+            out->h.kind = TS_KIND_STRING; ts_hdr_init_state(&out->h, TS_GEN_YOUNG);
             out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_ASCII;
             out->parent = TS_UNDEFINED; out->offset = 0;
             memcpy(out->data, sp->data + start, len);
@@ -8357,7 +8357,7 @@ static tsv ts_string_slice_view(tsv src, uint32_t start, uint32_t len){
           RT_STAT_INC(kind_alloc[TS_KIND_STRING]); RT_STAT_ADD(kind_bytes[TS_KIND_STRING], sizeof(ts_string));
           RT_STAT_INC(young_alloc);
           ts_string* out = (ts_string*)p;
-          out->h.kind = TS_KIND_STRING; ts_hdr_set_gen(&out->h, TS_GEN_YOUNG);
+          out->h.kind = TS_KIND_STRING; ts_hdr_init_state(&out->h, TS_GEN_YOUNG);
           out->len = len; out->hash = 0; out->flags = TS_STR_FLAG_VIEW | TS_STR_FLAG_ASCII;
           out->parent = src; out->offset = start;
           return ts_str_v(out);
@@ -17578,7 +17578,7 @@ static tsv field_string_canonical(uint32_t id){
   ts_string* cell = (ts_string*)calloc(1, sizeof(ts_string) + (size_t)len + 1u);
   if (!cell) abort();
   cell->h.kind = TS_KIND_STRING;
-  ts_hdr_set_gen(&cell->h, TS_GEN_NONHEAP);
+  ts_hdr_init_state(&cell->h, TS_GEN_NONHEAP);
   cell->len = len;
   cell->flags = TS_STR_FLAG_ASCII | TS_STR_FLAG_STATIC | TS_STR_FLAG_KEY;
   cell->parent = TS_UNDEFINED;
@@ -27538,7 +27538,7 @@ tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
           RT_STAT_INC(kind_alloc[TS_KIND_OBJECT]); RT_STAT_ADD(kind_bytes[TS_KIND_OBJECT], size);
           RT_STAT_INC(young_alloc);
           ts_object* o = (ts_object*)p;
-          o->h.kind = TS_KIND_OBJECT; ts_hdr_set_gen(&o->h, TS_GEN_YOUNG); ts_kw_set_site(&o->h, (uint16_t)site);
+          o->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&o->h, TS_GEN_YOUNG); ts_kw_set_site(&o->h, (uint16_t)site);
           gc_hdr_init_plain(&o->h, n);
           o->proto = g_object_proto_v; ts_shape_store(o, sh); obj_map_plain(o)->len = n;
           tsv* slots = ts_obj_inline_vals(o);
@@ -27553,7 +27553,7 @@ tsv ts_new_object_layout_site(ts_lit_layout* L, uint32_t site){
         if ((uintptr_t)p + csz <= (uintptr_t)c->limit){
           c->ptr = p + csz;
           ts_object* o = (ts_object*)p;
-          o->h.kind = TS_KIND_OBJECT; ts_hdr_set_gen(&o->h, TS_GEN_OLD); ts_kw_set_site(&o->h, (uint16_t)site);
+          o->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&o->h, TS_GEN_OLD); ts_kw_set_site(&o->h, (uint16_t)site);
           gc_hdr_init_plain(&o->h, n);
           o->proto = g_object_proto_v; ts_shape_store(o, sh); obj_map_plain(o)->len = n;
           tsv* slots = ts_obj_inline_vals(o);
@@ -31184,7 +31184,8 @@ static const char* publish_visit(publish_walk* w, ts_gc_header* h){
   else {
     if (bag){
       if (ts_shape_frozen(((ts_object*)h))) tag = PUBLISH_DONE_WAS_FROZEN;
-      ts_obj_add_integrity((ts_object*)h, 1u);
+      if (w->shared) ts_shape_set_bits_shared((ts_object*)h, TS_OBJ_FROZEN_BIT);
+      else ts_obj_add_integrity((ts_object*)h, 1u);
     }
     h->flags |= TS_HDR_PUBLISHED;
 #if !TS_ISO_MODE
@@ -31211,7 +31212,8 @@ static const char* publish_visit(publish_walk* w, ts_gc_header* h){
       /* the mark stays set from the claim on: another walker reads it */
       if (ts_hdr_gen(h) == TS_GEN_YOUNG){
         w->old_bytes += gc_cell_heap_bytes(h, gc_cell_set_old_bit(h));
-        ts_hdr_set_gen(h, TS_GEN_OLD); h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
+        ts_hdr_state_or_shared(h, TS_GEN_OLD);   /* young 00 to old 01 */
+        h->flags &= (uint8_t)~(TS_HDR_REMEMBERED | TS_HDR_YOUNG_LOGGED);
       }
     } else if (ts_hdr_gen(h) == TS_GEN_YOUNG) g_old_bytes += gc_cell_heap_bytes(h, gc_cell_promote(h));
     publish_mark_payloads(h);
@@ -31227,7 +31229,7 @@ static const char* publish_visit(publish_walk* w, ts_gc_header* h){
     (void)fn_materialize_prototype((ts_func*)h, ts_func_v(h));
     g_gc_hold = hold;
   }
-  ts_hdr_set_mark(h, 1);
+  if (!w->shared) ts_hdr_set_mark(h, 1);   /* (a shared walker's claim set it) */
   publish_children(w, h);
   return NULL;
 }

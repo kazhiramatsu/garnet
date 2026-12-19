@@ -455,16 +455,14 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
        TS_KIND_BIGINT = 15,
        TS_KIND_LAST = TS_KIND_BIGINT };
 #ifdef TS_HDR_ACCESSORS_ONLY
-#define TS_HDR_MARK_FIELD mark_hidden_
-#define TS_HDR_GEN_FIELD gen_hidden_
+#define TS_HDR_STATE_FIELD state_hidden_
 #define TS_OBJ_SHAPE_FIELD shape_hidden_
 #define TS_HDR_KWORD_FIELD pin_word_hidden_
 #define TS_HDR_SITE_FIELD spare_hidden_
 #define TS_HDR_CAP_FIELD inline_cap_hidden_
 #define TS_HDR_SPARE_FIELD hdr_spare_hidden_
 #else
-#define TS_HDR_MARK_FIELD mark
-#define TS_HDR_GEN_FIELD gen
+#define TS_HDR_STATE_FIELD state
 #define TS_OBJ_SHAPE_FIELD shape
 #define TS_HDR_KWORD_FIELD pin_word
 #define TS_HDR_SITE_FIELD spare
@@ -472,9 +470,11 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
 #define TS_HDR_SPARE_FIELD hdr_spare
 #endif
 typedef struct ts_gc_header {
-  /* The runtime reads and writes `mark` and `gen` through ts_hdr_mark / ts_hdr_gen and their setters alone
-     (docs/cell_header_design.md, H3); -DTS_HDR_ACCESSORS_ONLY hides the names (tests/header_access_gate.sh). */
-  uint8_t kind, TS_HDR_MARK_FIELD, TS_HDR_GEN_FIELD;
+  /* `state` holds the cell's generation (bits 0-1), the collector's mark (bit 2) and, for every object kind, the
+     shape word's ext, compact and integrity bits (3-7, TS_STATE_*), which the object's shape word repeats
+     (docs/cell_header_design.md, H3). The runtime reads and writes it through the ts_hdr_* and ts_shape_*
+     accessors alone; -DTS_HDR_ACCESSORS_ONLY hides the name (tests/header_access_gate.sh). Byte 2 is zero. */
+  uint8_t kind, TS_HDR_STATE_FIELD, hdr_pad_;
   uint8_t flags;   /* TS_HDR_REMEMBERED, TS_HDR_SIZED */
   /* One 32-bit word so positional initializers of static cells (string
      literals) keep their shape: spare = the allocation site id
@@ -536,16 +536,34 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
 /* A static cell's header (the string literals, the runtime's static strings): non-heap, unmarked, its other bytes
    zero. Designated, because a positional initializer of the header's five members would still compile after the
    bytes are reordered, with another meaning (H3; tests/header_access_gate.sh refuses one). */
-#define TS_HDR_STATIC_INIT(k) { .kind = (k), .TS_HDR_GEN_FIELD = TS_GEN_NONHEAP }
+#define TS_HDR_STATIC_INIT(k) { .kind = (k), .TS_HDR_STATE_FIELD = TS_GEN_NONHEAP }
+/* The state byte's bits. The object bits are the shape word's bits 27-31 shifted down by 24 (TS_SHAPE_HAS_EXT_BIT,
+   TS_SHAPE_COMPACT_BIT, then frozen, non-extensible and sealed), so one shift maps either copy to the other. */
+#define TS_STATE_GEN 0x03u
+#define TS_STATE_MARK 0x04u
+#define TS_STATE_GC_BITS (TS_STATE_GEN | TS_STATE_MARK)
+#define TS_STATE_EXT 0x08u
+#define TS_STATE_COMPACT 0x10u
+#define TS_STATE_FROZEN 0x20u
+#define TS_STATE_OBJ_BITS 0xF8u
+#define TS_STATE_OF_SHAPE(w) ((uint8_t)(((w) >> 24) & TS_STATE_OBJ_BITS))
 /* The collector's mark and the cell's generation (young, old, non-heap; the collector's freed state) of a
-   ts_gc_header*. Macros over the fields for now, so that the runtime compiles to the code it had: inline
-   functions changed three inlining decisions without TS_ISO_MODE (docs/cell_header_design.md, H3). */
-#define ts_hdr_gen(h) ((h)->TS_HDR_GEN_FIELD)
-#define ts_hdr_set_gen(h, g) ((void)((h)->TS_HDR_GEN_FIELD = (g)))
-#define ts_hdr_mark(h) ((h)->TS_HDR_MARK_FIELD)
-#define ts_hdr_set_mark(h, m) ((void)((h)->TS_HDR_MARK_FIELD = (m)))
-/* A shared publish walker claims a cell by setting its mark (publish_visit): nonzero when another had. */
-#define ts_hdr_claim_mark(h) __atomic_exchange_n(&(h)->TS_HDR_MARK_FIELD, (uint8_t)1, __ATOMIC_RELAXED)
+   ts_gc_header*: read-modify-writes of the state byte, which keep its other bits. A new cell's header takes
+   ts_hdr_init_state, one store: unmarked, the generation, no object bits yet. */
+#define ts_hdr_gen(h) ((h)->TS_HDR_STATE_FIELD & TS_STATE_GEN)
+#define ts_hdr_set_gen(h, g) ((void)((h)->TS_HDR_STATE_FIELD = (uint8_t)(((h)->TS_HDR_STATE_FIELD & (uint8_t)~TS_STATE_GEN) | (uint8_t)(g))))
+#define ts_hdr_mark(h) (((h)->TS_HDR_STATE_FIELD >> 2) & 1u)
+#define ts_hdr_set_mark(h, m) ((void)((h)->TS_HDR_STATE_FIELD = (uint8_t)(((h)->TS_HDR_STATE_FIELD & (uint8_t)~TS_STATE_MARK) | ((m) ? TS_STATE_MARK : 0u))))
+#define ts_hdr_init_state(h, g) ((void)((h)->TS_HDR_STATE_FIELD = (uint8_t)(g)))
+/* The write barrier's tests (the barrier alone: every other test of young compares with the name). The owner is
+   old: bit 0 set and bit 1 clear, two branches. The value may be young: bit 0 clear, which a freed value shares
+   (it is remembered for nothing). */
+#define ts_hdr_is_old(h) ((((h)->TS_HDR_STATE_FIELD) & TS_STATE_GEN) == TS_GEN_OLD)
+#define ts_hdr_barrier_young(h) (!((h)->TS_HDR_STATE_FIELD & 1u))
+/* A shared publish walker claims a cell by setting its mark (publish_visit): nonzero when another had. The other
+   walkers' claims are atomic on the same byte, so the claimer's later writes of it are too (ts_hdr_state_or_shared). */
+#define ts_hdr_claim_mark(h) (__atomic_fetch_or(&(h)->TS_HDR_STATE_FIELD, (uint8_t)TS_STATE_MARK, __ATOMIC_RELAXED) & TS_STATE_MARK)
+#define ts_hdr_state_or_shared(h, b) ((void)__atomic_fetch_or(&(h)->TS_HDR_STATE_FIELD, (uint8_t)(b), __ATOMIC_RELAXED))
 /* The per-kind word of a cell (the site, inline_cap and hdr_spare above; what each byte means is its kind's, and
    the kinds' helpers say it: ts_array_front, gc_cards_*, ts_hdr_init_sized and the like). Macros over the fields
    for now. ts_cell_site is a cell's allocation site where the reader does not know its kind (the collector's
@@ -564,14 +582,12 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
 /* a compact class instance's site, which its allocators write (H3: its ordinal among its class's sites) */
 #define ts_compact_set_site(h, s) ts_kw_set_site(h, s)
 /* The minor collection's filter (ts_rt.c, the young marker's visit) loads the first four bytes as one
-   little-endian word: mark and gen are its bytes 1 and 2, the flags byte 3. Two other forms write mark and gen
-   without the accessors and change with the layout: the positional initializers of static cells
-   (TS_TYPEOF_STATIC, TS_TAG_STATIC, the emitters' string literals). */
-#define TS_HDR_WORD_MARK_GEN 0x00FFFF00u
-#define TS_HDR_WORD_GEN_SHIFT 16
+   little-endian word: the state byte is its byte 1 (mark and gen its low three bits), the flags byte 3. */
+#define TS_HDR_WORD_MARK_GEN ((uint32_t)TS_STATE_GC_BITS << 8)
+#define TS_HDR_WORD_GEN_SHIFT 8
 #define TS_HDR_WORD_FLAGS_SHIFT 24
 #define ts_hdr_load_word(h, w) memcpy(&(w), (h), 4)
-#define ts_hdr_word_gen(w) (((w) >> TS_HDR_WORD_GEN_SHIFT) & 0xFFu)
+#define ts_hdr_word_gen(w) (((w) >> TS_HDR_WORD_GEN_SHIFT) & TS_STATE_GEN)
 TS_RT_SLOW_CALL void ts_gc_remember(ts_gc_header* h);
 
 /* ---- heap refs (docs/gc_v2_design.md §6.8, slice D2) ----
@@ -772,28 +788,50 @@ enum { TS_SHAPE_NONE = 0, TS_SHAPE_EMPTY = 1, TS_SHAPE_MAX = (1u << 27) - 1u };
 #define TS_SHAPE_HAS_EXT_BIT 0x08000000u
 #define TS_SHAPE_COMPACT_BIT 0x10000000u
 /* The shape word of an object prefix (ts_obj_common, ts_sized_head, ts_compact_head, and the cells that embed
-   one), read and written through these alone (docs/cell_header_design.md, H3: a compact class instance will keep
-   its bits in the header's state byte and have no word). Macros over the field for now, so that the runtime
-   compiles to the code it had. A bit's test reads the bit; ts_shape_word is the whole word, of any object,
-   which a cache keys and compares; ts_shape_word_plain the same where the path has found an object with a
-   shape word of its own (anything but a compact class instance: a plain object, an array, a collection), as
-   obj_map_plain is to obj_map. The bit tests answer the masked bits, as the expressions they replace did. */
-#define ts_shape_compact(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_COMPACT_BIT)
-#define ts_shape_ext(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_HAS_EXT_BIT)
-#define ts_shape_frozen(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_OBJ_FROZEN_BIT)
-#define ts_shape_integrity(o) ((o)->TS_OBJ_SHAPE_FIELD >> 29)
-#define ts_shape_bits(o, m) ((o)->TS_OBJ_SHAPE_FIELD & (m))   /* several of the compact, ext and integrity bits */
+   one), read and written through these alone (docs/cell_header_design.md, H3). Its ext, compact and integrity bits
+   are also the header's state bits (TS_STATE_OF_SHAPE), for every object kind: a test of a bit reads the state
+   byte, the bits answered at their places in the word (as the expressions these replaced did). ts_shape_word is
+   the whole word, of any object, which a cache keys and compares; ts_shape_word_plain the same where the path has
+   found an object with a shape word of its own (anything but a compact class instance: a plain object, an array,
+   a collection), as obj_map_plain is to obj_map; ts_shape_integrity_plain the integrity bits from that word, for
+   the plain stores, which have loaded it for their probe. The writers write both copies; the checking build
+   (TS_VALUE_CHECK) compares them at each test of a bit. */
+#ifdef TS_VALUE_CHECK
+TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_abort_msg(const char* m);
+static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
+  if (TS_RT_UNLIKELY((h->TS_HDR_STATE_FIELD & TS_STATE_OBJ_BITS) != TS_STATE_OF_SHAPE(w)))
+    ts_abort_msg("TS_VALUE_CHECK: a cell's state bits and its shape word's disagree");
+}
+#define TS_SHAPE_MIRROR(o) ts_shape_mirror_check(&(o)->h, (o)->TS_OBJ_SHAPE_FIELD)
+#else
+#define TS_SHAPE_MIRROR(o) ((void)0)
+#endif
+#define ts_shape_state_bits(o, m) (TS_SHAPE_MIRROR(o), (uint32_t)((o)->h.TS_HDR_STATE_FIELD & TS_STATE_OF_SHAPE(m)) << 24)
+#define ts_shape_compact(o) ts_shape_state_bits(o, TS_SHAPE_COMPACT_BIT)
+#define ts_shape_ext(o) ts_shape_state_bits(o, TS_SHAPE_HAS_EXT_BIT)
+#define ts_shape_frozen(o) ts_shape_state_bits(o, TS_OBJ_FROZEN_BIT)
+#define ts_shape_integrity(o) (TS_SHAPE_MIRROR(o), (uint32_t)((o)->h.TS_HDR_STATE_FIELD >> 5))
+#define ts_shape_bits(o, m) ts_shape_state_bits(o, m)   /* several of the compact, ext and integrity bits */
+#define ts_shape_integrity_plain(o) ((o)->TS_OBJ_SHAPE_FIELD >> 29)
 #define ts_shape_id(o) ((o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
 #define ts_shape_word(o) ((o)->TS_OBJ_SHAPE_FIELD)
 #define ts_shape_word_plain(o) ((o)->TS_OBJ_SHAPE_FIELD)
 /* A compact class instance (kind OBJECT with the compact bit): the cell H3 gives no shape word. Arrays, Maps and
    Sets carry the compact bit too and keep their word, so a test of the bit alone does not say it. */
 #define ts_obj_is_compact_instance(o) ((o)->h.kind == TS_KIND_OBJECT && ts_shape_compact(o))
-/* writes: the whole word (a new cell's, a hidden class's change); bits set (the ext bit, the integrity bits)
-   and cleared */
-#define ts_shape_store(o, w) ((void)((o)->TS_OBJ_SHAPE_FIELD = (w)))
-#define ts_shape_set_bits(o, b) ((void)((o)->TS_OBJ_SHAPE_FIELD |= (b)))
-#define ts_shape_clear_bits(o, b) ((void)((o)->TS_OBJ_SHAPE_FIELD &= ~(b)))
+/* writes: the whole word (a new cell's, a hidden class's change) and its bits into the state byte; the hidden
+   class alone (the state bits stay); bits set (the ext bit, the integrity bits) and cleared, in both copies */
+#define ts_shape_store(o, w) ({ __typeof__(o) _so = (o); uint32_t _sw = (uint32_t)(w); _so->TS_OBJ_SHAPE_FIELD = _sw; \
+    _so->h.TS_HDR_STATE_FIELD = (uint8_t)((_so->h.TS_HDR_STATE_FIELD & TS_STATE_GC_BITS) | TS_STATE_OF_SHAPE(_sw)); (void)0; })
+#define ts_shape_set_id(o, id) ({ __typeof__(o) _so = (o); \
+    _so->TS_OBJ_SHAPE_FIELD = (_so->TS_OBJ_SHAPE_FIELD & ~TS_SHAPE_MAX) | ((uint32_t)(id) & TS_SHAPE_MAX); (void)0; })
+#define ts_shape_set_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); _so->TS_OBJ_SHAPE_FIELD |= _sb; \
+    _so->h.TS_HDR_STATE_FIELD |= TS_STATE_OF_SHAPE(_sb); (void)0; })
+#define ts_shape_clear_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); _so->TS_OBJ_SHAPE_FIELD &= ~_sb; \
+    _so->h.TS_HDR_STATE_FIELD &= (uint8_t)~TS_STATE_OF_SHAPE(_sb); (void)0; })
+/* a shared publish walker's set of bits in a cell it has claimed (the state byte atomically: ts_hdr_claim_mark) */
+#define ts_shape_set_bits_shared(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); _so->TS_OBJ_SHAPE_FIELD |= _sb; \
+    ts_hdr_state_or_shared(&_so->h, TS_STATE_OF_SHAPE(_sb)); (void)0; })
 /* Shape-owned key and attribute vectors (object_model_v2_design.md, slice
    A2b). A shaped object (shape != 0) stores only values, 8 bytes each; its
    keys and flags are the vectors of its shape, indexed by slot. Dictionary
@@ -1089,7 +1127,7 @@ static inline uint32_t ts_obj_shape_id(const ts_object* o){ return ts_shape_id(o
 static inline uint32_t ts_obj_integrity(const ts_object* o){ return ts_shape_integrity(o); }
 /* The same of an object the path has found to have a shape word of its own, read from that word (the plain
    stores have loaded it for their probe: H3's `state` would be one more load there). */
-static inline uint32_t ts_obj_integrity_plain(const ts_object* o){ return ts_shape_integrity(o); }
+static inline uint32_t ts_obj_integrity_plain(const ts_object* o){ return ts_shape_integrity_plain(o); }
 /* A typed direct store's test of its receiver (docs/published_graphs_design.md,
    "Enforcement"): the frozen bit of the shape word, read from the tagged
    value the store untags anyway. Sealed and non-extensible instances keep
@@ -1097,7 +1135,7 @@ static inline uint32_t ts_obj_integrity_plain(const ts_object* o){ return ts_sha
 #define TS_OBJ_FROZEN_BIT 0x20000000u
 static inline int ts_store_frozen(tsv v){ return (ts_shape_frozen(((const ts_object*)ts_obj_ptr(v)))) != 0; }
 static inline void ts_obj_set_shape(ts_object* o, uint32_t shape){
-  ts_shape_store(o, (ts_shape_word(o) & ~TS_SHAPE_MAX) | (shape & TS_SHAPE_MAX));
+  ts_shape_set_id(o, shape);
 }
 static inline void ts_obj_add_integrity(ts_object* o, uint32_t flags){
   ts_shape_set_bits(o, (flags & 7u) << 29);
@@ -2654,7 +2692,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit && (!as || as[site].state != TS_SITE_TENURED))){
       c->ptr = p + csz;
       ts_sized_head* sh = (ts_sized_head*)p;
-      sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; ts_kw_set_site(&sh->h, (uint16_t)site);
+      sh->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; ts_kw_set_site(&sh->h, (uint16_t)site);
       ts_hdr_init_sized(&sh->h, size);   /* the flags and the extent (constants here) */
       sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
       if (as){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -2686,7 +2724,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
-      ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
+      ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -2711,7 +2749,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
-      ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
+      ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
       ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -2737,15 +2775,15 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
   char* p = cl->ptr;
   if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)cl->limit)){
     if (TS_RT_UNLIKELY(old && n > 0u)){
-      if ((n >= 1u && ts_is_heap_ref(a) && ts_payload(a) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(a)) == TS_GEN_YOUNG) ||
-          (n >= 2u && ts_is_heap_ref(b) && ts_payload(b) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(b)) == TS_GEN_YOUNG) ||
-          (n >= 3u && ts_is_heap_ref(c) && ts_payload(c) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(c)) == TS_GEN_YOUNG) ||
-          (n >= 4u && ts_is_heap_ref(d) && ts_payload(d) && ts_hdr_gen((const ts_gc_header*)(uintptr_t)ts_payload(d)) == TS_GEN_YOUNG))
+      if ((n >= 1u && ts_is_heap_ref(a) && ts_payload(a) && ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)ts_payload(a))) ||
+          (n >= 2u && ts_is_heap_ref(b) && ts_payload(b) && ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)ts_payload(b))) ||
+          (n >= 3u && ts_is_heap_ref(c) && ts_payload(c) && ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)ts_payload(c))) ||
+          (n >= 4u && ts_is_heap_ref(d) && ts_payload(d) && ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)ts_payload(d))))
         goto slow;
     }
     cl->ptr = p + csz;
     ts_array* arr = (ts_array*)p;
-    arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_set_gen(&arr->o.h, (uint8_t)old); ts_kw_set_site(&arr->o.h, (uint16_t)site);
+    arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_init_state(&arr->o.h, (uint8_t)old); ts_kw_set_site(&arr->o.h, (uint16_t)site);
     ts_array_init_header(arr);
     arr->len = n; arr->cap = cap;
     arr->data = ts_array_cell_elements(arr);
@@ -3714,7 +3752,7 @@ TS_RT_ALWAYS_INLINE void ts_init_fn_stack_full(ts_func* f, ts_code code, tsv* en
                                                uint8_t flags, uint16_t arity, const char* name){
   memset(f, 0, sizeof(*f));
   f->o.h.kind = TS_KIND_FUNC;
-  ts_hdr_set_gen(&f->o.h, TS_GEN_NONHEAP);
+  ts_hdr_init_state(&f->o.h, TS_GEN_NONHEAP);
   f->o.h.flags = TS_HDR_SIDECAR;
   f->o.proto = g_function_proto_v;
   f->code = (void*)code;
@@ -3776,7 +3814,7 @@ static inline void ts_write_barrier(tsv owner, tsv value){
   uint64_t op = ts_payload(owner), vp = ts_payload(value);
   if (!op || !vp) return;
   ts_gc_header* oh = (ts_gc_header*)(uintptr_t)op;
-  if (ts_hdr_gen(oh) != TS_GEN_OLD || ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
+  if (!ts_hdr_is_old(oh) || !ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)vp)) return;
   ts_gc_remember(oh);
 }
 /* The barrier for a store into a cell the store already untagged (a typed
@@ -3784,13 +3822,13 @@ static inline void ts_write_barrier(tsv owner, tsv value){
    generation first, one byte, since most owners are young and a stack cell
    is NONHEAP; only an old owner looks at the value. */
 static inline void ts_write_barrier_hdr(ts_gc_header* oh, tsv value){
-  if (TS_RT_LIKELY(ts_hdr_gen(oh) != TS_GEN_OLD)) return;
+  if (TS_RT_LIKELY(!ts_hdr_is_old(oh))) return;
   /* a remembered class instance is scanned whole at the next young collection, whatever the value */
   if ((oh->flags & (TS_HDR_REMEMBERED | TS_HDR_SIZED)) == (TS_HDR_REMEMBERED | TS_HDR_SIZED)) return;
   if (!ts_is_heap_ref(value)) return;
   uint64_t vp = ts_payload(value);
   if (!vp) return;
-  if (ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
+  if (!ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)vp)) return;
   ts_gc_remember(oh);
 }
 /* The barrier for a write whose slot is known (docs/remembered_slots_design.md):
@@ -3827,11 +3865,11 @@ static inline void ts_write_barrier_ptr(tsv owner, tsv* p, tsv value){
   /* the callers store into a slot of `owner`, an object they probed: its
      generation first (a stack cell is NONHEAP), the value only for an old one */
   ts_gc_header* oh = (ts_gc_header*)ts_obj_ptr(owner);
-  if (TS_RT_LIKELY(ts_hdr_gen(oh) != TS_GEN_OLD)) return;
+  if (TS_RT_LIKELY(!ts_hdr_is_old(oh))) return;
   if (!ts_is_heap_ref(value)) return;
   uint64_t vp = ts_payload(value);
   if (!vp) return;
-  if (ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
+  if (!ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)vp)) return;
   if (TSAOT_NONHEAP_BARRIER) ts_write_barrier_at_slow(oh, p);
   else ts_write_barrier_at(oh, p);
 }
@@ -4218,7 +4256,7 @@ TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized_lazy(
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_lit_store_slow(tsv obj, uint32_t i, tsv v);
 TS_RT_ALWAYS_INLINE void ts_lit_store(tsv obj, uint32_t i, tsv v){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
-  if (TS_RT_LIKELY(ts_hdr_gen(&o->h) != TS_GEN_OLD && i < ts_kw_cap(&o->h) && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
+  if (TS_RT_LIKELY(!ts_hdr_is_old(&o->h) && i < ts_kw_cap(&o->h) && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
     ts_obj_inline_vals(o)[i] = v;
     return;
   }
@@ -5515,7 +5553,7 @@ TS_RT_SLOW_CALL void ts_array_remember(ts_array* a, uint32_t index, tsv value);
    young collection scans the card whatever the value; otherwise the out-of-line half. */
 #define TS_CONTAINER_CARD_SHIFT 6u
 static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
-  if (TS_RT_LIKELY(ts_hdr_gen(&a->o.h) != TS_GEN_OLD)) return;
+  if (TS_RT_LIKELY(!ts_hdr_is_old(&a->o.h))) return;
   if (a->o.h.flags & TS_HDR_REMEMBERED){
     if (ts_kw_spare(&a->o.h) & TS_ARRAY_DIRTY_ALL) return;
     if (a->data != a->inline_data){
@@ -5531,7 +5569,7 @@ static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
      check in the call and its return, Session 372). */
   if (!ts_is_heap_ref(v)) return;
   uint64_t vp = ts_payload(v);
-  if (!vp || ts_hdr_gen((const ts_gc_header*)(uintptr_t)vp) != TS_GEN_YOUNG) return;
+  if (!vp || !ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)vp)) return;
   ts_array_remember(a, u, v);
 }
 static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){
