@@ -712,6 +712,15 @@ big-endian branch, which the little-endian gate never compiled, and the GC stres
 the accessors, and the gate compiles the latter. The runtime's objects, and the 38 class fixtures' programs under the
 two headers, are byte-identical.
 
+### Slice 2 as built: gen's encoding
+
+`TS_GEN_NONHEAP` is 3 and `GC_GEN_FREED` 2, so that bit 0 says old or non-heap and bit 1 non-heap or freed. Every
+reader compares with the names (the two that order, `> TS_GEN_OLD` and `<= TS_GEN_OLD`, take non-heap and freed
+alike, and so does the young filter's test of bit 1); the frozen emitter's stack-instance template wrote the non-heap
+generation as 2, which now means freed, and names it (the minimal fix the frozen-source rule allows). The runtime's
+unit tests, the gates and the GC fixtures pass; the A/B waits with the next slices' (Kaz: the machine is another
+session's for now).
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and

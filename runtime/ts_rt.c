@@ -139,7 +139,7 @@ static int g_sparse_elements = 1;       /* TSAOT_SPARSE_ELEMENTS=0: far stores a
 static int g_gc_zap = 0;
 static uint32_t g_gc_protect = 0;   /* TSAOT_GC_PROTECT: MiB of freed cells kept in quarantine; 0 = off */
 /* The gen of a cell in protect mode's quarantine (gc_cell_quarantine). */
-#define GC_GEN_FREED 3u
+#define GC_GEN_FREED 2u   /* TS_GEN_* (ts_rt.h): bit 1 set, bit 0 clear */
 static void gc_freed_reached(ts_gc_header* h){
   fprintf(stderr, "tsaot: GC protect mode: a reachable reference names a freed cell (%p): "
                   "a missing root or write barrier\n", (void*)h);
@@ -10117,7 +10117,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
     uint32_t hw;
     ts_hdr_load_word(h, hw);
     if (TS_RT_LIKELY((hw & (TS_HDR_WORD_MARK_GEN | ((uint32_t)GC_YOUNG_FILTER_PUBLISHED << TS_HDR_WORD_FLAGS_SHIFT))) != 0u)){
-      /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have gen's bit 1 clear; only NONHEAP(2)/FREED(3) set it. */
+      /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have gen's bit 1 clear; only NONHEAP(3)/FREED(2) set it. */
       if (TS_RT_UNLIKELY(hw & (2u << TS_HDR_WORD_GEN_SHIFT))) gc_mark_check_freed_cold(h, hw);
 #ifdef TSAOT_RT_STATS
       if (ts_hdr_word_gen(hw) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);

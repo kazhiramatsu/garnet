@@ -528,7 +528,11 @@ typedef struct ts_gc_header {
    size. A cell is 8-byte aligned (8-byte steps up to 128 B, 16-byte above);
    its body starts at offset 8. */
 _Static_assert(sizeof(ts_gc_header) == 8, "the cell header is 8 bytes");
-enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 2 };
+/* A cell's generation: young 00, old 01, non-heap 11 (a stack or static cell), and the collector's freed 10
+   (GC_GEN_FREED, ts_rt.c). Bit 0 set is old or non-heap, bit 1 set non-heap or freed, so that once gen shares a
+   byte with the mark and the shape's bits (docs/cell_header_design.md, H3) the write barrier tests single bits.
+   Every other reader compares with the names. */
+enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
 /* A static cell's header (the string literals, the runtime's static strings): non-heap, unmarked, its other bytes
    zero. Designated, because a positional initializer of the header's five members would still compile after the
    bytes are reordered, with another meaning (H3; tests/header_access_gate.sh refuses one). */
