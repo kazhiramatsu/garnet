@@ -391,3 +391,18 @@ file's depth for each of its identifiers (`AliasReferences.mark` was 1.2% of the
 it this walk). The walk descends from the file, so it keeps those five as it goes and restores them on its way back.
 The compiler project, one thread: -0.8% of its instructions and of its cycles; outputs the same in 25 of 25.
 
+
+### `0045` The scanners' copies of a text go back to the thread's pool
+
+A scanner reads a copy of its text's UTF-16 code units (a `Uint16Array`), and natively a dropped copy is never freed
+where nothing is collected: in a parse thread's arena, and in a checker that runs inside its young budget (Session
+374 (5)). Every scanner made for a large text copied it again (`checker.ts`, 3.1 M characters: 6 MB a copy): the
+thread's pool kept buffers of 256 K units at most, so each file past that size was a new copy; the grammar checker's
+scanner (one per file with a regular expression literal) and the range scanner of a diagnostic's span never gave
+theirs back; `setText` made a copy it could not reuse; and the lazy JSDoc parser took a new zeroed buffer at each
+file. The pool now keeps the largest buffer it is given, those scanners give theirs back when their file is done,
+`setText` takes and keeps the pool's buffer, and an on-demand buffer is pooled once what `loadUnits` copied into it
+is zeroed again (the scanner reads the zeros where it copied nothing as the end of the text). Peak resident memory
+(`scripts/compare_typecheck.py`, nine rounds): the compiler project 296 -> 278 MB on one thread, 465 -> 435 MB with
+four checkers, 542 -> 525 MB as it starts; Hono and Vue 1-10 MB less (no text of theirs is that large). One thread's
+instructions and cycles the same (-0.04%, -0.3%), wall times within the noise; outputs the same in 25 of 25.
