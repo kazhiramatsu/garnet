@@ -525,6 +525,14 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 2 };
 #define ts_hdr_set_mark(h, m) ((void)((h)->TS_HDR_MARK_FIELD = (m)))
 /* A shared publish walker claims a cell by setting its mark (publish_visit): nonzero when another had. */
 #define ts_hdr_claim_mark(h) __atomic_exchange_n(&(h)->TS_HDR_MARK_FIELD, (uint8_t)1, __ATOMIC_RELAXED)
+/* The minor collection's filter (ts_rt.c, the young marker's visit) loads the first four bytes as one
+   little-endian word: mark and gen are its bytes 1 and 2, the flags byte 3. Two other forms write mark and gen
+   without the accessors and change with the layout: the positional initializers of static cells
+   (TS_TYPEOF_STATIC, TS_TAG_STATIC, the emitters' string literals). */
+#define TS_HDR_WORD_MARK_GEN 0x00FFFF00u
+#define TS_HDR_WORD_GEN_SHIFT 16
+#define TS_HDR_WORD_FLAGS_SHIFT 24
+#define ts_hdr_load_word(h, w) memcpy(&(w), (h), 4)
 TS_RT_SLOW_CALL void ts_gc_remember(ts_gc_header* h);
 
 /* ---- heap refs (docs/gc_v2_design.md §6.8, slice D2) ----

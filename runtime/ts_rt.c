@@ -1802,7 +1802,7 @@ static int prop_key_is_array_index(uint32_t key, uint32_t* idx);
 static int g_gc_config_inited = 0;
 #endif
 static const char* ts_class_name_of_word(uint32_t w);
-static void ts_mem_stats_prefix_estimate(void);
+static void ts_mem_stats_prefix_estimate(int collected);
 /* TSAOT_MEM_STATS=<level>, at exit (docs/TODO.md, Session 374 (5) and (6)): 1 the cage's resident pages by block state
    and by owner, the cells by kind, size class and class, the ArrayBuffers' bytes and how many of them are resident;
    2 adds arrays by length and allocation site, strings and closures; 3 adds what each isolate holds of its own and
@@ -1813,7 +1813,8 @@ static void ts_mem_stats_dump(void){
   if (!g_cage_base) return;
   const char* ev = getenv("TSAOT_MEM_STATS");
   /* TSAOT_MEM_STATS_GC=1: a full collection of this isolate first, so the walk counts what is alive */
-  { const char* g = getenv("TSAOT_MEM_STATS_GC"); if (g && g[0] == '1') ts_gc_collect(); }
+  int collected = 0;
+  { const char* g = getenv("TSAOT_MEM_STATS_GC"); if (g && g[0] == '1'){ ts_gc_collect(); collected = 1; } }
   int detail = (ev && atoi(ev) >= 2) ? 1 : 0;
   uint32_t front = g_cage_frontier;
   uint64_t st_blks[8] = {0}, pub_blks = 0, unpub_blks = 0;
@@ -2174,7 +2175,7 @@ static void ts_mem_stats_dump(void){
     free(okind); free(ocls); free(ocnt);
   }
 #endif
-  if (ev && atoi(ev) >= 4) ts_mem_stats_prefix_estimate();
+  if (ev && atoi(ev) >= 4) ts_mem_stats_prefix_estimate(collected);
   /* TSAOT_MEM_STATS_PAUSE=<s>: stay that long after the dump, for vmmap or footprint on the process as it ends */
   const char* pause_s = getenv("TSAOT_MEM_STATS_PAUSE");
   if (pause_s && atoi(pause_s) > 0){
@@ -10033,7 +10034,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_slow_impl(ts_gc_header* h, gc_mark_mode m
   else gc_scan_cell_generic(h, mode, depth + 1);
 }
 __attribute__((noinline, cold)) static void gc_mark_check_freed_cold(ts_gc_header* h, uint32_t hw){
-  if (((hw >> 16) & 0xFFu) == GC_GEN_FREED) gc_freed_reached(h);
+  if (((hw >> TS_HDR_WORD_GEN_SHIFT) & 0xFFu) == GC_GEN_FREED) gc_freed_reached(h);
 }
 __attribute__((noinline)) static void gc_mark_visit_slow_young_cell(ts_gc_header* h, int depth){
   uint8_t kind = h->kind;
@@ -10114,12 +10115,12 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
     /* Pack bytes [kind, mark, gen, flags] into one 32-bit load: reject mark!=0, gen!=YOUNG (0),
        and (the isolates) TS_HDR_PUBLISHED in a single test without cold-outlining the live young branch. */
     uint32_t hw;
-    memcpy(&hw, h, 4);
-    if (TS_RT_LIKELY((hw & (0x00FFFF00u | ((uint32_t)GC_YOUNG_FILTER_PUBLISHED << 24))) != 0u)){
-      /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have bit 17 clear; only NONHEAP(2)/FREED(3) set it. */
-      if (TS_RT_UNLIKELY(hw & (2u << 16))) gc_mark_check_freed_cold(h, hw);
+    ts_hdr_load_word(h, hw);
+    if (TS_RT_LIKELY((hw & (TS_HDR_WORD_MARK_GEN | ((uint32_t)GC_YOUNG_FILTER_PUBLISHED << TS_HDR_WORD_FLAGS_SHIFT))) != 0u)){
+      /* TS_GEN_YOUNG=0, TS_GEN_OLD=1 have gen's bit 1 clear; only NONHEAP(2)/FREED(3) set it. */
+      if (TS_RT_UNLIKELY(hw & (2u << TS_HDR_WORD_GEN_SHIFT))) gc_mark_check_freed_cold(h, hw);
 #ifdef TSAOT_RT_STATS
-      if (((hw >> 16) & 0xFFu) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
+      if (((hw >> TS_HDR_WORD_GEN_SHIFT) & 0xFFu) == TS_GEN_OLD) RT_STAT_INC(mark_old_edges);
 #endif
       return;
     }
@@ -19172,15 +19173,19 @@ static void register_class_meta_impl(uint32_t class_id, size_t size, tsv proto, 
     if (w > 0u && w < g_class_proto_by_word_n) g_class_proto_by_word[w] = proto;
   }
 }
-/* TSAOT_MEM_STATS=4: what the live cells would take with an object prefix 8 bytes shorter (docs/cell_header_design.md,
+/* TSAOT_MEM_STATS=4: what the cells would take with an object prefix 8 bytes shorter (docs/cell_header_design.md,
    H3): each cell's request (a class instance's struct, an array's cell with its in-cell elements, a collection's
-   fixed cell, the prefix kinds' known sizes) against its size class now and with 8 fewer bytes. */
-static void ts_mem_stats_prefix_estimate(void){
+   fixed cell, the prefix kinds' known sizes) against its size class now and with 8 fewer bytes. Every slot with a
+   kind is counted, the dead ones among them: a young cell dies unvisited and the old sweep clears its bit alone, so
+   both keep their headers. After the full collection of TSAOT_MEM_STATS_GC=1 the cells whose bit is set are the live
+   ones, reported beside (one isolate: another's cells were not collected and have no bits). */
+static void ts_mem_stats_prefix_estimate(int collected){
   if (!g_cage_base) return;
   enum { K_COMPACT, K_PLAIN, K_ARRAY, K_MAP, K_SET, K_FUNC, K_TYPED, K_OTHEROBJ, K_STRING, K_N };
   static const char* const kn[K_N] = {"class instances", "plain objects", "arrays", "maps", "sets", "functions",
                                       "typed arrays and buffers", "other objects", "strings"};
   uint64_t cells[K_N] = {0}, now[K_N] = {0}, after[K_N] = {0}, unknown[K_N] = {0};
+  uint64_t lcells[K_N] = {0}, lnow[K_N] = {0}, lafter[K_N] = {0};
   uint64_t* cls_save = (uint64_t*)calloc(4096u, sizeof(uint64_t));
   uint64_t* cls_cnt = (uint64_t*)calloc(4096u, sizeof(uint64_t));
   for (uint32_t bi = 0; bi < g_cage_frontier; bi++){
@@ -19220,22 +19225,36 @@ static void ts_mem_stats_prefix_estimate(void){
         case TS_KIND_STRING: kk = K_STRING; break;
         default: kk = K_OTHEROBJ; break;
       }
+      int live = collected && gc_payload_cell_marked((char*)h);
       cells[kk]++; now[kk] += sz;
-      if (!req || req > sz || req < 16u || kk == K_STRING || kk == K_PLAIN || kk == K_OTHEROBJ){ unknown[kk]++; after[kk] += sz; continue; }
-      size_t r8 = req - 8u;
-      uint32_t c8 = g_pclass_size[g_pclass_of[(r8 + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT]];
-      if (c8 > sz) c8 = sz;
+      if (live){ lcells[kk]++; lnow[kk] += sz; }
+      uint32_t c8 = sz;
+      if (!req || req > sz || req < 16u || kk == K_STRING || kk == K_PLAIN || kk == K_OTHEROBJ) unknown[kk]++;
+      else {
+        size_t r8 = req - 8u;
+        c8 = g_pclass_size[g_pclass_of[(r8 + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT]];
+        if (c8 > sz) c8 = sz;
+      }
       after[kk] += c8;
-      if (kk == K_COMPACT && word < 4096u && cls_save && cls_cnt){ cls_save[word] += sz - c8; cls_cnt[word]++; }
+      if (live) lafter[kk] += c8;
+      if (kk == K_COMPACT && c8 < sz && word < 4096u && cls_save && cls_cnt && (live || !collected)){
+        cls_save[word] += sz - c8; cls_cnt[word]++;
+      }
     }
   }
-  uint64_t tn = 0, ta = 0;
-  for (int i = 0; i < K_N; i++){ tn += now[i]; ta += after[i]; }
-  fprintf(stderr, "[mem_stats] prefix -8 B: cells %.1f MB -> %.1f MB (%.1f MB less)\n", tn / 1048576.0, ta / 1048576.0, (tn - ta) / 1048576.0);
+  uint64_t tn = 0, ta = 0, ln = 0, la = 0;
+  for (int i = 0; i < K_N; i++){ tn += now[i]; ta += after[i]; ln += lnow[i]; la += lafter[i]; }
+  fprintf(stderr, "[mem_stats] prefix -8 B: slots with a kind %.1f MB -> %.1f MB (%.1f MB less)\n", tn / 1048576.0, ta / 1048576.0, (tn - ta) / 1048576.0);
   for (int i = 0; i < K_N; i++) if (cells[i])
     fprintf(stderr, "[mem_stats]   %-26s %9llu cells %8.1f MB -> %8.1f MB (%.1f MB less; %llu not estimated)\n", kn[i],
             (unsigned long long)cells[i], now[i] / 1048576.0, after[i] / 1048576.0, (now[i] - after[i]) / 1048576.0,
             (unsigned long long)unknown[i]);
+  if (collected){
+    fprintf(stderr, "[mem_stats] prefix -8 B, live after the collection: %.1f MB -> %.1f MB (%.1f MB less)\n", ln / 1048576.0, la / 1048576.0, (ln - la) / 1048576.0);
+    for (int i = 0; i < K_N; i++) if (lcells[i])
+      fprintf(stderr, "[mem_stats]   %-26s %9llu cells %8.1f MB -> %8.1f MB (%.1f MB less)\n", kn[i],
+              (unsigned long long)lcells[i], lnow[i] / 1048576.0, lafter[i] / 1048576.0, (lnow[i] - lafter[i]) / 1048576.0);
+  }
   if (cls_save && cls_cnt){
     fprintf(stderr, "[mem_stats]   class instances by saving:");
     for (int r = 0; r < 12; r++){
