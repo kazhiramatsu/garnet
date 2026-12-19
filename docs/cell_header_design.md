@@ -813,6 +813,30 @@ word, now the header's, is zero in them. Every access goes through one struct vi
 accessors were all that changed (the emitter's output is the same text as after slice 4); the sizes and offsets are
 asserted.
 
+### Slice 5b as built: a compact class instance's prefix at 8 bytes
+
+`ts_compact_head` is the header alone; arrays, Maps and Sets, which used it as their prefix, take `ts_obj_head` (16
+bytes, as before). A compact class instance has no shape word and no per-kind word:
+
+- its shape is its state bits: `ts_shape_word` builds the word (hidden class NONE), the writers write the state alone
+  (`ts_shape_store` by the kind and the word's compact bit, the others by `TS_HDR_IS_COMPACT_INSTANCE`), and the
+  checking build stops on a plain form or a per-kind word read of such a cell (`TS_BODY_CHECK`);
+- its site is its ordinal (`csite`): its allocators and `gc_site_note` write no 16-bit id, and `ts_cell_site` reads the
+  ordinal and its class's base, 0 without either;
+- its extent is its class's struct size (`ts_compact_instance_bytes`, by the class word with `TS_CLS_RELINKED`
+  masked); the marker's fast path takes an indexed, unrelinked instance's registration without the size test, which
+  its class makes true;
+- the card range is a plain object's: the card helpers, `gc_remember` and the rescan leave every sidecar cell (a
+  compact or a converted instance) whole, and `gc_hdr_unsize` writes no bytes of one;
+- it needs its class word: the emitter makes compact instances with the class index only (`TSAOT_CLASS_INDEX=0`
+  builds sized ones), and `ts_new_compact_impl` stops on a word 0 with fields.
+
+The emitter pads a class struct of 24, 56, 88 or 120 bytes by 8 (`ts_line_pad_`), so that no class spans more
+lines per cell than it did ("Alignment and cache lines"; `TSAOT_LINE_PAD=0` pads none, for the A/B), and asserts
+every class struct 8-byte aligned and sized (`TS_CLASS_LAYOUT_ASSERT`). Checked: the unit tests, the gates, the 444
+fixtures default and under the checking build with a minor collection every 64 allocations. Not yet measured (Kaz):
+the peak, the cycles, the lines per cell of the live census.
+
 ### The review (Session 374)
 
 The first version was reviewed by an agent that did not write it, from the code at `c1def76`. What it found, and

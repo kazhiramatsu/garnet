@@ -2049,10 +2049,14 @@ fn emit_vtables(
     }
 }
 
+/// Compact class instances (an 8-byte prefix, docs/cell_header_design.md H3): their extent and their site's
+/// ordinal come from the class word, so they need the class index; without it (TSAOT_CLASS_INDEX=0) the classes
+/// are sized instances (`ts_sized_head`).
 fn compact_head_enabled() -> bool {
     std::env::var("TSAOT_COMPACT_HEAD")
         .map(|v| v != "0" && v != "false")
         .unwrap_or(true)
+        && class_index_enabled()
 }
 
 fn format_vtable_direct_args(ctx: &Ctx, sig: &DirectSig, argv: &[u32]) -> String {
@@ -2369,9 +2373,29 @@ fn emit_class_layout(s: &mut String, classes: &BTreeMap<u32, &ClassDef>) {
             let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
             let mut cur_off: usize = 0;
             emit_field_chain(w.raw_buf(), cid, classes, &mut seen, &mut cur_off);
+            if compact_head_enabled() && cur_off > 0 {
+                let pad = line_pad_bytes(8 + ((cur_off + 7) & !7));
+                if pad > 0 {
+                    w.line_fmt(format_args!("char ts_line_pad_[{}];", pad));
+                }
+            }
         });
     }
+    for &cid in &order {
+        w.line_fmt(format_args!("TS_CLASS_LAYOUT_ASSERT({});", struct_name(cid)));
+    }
     w.blank();
+}
+
+/// The bytes a compact class instance's struct is padded by, so that its size spans no more cache lines than eight
+/// bytes more would (docs/cell_header_design.md, "Alignment and cache lines"): a cell sits at a multiple of its size
+/// class from a 64-byte-aligned block, and the sizes of 24 mod 32 up to 128 (24, 56, 88, 120) touch more lines per
+/// cell on average than eight bytes more (1.25 against 1.0 at 24, 1.75 against 1.0 at 56, 2.25 against 2.0 at 88,
+/// 2.75 against 2.0 at 120). `TSAOT_LINE_PAD=0` pads none (for the A/B).
+fn line_pad_bytes(total: usize) -> usize {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ENABLED.get_or_init(|| !matches!(std::env::var("TSAOT_LINE_PAD").as_deref(), Ok("0") | Ok("false") | Ok("no") | Ok("off")));
+    if on && total <= 128 && total % 32 == 24 { 8 } else { 0 }
 }
 fn emit_field_chain(
     s: &mut String,

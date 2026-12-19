@@ -2343,17 +2343,18 @@ void ts_value_check_failed(const char* what, tsv v){
    a card window). Every write of the range goes through these three, which
    leave a sized instance's bytes alone (docs/cell_header_design.md; the
    header gate, tests/header_bytes_gate.sh, rejects any other). */
+#define GC_CARDS_OF(h) ((h)->kind == TS_KIND_OBJECT && !((h)->flags & (TS_HDR_SIZED | TS_HDR_SIDECAR)))
 static inline void gc_cards_all(ts_gc_header* h){
-  if (h->kind == TS_KIND_OBJECT && !(h->flags & TS_HDR_SIZED)) ts_kw_set_spare(h, 0xFF);
+  if (GC_CARDS_OF(h)) ts_kw_set_spare(h, 0xFF);
 }
 static inline void gc_cards_reset(ts_gc_header* h){
-  if (h->kind == TS_KIND_OBJECT && !(h->flags & TS_HDR_SIZED)) ts_kw_set_spare(h, 0);
+  if (GC_CARDS_OF(h)) ts_kw_set_spare(h, 0);
 }
 /* Merge a slot's card (eight slots per card, fifteen cards covered) into the
    dirty range: high nibble first card, low nibble end card (exclusive),
    0xFF every slot. */
 static inline void gc_cards_merge(ts_gc_header* h, uint32_t slot){
-  if (h->kind != TS_KIND_OBJECT || (h->flags & TS_HDR_SIZED)) return;
+  if (!GC_CARDS_OF(h)) return;
   uint32_t card = slot >> 3;
   uint8_t cur = ts_kw_spare(h);
   if (card >= 15u || cur == 0xFF){
@@ -2370,7 +2371,7 @@ static inline void gc_cards_merge(ts_gc_header* h, uint32_t slot){
    stays in the remembered set for exactly one cycle: the bit is a flag. */
 static void gc_remember(ts_gc_header* h){
   if (!h || ts_hdr_gen(h) != TS_GEN_OLD) return;
-  if (h->kind == TS_KIND_OBJECT && ts_kw_spare(h) == 0) gc_cards_all(h); /* no range known: every slot */
+  if (GC_CARDS_OF(h) && ts_kw_spare(h) == 0) gc_cards_all(h); /* no range known: every slot */
   else if (h->kind == TS_KIND_ARRAY){
     ts_array* a = (ts_array*)h;
     if (!(ts_kw_spare(h) & TS_ARRAY_DIRTY_ALL) && (ts_array_sparse(a) || a->data == a->inline_data || a->inline_data[0] == 0))
@@ -2809,23 +2810,15 @@ void ts_register_class_sites(const uint16_t* base_by_word, uint32_t n){
   g_class_site_base = base_by_word; g_class_site_base_n = n;
 }
 /* A cell's allocation site where the collector does not know its kind (promotion, the old sweep): the kinds
-   that carry one are listed (a compact instance by its ordinal, a plain object, a sized instance and an array by
-   the 16-bit id), and every other kind has none. A compact instance keeps the 16-bit id too until the prefix
-   shrinks (slice 5), which the checking build compares; an instance without its class's block (TSAOT_CLASS_INDEX=0,
-   a converted one) reads it. */
+   that carry one are listed (a compact instance by its ordinal and its class's block, a plain object, a sized
+   instance and an array by the 16-bit id in their bodies), and every other kind has none (a string's bytes there
+   are its hash). A compact instance without an ordinal (a converted one, the runtime's allocations without a site)
+   has none. */
 static inline uint16_t ts_cell_site(const ts_gc_header* h){
   if (h->kind == TS_KIND_OBJECT){
-    const ts_compact_head* ch = (const ts_compact_head*)h;
-    uint32_t ord = ts_hdr_csite(h);
-    if (ord && ts_shape_compact(ch)){
-      uint32_t w = ts_obj_cls(ch) & ~TS_CLS_RELINKED;
-      if (w < g_class_site_base_n){
-        uint16_t id = (uint16_t)(g_class_site_base[w] + ord);
-#ifdef TS_VALUE_CHECK
-        if (id != ts_kw_site(h)) ts_abort_msg("TS_VALUE_CHECK: a compact instance's site ordinal does not name its site");
-#endif
-        return id;
-      }
+    if (TS_HDR_IS_COMPACT_INSTANCE(h)){
+      uint32_t ord = ts_hdr_csite(h), w = ts_obj_cls(h) & ~TS_CLS_RELINKED;
+      return (ord && w < g_class_site_base_n) ? (uint16_t)(g_class_site_base[w] + ord) : 0u;
     }
     return ts_kw_site(h);
   }
@@ -2885,7 +2878,8 @@ static inline int gc_site_tenured(uint32_t site){
   return as && as[site].state == TS_SITE_TENURED;
 }
 static inline tsv gc_site_note(tsv v, uint32_t site){
-  ts_cell_set_site(((ts_gc_header*)ts_ptr(v)), (uint16_t)site);
+  ts_gc_header* sh_ = (ts_gc_header*)ts_ptr(v);
+  if (!TS_HDR_IS_COMPACT_INSTANCE(sh_)) ts_cell_set_site(sh_, (uint16_t)site);
   ts_alloc_site* as = g_alloc_sites;
   if (as){ as[site].allocs++; TS_SITE_STAT_TOTAL(&as[site]); }
   return v;
@@ -4306,6 +4300,8 @@ tsv ts_new_sized_site(size_t size, uint32_t site, tsv proto){
    prototype (indexed by `cls_word` in g_class_proto_by_word). */
 static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_override, gc_pclass* old_classes){
   (void)ts_compact_extent_words(size);
+  /* its extent and its site come from its class word (TSAOT_CLASS_INDEX=0 builds sized instances) */
+  if (TS_RT_UNLIKELY(cls_word == 0u && size > sizeof(ts_compact_head))) ts_abort_msg("a compact class instance without a class word");
   if (size == sizeof(ts_compact_head) && g_empty_class_plain){
     tsv def_proto = ts_class_default_proto_of_word(cls_word);
     tsv eff_proto = ts_is_undef(proto_override) ? def_proto : proto_override;
@@ -4324,7 +4320,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
     ch = (ts_compact_head*)(TS_RT_UNLIKELY(large) ? gc_alloc_large_young(size)
                             : gc_small_cell(GC_CELL_RUNS_ZEROED ? g_cclass_sized : g_cclass, size, 0));
     ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, TS_GEN_YOUNG); ch->h.flags = 0;
-    ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
+    ts_compact_set_site(&ch->h, 0, 0);
     ts_hdr_init_compact(&ch->h, size);
     ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
     if (TS_RT_UNLIKELY(((g_young_log_kinds >> TS_KIND_OBJECT) & 1u) || large)) gc_young_log_once(&ch->h);
@@ -4332,7 +4328,7 @@ static tsv ts_new_compact_impl(size_t size, uint32_t cls_word, tsv proto_overrid
   } else {
     ch = (ts_compact_head*)gc_alloc_pretenured_from(old_classes, size, TS_KIND_OBJECT);
     if (old_classes == g_cclass_old_sized){
-      ch->h.flags = 0; ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
+      ch->h.flags = 0; ts_compact_set_site(&ch->h, 0, 0);
     }
     ts_hdr_init_compact(&ch->h, size);
     ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
@@ -4380,7 +4376,7 @@ static TS_RT_SLOW_CALL tsv ts_new_compact_site_slow(size_t size, uint32_t site, 
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, TS_GEN_OLD); ch->h.flags = 0;
-      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
+      ts_compact_set_site(&ch->h, (uint16_t)site, ord);
       ts_hdr_init_compact(&ch->h, size);
       ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       s->allocs++; TS_SITE_STAT_TOTAL(s);
@@ -4411,7 +4407,7 @@ tsv ts_new_compact_site(size_t size, uint32_t site, uint32_t cls_word, uint32_t 
         }
         ts_compact_head* ch = (ts_compact_head*)p;
         ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
-        ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
+        ts_compact_set_site(&ch->h, (uint16_t)site, ord);
         ts_hdr_init_compact(&ch->h, size);
         ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
         if (s && site){ s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -10345,7 +10341,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_common_props_impl(ts_object* o, gc_mark_mode mo
      0xFF (every slot) scan everything, as does a sized instance (its header
      byte is its extent's; docs/cell_header_design.md). */
   if (gc_marking_young(mode) && ts_hdr_gen(&o->h) == TS_GEN_OLD && o->h.kind == TS_KIND_OBJECT){
-    uint8_t r = (o->h.flags & TS_HDR_SIZED) ? 0xFF : ts_kw_spare(&o->h);
+    uint8_t r = (o->h.flags & (TS_HDR_SIZED | TS_HDR_SIDECAR)) ? 0xFF : ts_kw_spare(&o->h);
     if (r != 0 && r != 0xFF){
       first = (uint32_t)(r >> 4) << 3;
       end = (uint32_t)(r & 0xF) << 3;
@@ -19310,6 +19306,14 @@ static void ts_mem_stats_prefix_estimate(int collected){
   }
   free(cls_save); free(cls_cnt);
 }
+/* A compact class instance's extent: its allocation class's struct size, by its class word (a relinked
+   instance's layout is still its allocation class's), the header alone for a class the registry does not know. */
+size_t ts_compact_instance_bytes(const ts_object* o){
+  uint32_t w = ts_obj_cls(o) & ~TS_CLS_RELINKED;
+  uint32_t c = (w && w < g_class_of_word_n) ? g_class_of_word[w] : 0u;
+  if (c && c - 1u < g_class_meta_cap && g_class_size && g_class_nfields[c - 1u]) return g_class_size[c - 1u];
+  return sizeof(ts_compact_head);
+}
 void ts_register_class_meta(uint32_t class_id, size_t size, tsv proto, ts_class_field* fields, int nfields){
   register_class_meta_impl(class_id, size, proto, fields, nfields, 0);
 }
@@ -20075,7 +20079,8 @@ TS_RT_ALWAYS_INLINE ts_class_reg* class_reg_for_sized_in(ts_object* o){
   uint32_t w = ts_obj_cls(o);
   if (TS_RT_LIKELY(w != 0 && !(w & TS_CLS_RELINKED) && w < g_class_reg_by_word_n)){
     ts_class_reg* r = g_class_reg_by_word[w];
-    if (TS_RT_LIKELY((uintptr_t)r > (uintptr_t)CLASS_REG_NONE)) return ts_obj_sized_bytes(o) >= r->min_size ? r : NULL;
+    if (TS_RT_LIKELY((uintptr_t)r > (uintptr_t)CLASS_REG_NONE))
+      return (ts_obj_is_compact_instance(o) || ts_obj_sized_bytes(o) >= r->min_size) ? r : NULL;
   }
   return class_reg_for_sized(o);
 }
@@ -21733,6 +21738,7 @@ tsv ts_delete_dynamic_strict(tsv obj, tsv keyv, const uint32_t* method_pairs, ui
    old cell's is marked whole after). */
 static inline void gc_hdr_unsize(ts_gc_header* h){
   h->flags &= (uint8_t)~TS_HDR_SIZED;
+  if (TS_HDR_IS_COMPACT_INSTANCE(h)) return;
   ts_kw_set_cap(h, 0);
   ts_kw_set_spare(h, 0);
 }

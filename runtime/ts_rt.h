@@ -580,12 +580,12 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
    the kinds' helpers say it: ts_array_front, gc_cards_*, ts_hdr_init_sized and the like). Macros over the fields
    for now. ts_cell_site is a cell's allocation site where the reader does not know its kind (the collector's
    survival counts), ts_cell_set_site the site a runtime allocator notes on a cell of any kind (gc_site_note). */
-#define ts_kw_clear(h) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_KWORD_FIELD = 0))
-#define ts_kw_site(h) (TS_OBJ_HEAD(h)->kw.TS_HDR_SITE_FIELD)
+#define ts_kw_clear(h) ((void)(TS_BODY_CHECK(h), TS_OBJ_HEAD(h)->kw.TS_HDR_KWORD_FIELD = 0))
+#define ts_kw_site(h) (TS_BODY_CHECK(h), TS_OBJ_HEAD(h)->kw.TS_HDR_SITE_FIELD)
 #define ts_kw_set_site(h, s) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SITE_FIELD = (s)))
-#define ts_kw_cap(h) (TS_OBJ_HEAD(h)->kw.TS_HDR_CAP_FIELD)
+#define ts_kw_cap(h) (TS_BODY_CHECK(h), TS_OBJ_HEAD(h)->kw.TS_HDR_CAP_FIELD)
 #define ts_kw_set_cap(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_CAP_FIELD = (v)))
-#define ts_kw_spare(h) (TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD)
+#define ts_kw_spare(h) (TS_BODY_CHECK(h), TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD)
 #define ts_kw_set_spare(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD = (v)))
 #define ts_kw_or_spare(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD |= (v)))
 #define ts_kw_and_spare(h, v) ((void)(TS_OBJ_HEAD(h)->kw.TS_HDR_SPARE_FIELD &= (v)))
@@ -593,7 +593,7 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
 /* A compact class instance's site, which its allocators write: the runtime id, and the site's ordinal among its
    class's sites (docs/cell_header_design.md, H3), whose block of ids the generated code registers
    (ts_register_class_sites): the id is the class's base plus the ordinal. The collector reads ts_cell_site (ts_rt.c). */
-#define ts_compact_set_site(h, s, ord) ((void)(ts_kw_set_site(h, s), (h)->TS_HDR_CSITE_FIELD = (uint8_t)(ord)))
+#define ts_compact_set_site(h, s, ord) ((void)((void)(s), (h)->TS_HDR_CSITE_FIELD = (uint8_t)(ord)))
 #define ts_hdr_csite(h) ((h)->TS_HDR_CSITE_FIELD)
 void ts_register_class_sites(const uint16_t* base_by_word, uint32_t n);
 /* The minor collection's filter (ts_rt.c, the young marker's visit) loads the first four bytes as one
@@ -811,15 +811,21 @@ enum { TS_SHAPE_NONE = 0, TS_SHAPE_EMPTY = 1, TS_SHAPE_MAX = (1u << 27) - 1u };
    a collection), as obj_map_plain is to obj_map; ts_shape_integrity_plain the integrity bits from that word, for
    the plain stores, which have loaded it for their probe. The writers write both copies; the checking build
    (TS_VALUE_CHECK) compares them at each test of a bit. */
+/* A compact class instance (kind OBJECT with the compact bit), the cell without a shape word: arrays, Maps and Sets
+   carry the compact bit too and keep their word, so a test of the bit alone does not say it. */
+#define TS_HDR_IS_COMPACT_INSTANCE(h) ((h)->kind == TS_KIND_OBJECT && ((h)->TS_HDR_STATE_FIELD & TS_STATE_COMPACT))
 #ifdef TS_VALUE_CHECK
 TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_abort_msg(const char* m);
+/* the plain forms and the per-kind word are a body's: never a compact instance's */
+#define TS_BODY_CHECK(h) (TS_HDR_IS_COMPACT_INSTANCE(h) ? ts_abort_msg("TS_VALUE_CHECK: a compact instance's body read as a shape or per-kind word") : (void)0)
 static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
   if (TS_RT_UNLIKELY((h->TS_HDR_STATE_FIELD & TS_STATE_OBJ_BITS) != TS_STATE_OF_SHAPE(w)))
     ts_abort_msg("TS_VALUE_CHECK: a cell's state bits and its shape word's disagree");
 }
-#define TS_SHAPE_MIRROR(o) ts_shape_mirror_check(&(o)->h, TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
+#define TS_SHAPE_MIRROR(o) (TS_HDR_IS_COMPACT_INSTANCE(&(o)->h) ? (void)0 : ts_shape_mirror_check(&(o)->h, TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD))
 #else
 #define TS_SHAPE_MIRROR(o) ((void)0)
+#define TS_BODY_CHECK(h) ((void)0)
 #endif
 #define ts_shape_state_bits(o, m) (TS_SHAPE_MIRROR(o), (uint32_t)((o)->h.TS_HDR_STATE_FIELD & TS_STATE_OF_SHAPE(m)) << 24)
 #define ts_shape_compact(o) ts_shape_state_bits(o, TS_SHAPE_COMPACT_BIT)
@@ -827,10 +833,16 @@ static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
 #define ts_shape_frozen(o) ts_shape_state_bits(o, TS_OBJ_FROZEN_BIT)
 #define ts_shape_integrity(o) (TS_SHAPE_MIRROR(o), (uint32_t)((o)->h.TS_HDR_STATE_FIELD >> 5))
 #define ts_shape_bits(o, m) ts_shape_state_bits(o, m)   /* several of the compact, ext and integrity bits */
-#define ts_shape_integrity_plain(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD >> 29)
-#define ts_shape_id(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD & TS_SHAPE_MAX)
-#define ts_shape_word(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
-#define ts_shape_word_plain(o) (TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
+#define ts_shape_integrity_plain(o) (TS_BODY_CHECK(&(o)->h), TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD >> 29)
+/* the whole word: a compact class instance's from its state bits, with the hidden class NONE */
+static inline uint32_t ts_shape_word_of(const ts_gc_header* h){
+  if (TS_HDR_IS_COMPACT_INSTANCE(h)) return (uint32_t)(h->TS_HDR_STATE_FIELD & TS_STATE_OBJ_BITS) << 24;
+  return ((const ts_obj_head*)(const void*)h)->TS_OBJ_SHAPE_FIELD;
+}
+#define ts_shape_word(o) ts_shape_word_of(&(o)->h)
+#define ts_shape_id(o) (ts_shape_word(o) & TS_SHAPE_MAX)
+#define ts_shape_word_plain(o) (TS_BODY_CHECK(&(o)->h), TS_OBJ_HEAD(o)->TS_OBJ_SHAPE_FIELD)
+#define ts_shape_id_plain(o) (ts_shape_word_plain(o) & TS_SHAPE_MAX)
 /* An object prefix's class word (the interval index, TS_CLS_PROTO, TS_CLS_RELINKED), read and written through
    these alone (H3 moves it into the header's bytes 4-7, one struct view for every kind). Macros for now. */
 #define ts_obj_cls(o) (((ts_gc_header*)(void*)(o))->TS_OBJ_CLS_FIELD)
@@ -838,19 +850,23 @@ static inline void ts_shape_mirror_check(const ts_gc_header* h, uint32_t w){
 #define ts_obj_or_cls(o, b) ((void)(((ts_gc_header*)(void*)(o))->TS_OBJ_CLS_FIELD |= (b)))
 /* A compact class instance (kind OBJECT with the compact bit): the cell H3 gives no shape word. Arrays, Maps and
    Sets carry the compact bit too and keep their word, so a test of the bit alone does not say it. */
-#define ts_obj_is_compact_instance(o) ((o)->h.kind == TS_KIND_OBJECT && ts_shape_compact(o))
+#define ts_obj_is_compact_instance(o) TS_HDR_IS_COMPACT_INSTANCE(&(o)->h)
 /* writes: the whole word (a new cell's, a hidden class's change) and its bits into the state byte; the hidden
    class alone (the state bits stay); bits set (the ext bit, the integrity bits) and cleared, in both copies */
-#define ts_shape_store(o, w) ({ __typeof__(o) _so = (o); uint32_t _sw = (uint32_t)(w); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD = _sw; \
+#define ts_shape_store(o, w) ({ __typeof__(o) _so = (o); uint32_t _sw = (uint32_t)(w); \
+    if (!(_so->h.kind == TS_KIND_OBJECT && (_sw & TS_SHAPE_COMPACT_BIT))) TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD = _sw; \
     _so->h.TS_HDR_STATE_FIELD = (uint8_t)((_so->h.TS_HDR_STATE_FIELD & TS_STATE_GC_BITS) | TS_STATE_OF_SHAPE(_sw)); (void)0; })
-#define ts_shape_set_id(o, id) ({ __typeof__(o) _so = (o); \
+#define ts_shape_set_id(o, id) ({ __typeof__(o) _so = (o); if (!TS_HDR_IS_COMPACT_INSTANCE(&_so->h)) \
     TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD = (TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD & ~TS_SHAPE_MAX) | ((uint32_t)(id) & TS_SHAPE_MAX); (void)0; })
-#define ts_shape_set_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD |= _sb; \
+#define ts_shape_set_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); \
+    if (!TS_HDR_IS_COMPACT_INSTANCE(&_so->h)) TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD |= _sb; \
     _so->h.TS_HDR_STATE_FIELD |= TS_STATE_OF_SHAPE(_sb); (void)0; })
-#define ts_shape_clear_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD &= ~_sb; \
+#define ts_shape_clear_bits(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); \
+    if (!TS_HDR_IS_COMPACT_INSTANCE(&_so->h)) TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD &= ~_sb; \
     _so->h.TS_HDR_STATE_FIELD &= (uint8_t)~TS_STATE_OF_SHAPE(_sb); (void)0; })
 /* a shared publish walker's set of bits in a cell it has claimed (the state byte atomically: ts_hdr_claim_mark) */
-#define ts_shape_set_bits_shared(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD |= _sb; \
+#define ts_shape_set_bits_shared(o, b) ({ __typeof__(o) _so = (o); uint32_t _sb = (uint32_t)(b); \
+    if (!TS_HDR_IS_COMPACT_INSTANCE(&_so->h)) TS_OBJ_HEAD(_so)->TS_OBJ_SHAPE_FIELD |= _sb; \
     ts_hdr_state_or_shared(&_so->h, TS_STATE_OF_SHAPE(_sb)); (void)0; })
 /* Shape-owned key and attribute vectors (object_model_v2_design.md, slice
    A2b). A shaped object (shape != 0) stores only values, 8 bytes each; its
@@ -1096,20 +1112,22 @@ _Static_assert(offsetof(ts_sized_head, proto) == offsetof(ts_obj_common, proto) 
                offsetof(ts_obj_common, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_head, TS_OBJ_SHAPE_FIELD) &&
                offsetof(ts_obj_common, kw) == offsetof(ts_obj_head, kw),
                "the prefixes share the header (and its class word), the shape word, the per-kind word and the prototype");
-/* A compact class instance's prefix (16 bytes): the header (its class word at bytes 4-7), the shape word and the
-   per-kind word at the same offsets as ts_obj_common / ts_sized_head (ts_obj_head). Its default prototype
+/* A compact class instance's prefix (8 bytes): the header alone, its class word at bytes 4-7; its shape is its
+   state bits (no shape word: ts_shape_word builds one with the hidden class NONE), its site the header's ordinal
+   (csite), its extent its class's struct size (the registry). Arrays, Maps and Sets keep the 16-byte prefix
+   (ts_obj_head). Its default prototype
    is looked up by `cls` and any rare own dynamic properties or custom prototype
    live in the compact extension side table (guarded by TS_SHAPE_HAS_EXT_BIT). */
 typedef struct __attribute__((aligned(8))) ts_compact_head {
   ts_gc_header h;
-  uint32_t TS_OBJ_SHAPE_FIELD;
-  ts_kword kw;
 } ts_compact_head;
-_Static_assert(sizeof(ts_compact_head) == 16 && _Alignof(ts_compact_head) == 8,
-               "a compact class instance's prefix is 16 bytes, 8-byte aligned");
-_Static_assert(offsetof(ts_compact_head, TS_OBJ_SHAPE_FIELD) == offsetof(ts_obj_head, TS_OBJ_SHAPE_FIELD) &&
-               offsetof(ts_compact_head, kw) == offsetof(ts_obj_head, kw) && sizeof(ts_obj_head) == 16,
-               "the compact prefix shares the header, the shape word and the per-kind word");
+/* (aligned: a class of int32 fields alone would otherwise make a 4-aligned stack instance, docs/cell_header_design.md,
+   "Alignment and cache lines") */
+_Static_assert(sizeof(ts_compact_head) == 8 && _Alignof(ts_compact_head) == 8,
+               "a compact class instance's prefix is 8 bytes, 8-byte aligned");
+_Static_assert(sizeof(ts_obj_head) == 16, "every other object kind's prefix starts with 16 bytes");
+/* every generated class struct: 8-byte aligned and sized, its 8-byte fields at multiples of 8 */
+#define TS_CLASS_LAYOUT_ASSERT(T) _Static_assert(_Alignof(T) == 8 && sizeof(T) % 8 == 0, #T ": a class struct is 8-byte aligned and sized")
 /* An object's property map. Any object: obj_map, which for a sidecar object
    without a sidecar yet answers the shared empty map (read-only memory: a
    write through it faults; writers take obj_map_w). Only kinds whose map
@@ -1185,9 +1203,10 @@ static inline int ts_obj_is_sized(const ts_object* o){
 /* A sized instance's struct bytes, the ts_object header included: its
    extent words after the header (inline_cap low, hdr_spare high). Exact,
    as the allocation's size was: layouts and the location cache compare it. */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) size_t ts_compact_instance_bytes(const ts_object* o);
 static inline size_t ts_obj_sized_bytes(const ts_object* o){
-  size_t head = (ts_shape_compact(o)) ? sizeof(ts_compact_head) : sizeof(ts_sized_head);
-  return head + sizeof(tsv) * ((size_t)ts_kw_cap(&o->h) | (size_t)ts_kw_spare(&o->h) << 8);
+  if (ts_obj_is_compact_instance(o)) return ts_compact_instance_bytes(o);
+  return sizeof(ts_sized_head) + sizeof(tsv) * ((size_t)ts_kw_cap(&o->h) | (size_t)ts_kw_spare(&o->h) << 8);
 }
 /* The extent the two header bytes can describe: 65,535 words after the
    class instance's prefix (module records are the largest classes: 2,428
@@ -1223,8 +1242,8 @@ static inline void ts_hdr_init_sized(ts_gc_header* h, size_t bytes){
   h->flags |= (uint8_t)(words ? TS_HDR_SIDECAR | TS_HDR_SIZED : TS_HDR_SIDECAR);
 }
 static inline void ts_hdr_init_compact(ts_gc_header* h, size_t bytes){
-  (void)ts_compact_extent_words(bytes);
-  ts_hdr_init_sized(h, bytes + (sizeof(ts_sized_head) - sizeof(ts_compact_head)));
+  size_t words = ts_compact_extent_words(bytes);
+  h->flags |= (uint8_t)(words ? TS_HDR_SIDECAR | TS_HDR_SIZED : TS_HDR_SIDECAR);
 }
 /* A typed class-field access (a struct offset) must take ts_get / ts_set for a
    receiver without the sized-instance layout: a Proxy, a plain object relinked
@@ -1901,7 +1920,7 @@ typedef struct ts_array {
        bit  3:    TS_ARRAY_DIRTY_ALL (scan all elements on minor GC)
      When dense and external (data != inline_data), inline_data[0] holds the exact minor-GC dirty
      card range [first, end) packed as two uint32_t words (64 elements/card, zero overflow). */
-  ts_compact_head o;
+  ts_obj_head o;
   tsv* data; uint32_t len, cap;   /* element fast path */
   tsv inline_data[TS_ARRAY_INLINE_CAP];             /* avoids a second malloc for small arrays */
 } ts_array;
@@ -2173,7 +2192,7 @@ static inline int ts_is_undefined_fast(tsv v){ return ts_is_undef(v); }
    slots to dense positions and holds no tsv, so the collector ignores it.
    Small maps (few live entries) skip the index and probe linearly. */
 typedef struct ts_map {
-  ts_compact_head o;   /* compact prefix (16B): default proto is Map/WeakMap.prototype */
+  ts_obj_head o;   /* compact prefix (16B): default proto is Map/WeakMap.prototype */
   tsv* keys;           /* single contiguous buffer: keys[cap], vals[cap], hashes[cap] */
   uint32_t* index;     /* when !is_direct: hash slots (0=empty, 1=tombstone, else dense idx+2
                           under mask and hash bits above it); when is_direct: direct[key] =
@@ -2212,7 +2231,7 @@ typedef struct ts_regexp {
    iter-order state bits (`TS_SET_WEAK_BIT` / `TS_SET_ITER_BIT` / `TS_SET_ITER_TABLE_BIT`). */
 enum { TS_SET_WEAK_BIT = 1u, TS_SET_ITER_BIT = 2u, TS_SET_ITER_TABLE_BIT = 4u };
 typedef struct ts_set_t {
-  ts_compact_head o;   /* compact prefix (16B): default proto is Set/WeakSet.prototype */
+  ts_obj_head o;   /* compact prefix (16B): default proto is Set/WeakSet.prototype */
   tsv* elems;          /* single contiguous buffer: elems[cap], hashes[cap] */
   union {
     uint32_t* index;   /* active when index_cap != 0: slot words as in ts_map */
@@ -2747,7 +2766,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
-      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site, ord);
+      ts_compact_set_site(&ch->h, (uint16_t)site, ord);
       ts_hdr_init_compact(&ch->h, size);
       ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -2772,7 +2791,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_init_state(&ch->h, (uint8_t)old); ch->h.flags = 0;
-      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0, 0);
+      ts_compact_set_site(&ch->h, 0, 0);
       ts_hdr_init_compact(&ch->h, size);
       ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       return ts_obj(ch);
