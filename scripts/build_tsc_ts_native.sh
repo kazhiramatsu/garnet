@@ -43,6 +43,24 @@ export TSAOT_FROZEN_CLASSES="${TSAOT_FROZEN_CLASSES:-1}"
 mkdir -p "${2:-$ROOT/build/tsc_ts_native}"
 WORK="$(cd "${2:-$ROOT/build/tsc_ts_native}" && pwd)"
 SOURCE="$WORK/source"
+PATCHES=()
+# TSAOT_TSC_TS_REUSE=<an earlier build's work directory>: take its emitted units as they are and build
+# the rest again (the runtime, the regexp and fetch objects, the link), for a change to the runtime alone:
+# no copy of the sources, no export, no emit (the units' objects come from the unit cache). The build
+# records the earlier build's checkout and patches.
+REUSE="${TSAOT_TSC_TS_REUSE:-}"
+if [[ -n "$REUSE" ]]; then
+  REUSE="$(cd "$REUSE" && pwd)"
+  [[ -f "$REUSE/units/prog.h" && -f "$REUSE/units.order" ]] || { echo "TSAOT_TSC_TS_REUSE: $REUSE has no emitted units" >&2; exit 1; }
+  [[ "$REUSE" != "$WORK" ]] || { echo "TSAOT_TSC_TS_REUSE: the work directory is the reused build" >&2; exit 1; }
+  [[ ! -e "$WORK/units" ]] || { echo "Refusing to overwrite the existing units of $WORK" >&2; exit 1; }
+  mkdir -p "$WORK/units"
+  cp "$REUSE"/units/*.c "$REUSE"/units/*.h "$WORK/units/"
+  cp "$REUSE/units.order" "$WORK/units.order"
+  while IFS= read -r p; do [[ -n "$p" ]] && PATCHES+=("$p"); done < <(python3 -c 'import json,sys; [print(p) for p in json.load(open(sys.argv[1])).get("tsc_ts_patches", [])]' "$REUSE/build.json")
+  UNITS=1; MAIN_C="$WORK/units/data.c"; MARKERS_C="$WORK/units/prog.h"; SOURCE="$REUSE/source"
+  echo "[tsc-ts] reusing the units of $REUSE"
+else
 python3 - "$PKG" "$SOURCE" "$ROOT" <<'PY'
 import os, pathlib, shutil, sys
 pkg, source, repo = map(pathlib.Path, sys.argv[1:])
@@ -109,6 +127,7 @@ else
   "$ROOT/analyzer/target/release/tsaot" "$WORK/program.json" emit > "$WORK/tsc-ts.c"
   MAIN_C="$WORK/tsc-ts.c"; MARKERS_C="$WORK/tsc-ts.c"
 fi
+fi   # TSAOT_TSC_TS_REUSE
 python3 - "$MAIN_C" "$UNITS" <<'PY'
 import json, os, pathlib, re, sys
 file = pathlib.Path(sys.argv[1])
