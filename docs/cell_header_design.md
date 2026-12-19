@@ -637,7 +637,7 @@ and `TSAOT_ARENA_CHECK=1`; from slice 5b an ASan run (header-only stack instance
 emitter's selfhost build; tsc-ts's 25 comparisons (`tsc_ts_up_same.sh`), its instructions and cycles on one thread,
 and its peak in the three shapes on five projects; the walk above against the measured peak.
 
-### Slice 1 as built: mark, gen and the shape word
+### Slice 1 as built: mark, gen, the shape word and the per-kind word
 
 Every access to `mark` and `gen` by name in the runtime (187 sites in `ts_rt.c`, `ts_rt.h` and `node_host.c`, 16 in
 its tests) goes through `ts_hdr_mark`, `ts_hdr_gen`, their setters and `ts_hdr_claim_mark` (the shared publish
@@ -662,6 +662,15 @@ array), the writes (`ts_shape_store`, `_set_bits`, `_clear_bits`: 33) and the la
 accessors and names the non-heap generation (`TS_GEN_NONHEAP`, not 2). `TS_HDR_ACCESSORS_ONLY` hides the member too.
 The code is the same: `ts_rt.c`'s disassembly in the four builds, and the 18 conformance programs whose generated C
 changed (38 class fixtures, default and stack-check emission) compile to the same objects.
+
+The header's per-kind word (`pin_word`, `spare`, `inline_cap`, `hdr_spare`: 79 sites in the runtime, 8 in its tests)
+goes through `ts_kw_*` (clear, the site, the two bytes, their writes), which is all slice 5a moves into the body of
+every kind that keeps the word; where the kind's meaning matters the kinds' helpers already said it (`ts_array_front`,
+`gc_cards_*`, `ts_hdr_init_sized`, `ts_set_is_weak`) and now say it through these. The readers that do not know a
+cell's kind, the collector's survival counts, read `ts_cell_site`; `gc_site_note` writes `ts_cell_set_site`; the compact
+instances' allocators `ts_compact_set_site`: the three that slice 4 makes dispatch. `tests/header_bytes_gate.sh` keeps
+the byte writes to its helpers by the accessors' names. The code is the same in the five builds compared (the four
+above and the statistics build without isolates).
 
 ### The review (Session 374)
 

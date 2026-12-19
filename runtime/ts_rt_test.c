@@ -2223,7 +2223,7 @@ int main(){
       tsv x = ts_new_sized_site(size, site, proto);
       if (i == 0)   /* before anything else allocates (the stress gate collects at every allocation) */
         young_first = ts_hdr_gen((ts_gc_header*)ts_ptr(x)) == TS_GEN_YOUNG
-          && ((ts_gc_header*)ts_ptr(x))->spare == site
+          && ts_kw_site(((ts_gc_header*)ts_ptr(x))) == site
           && ts_strict_eq(((ts_object*)ts_ptr(x))->proto, proto);
       ts_gc_root(&x);
       ts_array_push(keep, x);
@@ -2307,7 +2307,7 @@ int main(){
     const size_t w300 = sizeof(ts_sized_head) + 300u * sizeof(tsv);
     tsv small = ts_new_sized(w3); ts_gc_root(&small);
     ts_object* so = (ts_object*)ts_ptr(small);
-    int small_ok = ts_obj_is_sized(so) && so->h.inline_cap == 3u && so->h.hdr_spare == 0u
+    int small_ok = ts_obj_is_sized(so) && ts_kw_cap(&so->h) == 3u && ts_kw_spare(&so->h) == 0u
       && ts_obj_sized_bytes(so) == w3 && ts_shape_word(so) == TS_SHAPE_NONE;
     tsv header_only = ts_new_sized(sizeof(ts_sized_head)); ts_gc_root(&header_only);
     int header_only_ok = !ts_obj_is_sized((ts_object*)ts_ptr(header_only));
@@ -2317,7 +2317,7 @@ int main(){
     ts_hdr_init_sized(&stack_cells[0].o.h, sizeof(ts_sized_head));
     ts_hdr_init_sized(&stack_cells[1].o.h, sizeof(ts_sized_head) + 2u * sizeof(tsv));
     header_only_ok = header_only_ok && !ts_obj_is_sized((ts_object*)&stack_cells[0].o)
-      && ts_obj_is_sized((ts_object*)&stack_cells[1].o) && stack_cells[1].o.h.inline_cap == 2u
+      && ts_obj_is_sized((ts_object*)&stack_cells[1].o) && ts_kw_cap(&(stack_cells[1].o.h)) == 2u
       && (stack_cells[0].o.h.flags & TS_HDR_SIDECAR) && (stack_cells[1].o.h.flags & TS_HDR_SIDECAR);
     /* a 300-word layout: the extent's high byte is where a plain object keeps its cards */
     tsv big_proto = ts_new_proto(); ts_gc_root(&big_proto);
@@ -2327,7 +2327,7 @@ int main(){
     tsv big = ts_new_sized(w300); ts_gc_root(&big);
     ts_object* bo = (ts_object*)ts_ptr(big);
     bo->proto = big_proto;
-    int big_ok = ts_obj_is_sized(bo) && bo->h.inline_cap == (300u & 255u) && bo->h.hdr_spare == 1u
+    int big_ok = ts_obj_is_sized(bo) && ts_kw_cap(&bo->h) == (300u & 255u) && ts_kw_spare(&bo->h) == 1u
       && ts_obj_sized_bytes(bo) == w300;
     for (uint32_t i = 0; i < 12u; i++) ts_set(big, (ts_key)(492000u + i), ts_num((double)i));
     ts_gc_collect_young();
@@ -2348,7 +2348,7 @@ int main(){
     int absent = ts_delete_prop(big, (ts_key)493000u);
     ts_gc_remember_slot(&((ts_object*)ts_ptr(big))->h, 2u);
     bo = (ts_object*)ts_ptr(big);
-    int kept_before = bo->h.inline_cap == (300u & 255u) && bo->h.hdr_spare == 1u
+    int kept_before = ts_kw_cap(&bo->h) == (300u & 255u) && ts_kw_spare(&bo->h) == 1u
       && (bo->h.flags & TS_HDR_REMEMBERED) != 0;
     ts_gc_collect_young();
     bo = (ts_object*)ts_ptr(big);

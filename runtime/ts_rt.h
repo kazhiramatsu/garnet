@@ -458,10 +458,18 @@ enum { TS_KIND_OBJECT = 1, TS_KIND_ARRAY = 2, TS_KIND_STRING = 3, TS_KIND_FUNC =
 #define TS_HDR_MARK_FIELD mark_hidden_
 #define TS_HDR_GEN_FIELD gen_hidden_
 #define TS_OBJ_SHAPE_FIELD shape_hidden_
+#define TS_HDR_KWORD_FIELD pin_word_hidden_
+#define TS_HDR_SITE_FIELD spare_hidden_
+#define TS_HDR_CAP_FIELD inline_cap_hidden_
+#define TS_HDR_SPARE_FIELD hdr_spare_hidden_
 #else
 #define TS_HDR_MARK_FIELD mark
 #define TS_HDR_GEN_FIELD gen
 #define TS_OBJ_SHAPE_FIELD shape
+#define TS_HDR_KWORD_FIELD pin_word
+#define TS_HDR_SITE_FIELD spare
+#define TS_HDR_CAP_FIELD inline_cap
+#define TS_HDR_SPARE_FIELD hdr_spare
 #endif
 typedef struct ts_gc_header {
   /* The runtime reads and writes `mark` and `gen` through ts_hdr_mark / ts_hdr_gen and their setters alone
@@ -478,10 +486,13 @@ typedef struct ts_gc_header {
      the low byte, hdr_spare the high one; docs/cell_header_design.md);
      an array (TS_KIND_ARRAY) keeps its shift() prefix `front` in inline_cap
      and its packed sparse/readonly/dirty-card flags in hdr_spare.
-     No other kind reads them. */
+     No other kind reads them. The runtime reads and writes the word through the ts_kw_* accessors below, and
+     a cell's site where its kind is not known through ts_cell_site (docs/cell_header_design.md, H3: every kind
+     but a compact class instance will keep the word in its body, and a compact instance its site's ordinal in
+     the header). */
   union {
-    uint32_t pin_word;
-    struct { uint16_t spare; uint8_t inline_cap; uint8_t hdr_spare; };
+    uint32_t TS_HDR_KWORD_FIELD;
+    struct { uint16_t TS_HDR_SITE_FIELD; uint8_t TS_HDR_CAP_FIELD; uint8_t TS_HDR_SPARE_FIELD; };
   };
 } ts_gc_header;
 /* The flags byte: in the remembered set (for exactly one cycle; every
@@ -527,6 +538,23 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 2 };
 #define ts_hdr_set_mark(h, m) ((void)((h)->TS_HDR_MARK_FIELD = (m)))
 /* A shared publish walker claims a cell by setting its mark (publish_visit): nonzero when another had. */
 #define ts_hdr_claim_mark(h) __atomic_exchange_n(&(h)->TS_HDR_MARK_FIELD, (uint8_t)1, __ATOMIC_RELAXED)
+/* The per-kind word of a cell (the site, inline_cap and hdr_spare above; what each byte means is its kind's, and
+   the kinds' helpers say it: ts_array_front, gc_cards_*, ts_hdr_init_sized and the like). Macros over the fields
+   for now. ts_cell_site is a cell's allocation site where the reader does not know its kind (the collector's
+   survival counts), ts_cell_set_site the site a runtime allocator notes on a cell of any kind (gc_site_note). */
+#define ts_kw_clear(h) ((void)((h)->TS_HDR_KWORD_FIELD = 0))
+#define ts_kw_site(h) ((h)->TS_HDR_SITE_FIELD)
+#define ts_kw_set_site(h, s) ((void)((h)->TS_HDR_SITE_FIELD = (s)))
+#define ts_kw_cap(h) ((h)->TS_HDR_CAP_FIELD)
+#define ts_kw_set_cap(h, v) ((void)((h)->TS_HDR_CAP_FIELD = (v)))
+#define ts_kw_spare(h) ((h)->TS_HDR_SPARE_FIELD)
+#define ts_kw_set_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD = (v)))
+#define ts_kw_or_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD |= (v)))
+#define ts_kw_and_spare(h, v) ((void)((h)->TS_HDR_SPARE_FIELD &= (v)))
+#define ts_cell_site(h) ts_kw_site(h)
+#define ts_cell_set_site(h, s) ts_kw_set_site(h, s)
+/* a compact class instance's site, which its allocators write (H3: its ordinal among its class's sites) */
+#define ts_compact_set_site(h, s) ts_kw_set_site(h, s)
 /* The minor collection's filter (ts_rt.c, the young marker's visit) loads the first four bytes as one
    little-endian word: mark and gen are its bytes 1 and 2, the flags byte 3. Two other forms write mark and gen
    without the accessors and change with the layout: the positional initializers of static cells
@@ -851,7 +879,7 @@ extern unsigned long long g_ts_slot_inline_hits, g_ts_slot_external_hits;
 extern unsigned long long g_ts_pic_set_calls, g_ts_pic_set_hits;
 #define TS_RT_STAT_PIC_GET_CALL() (g_ts_pic_get_calls++)
 #define TS_RT_STAT_PIC_GET_HIT()  (g_ts_pic_get_hits++)
-#define TS_RT_STAT_SLOT(o, slot) ((slot) < (o)->h.inline_cap ? g_ts_slot_inline_hits++ : g_ts_slot_external_hits++)
+#define TS_RT_STAT_SLOT(o, slot) ((slot) < ts_kw_cap(&(o)->h) ? g_ts_slot_inline_hits++ : g_ts_slot_external_hits++)
 extern unsigned long long g_ts_pic_entry_hits[4], g_ts_pic_keyval_hits, g_ts_pic_ool_hits;
 #define TS_RT_STAT_PIC_ENTRY(i) (g_ts_pic_entry_hits[(i)]++)
 /* Statistics build only: per-key histograms of the inline hits (which keys the
@@ -1066,11 +1094,11 @@ static inline void ts_obj_add_integrity(ts_object* o, uint32_t flags){
 #define TS_INLINE_SLOTS_MAX 255u
 static inline tsv* ts_obj_inline_vals(ts_object* o){ return (tsv*)((char*)o + sizeof(ts_object)); }
 static inline tsv* ts_obj_slot_ptr(ts_object* o, uint32_t slot){
-  uint32_t ic = (o->h.flags & TS_HDR_SIDECAR) ? 0u : o->h.inline_cap;
+  uint32_t ic = (o->h.flags & TS_HDR_SIDECAR) ? 0u : ts_kw_cap(&o->h);
   return slot < ic ? &ts_obj_inline_vals(o)[slot] : &((tsv*)obj_map(o)->props)[slot - ic];
 }
 static inline tsv* ts_obj_slot_ptr_plain(ts_object* o, uint32_t slot){
-  uint32_t ic = o->h.inline_cap;
+  uint32_t ic = ts_kw_cap(&o->h);
   return slot < ic ? &ts_obj_inline_vals(o)[slot] : &((tsv*)obj_map_plain(o)->props)[slot - ic];
 }
 /* A sized class instance (registered struct storage after the header) versus
@@ -1084,7 +1112,7 @@ static inline int ts_obj_is_sized(const ts_object* o){
    as the allocation's size was: layouts and the location cache compare it. */
 static inline size_t ts_obj_sized_bytes(const ts_object* o){
   size_t head = (ts_shape_compact(o)) ? sizeof(ts_compact_head) : sizeof(ts_sized_head);
-  return head + sizeof(tsv) * ((size_t)o->h.inline_cap | (size_t)o->h.hdr_spare << 8);
+  return head + sizeof(tsv) * ((size_t)ts_kw_cap(&o->h) | (size_t)ts_kw_spare(&o->h) << 8);
 }
 /* The extent the two header bytes can describe: 65,535 words after the
    class instance's prefix (module records are the largest classes: 2,428
@@ -1112,11 +1140,11 @@ static inline size_t ts_compact_extent_words(size_t bytes){
    writers of inline_cap and hdr_spare the header gate admits
    (tests/header_bytes_gate.sh). */
 /* A plain object's header: its in-object value slots (inline_cap). */
-static inline void gc_hdr_init_plain(ts_gc_header* h, uint32_t slots){ h->inline_cap = (uint8_t)slots; }
+static inline void gc_hdr_init_plain(ts_gc_header* h, uint32_t slots){ ts_kw_set_cap(h, (uint8_t)slots); }
 static inline void ts_hdr_init_sized(ts_gc_header* h, size_t bytes){
   size_t words = ts_sized_extent_words(bytes);
-  h->inline_cap = (uint8_t)words;
-  h->hdr_spare = (uint8_t)(words >> 8);
+  ts_kw_set_cap(h, (uint8_t)words);
+  ts_kw_set_spare(h, (uint8_t)(words >> 8));
   h->flags |= (uint8_t)(words ? TS_HDR_SIDECAR | TS_HDR_SIZED : TS_HDR_SIDECAR);
 }
 static inline void ts_hdr_init_compact(ts_gc_header* h, size_t bytes){
@@ -1834,17 +1862,17 @@ static inline int ts_is_indexed_array_fast(tsv v){
 #define TS_ARRAY_DICT            2u
 #define TS_ARRAY_LENGTH_READONLY 0x04u
 #define TS_ARRAY_DIRTY_ALL       0x08u
-static inline uint8_t ts_array_sparse(const ts_array* a){ return (uint8_t)(a->o.h.hdr_spare & TS_ARRAY_SPARSE_MASK); }
+static inline uint8_t ts_array_sparse(const ts_array* a){ return (uint8_t)(ts_kw_spare(&a->o.h) & TS_ARRAY_SPARSE_MASK); }
 static inline void ts_array_set_sparse(ts_array* a, uint8_t s){
-  a->o.h.hdr_spare = (uint8_t)((a->o.h.hdr_spare & ~TS_ARRAY_SPARSE_MASK) | (s & TS_ARRAY_SPARSE_MASK));
+  ts_kw_set_spare(&a->o.h, (uint8_t)((ts_kw_spare(&a->o.h) & ~TS_ARRAY_SPARSE_MASK) | (s & TS_ARRAY_SPARSE_MASK)));
 }
-static inline int ts_array_length_readonly(const ts_array* a){ return (a->o.h.hdr_spare & TS_ARRAY_LENGTH_READONLY) != 0; }
-static inline void ts_array_set_length_readonly(ts_array* a){ a->o.h.hdr_spare |= TS_ARRAY_LENGTH_READONLY; }
-static inline uint8_t ts_array_front(const ts_array* a){ return a->o.h.inline_cap; }
-static inline void ts_array_set_front(ts_array* a, uint8_t f){ a->o.h.inline_cap = f; }
-static inline void ts_array_dirty_all(ts_array* a){ a->o.h.hdr_spare |= TS_ARRAY_DIRTY_ALL; }
+static inline int ts_array_length_readonly(const ts_array* a){ return (ts_kw_spare(&a->o.h) & TS_ARRAY_LENGTH_READONLY) != 0; }
+static inline void ts_array_set_length_readonly(ts_array* a){ ts_kw_or_spare(&a->o.h, TS_ARRAY_LENGTH_READONLY); }
+static inline uint8_t ts_array_front(const ts_array* a){ return ts_kw_cap(&a->o.h); }
+static inline void ts_array_set_front(ts_array* a, uint8_t f){ ts_kw_set_cap(&a->o.h, f); }
+static inline void ts_array_dirty_all(ts_array* a){ ts_kw_or_spare(&a->o.h, TS_ARRAY_DIRTY_ALL); }
 static inline void ts_array_dirty_clear(ts_array* a){
-  a->o.h.hdr_spare &= (uint8_t)~TS_ARRAY_DIRTY_ALL;
+  ts_kw_and_spare(&a->o.h, (uint8_t)~TS_ARRAY_DIRTY_ALL);
   if (!ts_array_sparse(a) && a->data != a->inline_data) a->inline_data[0] = 0;
 }
 static inline int ts_is_plain_array(tsv v){
@@ -2121,12 +2149,12 @@ typedef struct ts_set_t {
 } ts_set_t;
 _Static_assert(sizeof(ts_set_t) == 48, "Set cells fit the 48-byte cell class");
 static inline uint32_t* ts_set_hashes(const ts_set_t* s){ return (uint32_t*)(s->elems + s->cap); }
-static inline int ts_set_is_weak(const ts_set_t* s){ return (s->o.h.hdr_spare & TS_SET_WEAK_BIT) != 0; }
-static inline void ts_set_set_weak(ts_set_t* s){ s->o.h.hdr_spare |= TS_SET_WEAK_BIT; }
-static inline int ts_set_has_iter(const ts_set_t* s){ return (s->o.h.hdr_spare & TS_SET_ITER_BIT) != 0; }
-static inline void ts_set_set_iter(ts_set_t* s){ s->o.h.hdr_spare |= TS_SET_ITER_BIT; }
-static inline int ts_set_has_iter_table(const ts_set_t* s){ return (s->o.h.hdr_spare & TS_SET_ITER_TABLE_BIT) != 0; }
-static inline void ts_set_set_iter_table(ts_set_t* s){ s->o.h.hdr_spare |= (TS_SET_ITER_BIT | TS_SET_ITER_TABLE_BIT); }
+static inline int ts_set_is_weak(const ts_set_t* s){ return (ts_kw_spare(&s->o.h) & TS_SET_WEAK_BIT) != 0; }
+static inline void ts_set_set_weak(ts_set_t* s){ ts_kw_or_spare(&s->o.h, TS_SET_WEAK_BIT); }
+static inline int ts_set_has_iter(const ts_set_t* s){ return (ts_kw_spare(&s->o.h) & TS_SET_ITER_BIT) != 0; }
+static inline void ts_set_set_iter(ts_set_t* s){ ts_kw_or_spare(&s->o.h, TS_SET_ITER_BIT); }
+static inline int ts_set_has_iter_table(const ts_set_t* s){ return (ts_kw_spare(&s->o.h) & TS_SET_ITER_TABLE_BIT) != 0; }
+static inline void ts_set_set_iter_table(ts_set_t* s){ ts_kw_or_spare(&s->o.h, (TS_SET_ITER_BIT | TS_SET_ITER_TABLE_BIT)); }
 int ts_mapset_has_explicit_order(const ts_gc_header* h);
 
 /* a closure: code pointer + captured environment (array of cells) */
@@ -2611,7 +2639,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_sized_site_in(size_t size, uint32_t site, tsv pro
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit && (!as || as[site].state != TS_SITE_TENURED))){
       c->ptr = p + csz;
       ts_sized_head* sh = (ts_sized_head*)p;
-      sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; sh->h.spare = (uint16_t)site;
+      sh->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&sh->h, 0); ts_hdr_set_gen(&sh->h, TS_GEN_YOUNG); sh->h.flags = 0; ts_kw_set_site(&sh->h, (uint16_t)site);
       ts_hdr_init_sized(&sh->h, size);   /* the flags and the extent (constants here) */
       sh->proto = proto; sh->cls = 0; ts_shape_store(sh, TS_SHAPE_NONE); sh->dyn = NULL;
       if (as){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -2644,7 +2672,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
-      ch->h.pin_word = 0; ch->h.spare = (uint16_t)site;
+      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, (uint16_t)site);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
@@ -2669,7 +2697,7 @@ static inline tsv ts_new_compact_pretenured_in(size_t size, uint32_t cls_word){
       c->ptr = p + csz;
       ts_compact_head* ch = (ts_compact_head*)p;
       ch->h.kind = TS_KIND_OBJECT; ts_hdr_set_mark(&ch->h, 0); ts_hdr_set_gen(&ch->h, (uint8_t)old); ch->h.flags = 0;
-      ch->h.pin_word = 0; ch->h.spare = 0;
+      ts_kw_clear(&ch->h); ts_compact_set_site(&ch->h, 0);
       ts_hdr_init_compact(&ch->h, size);
       ch->cls = cls_word; ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
       return ts_obj(ch);
@@ -2702,7 +2730,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
     }
     cl->ptr = p + csz;
     ts_array* arr = (ts_array*)p;
-    arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_set_gen(&arr->o.h, (uint8_t)old); arr->o.h.spare = (uint16_t)site;
+    arr->o.h.kind = TS_KIND_ARRAY; ts_hdr_set_gen(&arr->o.h, (uint8_t)old); ts_kw_set_site(&arr->o.h, (uint16_t)site);
     ts_array_init_header(arr);
     arr->len = n; arr->cap = cap;
     arr->data = ts_array_cell_elements(arr);
@@ -2729,7 +2757,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, ui
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)cl->limit && (!as || as[site].state != TS_SITE_TENURED))){
       cl->ptr = p + csz;
       ts_array* arr = (ts_array*)p;
-      arr->o.h.kind = TS_KIND_ARRAY; arr->o.h.spare = (uint16_t)site;
+      arr->o.h.kind = TS_KIND_ARRAY; ts_kw_set_site(&arr->o.h, (uint16_t)site);
       ts_array_init_header(arr);
       arr->len = n; arr->cap = n; arr->data = ts_array_cell_elements(arr);
       for (uint32_t i = 0; i < n; i++) arr->data[i] = vals[i];
@@ -3767,12 +3795,12 @@ static inline void ts_write_barrier_at(ts_gc_header* oh, tsv* p){
   if (oh->kind == TS_KIND_OBJECT && !(oh->flags & (TS_HDR_SIZED | TS_HDR_SIDECAR))){
     ts_object* o = (ts_object*)oh;
     tsv* iv = ts_obj_inline_vals(o);
-    uint32_t slot = (p >= iv && p < iv + oh->inline_cap)
+    uint32_t slot = (p >= iv && p < iv + ts_kw_cap(oh))
       ? (uint32_t)(p - iv)
-      : (uint32_t)(p - (tsv*)obj_map_plain(o)->props) + oh->inline_cap;
+      : (uint32_t)(p - (tsv*)obj_map_plain(o)->props) + ts_kw_cap(oh);
     /* remembered with the slot's card in its dirty range (hdr_spare: first card << 4 | end, 0xFF
        every slot): the next young collection scans the slot whatever the value */
-    uint32_t r = oh->hdr_spare, card = slot >> 3;
+    uint32_t r = ts_kw_spare(oh), card = slot >> 3;
     if ((oh->flags & TS_HDR_REMEMBERED) && r && (r == 0xFFu || (card >= (r >> 4) && card < (r & 0xFu)))) return;
     ts_gc_remember_slot(oh, slot);
   } else {
@@ -4022,7 +4050,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_object_layout_site_in(ts_lit_layout* L, uint32_t 
     if (TS_RT_LIKELY(sh - 1u < TS_SHAPE_MAX && (uintptr_t)p + csz <= (uintptr_t)c->limit && (!as || as[site].state != TS_SITE_TENURED))){
       c->ptr = p + csz;
       ts_object* o = (ts_object*)p;
-      o->h.kind = TS_KIND_OBJECT; o->h.spare = (uint16_t)site; gc_hdr_init_plain(&o->h, n);
+      o->h.kind = TS_KIND_OBJECT; ts_kw_set_site(&o->h, (uint16_t)site); gc_hdr_init_plain(&o->h, n);
       o->proto = g_object_proto_v; ts_shape_store(o, sh); obj_map_plain(o)->len = n;
       tsv* slots = (tsv*)(p + sizeof(ts_object));
       /* relaxed atomic stores: a plain fill loop became a memset_pattern16 call at every site
@@ -4175,7 +4203,7 @@ TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized_lazy(
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_lit_store_slow(tsv obj, uint32_t i, tsv v);
 TS_RT_ALWAYS_INLINE void ts_lit_store(tsv obj, uint32_t i, tsv v){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
-  if (TS_RT_LIKELY(ts_hdr_gen(&o->h) != TS_GEN_OLD && i < o->h.inline_cap && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
+  if (TS_RT_LIKELY(ts_hdr_gen(&o->h) != TS_GEN_OLD && i < ts_kw_cap(&o->h) && ts_obj_shape_id(o) != TS_SHAPE_NONE)){
     ts_obj_inline_vals(o)[i] = v;
     return;
   }
@@ -5474,7 +5502,7 @@ TS_RT_SLOW_CALL void ts_array_remember(ts_array* a, uint32_t index, tsv value);
 static inline void ts_array_remember_inline(ts_array* a, uint32_t u, tsv v){
   if (TS_RT_LIKELY(ts_hdr_gen(&a->o.h) != TS_GEN_OLD)) return;
   if (a->o.h.flags & TS_HDR_REMEMBERED){
-    if (a->o.h.hdr_spare & TS_ARRAY_DIRTY_ALL) return;
+    if (ts_kw_spare(&a->o.h) & TS_ARRAY_DIRTY_ALL) return;
     if (a->data != a->inline_data){
       uint32_t card = u >> TS_CONTAINER_CARD_SHIFT;
       uint64_t r = a->inline_data[0];
@@ -5580,7 +5608,7 @@ static inline int ts_array_set_length_try(tsv arr, tsv val){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     double d = ts_to_num(val);
     uint32_t old = a->len;
-    if (TS_RT_LIKELY(!(a->o.h.hdr_spare & (TS_ARRAY_SPARSE_MASK | TS_ARRAY_LENGTH_READONLY)) && ts_obj_integrity((ts_object*)a) == 0u
+    if (TS_RT_LIKELY(!(ts_kw_spare(&a->o.h) & (TS_ARRAY_SPARSE_MASK | TS_ARRAY_LENGTH_READONLY)) && ts_obj_integrity((ts_object*)a) == 0u
                      && d >= 0.0 && d <= (double)old)){
       uint32_t n = (uint32_t)d;
       if (TS_RT_LIKELY((double)n == d)){
