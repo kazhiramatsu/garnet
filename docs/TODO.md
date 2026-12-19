@@ -16959,3 +16959,27 @@ byte; a sized instance's extent comes from the class registry. Only class instan
 displaced words into their bodies at today's sizes (arrays at 40 bytes are left for later). Four slices: the
 accessors, the `state` byte, the site ordinals, the prefix. Not built: the design goes to an independent review
 first.
+
+### Session 374 (9): H3 reviewed, the estimate corrected, slice 1 begun (Kaz: "進めてください")
+
+The review of H3's first version (an agent that did not write it, from the code at `c1def76`) found three blocking,
+six major and five minor problems; `docs/cell_header_design.md`, "H3", now answers each and lists them. The ones
+that changed the design: the property caches read the whole shape word of receivers that can be compact instances
+(and arrays, Maps and Sets are compact too), so `state` carries the five object bits of every object kind and every
+body's shape word repeats them, behind a whole-word accessor; the positional initializers of static cells and the
+minor collection's one-word filter reach `mark` and `gen` without their names; compact instances need the class
+index (the extent and the site ordinal come from the class word); gen's encoding keeps the barrier's tests single
+bits; the prefix moves in two steps, padded first.
+
+The estimate counted every slot with a kind, dead ones included (a young cell dies unvisited, the old sweep clears a
+bit), and the headline used the column of every kind. `TSAOT_MEM_STATS=4` with `TSAOT_MEM_STATS_GC=1` now counts the
+live cells beside: class instances 8 bytes shorter save, live / every slot, the compiler -15.1 / -16.4 MB on one
+thread, Hono -7.2 / -7.7, Vue -19.2 / -21.4, Zod -43.3 / -46.9, Playwright -30.2 / -32.1 (peaks now 276, 162, 384,
+779, 515 MiB; tsgo 235, -, 377, 737, 473): about 5%, Vue under tsgo, Zod at it, Playwright above; with checkers (no
+collection, every slot in use) the compiler -20.0 MB at four, -23.2 as it starts.
+
+Slice 1, mark and gen (`1a5b079`): every access by name through `ts_hdr_mark` / `ts_hdr_gen`, their setters and
+`ts_hdr_claim_mark`, macros because inline functions changed three inlining decisions; `ts_rt.c`'s disassembly at
+`-O2` is identical in four builds; `tests/header_access_gate.sh` compiles the runtime with the names hidden. The
+filter's masks are now beside the header (the code the same). Next in slice 1: the shape word, the per-kind words, the
+static initializers; the revised design goes back to its reviewer first.
