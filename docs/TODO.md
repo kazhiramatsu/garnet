@@ -16846,3 +16846,60 @@ calls mimalloc's memory "IOAccelerator": its default os_tag 100 is VM_MEMORY_IOA
 Next: tsc-ts patches that scan only the ranges a checker needs (the grammar checker's literal, the JSDoc comment) without a
 full-length array, measured for peak, time (A/B) and outputs (`tsc_ts_up_same.sh`, 25 of 25); then the checkers' duplicated
 type data, which no allocator change removes.
+
+### Session 374 (6): the peak, by what holds it; the scanners' copies of a text pooled (tsc-ts `0045`)
+
+Kaz: "ピークメモリをtsrsと同じとは言いませんが、tsgoレベルまで下げられないでしょうか。パフォーマンスは劣化しないように".
+Measured on the compiler project (`--noEmit`, plain builds of the fork) with `TSAOT_MEM_STATS` (now also: the
+cage's resident pages by owner; the ArrayBuffers' bytes and resident pages; at level 3 what each isolate holds of its
+own, what is published, and the payloads by their owners' kind; `TSAOT_MEM_STATS_GC=1` collects first), vmmap,
+footprint, and a system-malloc build under `MallocStackLogging` (`malloc_history -allBySize`).
+`TSAOT_TSC_TS_REUSE=<build>` (`build_tsc_ts_native.sh`) builds again from an earlier build's units: a runtime
+change in 25 s instead of 3 minutes.
+
+**Where it goes.**
+- At equal checker counts (MiB): garnet one thread 299, `--checkers` 1 370, 4 469, 10 548; tsgo 237, 249, 293, 336.
+  Both make the same types, symbols and instantiations (ten checkers: 338 K types, tsgo 320 K), and the classes are
+  not larger (a LiteralType is 88 B; tsgo's Type and LiteralType 112 B), but each type a checker adds costs garnet
+  about twice what it costs tsgo (675 B, against 350 B by tsgo's "Memory used").
+- What the checkers hold (every isolate's own blocks, one checker -> ten: 89 -> 259 MB): objects 39 -> 101 MB
+  (LiteralType 2.3 -> 14.4 MB: every checker makes the 17 K literal types of the diagnostic table's `diag(...)`
+  arguments, as tsgo's do), the arrays' cells 15 -> 42 MB (865 K arrays, 80% of them of 0-2 elements, 48 B each),
+  their elements 17 -> 44 MB (31 used), the maps' tables 8 -> 23 MB (12 used). Arrays and maps are where garnet
+  holds more than tsgo: a Go slice is 24 bytes inside its struct, and nothing while empty.
+- One thread: everything is alive at exit (a full collection frees nothing, the young collections took the rest):
+  145 MB of cells in 167 MB of cell blocks.
+- The threads' fixed cost: a project of 40 one-line files peaks at 23 MB on one thread and 68 MB with one checker
+  (tsgo 19 and 22): about 5 MB for each of the nine parse threads (its module initialization sealed in 75 blocks,
+  2.3 MB resident; its `ts_iso_full`, 1.4 MB of caches, `prop_locations` 576 KB the largest; the program's inline
+  caches, 786 KB; the compact extension table, 540 KB) and 1.6 MB for each checker after them.
+- A parse thread's arena keeps what the parse dropped: the published program is 149 MB, the same tree 126 MB where
+  the parse is collected. A grown array's or map's old payload is not reused inside an arena (`gc_payload_free`
+  pushes it to the free list only at `!g_arena_depth`): 14 MB of the difference.
+- Collecting inside the checkers does not pay: a 4 MB nursery takes 32 MB off four checkers for 34 ms of pauses, and
+  nothing off ten. mimalloc holds 25-30 MB more than the system's malloc with the threads, and saves 10% of one
+  thread's time: kept.
+- The ArrayBuffers: 42 MB resident on one thread, 82 with four checkers, 66 at ten, nearly all scanners' copies of a
+  text (below). The small ones, 16 MB at ten checkers, are the link tables' pages (`CompactLinkPage`: a 256-byte
+  `positions` array a page, 47 K pages holding 23 values on average, 42% of them seven or fewer).
+
+**Landed: tsc-ts `0045`, the scanners' copies of a text go back to the thread's pool** (fork commit `9230d8a` on a
+local branch `mem-scanner-units` of `build/tsc-ts-fork`, not pushed; `fork.pin` names it, `tsc_ts_fork_check.sh`
+passes). The pool kept 256 K units at most, the grammar checker's and the range scanner's copies never went back,
+`setText` made a copy it could not reuse, the lazy JSDoc parser took a new zeroed buffer at each file. Peak
+(`compare_typecheck.py`, nine rounds): the compiler project 296 -> 278 MB on one thread, 465 -> 435 with four
+checkers, 542 -> 525 as it starts; Hono and Vue 1-10 MB less. One thread's instructions -0.04%, cycles -0.3%, wall
+times within the noise; outputs the same in 25 of 25.
+
+**Next**, the estimates at ten checkers on the compiler project, largest first:
+1. A thread's scanners share one copy of the text they read (the pool and the range scanner still hold two copies of
+   `checker.ts` on one thread): 6-10 MB.
+2. Payloads reused inside an arena when the arena made them: about 14 MB with the threads (runtime; the arena's end
+   and the collector's free-list invariants need a design note first).
+3. The parse threads' fixed cost: the iso caches and the compact extension table made on first use or smaller for
+   a shared worker, the module initialization's blocks packed: 10-25 MB with the threads.
+4. The link tables' pages: the positions of a table's pages in one array, a sparse page without them: 7-10 MB.
+5. The checkers' arrays and maps: the sites that make most of them (singletons, copies of a list that is kept), in
+   tsc-ts: a long tail, each a few MB.
+Together perhaps 50-70 MB off the default run: tsgo's ten checkers (336 MB) are within reach, its default (four
+checkers, 287 MB) is not without fewer checkers or data shared between them (Kaz to decide: both cost time).
