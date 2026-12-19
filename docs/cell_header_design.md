@@ -461,3 +461,139 @@ whose struct area is under three words and above 255; the property caches
 on sidecar objects (own, absent, added); relinked instances with dynamic
 properties; tsc-ts and the compiler under protect and zap modes; A/B (wall,
 instructions, collections, peak memory); the selfhost milestone.
+
+## H3: a class instance's prefix at 8 bytes
+
+Session 374. Status: measured and designed; nothing built. Follows H1 and H2 above and the compact prefix of
+Session 373 (Wave 9: a class instance's `ts_sized_head`, 32 bytes, became `ts_compact_head`, 16, its prototype
+found by its class word and its rare own properties in the compact extension table). Kaz: "オブジェクトのサイズを減らす
+など基本的なところは見直せないですか", then "計測と設計から始めてください".
+
+### Why
+
+A class instance is a 16-byte prefix and its fields, and the fields are already tight: `int32` fields take four
+bytes, and the AST's classes are smaller than tsgo's (an `Identifier` is 56 bytes; tsgo's `ast.Node` and its data
+are two allocations, about 72). What Go has no counterpart for is the prefix, 25 to 40% of the common classes
+(`Node` 48 bytes, `Symbol` 64, `NodeList` 40, `FlowNode` 48). The walk `TSAOT_MEM_STATS=4` takes every live cell at
+exit, its request (a class instance's struct from the class registry, an array's cell with its in-cell elements, a
+collection's or a function's fixed cell) and its size class now and with 8 bytes fewer:
+
+| tsc-ts, `--noEmit` | live cells now | 8 bytes fewer | of which class instances | arrays |
+|---|---:|---:|---:|---:|
+| the TypeScript compiler, one thread | 162.3 MB | -19.6 MB | -16.4 | -2.5 |
+| the compiler, four checkers | 231.0 MB | -27.4 MB | -20.0 | -5.6 |
+| the compiler, as it starts (ten) | 276.5 MB | -32.4 MB | -23.2 | -6.9 |
+| Hono, one thread / as it starts | 87.9 / 178.3 MB | -10.0 / -19.4 MB | | |
+| Vue | 224.9 / 396.7 MB | -25.8 / -45.3 MB | | |
+| Zod | 518.4 / 901.0 MB | -58.3 / -97.6 MB | | |
+| Playwright | 336.9 / 518.2 MB | -38.1 / -57.0 MB | | |
+
+On one thread that puts Vue (388 -> about 362 MB) and Zod (783 -> 725) under tsgo (377, 737) and Playwright (520 ->
+482) at it. The table assumes every object kind loses 8 bytes; the layout below shrinks class instances only (the
+other kinds keep their size, reorganized), so expect the "class instances" column: about 85% of the total on one
+thread, 70% with ten checkers.
+
+### Today's 16 bytes
+
+| bytes | field | meaning | readers |
+|---|---|---|---|
+| 0 | `kind` | the cell's kind | everywhere |
+| 1 | `mark` | the collector's mark (0/1) | 32 sites in `ts_rt.c` |
+| 2 | `gen` | young, old, non-heap, freed (2 bits) | 127 sites, the emitted stack instances |
+| 3 | `flags` | eight bits, all taken (remembered, sized, sidecar, published, prototype, later-eval, young-logged, module namespace) | |
+| 4-5 | `spare` | the allocation site (site pretenuring) | the allocators, the collector's survival counts |
+| 6-7 | `inline_cap`, `hdr_spare` | per kind: a sized instance's extent; a plain object's in-object slots and remembered card range; an array's `shift` prefix and its flags | 30 sites |
+| 8-11 | `cls` | the class index word (an interval per class and its subclasses), `TS_CLS_PROTO`, `TS_CLS_RELINKED` | the generated interval tests, before the kind is known |
+| 12-15 | `shape` | 27 bits of hidden class, ext, compact, frozen, non-extensible, sealed | the property caches, the frozen test of every typed store that has one (`ts_store_frozen`), the shadow guard |
+
+The site is not optional: `TSAOT_GC_SITE_PRETENURE=0` costs one thread of the compiler project +5.8% instructions
+and +6.6% cycles.
+
+### The layout
+
+```c
+typedef struct ts_gc_header {    /* 8 bytes, every cell */
+  uint8_t kind;
+  uint8_t state;                 /* gen (bits 0-1), mark (bit 2), and for an object: compact (3), ext (4),
+                                    frozen (5), non-extensible (6), sealed (7) */
+  uint8_t flags;                 /* as now */
+  uint8_t site;                  /* a class instance: its allocation site's ordinal among its class's sites */
+  uint32_t cls;                  /* every kind the object selector admits: the class word as now, 0 when no
+                                    class (asserted where a kind does not embed it, as TS_CELL_ZERO_WORDS today) */
+} ts_gc_header;
+typedef ts_gc_header ts_compact_head;   /* a class instance: its fields start at offset 8 */
+```
+
+- **The class word moves to bytes 4-7 for every object kind**, because the interval tests read it before they know
+  the kind. The other kinds keep their sizes: a plain object's shape, in-object slot count, card range and site go
+  to its next 8 bytes, before `proto` (48 bytes as now); an array's shape, `front`, flags and site to the 8 bytes
+  before `data` (48 as now); maps, sets, functions and the views likewise in their bodies. A kind that embeds no
+  class word (a Symbol, a Proxy, a coroutine) keeps bytes 4-7 zero.
+- **mark and gen share a byte with the integrity bits.** Both are written only by the isolate's own collector,
+  its arena's end and its publish (the owner thread), so a read-modify-write of the byte races with nothing; the
+  five object bits are a class instance's whole shape (its 27-bit hidden class is the empty shape until it has an
+  ext, and then the ext entry carries it). A plain object keeps its 32-bit shape in its body; `ts_obj_frozen`,
+  `ts_obj_shape_id` and the like test the compact bit first, in the byte they already load.
+- **The site is the allocation site's ordinal among its class's sites**, which the emitter numbers (a class
+  allocated at more than 255 sites shares the last ordinal): the collector finds the site as
+  `class_sites[cls] + site`, exact as today, for the survival counts site pretenuring needs.
+- **The extent** (a sized instance's struct size, `inline_cap`/`hdr_spare` today) comes from the class registry by
+  the class word, which `TS_CLS_RELINKED` keeps (the readers: `obj_abandon_layout`, the stack-check copies, the
+  sized tests).
+
+### What changes
+
+- The emitter: the struct header type (fields at offset 8), the allocation and stack-instance initializers
+  (`state` and `site` instead of `mark`, `gen`, `shape` and `spare`), `ts_store_frozen` and the shadow guard
+  (`state` bits), the site ordinals and the `class_sites` table, the frozen emitter's templates (the minimal fix
+  the frozen-source rule allows, as for H1).
+- The runtime: every access to `mark` and `gen` through two inline accessors (159 sites), to the integrity, ext and
+  compact bits through the object accessors (about 110 `shape` sites, most of them already in accessors), to
+  `spare`, `inline_cap` and `hdr_spare` per kind (46 sites), and the prefix definitions with their asserts.
+- Not changed: the size classes, the collector's bitmaps and runs (they count cell starts, not header bytes), the
+  value representation, the published graphs' protocol (a reader of another isolate's cell reads the same bits, in
+  another byte).
+
+### Considered and not taken
+
+- **The integrity bits in the class word's high bits**: every interval test would mask them (one more instruction
+  in every typed guard), and a frozen instance (every published AST node) would otherwise fall out of its
+  interval.
+- **A hashed site in the free byte**: 16 K sites in 256 buckets mix the decisions of unrelated sites.
+- **Pretenuring by class instead of by site**: one decision for every site of a class; the ordinal keeps the exact
+  site for the same byte.
+- **Arrays at 40 bytes**: their two in-cell elements need 8-byte alignment after `data`, `len` and `cap`; the
+  `front` byte, the flags and the shape would have to go into `len` and `cap`'s high bits. Arrays are 13 to 21% of
+  the saving; left for after H3.
+
+### Slices and verification
+
+1. Accessors only (no layout change; the generated code byte-identical where it does not read these fields): `mark`
+   and `gen` through `ts_hdr_gen`/`ts_hdr_set_gen`/`ts_hdr_marked`, the object bits through the object accessors,
+   the extent through the registry. A/B neutral.
+2. `state`: mark, gen and the five object bits in one byte; plain objects' shape where it is. Still 16 bytes.
+3. The site ordinals: the emitter numbers them, the collector reads `class_sites[cls] + site`; measured against the
+   16-bit site (instructions and cycles of one thread, the collections' promotions).
+4. The prefix: the class word at bytes 4-7, the other kinds' words into their bodies, `ts_compact_head` at 8 bytes,
+   the generated structs, `TS_CELL_ZERO_WORDS` at the new offset.
+
+Each slice: the conformance suite default, strict and under the proof-check build; the GC stress and its knobs
+(hosted); the threads suite; tsc-ts's 25 comparisons (`tsc_ts_up_same.sh`), its instructions and cycles on one
+thread, and its peak in the three shapes on five projects; the walk above against the measured peak.
+
+### Found while designing, and open for the review
+
+- **Two threads on one header byte**: the fork build's shared publish (`publish_walk_shared`, up to four walkers on
+  one process's cells) claims a cell by setting its mark, and the claimer then writes its `gen`. With both in
+  `state`, the claim is an atomic fetch-or of the mark bit and the claimer's `gen` write an atomic and-or, so a
+  claim attempt by another walker (on a byte whose mark is already set) cannot be lost. The OS-thread build's
+  publish walks on the owner thread alone. Every other writer of the two is the isolate's own collector or arena
+  end: the review should look for one this missed.
+- **A class instance's shape** is written at creation (the compact bit), when its ext entry is made (the ext bit)
+  and by the integrity operations (bits 29-31); no write of its 27 identity bits was found, but whether
+  `ts_obj_set_shape` can reach a compact instance (a conversion path) is for the review.
+- **Sites per class**: of tsc-ts's 858 classes with `new` sites, the most has 62 (`NodeList`, then `Diagnostic` 50):
+  the byte is enough there by a margin; a class past 255 shares the last ordinal's decision. What reads a site after
+  its cell's first collection (`gc_site_count_dead_old`) reads the same `class_sites[cls] + site`.
+- **The alternative left for later, arrays at 40 bytes**, and the published-region readers of another isolate's
+  cells, which read the integrity bits in `state` instead of `shape` with the same ordering.

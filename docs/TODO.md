@@ -16938,3 +16938,24 @@ cycles +0.24% (load average 6.8), wall the same; the compiler project's peak 296
 with four checkers, 542 -> 525 MB as it starts. What is left is a long tail of a few MB each (the link pages, the
 transient inference objects that a checker never collects, the per-isolate tables) or a change of design (module
 initialization shared by the isolates, data shared by the checkers).
+
+### Session 374 (8): a class instance's prefix at 8 bytes, measured and designed (Kaz: "オブジェクトのサイズを減らすなど基本的なところは見直せないですか"; "計測と設計から始めてください")
+
+A class instance's fields are already tight (`int32` fields in four bytes; tsc-ts's AST classes are smaller than
+tsgo's, which allocates a node and its data apart), but its 16-byte prefix is 25-40% of the common classes.
+`TSAOT_MEM_STATS=4` computes, for every live cell at exit, its request (a class instance's struct by the class
+registry, an array's cell with its in-cell elements, a collection's or a function's cell) and its size class with 8
+bytes fewer: the compiler project's live cells -19.6 MB on one thread (of 162.3; class instances -16.4, arrays
+-2.5), -27.4 with four checkers, -32.4 as it starts; Hono -10.0 / -19.4, Vue -25.8 / -45.3, Zod -58.3 / -97.6,
+Playwright -38.1 / -57.0 (one thread / as it starts). On one thread that would put Vue and Zod under tsgo and
+Playwright at it.
+
+The design is `docs/cell_header_design.md`, "H3": the class word moves to bytes 4-7 of every object kind (the
+interval tests read it before they know the kind); `mark` and `gen` share a byte with a class instance's five shape
+bits (compact, ext, frozen, non-extensible, sealed), which is its whole shape while it has no ext entry; the
+allocation site, which site pretenuring needs (`TSAOT_GC_SITE_PRETENURE=0` costs one thread +5.8% instructions and
++6.6% cycles), becomes the site's ordinal among its class's sites (tsc-ts's most is 62, `NodeList`) in the freed
+byte; a sized instance's extent comes from the class registry. Only class instances shrink; the other kinds move the
+displaced words into their bodies at today's sizes (arrays at 40 bytes are left for later). Four slices: the
+accessors, the `state` byte, the site ordinals, the prefix. Not built: the design goes to an independent review
+first.
