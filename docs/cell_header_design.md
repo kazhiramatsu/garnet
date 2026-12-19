@@ -611,6 +611,33 @@ typedef struct ts_gc_header {    /* 8 bytes, every cell */
   real new risk, a mutable cell an arena hands over unfrozen (a known model gap): a reader freezing it would now
   write the byte the owner's collector marks in, so `TSAOT_ARENA_CHECK=1` belongs to the slice's gates.
 
+### Alignment and cache lines
+
+Kaz: "アライメントには気をつけてください。これをミスるとキャッシュミスが多発します。オブジェクトの構造を変えると遅くなるケースがあるとすればこれです".
+A cell sits at a multiple of its size class from its block's start (64 KB, so line-aligned), and the size decides how
+often a cell spans one 64-byte line more than it must. Lines per cell, averaged over the positions:
+
+| size | 32 | 40 | 48 | 56 | 64 | 72 | 80 | 88 | 96 | 104 | 112 | 120 | 128 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| lines | 1.0 | 1.5 | 1.5 | 1.75 | 1.0 | 2.0 | 2.0 | 2.25 | 2.0 | 2.5 | 2.5 | 2.75 | 2.0 |
+
+So 8 bytes fewer is not faster by itself: 40 → 32 (NodeList), 56 → 48 (Identifier) and 72 → 64 touch fewer lines, 48
+→ 40 (Node, FlowNode) the same, but 64 → 56 (Symbol) goes from one line to 1.75, 128 → 120 from 2.0 to 2.75, 32 → 24
+from 1.0 to 1.25, 96 → 88 from 2.0 to 2.25. The rules:
+
+- **A class whose lines per cell would grow keeps its size** (its struct padded to it), unless the A/B of cycles on
+  the projects says otherwise; the census gives what that keeps back (Symbol: 1.1 of the compiler project's 15.1 MB on
+  one thread, 5.3 of Zod's 43.3).
+- **The header never straddles**: 8 bytes at an 8-byte boundary are in one line, where today's 16-byte prefix is split
+  for one cell in eight of the odd-multiple sizes (24, 40, 56, ...: the kind and `state` in one line, the class word in
+  the next, both read by a typed guard).
+- **Alignment stays 8**: every 8-byte field at a multiple of 8 (the prefix is 8), and `ts_compact_head` keeps
+  `aligned(8)`, since an 8-byte header with a `uint32_t` member is 4-aligned by itself and a class of `int32` fields
+  alone would make a 4-aligned stack instance; static asserts on every generated struct (`_Alignof == 8`, its size a
+  multiple of 8).
+- **Measured by cycles** (they carry the misses; instructions do not), on the five projects, with the lines per cell of
+  the live census beside.
+
 ### What changes
 
 - The emitter: the struct header type (fields at offset 8), the allocation and stack-instance initializers (`state`
@@ -657,7 +684,8 @@ typedef struct ts_gc_header {    /* 8 bytes, every cell */
    site (instructions and cycles of one thread, the collections' promotions).
 5. The prefix in two steps. 5a: the class word at bytes 4-7, the other kinds' words into their bodies, class instances
    padded to 16 bytes (their fields where they are): every kind moves, and the A/B is neutral or the move is wrong.
-   5b: the padding off, `ts_compact_head` at 8 bytes, the generated structs; the memory measurement.
+   5b: the padding off, `ts_compact_head` at 8 bytes, the generated structs, except the classes whose lines per cell
+   would grow ("Alignment and cache lines"); the memory measurement and the A/B of cycles.
 
 Each slice: the conformance suite default, strict and under the proof-check build; the frozen emitter's parity
 (`scripts/emitc_diff.sh`) where its templates change; the runtime's unit tests (they
