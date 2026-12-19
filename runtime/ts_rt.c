@@ -1789,16 +1789,24 @@ static int prop_key_is_array_index(uint32_t key, uint32_t* idx);
 static int g_gc_config_inited = 0;
 #endif
 static const char* ts_class_name_of_word(uint32_t w);
+/* TSAOT_MEM_STATS=<level>, at exit (docs/TODO.md, Session 374 (5) and (6)): 1 the cage's resident pages by block state
+   and by owner, the cells by kind, size class and class, the ArrayBuffers' bytes and how many of them are resident;
+   2 adds arrays by length and allocation site, strings and closures; 3 adds what each isolate holds of its own and
+   what is published, every isolate's own cells by class and their payloads by the owner's kind. TSAOT_MEM_STATS_GC=1
+   collects this isolate first, TSAOT_MEM_STATS_PAUSE=<s> then holds the process for vmmap or footprint. */
 static void ts_mem_stats_dump(void){
   if (!g_cage_base) return;
   const char* ev = getenv("TSAOT_MEM_STATS");
+  /* TSAOT_MEM_STATS_GC=1: a full collection of this isolate first, so the walk counts what is alive */
+  { const char* g = getenv("TSAOT_MEM_STATS_GC"); if (g && g[0] == '1') ts_gc_collect(); }
   int detail = (ev && atoi(ev) >= 2) ? 1 : 0;
   uint32_t front = g_cage_frontier;
   uint64_t st_blks[8] = {0}, pub_blks = 0, unpub_blks = 0;
   uint64_t cell_cls_blks[GC_PAYLOAD_NCLASS] = {0}, pay_cls_blks[GC_PAYLOAD_NCLASS] = {0};
   uint64_t kind_cnt[32] = {0}, kind_bytes[32] = {0};
   uint64_t obj_cls_cnt[4096] = {0}, obj_cls_bytes[4096] = {0};
-  uint64_t zero_cells = 0, zero_bytes = 0;
+  uint64_t zero_cells = 0, zero_bytes = 0, freed_cells = 0, freed_bytes = 0, live_cell_bytes = 0;
+  uint64_t ab_cnt[6] = {0}, ab_bytes[6] = {0}, ab_res[6] = {0};   /* ArrayBuffers by size: <4K <64K <256K <1M <4M 4M+ */
   uint64_t* arr_site_cnt = detail ? (uint64_t*)calloc(65536, sizeof(uint64_t)) : NULL;
   uint64_t* arr_site_elem = detail ? (uint64_t*)calloc(65536, sizeof(uint64_t)) : NULL;
   uint64_t arr_len_hist[8] = {0}; /* 0,1,2,3,4..8,9..16,17..64,65+ */
@@ -1813,6 +1821,11 @@ static void ts_mem_stats_dump(void){
     const size_t span = (size_t)front << GC_BLOCK_SHIFT, npg = (span + pg - 1) / pg;
     const size_t per_blk = ((size_t)1 << GC_BLOCK_SHIFT) >= pg ? ((size_t)1 << GC_BLOCK_SHIFT) / pg : 1;
     unsigned char* vec = npg ? (unsigned char*)malloc(npg) : NULL;
+#if TS_ISO_MODE
+    /* resident bytes by the block's owner (an isolate's id; published blocks under their publisher) */
+    enum { OWN_CAP = 256 };
+    uint32_t own_id[OWN_CAP]; uint64_t own_res[OWN_CAP]; uint32_t own_n = 0;
+#endif
     if (vec && mincore(g_cage_base, span, (char*)vec) == 0){
       for (uint32_t bi = 0; bi < front; bi++){
         uint64_t r = 0;
@@ -1820,6 +1833,13 @@ static void ts_mem_stats_dump(void){
         res_st[g_blocks[bi].state < 8u ? g_blocks[bi].state : 7u] += r; res_all += r;
 #if TS_ISO_MODE
         if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)) res_pub += r; else res_unpub += r;
+        if (r){
+          uint32_t ow = GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED));
+          uint32_t k = 0;
+          while (k < own_n && own_id[k] != ow) k++;
+          if (k == own_n && own_n < OWN_CAP){ own_id[own_n] = ow; own_res[own_n] = 0; own_n++; }
+          if (k < own_n) own_res[k] += r;
+        }
 #endif
       }
       struct rusage ru; getrusage(RUSAGE_SELF, &ru);
@@ -1828,6 +1848,18 @@ static void ts_mem_stats_dump(void){
               res_unpub / 1048576.0, res_st[GC_BLK_CELL] / 1048576.0, res_st[GC_BLK_PAYLOAD] / 1048576.0,
               res_st[GC_BLK_LARGE] / 1048576.0, res_st[GC_BLK_LARGE_CELL] / 1048576.0, res_st[GC_BLK_FREE] / 1048576.0,
               (double)ru.ru_maxrss / 1048576.0);
+#if TS_ISO_MODE
+      fprintf(stderr, "[mem_stats] resident by owner (this isolate is %u):", ISO()->iso_id);
+      for (uint32_t r = 0; r < own_n; r++){
+        uint32_t best = r;
+        for (uint32_t k = r + 1u; k < own_n; k++) if (own_res[k] > own_res[best]) best = k;
+        uint32_t ti = own_id[r]; own_id[r] = own_id[best]; own_id[best] = ti;
+        uint64_t tr = own_res[r]; own_res[r] = own_res[best]; own_res[best] = tr;
+        if (own_id[r] == 0xFFFFFFFFu) fprintf(stderr, " immortal=%.1fMB", own_res[r] / 1048576.0);
+        else fprintf(stderr, " %u=%.1fMB", own_id[r], own_res[r] / 1048576.0);
+      }
+      fprintf(stderr, "\n");
+#endif
     }
     free(vec);
   }
@@ -1841,6 +1873,7 @@ static void ts_mem_stats_dump(void){
     if (st == GC_BLK_PAYLOAD && b->cls < GC_PAYLOAD_NCLASS) pay_cls_blks[b->cls]++;
     else if (st == GC_BLK_CELL && b->cls < GC_PAYLOAD_NCLASS){
       cell_cls_blks[b->cls]++;
+      live_cell_bytes += b->live;
       uint32_t sz = g_pclass_size[b->cls];
       uint32_t ncells = (uint32_t)(GC_BLOCK_BYTES / sz);
       char* base = gc_block_base(bi);
@@ -1848,7 +1881,28 @@ static void ts_mem_stats_dump(void){
         ts_gc_header* h = (ts_gc_header*)(base + (size_t)i * sz);
         uint8_t k = h->kind;
         if (k == 0){ zero_cells++; zero_bytes += sz; continue; }
+        if (h->gen == GC_GEN_FREED){ freed_cells++; freed_bytes += sz; continue; }   /* a collection's free slots keep their kind */
         if (k < 32u){ kind_cnt[k]++; kind_bytes[k] += sz; }
+        if (k == TS_KIND_ARRAYBUFFER && !((const ts_arraybuffer*)h)->shared){
+          /* a buffer's bytes are malloc's: how many it holds and how many of its pages are resident
+             (a SharedArrayBuffer's store is every isolate's, and not counted) */
+          const ts_arraybuffer* ab = (const ts_arraybuffer*)h;
+          size_t n = ab->max_byte_length;
+          uint32_t bk = n < 4096u ? 0u : n < 65536u ? 1u : n < 262144u ? 2u : n < 1048576u ? 3u : n < 4194304u ? 4u : 5u;
+          ab_cnt[bk]++; ab_bytes[bk] += n;
+          if (ab->bytes && n >= 16384u){
+            const size_t pg = (size_t)getpagesize();
+            uintptr_t lo = ((uintptr_t)ab->bytes + pg - 1u) & ~(uintptr_t)(pg - 1u), hi = ((uintptr_t)ab->bytes + n) & ~(uintptr_t)(pg - 1u);
+            if (hi > lo){
+              size_t np = (hi - lo) / pg;
+              unsigned char* v = (unsigned char*)malloc(np);
+              if (v && mincore((void*)lo, hi - lo, (char*)v) == 0){
+                for (size_t j = 0; j < np; j++) if (v[j] & 1) ab_res[bk] += pg;
+              }
+              free(v);
+            }
+          } else ab_res[bk] += n;
+        }
         if (k == TS_KIND_OBJECT){
           uint32_t oc = ((const ts_object*)h)->cls;
           if (oc < 4096u){ obj_cls_cnt[oc]++; obj_cls_bytes[oc] += sz; }
@@ -1887,13 +1941,22 @@ static void ts_mem_stats_dump(void){
           front, front * 64.0 / 1024.0, g_cage_committed, g_cage_committed * 64.0 / 1024.0,
           (unsigned long long)pub_blks, pub_blks * 64.0 / 1024.0,
           (unsigned long long)unpub_blks, unpub_blks * 64.0 / 1024.0);
-  fprintf(stderr, "[mem_stats] states: free=%.1fMB payload=%.1fMB large=%.1fMB cell=%.1fMB large_cell=%.1fMB (unused_cell_slots=%.1fMB)\n",
+  fprintf(stderr, "[mem_stats] states: free=%.1fMB payload=%.1fMB large=%.1fMB cell=%.1fMB large_cell=%.1fMB (unused_cell_slots=%.1fMB freed_cells=%.1fMB(%llu) blocks_live=%.1fMB)\n",
           st_blks[GC_BLK_FREE]*64.0/1024.0, st_blks[GC_BLK_PAYLOAD]*64.0/1024.0,
           st_blks[GC_BLK_LARGE]*64.0/1024.0, st_blks[GC_BLK_CELL]*64.0/1024.0,
-          st_blks[GC_BLK_LARGE_CELL]*64.0/1024.0, zero_bytes / (1024.0 * 1024.0));
+          st_blks[GC_BLK_LARGE_CELL]*64.0/1024.0, zero_bytes / (1024.0 * 1024.0),
+          freed_bytes / (1024.0 * 1024.0), (unsigned long long)freed_cells, live_cell_bytes / (1024.0 * 1024.0));
   fprintf(stderr, "[mem_stats] cell kinds:");
   for (int k = 1; k < 32; k++) if (kind_bytes[k] >= (1u << 20))
     fprintf(stderr, " k%d=%.1fMB(%llu)", k, kind_bytes[k]/(1024.0*1024.0), (unsigned long long)kind_cnt[k]);
+  {
+    static const char* const ab_nm[6] = {"<4K", "<64K", "<256K", "<1M", "<4M", "4M+"};
+    uint64_t tb = 0, tr = 0;
+    for (int i = 0; i < 6; i++){ tb += ab_bytes[i]; tr += ab_res[i]; }
+    fprintf(stderr, "\n[mem_stats] array buffers (live cells): %.1fMB, %.1fMB resident;", tb / 1048576.0, tr / 1048576.0);
+    for (int i = 0; i < 6; i++) if (ab_cnt[i])
+      fprintf(stderr, " %s:%llu=%.1fMB(res %.1fMB)", ab_nm[i], (unsigned long long)ab_cnt[i], ab_bytes[i] / 1048576.0, ab_res[i] / 1048576.0);
+  }
   fprintf(stderr, "\n[mem_stats] top cell size classes:");
   for (int r = 0; r < 10; r++){
     int best = -1; uint64_t bv = 0;
@@ -1956,6 +2019,118 @@ static void ts_mem_stats_dump(void){
     }
   }
   free(arr_site_cnt); free(arr_site_elem); free(fn_sites);
+#if TS_ISO_MODE
+  /* TSAOT_MEM_STATS=3: what each isolate holds of its own (the blocks it owns that are not published) and what is
+     published (every owner's published blocks together), by kind and by class: the cells' bytes, the payload blocks' */
+  if (ev && atoi(ev) >= 3){
+    enum { OWN_MAX = 32 };
+    uint32_t oid[OWN_MAX]; uint32_t on = 0;
+    uint64_t ocells[OWN_MAX] = {0}, opay[OWN_MAX] = {0}, olarge[OWN_MAX] = {0};
+    uint64_t* okind = (uint64_t*)calloc((size_t)OWN_MAX * 32u, sizeof(uint64_t));
+    uint64_t* ocls = (uint64_t*)calloc((size_t)OWN_MAX * 4096u, sizeof(uint64_t));
+    uint64_t* ocnt = (uint64_t*)calloc((size_t)OWN_MAX * 4096u, sizeof(uint64_t));
+    /* every isolate's own cells together (the unpublished blocks), by class, and the payloads by their owners' kind */
+    uint64_t* ucls = (uint64_t*)calloc(4096u, sizeof(uint64_t));
+    uint64_t* ucnt = (uint64_t*)calloc(4096u, sizeof(uint64_t));
+    uint64_t ukind[32] = {0}, upay = 0, ularge = 0, ucells = 0;
+    uint64_t upay_arr = 0, upay_arr_used = 0, upay_arr_n = 0, upay_arr_slack = 0, upay_map = 0, upay_map_used = 0, upay_map_n = 0, upay_set = 0;
+    for (uint32_t bi = 0; okind && ocls && ocnt && bi < front; bi++){
+      gc_block* b = &g_blocks[bi];
+      if (b->state == GC_BLK_FREE) continue;
+      if (ucls && ucnt && !__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)){
+        if (b->state == GC_BLK_PAYLOAD) upay += GC_BLOCK_BYTES;
+        else if (b->state != GC_BLK_CELL || b->cls >= GC_PAYLOAD_NCLASS) ularge += GC_BLOCK_BYTES;
+        else {
+          uint32_t usz = g_pclass_size[b->cls], un = (uint32_t)(GC_BLOCK_BYTES / usz);
+          char* ub = gc_block_base(bi);
+          for (uint32_t i = 0; i < un; i++){
+            ts_gc_header* h = (ts_gc_header*)(ub + (size_t)i * usz);
+            if (h->kind == 0 || h->gen == GC_GEN_FREED) continue;
+            ucells += usz;
+            if (h->kind < 32u) ukind[h->kind] += usz;
+            if (h->kind == TS_KIND_OBJECT){ uint32_t oc = ((const ts_object*)h)->cls; if (oc < 4096u){ ucls[oc] += usz; ucnt[oc]++; } }
+            else if (h->kind == TS_KIND_ARRAY){
+              const ts_array* a = (const ts_array*)h;
+              const tsv* inl = (const tsv*)((const char*)a + offsetof(ts_array, inline_data));
+              if (a->data && a->data != inl && gc_payload_in_cage(a->data)){
+                upay_arr += a->cap * 8u; upay_arr_used += (uint64_t)a->len * 8u; upay_arr_n++;
+                if (a->len * 2u < a->cap) upay_arr_slack += (uint64_t)(a->cap - a->len) * 8u;
+              }
+            } else if (h->kind == TS_KIND_MAP){
+              const ts_map* m = (const ts_map*)h;
+              if (m->keys && gc_payload_in_cage(m->keys)){ upay_map += (uint64_t)m->cap * 20u; upay_map_used += (uint64_t)m->len * 20u; }
+              if (m->index && m->index_cap && gc_payload_in_cage(m->index)) upay_map += (uint64_t)m->index_cap * 4u;
+              upay_map_n++;
+            } else if (h->kind == TS_KIND_SET){
+              const ts_set_t* st = (const ts_set_t*)h;
+              if (st->elems && gc_payload_in_cage(st->elems)) upay_set += (uint64_t)st->cap * 12u;
+              if (st->index_cap && st->index && gc_payload_in_cage(st->index)) upay_set += (uint64_t)st->index_cap * 4u;
+            }
+          }
+        }
+      }
+      uint32_t ow = GC_BLK_OWNER_ID(__atomic_load_n(&g_cage_block_owner[bi], __ATOMIC_RELAXED));
+      /* published blocks are counted together, under the pseudo owner 0xFFFFFFFE */
+      if (__atomic_load_n(&g_cage_block_pub[bi], __ATOMIC_RELAXED)) ow = 0xFFFFFFFEu;
+      uint32_t x = 0;
+      while (x < on && oid[x] != ow) x++;
+      if (x == on){ if (on == OWN_MAX) continue; oid[on++] = ow; }
+      if (b->state == GC_BLK_PAYLOAD){ opay[x] += GC_BLOCK_BYTES; continue; }
+      if (b->state != GC_BLK_CELL || b->cls >= GC_PAYLOAD_NCLASS){ olarge[x] += GC_BLOCK_BYTES; continue; }
+      uint32_t sz = g_pclass_size[b->cls], ncells = (uint32_t)(GC_BLOCK_BYTES / sz);
+      char* base = gc_block_base(bi);
+      for (uint32_t i = 0; i < ncells; i++){
+        ts_gc_header* h = (ts_gc_header*)(base + (size_t)i * sz);
+        uint8_t k = h->kind;
+        if (k == 0 || h->gen == GC_GEN_FREED) continue;
+        ocells[x] += sz;
+        if (k < 32u) okind[x * 32u + k] += sz;
+        if (k == TS_KIND_OBJECT){
+          uint32_t oc = ((const ts_object*)h)->cls;
+          if (oc < 4096u){ ocls[(size_t)x * 4096u + oc] += sz; ocnt[(size_t)x * 4096u + oc]++; }
+        }
+      }
+    }
+    if (ucls && ucnt){
+      fprintf(stderr, "[mem_stats] unpublished: cells %.1fMB payload blocks %.1fMB other blocks %.1fMB; kinds", ucells / 1048576.0, upay / 1048576.0, ularge / 1048576.0);
+      for (int k = 1; k < 32; k++) if (ukind[k]) fprintf(stderr, " k%d=%.2fMB", k, ukind[k] / 1048576.0);
+      fprintf(stderr, "\n[mem_stats] unpublished payloads: arrays %.1fMB cap (%.1fMB used, %.1fMB in half-empty, %llu arrays), maps %.1fMB (%.1fMB used, %llu maps), sets %.1fMB",
+              upay_arr / 1048576.0, upay_arr_used / 1048576.0, upay_arr_slack / 1048576.0, (unsigned long long)upay_arr_n,
+              upay_map / 1048576.0, upay_map_used / 1048576.0, (unsigned long long)upay_map_n, upay_set / 1048576.0);
+      fprintf(stderr, "\n[mem_stats] unpublished classes:");
+      for (int r = 0; r < 60; r++){
+        int best = -1; uint64_t bv = 0;
+        for (int c = 0; c < 4096; c++) if (ucls[c] > bv){ bv = ucls[c]; best = c; }
+        if (best < 0 || bv == 0) break;
+        const char* nm = ts_class_name_of_word((uint32_t)best);
+        fprintf(stderr, " %s=%.0fKB/%llu", nm ? nm : "?", bv / 1024.0, (unsigned long long)ucnt[best]);
+        ucls[best] = 0;
+      }
+      fprintf(stderr, "\n");
+    }
+    free(ucls); free(ucnt);
+    for (uint32_t x = 0; okind && ocls && ocnt && x < on; x++){
+      if (oid[x] == 0xFFFFFFFFu) fprintf(stderr, "[mem_stats] owner immortal:");
+      else if (oid[x] == 0xFFFFFFFEu) fprintf(stderr, "[mem_stats] published blocks (every owner):");
+      else fprintf(stderr, "[mem_stats] owner %u%s:", oid[x], oid[x] == ISO()->iso_id ? " (this isolate)" : "");
+      fprintf(stderr, " cells %.1fMB, payload blocks %.1fMB, other blocks %.1fMB; kinds",
+              ocells[x] / 1048576.0, opay[x] / 1048576.0, olarge[x] / 1048576.0);
+      for (int k = 1; k < 32; k++) if (okind[x * 32u + (uint32_t)k] >= (256u << 10))
+        fprintf(stderr, " k%d=%.1fMB", k, okind[x * 32u + (uint32_t)k] / 1048576.0);
+      fprintf(stderr, "; classes");
+      for (int r = 0; r < 14; r++){
+        int best = -1; uint64_t bv = 0;
+        for (int c = 0; c < 4096; c++) if (ocls[(size_t)x * 4096u + (size_t)c] > bv){ bv = ocls[(size_t)x * 4096u + (size_t)c]; best = c; }
+        if (best < 0 || bv < (128u << 10)) break;
+        const char* nm = ts_class_name_of_word((uint32_t)best);
+        fprintf(stderr, " %s=%.1fMB(%llu)", nm ? nm : "?", bv / 1048576.0, (unsigned long long)ocnt[(size_t)x * 4096u + (size_t)best]);
+        ocls[(size_t)x * 4096u + (size_t)best] = 0;
+      }
+      fprintf(stderr, "\n");
+    }
+    free(okind); free(ocls); free(ocnt);
+  }
+#endif
   /* TSAOT_MEM_STATS_PAUSE=<s>: stay that long after the dump, for vmmap or footprint on the process as it ends */
   const char* pause_s = getenv("TSAOT_MEM_STATS_PAUSE");
   if (pause_s && atoi(pause_s) > 0){
