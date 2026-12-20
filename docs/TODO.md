@@ -16832,3 +16832,34 @@ Found on the way:
 - That last kind did not happen: the plan's query asked GitHub for `head_sha=<sha>&status=success`, which answers no
   run at all (`status=completed` leaves completed runs out; either filter alone works). Every fast-forward of main ran
   the twelve suites again (`fe8dbb4`, `13f9d53`). The plan now asks by `head_sha` only and tests the conclusion itself.
+
+### Session 375 (2026-12-20): what nothing has used, found and removed (Kaz: "disk容量が減ってきました。不要なworktreeや一時ビルドを削除したいです。スクリプトを作って", "確実に使ってないものだけ削除でいいですよ", "スクリプトは私が実行しますよ")
+
+The disk had 23 GiB free of 926. The main checkout's `build/` held 218 GB: `unit-cache` 97 GB (52 GB of objects,
+44 GB of ThinLTO files; a units build drops expired objects only when it ends), ten worktrees 52 GB, 229 tsc-ts step
+builds (`up-*`, 0.1 to 0.4 GB each of their own beside the objects they share with the cache), `checkpoint19` 12 GB.
+
+- Five worktrees removed by hand, merged into main with nothing uncommitted and nothing open: `wt_dc`, `wt_fix`,
+  `wt_opt` (idle 9 to 18 days), `wt_main` and `wt_rev_fix` (the Session 373 baselines that session said could go):
+  23 -> 39 GiB. Their `build/` held nine worktrees of `build/tsc-ts` (branches `exp/*` and `delta/*`, which stay),
+  pruned from it. The notes and patches among their build outputs were not checked: that check came after.
+- `scripts/clean_disk.sh` (new; `docs/agent_workflow.md`, "Freeing disk"): the worktrees, the unit caches and the
+  `build/` entries of every tree that nothing used in 7 days; `--apply` removes only what the listing saved as its
+  plan, each item checked again.
+- `scripts/clean_worktrees.sh` asks more: any file open (it asked for a working directory only), a build output's
+  access, the checkouts below the worktree and the work git does not have among its ignored files (`git worktree
+  remove --force` took the tsc-ts worktrees along unasked); `--days N` is N times 24 hours (find's `-mtime` rounded).
+- What a use leaves: APFS sets the access time at an exec, at an mmap and at the first read after a write only (`cat`
+  of a file whose access is not older than its modification leaves the time). An access time says that a binary ran
+  or that a compiler or linker mapped the file; a plain reader leaves nothing, and the scripts' own reads must leave
+  nothing either (`git status` reads the changed files, so a tracked file's access is not asked; `saved_work` puts
+  back the time it reads).
+- `build/` holds work that is no output: `codex_handoff` (a runbook, RESUME.md, QUEUE.md), `tsrs-review-fa4912d` (a
+  review's proposals), `wt_tsrs/build/tsrs` (an experiment's patches), `diff.sh.bak` (a `diff.sh` git does not have).
+  Each was idle past a week, and age alone would have taken it: a note, a patch, a backup or an archive whose content
+  git does not have now keeps its entry (`scripts/lib/saved_work.sh`).
+- The listing of 14:24, not applied (Kaz runs it): no worktree (each in use or holding work), the caches 28.4 GB, 756
+  build entries 911 MB. Every `up-*` build was written within the week and stays; those named nowhere go once a week
+  passes without a use.
+- Open: three worktrees nothing records the owner of (`wt_h3review`, `wt_rev`, `wt_tsrs_fix`). A `git worktree lock
+  --reason` by whoever makes one would tell the next cleaner; the scripts keep a locked worktree.
