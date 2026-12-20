@@ -16861,5 +16861,10 @@ builds (`up-*`, 0.1 to 0.4 GB each of their own beside the objects they share wi
 - The listing of 14:24, not applied (Kaz runs it): no worktree (each in use or holding work), the caches 28.4 GB, 756
   build entries 911 MB. Every `up-*` build was written within the week and stays; those named nowhere go once a week
   passes without a use.
+- The unit caches emptied by hand after all (Kaz: "とりあえずビルドキャッシュだけ消せますか？worktreeは残していいので"):
+  the five trees' `build/unit-cache`, every file untouched for 30 minutes (none was newer, no process had one open),
+  the list checked against the five directories first: 38 -> 129 GiB free. That is 90 of their 107 GB: the rest are
+  objects linked into build outputs, which keep them. The next build of each tree compiles every unit again.
+- Merged to main (`ad71742`) once its hosted run was green in all twelve jobs (Kaz: "緑になったらマージしてください").
 - Open: three worktrees nothing records the owner of (`wt_h3review`, `wt_rev`, `wt_tsrs_fix`). A `git worktree lock
   --reason` by whoever makes one would tell the next cleaner; the scripts keep a locked worktree.
