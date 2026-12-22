@@ -448,3 +448,26 @@ was simulated too and is far worse: a few sources have most of the results. A lo
 free slot, so `delete` frees a slot only where the group has another free one; elsewhere the slot stays taken by no
 key until the table grows. One thread: cycles -2.6% on Vue, the compiler project and Playwright within 1%; with the
 profile -3.1%, -1.0% and -0.6%.
+
+### `0050` The scanner gives its large scratch memory back
+
+The pool's copy of a text's code units (`0045`) stayed resident for the rest of the compile: 6 MB after `checker.ts`,
+and 3 MB of the on-demand one. The copy of a text of 512 K units or more has its pages given back to the system once
+the text is scanned (`zeroPages`, a call of garnet's host; under Node the pool keeps them). A literal with escapes is
+appended to one buffer of code units and made a string at its end, where `+=` made two strings an escape (Effect's
+sources have literals of three and two million characters). The buffer and the identifier table are the thread's,
+made with the module: what a parse thread makes inside a file's arena is frozen with the file. One thread's peak
+footprint: the compiler project 272 -> 264 MB, Effect 741 -> 722 MB; outputs the same in 25 of 25.
+
+### `0051` The binder and the checker use their temporaries again
+
+Nothing is collected before a compile ends, so its garbage counts as its memory: 41 of the 191 MB of cells the
+compiler project allocates on one thread, 174 of Effect's 562 MB, counted by a heap snapshot at the end of the run.
+The places that made most of it keep their objects for the next use, or need none: the inferences and contexts of
+generic calls (with fewer, smaller fields: `InferenceInfo` 72 -> 48 bytes), the state of a call's resolution, the
+lists of matched types, the finders of type parameter references, the pair a promise's type came back in, branch
+labels that join no paths, and the texts flow analysis keyed its caches by (numbers now, `flow-keys.ts`). An
+inference shares its candidate lists with its clones until one of them changes its own: a candidate is added by
+`addCandidate` or `addContraCandidate` only. One thread's peak footprint: the compiler project 264 -> 255 MB, Vue
+420 -> 407 MB, Effect 722 -> 694 MB; instructions -0.8% over five projects; outputs and instantiation counts the
+same, on TypeScript's own cases too.

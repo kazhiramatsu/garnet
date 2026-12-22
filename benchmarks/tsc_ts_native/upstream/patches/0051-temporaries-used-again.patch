@@ -1,0 +1,1422 @@
+The binder and the checker use their temporaries again
+
+A compile collects nothing before it ends, so what a check makes and throws away stays: a fifth of what the compiler
+project allocates, almost a third on Effect. Most of it came from a few places, which now keep their objects for the
+next use or need none: the inferences and contexts of generic calls, the state of a call's resolution, the lists of
+matched types, the finders of type parameter references, the pairs a promise's type was returned in, branch labels
+that join no paths, and the texts flow analysis keyed its caches by, which are numbers now (flow-keys.ts).
+
+Two of these ask something of later changes. An inference and its clone share their candidate lists until one of them
+changes its own, so a candidate is added through `addCandidate` or `addContraCandidate` only. And `closeFlowLabel`
+gives a label back: a label that anything but its caller refers to is finished with `finishFlowLabel`.
+
+One thread's peak: the compiler project 264 -> 255 MB, Vue 420 -> 407 MB, Effect 722 -> 694 MB, for 0.8% fewer
+instructions over five projects. TypeScript's own cases and the projects print the same, with the same instantiation
+counts.
+
+(garnet patch 0051-temporaries-used-again)
+
+--- a/packages/tsc-ts/src/compiler/binder.ts
++++ b/packages/tsc-ts/src/compiler/binder.ts
+@@ -536,6 +536,8 @@ class Binder extends NodeVisitor {
+   deferredContainer: Node | undefined = undefined;
+   deferredMembers: SymbolTable | undefined = undefined;
+   deferredParentSymbol: Symbol | undefined = undefined;
++  /** Branch labels to use again (`closeFlowLabel`), each the antecedent of the one before it. */
++  private freeLabel: FlowNode | undefined = undefined;
+ 
+   constructor(file: SourceFile) {
+     super();
+@@ -1623,7 +1625,11 @@ class Binder extends NodeVisitor {
+   // Flow graph
+ 
+   createBranchLabel(): FlowNode {
+-    return new FlowNode(FlowFlags.BranchLabel, undefined, undefined);
++    const label = this.freeLabel;
++    if (label === undefined) return new FlowNode(FlowFlags.BranchLabel, undefined, undefined);
++    this.freeLabel = label.antecedent;
++    label.antecedent = undefined;
++    return label;
+   }
+ 
+   createLoopLabel(): FlowNode {
+@@ -1695,6 +1701,27 @@ class Binder extends NodeVisitor {
+     return label.antecedent ?? this.unreachableFlow;
+   }
+ 
++  /** `finishFlowLabel` for a branch label nothing but the caller refers to: one that joins no paths is used again. */
++  closeFlowLabel(label: FlowNode): FlowNode {
++    if (label.antecedents !== undefined) return label;
++    const flow = label.antecedent ?? this.unreachableFlow;
++    this.freeFlowLabel(label);
++    return flow;
++  }
++
++  private freeFlowLabel(label: FlowNode): void {
++    label.antecedents = undefined;
++    label.antecedent = this.freeLabel;
++    this.freeLabel = label;
++  }
++
++  /** The flow after an expression whose paths join in `label`: the one before it, where the expression has no effect on it. */
++  private flowAfterExpression(label: FlowNode, flowBefore: FlowNode): FlowNode {
++    if (this.hasFlowEffects) return this.closeFlowLabel(label);
++    this.freeFlowLabel(label);
++    return flowBefore;
++  }
++
+   setContinueTarget(node: Node, target: FlowNode): FlowNode {
+     let label = this.activeLabelList;
+     let current = node;
+@@ -1792,10 +1819,10 @@ class Binder extends NodeVisitor {
+     this.addAntecedent(preWhileLabel, this.currentFlow);
+     this.currentFlow = preWhileLabel;
+     this.bindCondition(node.expression, preBodyLabel, postWhileLabel);
+-    this.currentFlow = this.finishFlowLabel(preBodyLabel);
++    this.currentFlow = this.closeFlowLabel(preBodyLabel);
+     this.bindIterativeStatement(node.statement, postWhileLabel, preWhileLabel);
+     this.addAntecedent(preWhileLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(postWhileLabel);
++    this.currentFlow = this.closeFlowLabel(postWhileLabel);
+   }
+ 
+   bindDoStatement(node: DoStatement): void {
+@@ -1808,7 +1835,7 @@ class Binder extends NodeVisitor {
+     this.addAntecedent(preConditionLabel, this.currentFlow);
+     this.currentFlow = this.finishFlowLabel(preConditionLabel);
+     this.bindCondition(node.expression, preDoLabel, postDoLabel);
+-    this.currentFlow = this.finishFlowLabel(postDoLabel);
++    this.currentFlow = this.closeFlowLabel(postDoLabel);
+   }
+ 
+   bindForStatement(node: ForStatement): void {
+@@ -1828,13 +1855,13 @@ class Binder extends NodeVisitor {
+     this.addAntecedent(preLoopLabel, this.currentFlow);
+     this.currentFlow = preLoopLabel;
+     this.bindCondition(node.condition, preBodyLabel, postLoopLabel);
+-    this.currentFlow = this.finishFlowLabel(preBodyLabel);
++    this.currentFlow = this.closeFlowLabel(preBodyLabel);
+     this.bindIterativeStatement(node.statement, postLoopLabel, preIncrementorLabel);
+     this.addAntecedent(preIncrementorLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(preIncrementorLabel);
++    this.currentFlow = this.closeFlowLabel(preIncrementorLabel);
+     this.bindOptional(node.incrementor);
+     this.addAntecedent(preLoopLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(postLoopLabel);
++    this.currentFlow = this.closeFlowLabel(postLoopLabel);
+   }
+ 
+   bindForInOrForOfStatement(node: ForInOrOfStatement): void {
+@@ -1855,7 +1882,7 @@ class Binder extends NodeVisitor {
+     if (node.initializer.kind !== SyntaxKind.VariableDeclarationList) this.bindAssignmentTargetFlow(node.initializer);
+     this.bindIterativeStatement(node.statement, postLoopLabel, preLoopLabel);
+     this.addAntecedent(preLoopLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(postLoopLabel);
++    this.currentFlow = this.closeFlowLabel(postLoopLabel);
+   }
+ 
+   bindIfStatement(node: IfStatement): void {
+@@ -1863,13 +1890,13 @@ class Binder extends NodeVisitor {
+     const elseLabel = this.createBranchLabel();
+     const postIfLabel = this.createBranchLabel();
+     this.bindCondition(node.expression, thenLabel, elseLabel);
+-    this.currentFlow = this.finishFlowLabel(thenLabel);
++    this.currentFlow = this.closeFlowLabel(thenLabel);
+     this.bind(node.thenStatement);
+     this.addAntecedent(postIfLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(elseLabel);
++    this.currentFlow = this.closeFlowLabel(elseLabel);
+     this.bindOptional(node.elseStatement);
+     this.addAntecedent(postIfLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(postIfLabel);
++    this.currentFlow = this.closeFlowLabel(postIfLabel);
+   }
+ 
+   bindBreakOrContinueStatement(label: Node | undefined, isBreak: boolean): void {
+@@ -2006,7 +2033,7 @@ class Binder extends NodeVisitor {
+         : this.preSwitchCaseFlow!;
+       this.addAntecedent(preCaseLabel, preCaseFlow);
+       this.addAntecedent(preCaseLabel, fallthroughFlow);
+-      this.currentFlow = this.finishFlowLabel(preCaseLabel);
++      this.currentFlow = this.closeFlowLabel(preCaseLabel);
+       const clause = clauses.slots[clauses.start + i]!;
+       this.bind(clause);
+       fallthroughFlow = this.currentFlow;
+@@ -2092,7 +2119,7 @@ class Binder extends NodeVisitor {
+         const saveHasFlowEffects = this.hasFlowEffects;
+         this.hasFlowEffects = false;
+         this.bindLogicalLikeExpression(node, postExpressionLabel, postExpressionLabel);
+-        this.currentFlow = this.hasFlowEffects ? this.finishFlowLabel(postExpressionLabel) : saveCurrentFlow;
++        this.currentFlow = this.flowAfterExpression(postExpressionLabel, saveCurrentFlow);
+         this.hasFlowEffects = this.hasFlowEffects || saveHasFlowEffects;
+       } else this.bindLogicalLikeExpression(node, this.currentTrueTarget!, this.currentFalseTarget!);
+       return;
+@@ -2121,7 +2148,7 @@ class Binder extends NodeVisitor {
+     if (operator === SyntaxKind.AmpersandAmpersandToken || operator === SyntaxKind.AmpersandAmpersandEqualsToken)
+       this.bindCondition(node.left, preRightLabel, falseTarget);
+     else this.bindCondition(node.left, trueTarget, preRightLabel);
+-    this.currentFlow = this.finishFlowLabel(preRightLabel);
++    this.currentFlow = this.closeFlowLabel(preRightLabel);
+     this.bind(node.operatorToken);
+     if (isLogicalOrCoalescingAssignmentOperator(operator)) {
+       this.bindWithTargets(node.right, trueTarget, falseTarget);
+@@ -2139,15 +2166,15 @@ class Binder extends NodeVisitor {
+     const saveHasFlowEffects = this.hasFlowEffects;
+     this.hasFlowEffects = false;
+     this.bindCondition(node.condition, trueLabel, falseLabel);
+-    this.currentFlow = this.finishFlowLabel(trueLabel);
++    this.currentFlow = this.closeFlowLabel(trueLabel);
+     this.bind(node.questionToken);
+     this.bind(node.whenTrue);
+     this.addAntecedent(postExpressionLabel, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(falseLabel);
++    this.currentFlow = this.closeFlowLabel(falseLabel);
+     this.bind(node.colonToken);
+     this.bind(node.whenFalse);
+     this.addAntecedent(postExpressionLabel, this.currentFlow);
+-    this.currentFlow = this.hasFlowEffects ? this.finishFlowLabel(postExpressionLabel) : saveCurrentFlow;
++    this.currentFlow = this.flowAfterExpression(postExpressionLabel, saveCurrentFlow);
+     this.hasFlowEffects = this.hasFlowEffects || saveHasFlowEffects;
+   }
+ 
+@@ -2174,7 +2201,7 @@ class Binder extends NodeVisitor {
+       const saveCurrentFlow = this.currentFlow;
+       const saveHasFlowEffects = this.hasFlowEffects;
+       this.bindOptionalChain(node, postExpressionLabel, postExpressionLabel);
+-      this.currentFlow = this.hasFlowEffects ? this.finishFlowLabel(postExpressionLabel) : saveCurrentFlow;
++      this.currentFlow = this.flowAfterExpression(postExpressionLabel, saveCurrentFlow);
+       this.hasFlowEffects = this.hasFlowEffects || saveHasFlowEffects;
+     } else this.bindOptionalChain(node, this.currentTrueTarget!, this.currentFalseTarget!);
+   }
+@@ -2186,7 +2213,7 @@ class Binder extends NodeVisitor {
+   bindOptionalChain(node: Node, trueTarget: FlowNode, falseTarget: FlowNode): void {
+     const preChainLabel = isOptionalChainRoot(node) ? this.createBranchLabel() : undefined;
+     this.bindOptionalExpression(getExpression(node)!, preChainLabel ?? trueTarget, falseTarget);
+-    if (preChainLabel !== undefined) this.currentFlow = this.finishFlowLabel(preChainLabel);
++    if (preChainLabel !== undefined) this.currentFlow = this.closeFlowLabel(preChainLabel);
+     const savedTrueTarget = this.currentTrueTarget;
+     const savedFalseTarget = this.currentFalseTarget;
+     this.currentTrueTarget = trueTarget;
+@@ -2258,7 +2285,7 @@ class Binder extends NodeVisitor {
+     const exitFlow = this.createBranchLabel();
+     this.addAntecedent(exitFlow, entryFlow);
+     this.addAntecedent(exitFlow, this.currentFlow);
+-    this.currentFlow = this.finishFlowLabel(exitFlow);
++    this.currentFlow = this.closeFlowLabel(exitFlow);
+   }
+ 
+   // Declarations by kind
+--- a/packages/tsc-ts/src/compiler/checker-calls.ts
++++ b/packages/tsc-ts/src/compiler/checker-calls.ts
+@@ -186,11 +186,11 @@ import {
+   InferenceFlags,
+   InferencePriority,
+   cloneInferenceContext,
+-  cloneInferredPartOfContext,
+   createInferenceContext,
+   createOuterReturnMapper,
+   getInferredTypes,
+-  getMapperFromContext,
++  takeInferences,
++  takeInferredPart,
+   everyInferenceHasCandidates,
+   someInferenceHasCandidates,
+   inferTypes,
+@@ -206,7 +206,7 @@ import {
+   getContextualTypeForElementExpression,
+   getInferenceContext,
+ } from './checker-contextual.js';
+-import { couldContainTypeVariables } from './instantiation.js';
++import { couldContainTypeVariables, isUnchangedByMappers } from './instantiation.js';
+ import { typeToString } from './type-printer.js';
+ import { checkTypeRelatedToAndOptionallyElaborate } from './checker-elaboration.js';
+ import { getGlobalValueSymbol, getSymbolOfDeclaration, resolveName } from './checker-symbols.js';
+@@ -942,10 +942,10 @@ function getMutableArrayOrTupleType(c: Checker, t: Type): Type {
+ // ---- Overload resolution
+ 
+ /** The state of one `resolveCall`, shared by its `chooseOverload` passes. */
+-class CallState {
+-  readonly node: Node;
+-  readonly typeArguments: readonly Node[];
+-  readonly args: NodeList;
++export class CallState {
++  node: Node;
++  typeArguments: readonly Node[];
++  args: NodeList;
+   candidates: Signature[];
+   argCheckMode: CheckMode = CheckMode.Normal;
+   isSingleNonGenericCandidate = false;
+@@ -961,6 +961,33 @@ class CallState {
+     this.args = args;
+     this.candidates = candidates;
+   }
++
++  /** A state for a call, one that `free` gave back if there is one. */
++  static take(
++    c: Checker,
++    node: Node,
++    typeArguments: readonly Node[],
++    args: NodeList,
++    candidates: Signature[],
++  ): CallState {
++    const s = c.inferenceCaches.freeCallStates.pop();
++    if (s === undefined) return new CallState(node, typeArguments, args, candidates);
++    s.node = node;
++    s.typeArguments = typeArguments;
++    s.args = args;
++    s.candidates = candidates;
++    s.argCheckMode = CheckMode.Normal;
++    s.isSingleNonGenericCandidate = false;
++    s.recursiveResolution = false;
++    s.candidatesForArgumentError = undefined;
++    s.candidateForArgumentArityError = undefined;
++    s.candidateForTypeArgumentError = undefined;
++    return s;
++  }
++
++  free(c: Checker): void {
++    c.inferenceCaches.freeCallStates.push(this);
++  }
+ }
+ 
+ function getCallTypeArguments(node: Node): readonly Node[] {
+@@ -1014,7 +1041,7 @@ export function resolveCall(
+   const candidates =
+     signatures.length === 1 && callChainFlags === 0 ? signatures : reorderCandidates(c, signatures, callChainFlags);
+   if (candidates.length === 0) return c.unknownSignature;
+-  const s = new CallState(node, typeArguments, getEffectiveCallArguments(c, node), candidates);
++  const s = CallState.take(c, node, typeArguments, getEffectiveCallArguments(c, node), candidates);
+   // Context-sensitive arguments are excluded from a first inference and applicability pass, then
+   // included in a second pass with their contextual types fixed.
+   s.isSingleNonGenericCandidate = candidates.length === 1 && candidates[0]!.typeParameters.length === 0;
+@@ -1036,7 +1063,10 @@ export function resolveCall(
+   if (candidates.length > 1) result = chooseOverload(c, s, c.subtypeRelation);
+   if (result === undefined) result = chooseOverload(c, s, c.assignableRelation);
+   c.callResolutionDepth = callResolutionDepth;
+-  if (result !== undefined) return result;
++  if (result !== undefined) {
++    s.free(c);
++    return result;
++  }
+   result = getCandidateForOverloadFailure(c, node, s.candidates, s.args, checkMode);
+   // Cache now so that error reporting below handles circularities like getResolvedSignature would.
+   c.resolvedSignatures.set(node.id, result);
+@@ -1503,10 +1533,14 @@ function inferTypeArguments(
+       // A return type inference from a binding pattern only feeds `returnMapper`.
+       if (!isFromBindingPattern) {
+         // Snapshot what has been inferred for an outer call so far, without disturbing it.
+-        const outerMapper = getMapperFromContext(
+-          outerContext !== undefined ? cloneInferenceContext(c, outerContext, InferenceFlags.NoDefault) : undefined,
+-        );
+-        const instantiatedType = instantiateType(c, contextualType, outerMapper);
++        const instantiatedType =
++          outerContext === undefined || isUnchangedByMappers(c, contextualType)
++            ? contextualType
++            : instantiateType(
++                c,
++                contextualType,
++                cloneInferenceContext(c, outerContext, InferenceFlags.NoDefault).mapper,
++              );
+         // A generic contextual signature is instantiated with its own type parameters so that they
+         // are inferred rather than erased.
+         const contextualSignature = getSingleCallSignature(c, instantiatedType);
+@@ -1533,20 +1567,18 @@ function inferTypeArguments(
+       }
+       // A separate pass for the mapper used to instantiate generic contextual types, from the outer
+       // return mapper so that inferences can't reference the type parameters being inferred.
+-      const returnContext = createInferenceContext(c, signature.typeParameters, signature, context.flags, undefined);
++      const returnInferences = takeInferences(c, signature);
+       const outerReturnMapper = outerContext !== undefined ? createOuterReturnMapper(c, outerContext) : undefined;
+       const returnSourceType = instantiateType(c, contextualType, outerReturnMapper);
+       inferTypesFromUnstarted(
+         c,
+         signature,
+-        returnContext.inferences,
++        returnInferences,
+         returnSourceType,
+         inferenceTargetType,
+         InferencePriority.ReturnType,
+       );
+-      context.returnMapper = someInferenceHasCandidates(returnContext.inferences)
+-        ? getMapperFromContext(cloneInferredPartOfContext(c, returnContext))
+-        : undefined;
++      context.returnMapper = takeInferredPart(c, returnInferences, context);
+     }
+   }
+   if (isJsxOpeningLikeElement(node)) return inferJsxTypeArguments(c, node, signature, checkMode, context);
+--- a/packages/tsc-ts/src/compiler/checker-inference.ts
++++ b/packages/tsc-ts/src/compiler/checker-inference.ts
+@@ -92,7 +92,9 @@ import {
+   tupleTargetOf,
+   typesOf,
+   compareTypes,
++  recycleTypeList,
+ } from './checker-type-factory.js';
++import type { CallState } from './checker-calls.js';
+ import {
+   getDeclaredTypeOfClassOrInterface,
+   getDeclaredTypeOfSymbol,
+@@ -179,6 +181,7 @@ import {
+   instantiateSignatureEx,
+   instantiateType,
+   instantiateTypes,
++  isUnchangedByMappers,
+ } from './instantiation.js';
+ import {
+   type TypeComparer,
+@@ -267,34 +270,129 @@ const enum ExpandingFlags {
+ const noCandidates: Type[] = [];
+ const emptyInferences: InferenceInfo[] = [];
+ 
++/** What an `InferenceInfo` knows besides its types, in one word. */
++const enum InferenceInfoBits {
++  /** All inferences are to top-level occurrences. */
++  TopLevel = 1 << 0,
++  Fixed = 1 << 1,
++  /** Another info has the same candidate lists: they are copied before one is changed (`own`). */
++  SharedLists = 1 << 2,
++  /** The implied arity plus one, from this bit up. */
++  ArityShift = 3,
++  ArityMask = -8,
++}
++
+ /** Inferences for one type parameter. */
+ export class InferenceInfo {
+-  readonly typeParameter: Type;
++  /** Only `reset` changes it. */
++  typeParameter: Type;
+   /** Covariant candidates. */
+   candidates: Type[] = noCandidates;
+   contraCandidates: Type[] = noCandidates;
+   inferredType: Type | undefined = undefined;
+   priority: InferencePriority = InferencePriority.MaxValue;
+-  /** Whether all inferences are to top-level occurrences. */
+-  topLevel = true;
+-  isFixed = false;
+-  impliedArity = -1;
++  private bits: number = InferenceInfoBits.TopLevel | 0;
+ 
+   constructor(typeParameter: Type) {
+     this.typeParameter = typeParameter;
+   }
+ 
++  /** Whether all inferences are to top-level occurrences. */
++  get topLevel(): boolean {
++    return (this.bits & InferenceInfoBits.TopLevel) !== 0;
++  }
++
++  set topLevel(value: boolean) {
++    this.bits = value ? this.bits | InferenceInfoBits.TopLevel : this.bits & ~InferenceInfoBits.TopLevel;
++  }
++
++  get isFixed(): boolean {
++    return (this.bits & InferenceInfoBits.Fixed) !== 0;
++  }
++
++  /** Commits to the inferred type. */
++  fix(): void {
++    this.bits |= InferenceInfoBits.Fixed;
++  }
++
++  /** The number of arguments a rest type parameter stands for, or -1. */
++  get impliedArity(): number {
++    return (this.bits >> InferenceInfoBits.ArityShift) - 1;
++  }
++
++  set impliedArity(value: number) {
++    this.bits = (this.bits & ~InferenceInfoBits.ArityMask) | ((value + 1) << InferenceInfoBits.ArityShift);
++  }
++
++  /** Whether nothing but the type parameter tells the info from a new one, but for its implied arity. */
++  get isUnstarted(): boolean {
++    return (
++      this.candidates.length === 0 &&
++      this.contraCandidates.length === 0 &&
++      this.inferredType === undefined &&
++      !this.isFixed
++    );
++  }
++
++  /** Whether `other` has the same priority, flags and implied arity. */
++  hasStateOf(other: InferenceInfo): boolean {
++    return this.priority === other.priority && ((this.bits ^ other.bits) & ~InferenceInfoBits.SharedLists) === 0;
++  }
++
++  /** Takes everything but the type parameter of `other`, whose candidate lists both have until one changes its own. */
++  copyFrom(other: InferenceInfo): void {
++    this.candidates = other.candidates;
++    this.contraCandidates = other.contraCandidates;
++    this.inferredType = other.inferredType;
++    this.priority = other.priority;
++    if (other.candidates !== noCandidates || other.contraCandidates !== noCandidates)
++      other.bits |= InferenceInfoBits.SharedLists;
++    this.bits = other.bits;
++  }
++
++  /** Takes the candidates of `other` and what they imply, not whether it is fixed or its inferred type. */
++  copyCandidatesFrom(other: InferenceInfo): void {
++    const fixed = this.bits & InferenceInfoBits.Fixed;
++    const inferredType = this.inferredType;
++    this.copyFrom(other);
++    this.inferredType = inferredType;
++    this.bits = (this.bits & ~InferenceInfoBits.Fixed) | fixed;
++  }
++
+   clone(): InferenceInfo {
+     const info = new InferenceInfo(this.typeParameter);
+-    if (this.candidates.length !== 0) info.candidates = this.candidates.slice();
+-    if (this.contraCandidates.length !== 0) info.contraCandidates = this.contraCandidates.slice();
+-    info.inferredType = this.inferredType;
+-    info.priority = this.priority;
+-    info.topLevel = this.topLevel;
+-    info.isFixed = this.isFixed;
+-    info.impliedArity = this.impliedArity;
++    info.copyFrom(this);
+     return info;
+   }
++
++  /** The info as a new one for `typeParameter`. */
++  reset(typeParameter: Type): void {
++    this.typeParameter = typeParameter;
++    this.candidates = noCandidates;
++    this.contraCandidates = noCandidates;
++    this.inferredType = undefined;
++    this.priority = InferencePriority.MaxValue;
++    this.bits = InferenceInfoBits.TopLevel | 0;
++  }
++
++  addCandidate(candidate: Type): void {
++    if ((this.bits & InferenceInfoBits.SharedLists) !== 0) this.own();
++    if (this.candidates === noCandidates) this.candidates = [candidate];
++    else this.candidates.push(candidate);
++  }
++
++  addContraCandidate(candidate: Type): void {
++    if ((this.bits & InferenceInfoBits.SharedLists) !== 0) this.own();
++    if (this.contraCandidates === noCandidates) this.contraCandidates = [candidate];
++    else this.contraCandidates.push(candidate);
++  }
++
++  /** Copies candidate lists another info has too. */
++  private own(): void {
++    if (this.candidates !== noCandidates) this.candidates = this.candidates.slice();
++    if (this.contraCandidates !== noCandidates) this.contraCandidates = this.contraCandidates.slice();
++    this.bits &= ~InferenceInfoBits.SharedLists;
++  }
+ }
+ 
+ export class IntraExpressionInferenceSite {
+@@ -307,6 +405,14 @@ export class IntraExpressionInferenceSite {
+   }
+ }
+ 
++/** What few inference contexts have (`InferenceContext.rare`). */
++class RareContextState {
++  returnMapper: TypeMapper | undefined = undefined;
++  outerReturnMapper: TypeMapper | undefined = undefined;
++  inferredTypeParameters: Type[] | undefined = undefined;
++  intraExpressionInferenceSites: IntraExpressionInferenceSite[] | undefined = undefined;
++}
++
+ /**
+  * The inferences for a set of type parameters. The context is its own fixing mapper (`mapper`), and
+  * each read of `nonFixingMapper` returns a new mapper that reads the context: no mapper the context
+@@ -322,12 +428,7 @@ export class InferenceContext extends TypeMapper {
+   readonly compareTypes: TypeComparer;
+   /** Combined after the non-fixing mapper (conditional types' `infer` constraints), if any. */
+   nonFixingOuter: TypeMapper | undefined = undefined;
+-  /** Maps to inferences from the return type, if any. */
+-  returnMapper: TypeMapper | undefined = undefined;
+-  outerReturnMapper: TypeMapper | undefined = undefined;
+-  inferredTypeParameters: Type[] | undefined = undefined;
+-  /** Created on the first site; most contexts get none. */
+-  intraExpressionInferenceSites: IntraExpressionInferenceSite[] | undefined = undefined;
++  private rare: RareContextState | undefined = undefined;
+ 
+   constructor(
+     c: Checker,
+@@ -344,6 +445,44 @@ export class InferenceContext extends TypeMapper {
+     this.compareTypes = compareTypes;
+   }
+ 
++  /** Maps to inferences from the return type, if any. */
++  get returnMapper(): TypeMapper | undefined {
++    const rare = this.rare;
++    return rare !== undefined ? rare.returnMapper : undefined;
++  }
++
++  set returnMapper(mapper: TypeMapper | undefined) {
++    if (mapper !== undefined || this.rare !== undefined) (this.rare ??= new RareContextState()).returnMapper = mapper;
++  }
++
++  get outerReturnMapper(): TypeMapper | undefined {
++    const rare = this.rare;
++    return rare !== undefined ? rare.outerReturnMapper : undefined;
++  }
++
++  set outerReturnMapper(mapper: TypeMapper | undefined) {
++    (this.rare ??= new RareContextState()).outerReturnMapper = mapper;
++  }
++
++  get inferredTypeParameters(): Type[] | undefined {
++    const rare = this.rare;
++    return rare !== undefined ? rare.inferredTypeParameters : undefined;
++  }
++
++  set inferredTypeParameters(typeParameters: Type[] | undefined) {
++    (this.rare ??= new RareContextState()).inferredTypeParameters = typeParameters;
++  }
++
++  get intraExpressionInferenceSites(): IntraExpressionInferenceSite[] | undefined {
++    const rare = this.rare;
++    return rare !== undefined ? rare.intraExpressionInferenceSites : undefined;
++  }
++
++  set intraExpressionInferenceSites(sites: IntraExpressionInferenceSite[] | undefined) {
++    if (sites !== undefined || this.rare !== undefined)
++      (this.rare ??= new RareContextState()).intraExpressionInferenceSites = sites;
++  }
++
+   /** Fixes inferences. */
+   get mapper(): TypeMapper {
+     return this;
+@@ -365,7 +504,7 @@ export class InferenceContext extends TypeMapper {
+         // Infer from intra-expression sites before committing to an inference.
+         inferFromIntraExpressionSites(this.c, this);
+         clearCachedInferences(inferences);
+-        inference.isFixed = true;
++        inference.fix();
+       }
+       return getInferredType(this.c, this, i);
+     }
+@@ -398,10 +537,61 @@ export function createInferenceContext(
+   flags: InferenceFlags,
+   compareTypes: TypeComparer | undefined,
+ ): InferenceContext {
++  return new InferenceContext(
++    c,
++    newInferences(typeParameters),
++    signature,
++    flags,
++    compareTypes ?? getComparer(c, ComparerKind.Assignable),
++  );
++}
++
++function newInferences(typeParameters: readonly Type[]): InferenceInfo[] {
+   const n = typeParameters.length;
+-  const inferences = n === 1 ? [new InferenceInfo(typeParameters[0]!)] : new Array<InferenceInfo>(n);
+-  if (n !== 1) for (let i = 0; i < n; i++) inferences[i] = new InferenceInfo(typeParameters[i]!);
+-  return new InferenceContext(c, inferences, signature, flags, compareTypes ?? getComparer(c, ComparerKind.Assignable));
++  if (n === 1) return [new InferenceInfo(typeParameters[0]!)];
++  const inferences = new Array<InferenceInfo>(n);
++  for (let i = 0; i < n; i++) inferences[i] = new InferenceInfo(typeParameters[i]!);
++  return inferences;
++}
++
++/**
++ * New inferences for the type parameters of `signature` that no mapper is made of, from the lists
++ * `takeInferredPart` gave back.
++ */
++export function takeInferences(c: Checker, signature: Signature): InferenceInfo[] {
++  const typeParameters = signature.typeParameters;
++  const n = typeParameters.length;
++  const free = c.inferenceCaches.freeInferences;
++  const inferences = n < free.length ? free[n]!.pop() : undefined;
++  if (inferences === undefined) return newInferences(typeParameters);
++  for (let i = 0; i < n; i++) inferences[i]!.reset(typeParameters[i]!);
++  return inferences;
++}
++
++/**
++ * The mapper to those of `inferences`, from `takeInferences`, that have candidates, for a context like
++ * `context`; undefined where none has. The list is given back, with a new info for each the mapper has.
++ */
++export function takeInferredPart(
++  c: Checker,
++  inferences: InferenceInfo[],
++  context: InferenceContext,
++): TypeMapper | undefined {
++  let part: InferenceInfo[] | undefined = undefined;
++  const n = inferences.length;
++  for (let i = 0; i < n; i++) {
++    const info = inferences[i]!;
++    if (!hasInferenceCandidates(info)) continue;
++    if (part === undefined) part = [info];
++    else part.push(info);
++    inferences[i] = new InferenceInfo(info.typeParameter);
++  }
++  const free = c.inferenceCaches.freeInferences;
++  while (free.length <= n) free.push([]);
++  free[n]!.push(inferences);
++  return part !== undefined
++    ? new InferenceContext(c, part, context.signature, context.flags, getComparer(c, ComparerKind.Assignable)).mapper
++    : undefined;
+ }
+ 
+ export function cloneInferenceContext(
+@@ -418,13 +608,6 @@ export function cloneInferenceContext(
+   );
+ }
+ 
+-export function cloneInferredPartOfContext(c: Checker, context: InferenceContext): InferenceContext | undefined {
+-  const inferences: InferenceInfo[] = [];
+-  for (const i of context.inferences) if (hasInferenceCandidates(i)) inferences.push(i.clone());
+-  if (inferences.length === 0) return undefined;
+-  return new InferenceContext(c, inferences, context.signature, context.flags, context.compareTypes);
+-}
+-
+ export function getMapperFromContext(context: InferenceContext | undefined): TypeMapper | undefined {
+   return context !== undefined ? context.mapper : undefined;
+ }
+@@ -735,13 +918,7 @@ export function inferTypes(
+       if (known !== undefined) {
+         if (!havePropertiesResolved(c, known.searched)) {
+           for (let k = 0; k < n; k = (k + 1) | 0) {
+-            const info = inferences[k]!;
+-            const saved = known.infos[k]!;
+-            info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
+-            info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
+-            info.priority = saved.priority;
+-            info.topLevel = saved.topLevel;
+-            info.impliedArity = saved.impliedArity;
++            inferences[k]!.copyCandidatesFrom(known.infos[k]!);
+           }
+           if (known.cleared) clearCachedInferences(inferences);
+           const outer = c.unresolvedPropertySearches;
+@@ -817,9 +994,7 @@ export function inferTypes(
+ 
+ /** Whether no inference has a candidate or an inferred type, or is fixed, as in a new context. */
+ function isUnstarted(inferences: readonly InferenceInfo[]): boolean {
+-  for (const i of inferences)
+-    if (i.candidates.length !== 0 || i.contraCandidates.length !== 0 || i.inferredType !== undefined || i.isFixed)
+-      return false;
++  for (const i of inferences) if (!i.isUnstarted) return false;
+   return true;
+ }
+ 
+@@ -991,17 +1166,7 @@ function havePropertiesResolved(c: Checker, types: readonly Type[]): boolean {
+ }
+ 
+ function copyInferences(inferences: InferenceInfo[], from: readonly InferenceInfo[]): void {
+-  for (let k = 0; k < inferences.length; k++) {
+-    const info = inferences[k]!;
+-    const known = from[k]!;
+-    if (known.candidates.length !== 0) info.candidates = known.candidates.slice();
+-    if (known.contraCandidates.length !== 0) info.contraCandidates = known.contraCandidates.slice();
+-    info.inferredType = known.inferredType;
+-    info.priority = known.priority;
+-    info.topLevel = known.topLevel;
+-    info.isFixed = known.isFixed;
+-    info.impliedArity = known.impliedArity;
+-  }
++  for (let k = 0; k < inferences.length; k++) inferences[k]!.copyFrom(from[k]!);
+ }
+ 
+ function sameTypes(a: readonly Type[], b: readonly Type[]): boolean {
+@@ -1018,10 +1183,7 @@ function sameInferences(a: readonly InferenceInfo[], b: readonly InferenceInfo[]
+       !sameTypes(x.candidates, y.candidates) ||
+       !sameTypes(x.contraCandidates, y.contraCandidates) ||
+       x.inferredType !== y.inferredType ||
+-      x.priority !== y.priority ||
+-      x.topLevel !== y.topLevel ||
+-      x.isFixed !== y.isFixed ||
+-      x.impliedArity !== y.impliedArity
++      !x.hasStateOf(y)
+     )
+       return false;
+   }
+@@ -1085,16 +1247,6 @@ const enum MatchKind {
+   Identical,
+ }
+ 
+-class MatchedTypes {
+-  readonly sources: Type[];
+-  readonly targets: Type[];
+-
+-  constructor(sources: Type[], targets: Type[]) {
+-    this.sources = sources;
+-    this.targets = targets;
+-  }
+-}
+-
+ function typesMatch(c: Checker, s: Type, t: Type, kind: MatchKind): boolean {
+   switch (kind) {
+     case MatchKind.TypeOrBaseIdentical:
+@@ -1261,25 +1413,30 @@ class InferenceState {
+     if ((target.flags & TypeFlags.Union) !== 0) {
+       const sourceTypes = (source.flags & TypeFlags.Union) !== 0 ? typesOf(source) : [source];
+       // Infer between identically matching constituents, then closely matching ones, removing them.
+-      const temp = this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.TypeOrBaseIdentical);
+-      const matched = this.inferFromMatchingTypes(temp.sources, temp.targets, MatchKind.CloselyMatched);
+-      if (matched.targets.length === 0) return;
+-      target = getUnionType(c, matched.targets);
+-      if (matched.sources.length === 0) {
++      const caches = c.inferenceCaches;
++      this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.TypeOrBaseIdentical);
++      this.inferFromMatchingTypes(caches.unmatchedSources, caches.unmatchedTargets, MatchKind.CloselyMatched);
++      const unmatchedSources = caches.unmatchedSources;
++      const unmatchedTargets = caches.unmatchedTargets;
++      if (unmatchedTargets.length === 0) return;
++      target = getUnionType(c, unmatchedTargets);
++      if (unmatchedSources.length === 0) {
+         // Everything matched; infer from the full source at lower priority so that `string` to
+         // `string | T` still infers `string` for T.
+         this.inferWithPriority(source, target, InferencePriority.NakedTypeVariable);
+         return;
+       }
+-      source = getUnionType(c, matched.sources);
++      source = getUnionType(c, unmatchedSources);
+     } else if ((target.flags & TypeFlags.Intersection) !== 0 && !everyNonGenericObjectType(c, typesOf(target))) {
+       // Reduce intersections unless they're simple combinations of object types.
+       if ((source.flags & TypeFlags.Union) === 0) {
+         const sourceTypes = (source.flags & TypeFlags.Intersection) !== 0 ? typesOf(source) : [source];
+-        const matched = this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.Identical);
+-        if (matched.sources.length === 0 || matched.targets.length === 0) return;
+-        source = getIntersectionType(c, matched.sources);
+-        target = getIntersectionType(c, matched.targets);
++        this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.Identical);
++        const unmatchedSources = c.inferenceCaches.unmatchedSources;
++        const unmatchedTargets = c.inferenceCaches.unmatchedTargets;
++        if (unmatchedSources.length === 0 || unmatchedTargets.length === 0) return;
++        source = getIntersectionType(c, unmatchedSources);
++        target = getIntersectionType(c, unmatchedTargets);
+       }
+     }
+     if ((target.flags & (TypeFlags.IndexedAccess | TypeFlags.Substitution)) !== 0) {
+@@ -1381,14 +1538,12 @@ class InferenceState {
+         // Contravariant inferences only in purely contravariant positions.
+         if (this.contravariant && !this.bivariant) {
+           if (!inference.contraCandidates.includes(candidate)) {
+-            if (inference.contraCandidates === noCandidates) inference.contraCandidates = [];
+-            inference.contraCandidates.push(candidate);
++            inference.addContraCandidate(candidate);
+             clearCachedInferences(this.inferences);
+             this.clearedInferences = true;
+           }
+         } else if (!inference.candidates.includes(candidate)) {
+-          if (inference.candidates === noCandidates) inference.candidates = [];
+-          inference.candidates.push(candidate);
++          inference.addCandidate(candidate);
+           clearCachedInferences(this.inferences);
+           this.clearedInferences = true;
+         }
+@@ -1602,7 +1757,8 @@ class InferenceState {
+     );
+   }
+ 
+-  inferFromMatchingTypes(sources: Type[], targets: Type[], kind: MatchKind): MatchedTypes {
++  /** Infers between the types of the two lists that match; leaves the others in `unmatchedSources` and `unmatchedTargets`. */
++  inferFromMatchingTypes(sources: Type[], targets: Type[], kind: MatchKind): void {
+     const c = this.c;
+     let matchedSources: Type[] | undefined;
+     let matchedTargets: Type[] | undefined;
+@@ -1612,14 +1768,19 @@ class InferenceState {
+         const s = sources[si]!;
+         if (typesMatch(c, s, t, kind)) {
+           if (kind !== MatchKind.CloselyMatched) this.inferFromTypes(s, t);
+-          if (matchedSources === undefined) matchedSources = [s];
+-          else if (!matchedSources.includes(s)) matchedSources.push(s);
+-          if (matchedTargets === undefined) matchedTargets = [t];
+-          else if (!matchedTargets.includes(t)) matchedTargets.push(t);
++          if (matchedSources === undefined) matchedSources = c.freeTypeLists.pop() ?? [];
++          if (!matchedSources.includes(s)) matchedSources.push(s);
++          if (matchedTargets === undefined) matchedTargets = c.freeTypeLists.pop() ?? [];
++          if (!matchedTargets.includes(t)) matchedTargets.push(t);
+         }
+       }
+     }
+-    if (matchedSources === undefined && matchedTargets === undefined) return new MatchedTypes(sources, targets);
++    const caches = c.inferenceCaches;
++    if (matchedSources === undefined && matchedTargets === undefined) {
++      caches.unmatchedSources = sources;
++      caches.unmatchedTargets = targets;
++      return;
++    }
+     if (kind === MatchKind.CloselyMatched && matchedTargets !== undefined && matchedSources !== undefined) {
+       // Infer to closely matched targets in decreasing depth of generic instantiations: an inference
+       // from a more deeply nested type argument has had more layers of instantiation stripped away. For
+@@ -1641,6 +1802,7 @@ class InferenceState {
+         const s = sources[i]!;
+         if (!matchedSources.includes(s)) remSources.push(s);
+       }
++      recycleTypeList(c, matchedSources);
+     }
+     let remTargets = targets;
+     if (matchedTargets !== undefined) {
+@@ -1649,8 +1811,10 @@ class InferenceState {
+         const t = targets[i]!;
+         if (!matchedTargets.includes(t)) remTargets.push(t);
+       }
++      recycleTypeList(c, matchedTargets);
+     }
+-    return new MatchedTypes(remSources, remTargets);
++    caches.unmatchedSources = remSources;
++    caches.unmatchedTargets = remTargets;
+   }
+ 
+   inferToMultipleTypes(source: Type, targets: Type[], targetFlags: TypeFlags): void {
+@@ -3148,7 +3312,9 @@ export function getInferredType(c: Checker, context: InferenceContext, index: nu
+     inferredType ?? ((context.flags & InferenceFlags.AnyDefault) !== 0 ? c.anyType : c.unknownType);
+   const constraint = getConstraintOfTypeParameter(c, inference.typeParameter);
+   if (constraint !== undefined) {
+-    const instantiatedConstraint = instantiateType(c, constraint, context.nonFixingMapper);
++    const instantiatedConstraint = isUnchangedByMappers(c, constraint)
++      ? constraint
++      : instantiateType(c, constraint, context.nonFixingMapper);
+     // A pure return type inference is still filtered in a recursive call resolution: its result can become
+     // the type of the enclosing declaration.
+     if (
+@@ -3426,6 +3592,13 @@ export function inferTypesForConditional(
+ 
+ /** Caches and stacks for inference, contextual typing and call resolution. */
+ export class InferenceCaches {
++  /** The types the last `inferFromMatchingTypes` found no match for. */
++  unmatchedSources: Type[] = [];
++  unmatchedTargets: Type[] = [];
++  /** States of calls resolved, to use again. */
++  readonly freeCallStates: CallState[] = [];
++  /** Lists of inferences given back (`takeInferences`), by length. */
++  readonly freeInferences: InferenceInfo[][][] = [];
+   /**
+    * Contextual types pushed for nodes being checked, innermost last. The first `contextualDepth`
+    * entries are live; popping keeps the slots after them for reuse.
+--- a/packages/tsc-ts/src/compiler/checker-iteration.ts
++++ b/packages/tsc-ts/src/compiler/checker-iteration.ts
+@@ -954,9 +954,9 @@ export function getAwaitedTypeNoAliasEx(
+     c.cachedTypesById.set(key, t);
+     return t;
+   }
+-  const promised = getPromisedTypeOfPromiseWorker(c, t, undefined);
+-  if (promised.promisedType !== undefined) {
+-    const promisedType = promised.promisedType;
++  const promisedType = getPromisedTypeOfPromiseEx(c, t, undefined);
++  const thisTypeForError = promisedType === undefined ? c.thenThisTypeForError : undefined;
++  if (promisedType !== undefined) {
+     // A promise of itself, directly or through other promises, never resolves.
+     if (t === promisedType || c.awaitedTypeStack.includes(promisedType.id)) {
+       if (errorNode !== undefined)
+@@ -977,11 +977,11 @@ export function getAwaitedTypeNoAliasEx(
+   if (isThenableType(c, t)) {
+     if (errorNode !== undefined && message !== undefined) {
+       let chain: Diagnostic | undefined;
+-      if (promised.thisTypeForError !== undefined)
++      if (thisTypeForError !== undefined)
+         chain = createDiagnosticForNode(
+           errorNode,
+           Diagnostics.The_this_context_of_type_0_is_not_assignable_to_method_s_this_of_type_1,
+-          [typeToString(c, t), typeToString(c, promised.thisTypeForError)],
++          [typeToString(c, t), typeToString(c, thisTypeForError)],
+         );
+       const diagnostic = createDiagnosticForNode(errorNode, message, []);
+       if (chain !== undefined) {
+@@ -1059,50 +1059,37 @@ export function getAwaitedTypeOfPromise(c: Checker, t: Type): Type | undefined {
+ 
+ // ---- Promises
+ 
+-class PromisedType {
+-  readonly promisedType: Type | undefined;
+-  /** The `this` type of a `then` method that the promise doesn't satisfy. */
+-  readonly thisTypeForError: Type | undefined;
+-
+-  constructor(promisedType: Type | undefined, thisTypeForError: Type | undefined) {
+-    this.promisedType = promisedType;
+-    this.thisTypeForError = thisTypeForError;
+-  }
+-}
+-
+-function noPromisedType(): PromisedType {
+-  return new PromisedType(undefined, undefined);
++function noPromisedType(c: Checker): undefined {
++  c.thenThisTypeForError = undefined;
++  return undefined;
+ }
+ 
+ /** The type of the `value` parameter of a promise's `onfulfilled` callback, or undefined for non-promises. */
+ export function getPromisedTypeOfPromise(c: Checker, t: Type): Type | undefined {
+-  return getPromisedTypeOfPromiseWorker(c, t, undefined).promisedType;
++  return getPromisedTypeOfPromiseEx(c, t, undefined);
+ }
+ 
++/** `getPromisedTypeOfPromise`; where it finds none, it leaves why in `Checker.thenThisTypeForError`. */
+ export function getPromisedTypeOfPromiseEx(c: Checker, t: Type, errorNode: Node | undefined): Type | undefined {
+-  return getPromisedTypeOfPromiseWorker(c, t, errorNode).promisedType;
+-}
+-
+-function getPromisedTypeOfPromiseWorker(c: Checker, t: Type, errorNode: Node | undefined): PromisedType {
+   //  { then(onfulfilled: (value: T) => any): any }
+-  if ((t.flags & TypeFlags.Any) !== 0) return noPromisedType();
++  if ((t.flags & TypeFlags.Any) !== 0) return noPromisedType(c);
+   const key = cachedTypeKey(CachedTypeKind.PromisedTypeOfPromise, t.id);
+   const cached = c.cachedTypesById.get(key);
+-  if (cached !== undefined) return new PromisedType(cached, undefined);
++  if (cached !== undefined) return cached;
+   if (isReferenceToType(t, getGlobalPromiseType(c))) {
+     const result = getTypeArguments(c, t)[0]!;
+     c.cachedTypesById.set(key, result);
+-    return new PromisedType(result, undefined);
++    return result;
+   }
+   // Primitives with a `then` aren't adopted.
+   if (allTypesAssignableToKind(c, getBaseConstraintOrType(c, t), TypeFlags.Primitive | TypeFlags.Never))
+-    return noPromisedType();
++    return noPromisedType(c);
+   const thenFunction = getTypeOfPropertyOfType(c, t, 'then');
+-  if (thenFunction !== undefined && (thenFunction.flags & TypeFlags.Any) !== 0) return noPromisedType();
++  if (thenFunction !== undefined && (thenFunction.flags & TypeFlags.Any) !== 0) return noPromisedType(c);
+   const thenSignatures = thenFunction !== undefined ? getSignaturesOfType(c, thenFunction, SignatureKind.Call) : [];
+   if (thenSignatures.length === 0) {
+     if (errorNode !== undefined) c.error(errorNode, Diagnostics.A_promise_must_have_a_then_method);
+-    return noPromisedType();
++    return noPromisedType(c);
+   }
+   let thisTypeForError: Type | undefined;
+   const candidates: Signature[] = [];
+@@ -1120,19 +1107,20 @@ function getPromisedTypeOfPromiseWorker(c: Checker, t: Type, errorNode: Node | u
+         typeToString(c, t),
+         typeToString(c, thisTypeForError!),
+       );
+-    return new PromisedType(undefined, thisTypeForError);
++    c.thenThisTypeForError = thisTypeForError;
++    return undefined;
+   }
+   const onfulfilledParameterType = getTypeWithFacts(
+     c,
+     getUnionType(c, getTypesOfFirstParameterOfSignatures(c, candidates)),
+     TypeFacts.NEUndefinedOrNull,
+   );
+-  if ((onfulfilledParameterType.flags & TypeFlags.Any) !== 0) return noPromisedType();
++  if ((onfulfilledParameterType.flags & TypeFlags.Any) !== 0) return noPromisedType(c);
+   const onfulfilledParameterSignatures = getSignaturesOfType(c, onfulfilledParameterType, SignatureKind.Call);
+   if (onfulfilledParameterSignatures.length === 0) {
+     if (errorNode !== undefined)
+       c.error(errorNode, Diagnostics.The_first_parameter_of_the_then_method_of_a_promise_must_be_a_callback);
+-    return noPromisedType();
++    return noPromisedType(c);
+   }
+   const result = getUnionTypeEx(
+     c,
+@@ -1142,7 +1130,7 @@ function getPromisedTypeOfPromiseWorker(c: Checker, t: Type, errorNode: Node | u
+     undefined,
+   );
+   c.cachedTypesById.set(key, result);
+-  return new PromisedType(result, undefined);
++  return result;
+ }
+ 
+ function getTypesOfFirstParameterOfSignatures(c: Checker, signatures: readonly Signature[]): Type[] {
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+@@ -232,7 +232,8 @@ export class FlowState {
+   declaredType: Type;
+   initialType: Type;
+   flowContainer: Node | undefined;
+-  refKey: string | undefined = undefined;
++  /** The reference's number (`FlowKeyTable`), 0 when it has none, -1 until something asks. */
++  refKey = -1;
+   depth = 0;
+   sharedFlowStart = 0;
+   incomplete = false;
+@@ -278,7 +279,7 @@ export class FlowState {
+     this.declaredType = declaredType;
+     this.initialType = initialType;
+     this.flowContainer = flowContainer;
+-    this.refKey = undefined;
++    this.refKey = -1;
+     this.depth = 0;
+     this.sharedFlowStart = 0;
+     this.incomplete = false;
+@@ -667,10 +668,10 @@ function hasKeyCharacterInName(c: Checker, node: Node): boolean {
+ /** A loop junction being analyzed for a reference, with the types seen on its paths so far. */
+ export class FlowLoopInfo {
+   readonly flow: FlowNode;
+-  readonly refKey: string;
++  readonly refKey: number;
+   readonly types: Type[];
+ 
+-  constructor(flow: FlowNode, refKey: string, types: Type[]) {
++  constructor(flow: FlowNode, refKey: number, types: Type[]) {
+     this.flow = flow;
+     this.refKey = refKey;
+     this.types = types;
+@@ -823,7 +824,7 @@ export function getFlowTypeOfReferenceAt(
+       walk.start = anchor;
+       walk.type = evolvedType;
+       walk.depth = f.maxDepth | 0;
+-    } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth | 0));
++    } else c.flowWalks.set(f.refKey, new FlowWalk(anchor, evolvedType, f.maxDepth | 0));
+   }
+   if (stateDepth !== 0 || !f.memoPinnedShared) c.sharedFlowCount = f.sharedFlowStart;
+   c.flowStateDepth = stateDepth;
+@@ -941,8 +942,8 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
+       f.anchorSteps++;
+       if (f.keepsWalk && !f.lookedUp) {
+         f.lookedUp = true;
+-        if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
+-        if (f.refKey !== '' && !hasKeyCharacterInName(c, f.reference)) {
++        if (f.refKey < 0) f.refKey = getFlowReferenceKey(c, f, f.reference);
++        if (f.refKey !== 0 && !hasKeyCharacterInName(c, f.reference)) {
+           walk = c.flowWalks.get(f.refKey);
+           f.walk = walk;
+           // Only the first frame's nodes have the walk's result as their type.
+@@ -1824,12 +1825,12 @@ export function recombineUnknownType(c: Checker, t: Type): Type {
+ }
+ 
+ function getTypeAtFlowLoopLabel(c: Checker, f: FlowState, flow: FlowNode): Type {
+-  if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
+-  if (f.refKey === '') return complete(f, f.declaredType);
++  if (f.refKey < 0) f.refKey = getFlowReferenceKey(c, f, f.reference);
++  if (f.refKey === 0) return complete(f, f.declaredType);
+   const key = f.refKey;
+   let cache = c.flowLoopCaches.get(flow);
+   if (cache === undefined) {
+-    cache = new Map<string, Type>();
++    cache = new Map<number, Type>();
+     c.flowLoopCaches.set(flow, cache);
+   }
+   const cached = cache.get(key);
+@@ -1878,54 +1879,47 @@ function getTypeAtFlowLoopLabel(c: Checker, f: FlowState, flow: FlowNode): Type
+   return complete(f, result);
+ }
+ 
+-/** A key identifying a dotted-name reference and its declared/initial types; '' when not a dotted name. */
+-function getFlowReferenceKey(c: Checker, f: FlowState): string {
+-  return writeFlowCacheKey(c, f.reference, f.declaredType, f.initialType, f.flowContainer) ?? '';
+-}
+-
+-function writeFlowCacheKey(
+-  c: Checker,
+-  node: Node,
+-  declaredType: Type,
+-  initialType: Type,
+-  flowContainer: Node | undefined,
+-): string | undefined {
++/** The number of the dotted name `node` with the declared and initial types of `f`; 0 when it is not a dotted name. */
++function getFlowReferenceKey(c: Checker, f: FlowState, node: Node): number {
+   switch (node.kind) {
+     case SyntaxKind.Identifier:
+     case SyntaxKind.ThisKeyword: {
+-      let key = '';
++      let symbolId = 0;
+       if (node.kind === SyntaxKind.Identifier && !isThisInTypeQuery(node)) {
+         const symbol = getResolvedSymbol(c, node);
+-        if (symbol === c.unknownSymbol) return undefined;
+-        key = String(getSymbolId(symbol));
++        if (symbol === c.unknownSymbol) return 0;
++        symbolId = getSymbolId(symbol);
+       }
+-      key += ':' + declaredType.id;
+-      if (initialType !== declaredType) key += '=' + initialType.id;
+-      if (flowContainer !== undefined) key += '@' + getNodeId(flowContainer);
+-      return key;
++      const container = f.flowContainer;
++      return c.flowKeys.ofRoot(
++        symbolId,
++        f.declaredType.id,
++        f.initialType.id,
++        container !== undefined ? getNodeId(container) : 0,
++      );
+     }
+     case SyntaxKind.NonNullExpression:
+     case SyntaxKind.ParenthesizedExpression:
+-      return writeFlowCacheKey(c, getExpression(node)!, declaredType, initialType, flowContainer);
++      return getFlowReferenceKey(c, f, getExpression(node)!);
+     case SyntaxKind.QualifiedName: {
+-      const left = writeFlowCacheKey(c, (node as QualifiedName).left, declaredType, initialType, flowContainer);
+-      return left === undefined ? undefined : left + '.' + getText((node as QualifiedName).right);
++      const left = getFlowReferenceKey(c, f, (node as QualifiedName).left);
++      return left === 0 ? 0 : c.flowKeys.ofProperty(left, getText((node as QualifiedName).right));
+     }
+     case SyntaxKind.PropertyAccessExpression:
+     case SyntaxKind.ElementAccessExpression: {
+       const name = getAccessedPropertyName(c, node);
+       if (name !== undefined) {
+-        const left = writeFlowCacheKey(c, getExpression(node)!, declaredType, initialType, flowContainer);
+-        return left === undefined ? undefined : left + '.' + name;
++        const left = getFlowReferenceKey(c, f, getExpression(node)!);
++        return left === 0 ? 0 : c.flowKeys.ofProperty(left, name);
+       }
+       // `obj[key]` for a key that isn't reassigned.
+-      if (node.kind !== SyntaxKind.ElementAccessExpression) return undefined;
++      if (node.kind !== SyntaxKind.ElementAccessExpression) return 0;
+       const argument = (node as ElementAccessExpression).argumentExpression;
+-      if (argument.kind !== SyntaxKind.Identifier) return undefined;
++      if (argument.kind !== SyntaxKind.Identifier) return 0;
+       const symbol = getResolvedSymbol(c, argument);
+-      if (!isUnreassignedVariable(c, symbol)) return undefined;
+-      const left = writeFlowCacheKey(c, getExpression(node)!, declaredType, initialType, flowContainer);
+-      return left === undefined ? undefined : left + '.@' + getSymbolId(symbol);
++      if (!isUnreassignedVariable(c, symbol)) return 0;
++      const left = getFlowReferenceKey(c, f, getExpression(node)!);
++      return left === 0 ? 0 : c.flowKeys.ofElement(left, getSymbolId(symbol));
+     }
+     // Pseudo-references of getNarrowedTypeOfSymbol.
+     case SyntaxKind.ObjectBindingPattern:
+@@ -1934,9 +1928,9 @@ function writeFlowCacheKey(
+     case SyntaxKind.FunctionExpression:
+     case SyntaxKind.ArrowFunction:
+     case SyntaxKind.MethodDeclaration:
+-      return '#' + getNodeId(node) + '#' + declaredType.id;
++      return c.flowKeys.ofPseudoReference(getNodeId(node), f.declaredType.id);
+   }
+-  return undefined;
++  return 0;
+ }
+ 
+ // ---- Narrowing by expressions
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -120,7 +120,13 @@ import {
+   initializeGlobals,
+   mergeAmbientModulesAndAugmentations,
+ } from './checker-symbols.js';
+-import { PermissiveMapper, ReportingMapper, RestrictiveMapper, UniqueLiteralMapper } from './instantiation.js';
++import {
++  PermissiveMapper,
++  type ReferenceFinder,
++  ReportingMapper,
++  RestrictiveMapper,
++  UniqueLiteralMapper,
++} from './instantiation.js';
+ import {
+   Relation,
+   RelationKey,
+@@ -138,6 +144,7 @@ import {
+   type FlowState,
+   type FlowWalk,
+ } from './checker-narrowing.js';
++import { FlowKeyTable } from './flow-keys.js';
+ import type { FlowNode, FlowReduceLabel } from './flow.js';
+ import { JsxState } from './checker-jsx.js';
+ import type { IterationTypes } from './checker-iteration.js';
+@@ -789,6 +796,10 @@ export class Checker implements TypeChecking {
+   readonly activeMapperAliasCaches: (Map<string, Type> | undefined)[] = [];
+   /** Empty lists for type arguments that are compared with cached instantiations before any is kept. */
+   readonly freeTypeLists: Type[][] = [];
++  /** Finders not at work (`containsTypeParameterReference`). */
++  readonly freeReferenceFinders: ReferenceFinder[] = [];
++  /** The `this` type of a `then` method that the type last found to be no promise does not satisfy. */
++  thenThisTypeForError: Type | undefined = undefined;
+   /**
+    * The ids of the anonymous and mapped types whose declaration has no outer type parameters
+    * to instantiate (`getObjectTypeInstantiation`).
+@@ -893,9 +904,11 @@ export class Checker implements TypeChecking {
+    */
+   readonly flowStates: FlowState[] = [];
+   flowStateDepth = 0;
+-  readonly flowLoopCaches = new Map<FlowNode, Map<string, Type>>();
++  /** The numbers of the references that the two caches below are keyed by. */
++  readonly flowKeys = new FlowKeyTable();
++  readonly flowLoopCaches = new Map<FlowNode, Map<number, Type>>();
+   /** The last long walk of each reference key outside loops: see `FlowWalk`. */
+-  readonly flowWalks = new Map<string, FlowWalk>();
++  readonly flowWalks = new Map<number, FlowWalk>();
+   flowLoopStack: FlowLoopInfo[] = [];
+   /** Types of expressions whose computation needed flow analysis, outside loop back edges. */
+   flowTypeCache: Map<Node, Type> | undefined = undefined;
+@@ -1531,6 +1544,7 @@ export function disposeChecker(c: Checker): void {
+   c.globalTypeCache.clear();
+   c.globalSymbolCache.clear();
+   c.markerTypes.clear();
++  c.flowKeys.clear();
+   c.flowLoopCaches.clear();
+   c.flowWalks.clear();
+   c.flowNodeReachable.clear();
+new file mode 100644
+--- /dev/null
++++ b/packages/tsc-ts/src/compiler/flow-keys.ts
+@@ -0,0 +1,126 @@
++// Numbers for the references flow analysis caches types of.
++//
++// tsgo writes such a reference as a text: the ids of its root symbol, of its declared and initial types
++// and of its flow container, then a '.' and a name for each property. A text for each lookup was as much
++// garbage as the types found; a table of the texts' parts gives the same references the same number.
++import type { ProgramLifetime } from '@scriptc/types';
++
++const enum KeyKind {
++  // A reference's fourth word is its flow container's node id, 0 or more, when it has no property.
++  Property = -1,
++  Pseudo = -2,
++}
++
++export class FlowKeyTable implements ProgramLifetime {
++  /** Open addressing: a key (its entry's index + 1) per slot, 0 when empty. */
++  private slots: Int32Array;
++  /** Four words per key. */
++  private words: Int32Array;
++  private count: number;
++  /** Numbers for property names, from 1; 0 for a name with a '.', which reads as several (`o["a.b"]` as `o.a.b`). */
++  private readonly names: Map<string, number>;
++  private nameCount: number;
++
++  constructor() {
++    this.slots = new Int32Array(1024);
++    this.words = new Int32Array(4 * 512);
++    this.count = 0 | 0;
++    this.names = new Map<string, number>();
++    this.nameCount = 0 | 0;
++  }
++
++  clear(): void {
++    this.slots.fill(0);
++    this.count = 0 | 0;
++    this.names.clear();
++    this.nameCount = 0 | 0;
++  }
++
++  /** The key of an identifier, or with symbol 0 of `this`; `container` is 0 for none. */
++  ofRoot(symbol: number, declaredType: number, initialType: number, container: number): number {
++    return this.keyOf(symbol, declaredType, initialType, container);
++  }
++
++  /** The key of a node that stands for a reference without being one. */
++  ofPseudoReference(node: number, declaredType: number): number {
++    return this.keyOf(node, declaredType, 0, KeyKind.Pseudo);
++  }
++
++  /** The key of the property `name` of `key`'s reference. */
++  ofProperty(key: number, name: string): number {
++    const id = this.names.get(name) ?? this.addName(name);
++    if (id !== 0) return this.keyOf(key, id, 0, KeyKind.Property);
++    let result = key | 0;
++    for (const part of name.split('.')) result = this.ofProperty(result, part);
++    return result;
++  }
++
++  /** The key of the element of `key`'s reference that the variable `symbol` names. */
++  ofElement(key: number, symbol: number): number {
++    return this.ofProperty(key, '@' + symbol);
++  }
++
++  private addName(name: string): number {
++    let id = 0 | 0;
++    if (!name.includes('.')) {
++      id = (this.nameCount + 1) | 0;
++      this.nameCount = id;
++    }
++    this.names.set(name, id);
++    return id;
++  }
++
++  private keyOf(a: number, b: number, c: number, d: number): number {
++    const slots = this.slots;
++    const words = this.words;
++    const mask = (slots.length - 1) | 0;
++    let slot = hashWords(a, b, c, d) & mask;
++    for (;;) {
++      const key = slots[slot]! | 0;
++      if (key === 0) break;
++      const at = ((key - 1) << 2) | 0;
++      if (words[at] === a && words[at + 1] === b && words[at + 2] === c && words[at + 3] === d) return key;
++      slot = (slot + 1) & mask;
++    }
++    return this.addKey(slot, a, b, c, d);
++  }
++
++  private addKey(slot: number, a: number, b: number, c: number, d: number): number {
++    const at = (this.count << 2) | 0;
++    if (at === this.words.length) {
++      const words = new Int32Array(at * 2);
++      words.set(this.words);
++      this.words = words;
++    }
++    const words = this.words;
++    words[at] = a;
++    words[at + 1] = b;
++    words[at + 2] = c;
++    words[at + 3] = d;
++    const key = (this.count + 1) | 0;
++    this.count = key;
++    this.slots[slot] = key;
++    if (key * 2 > this.slots.length) this.growSlots();
++    return key;
++  }
++
++  private growSlots(): void {
++    const slots = new Int32Array(this.slots.length * 2);
++    const words = this.words;
++    const mask = (slots.length - 1) | 0;
++    for (let key = 1 | 0; key <= this.count; key = (key + 1) | 0) {
++      const at = ((key - 1) << 2) | 0;
++      let slot = hashWords(words[at]!, words[at + 1]!, words[at + 2]!, words[at + 3]!) & mask;
++      while (slots[slot] !== 0) slot = (slot + 1) & mask;
++      slots[slot] = key;
++    }
++    this.slots = slots;
++  }
++}
++
++function hashWords(a: number, b: number, c: number, d: number): number {
++  let h = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b) ^ Math.imul(c, 0xc2b2ae35) ^ Math.imul(d, 0x27d4eb2f);
++  h ^= h >>> 15;
++  h = Math.imul(h, 0x2c1b3c6d);
++  return h ^ (h >>> 13);
++}
+--- a/packages/tsc-ts/src/compiler/instantiation.ts
++++ b/packages/tsc-ts/src/compiler/instantiation.ts
+@@ -411,6 +411,11 @@ function isModuleWrapperSymbol(symbol: Symbol): boolean {
+   );
+ }
+ 
++/** Whether `instantiateType` returns `type` itself for every mapper. */
++export function isUnchangedByMappers(c: Checker, type: Type): boolean {
++  return !couldContainTypeVariables(c, type) && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type));
++}
++
+ /** Whether `type` could reference a type parameter we infer for. Cached on the type. */
+ export function couldContainTypeVariables(c: Checker, type: Type): boolean {
+   if ((type.flags & TypeFlags.StructuredOrInstantiable) === 0) return false;
+@@ -989,9 +994,9 @@ function getObjectTypeInstantiationSlow(
+   );
+ }
+ 
+-class ReferenceFinder extends NodeVisitor {
++export class ReferenceFinder extends NodeVisitor {
+   readonly c: Checker;
+-  readonly tp: TypeParameter;
++  tp: TypeParameter;
+ 
+   constructor(c: Checker, tp: TypeParameter) {
+     super();
+@@ -1079,9 +1084,19 @@ class ReferenceFinder extends NodeVisitor {
+   }
+ }
+ 
++function takeReferenceFinder(c: Checker, tp: TypeParameter): ReferenceFinder {
++  const finder = c.freeReferenceFinders.pop();
++  if (finder === undefined) return new ReferenceFinder(c, tp);
++  finder.tp = tp;
++  return finder;
++}
++
+ /** Whether `node` has a reference to `tp` (or one that may be to it, such as a type query). */
+ export function containsTypeParameterReference(c: Checker, tp: Type, node: Node): boolean {
+-  return new ReferenceFinder(c, tp as TypeParameter).containsReference(node);
++  const finder = takeReferenceFinder(c, tp as TypeParameter);
++  const result = finder.containsReference(node);
++  c.freeReferenceFinders.push(finder);
++  return result;
+ }
+ 
+ export function isNodeDescendantOf(node: Node, ancestor: Node): boolean {
+@@ -1094,16 +1109,17 @@ export function isNodeDescendantOf(node: Node, ancestor: Node): boolean {
+  * statement blocks, or for references and type queries we can't rule out.
+  */
+ export function isTypeParameterPossiblyReferenced(c: Checker, tp: Type, node: Node): boolean {
+-  const typeParameter = tp as TypeParameter;
+   if (tp.symbol === undefined || declarationCount(tp.symbol) !== 1) return true;
+-  const finder = new ReferenceFinder(c, typeParameter);
+   const container = tp.symbol.declaration!.parent;
+   for (let n: Node | undefined = node; n !== container; n = n.parent) {
+     if (n === undefined || n.kind === SyntaxKind.Block) return true;
+-    if (n.kind === SyntaxKind.ConditionalType && finder.containsReference((n as ConditionalTypeNode).extendsType))
++    if (
++      n.kind === SyntaxKind.ConditionalType &&
++      containsTypeParameterReference(c, tp, (n as ConditionalTypeNode).extendsType)
++    )
+       return true;
+   }
+-  return finder.containsReference(node);
++  return containsTypeParameterReference(c, tp, node);
+ }
+ 
+ export function instantiateAnonymousType(
