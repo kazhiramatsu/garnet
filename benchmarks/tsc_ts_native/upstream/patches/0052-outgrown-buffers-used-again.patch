@@ -1,0 +1,374 @@
+Tables and the scanner use again what they outgrew
+
+A buffer that doubles leaves the smaller one behind, and a compile collects nothing before it ends: on Effect the
+number arrays that hash tables had outgrown were a twentieth of the memory.
+
+- A table of numbers takes its arrays from a pool and gives back the one it outgrew, for the next table that grows to
+  that size (table-pool.ts). Nothing may read or write an array after `giveNumbers`. The arrays of values beside them
+  grow in place, so their entries are moved in an order in which none lands on one still to come.
+- The scanner's buffers have room for 4 M code units from the start. That is address space: only the pages a text
+  reaches become memory, which is less than the ever larger buffers on the way to a program's largest text.
+
+One thread's peak: the compiler project 234 -> 227 MB, Vue 377 -> 370, Playwright 466 -> 459, Effect 623 -> 592, Next
+888 -> 874, for the same number of instructions. TypeScript's own cases and the projects print the same, natively and
+(three projects) under Node.
+
+(garnet patch 0052-outgrown-buffers-used-again)
+
+--- a/packages/tsc-ts/src/compiler/checker-types.ts
++++ b/packages/tsc-ts/src/compiler/checker-types.ts
+@@ -3,6 +3,7 @@
+ import type { ProgramLifetime } from '@scriptc/types';
+ import type { Node } from './ast.js';
+ import { getSymbolId, type Symbol, type SymbolTable } from './symbol.js';
++import { giveNumbers, takeNumbers } from './table-pool.js';
+ 
+ export const enum TypeFlags {
+   None = 0,
+@@ -546,7 +547,7 @@ export class TypeListCache<V> {
+     let keys = this.twoKeys;
+     let vals = this.twoVals;
+     if (keys === undefined) {
+-      keys = new Int32Array(16);
++      keys = takeNumbers(16);
+       vals = new Array<V | undefined>(8).fill(undefined);
+       this.twoKeys = keys;
+       this.twoVals = vals;
+@@ -554,10 +555,17 @@ export class TypeListCache<V> {
+     } else if (this.twoCount >= (vals!.length >> 1)) {
+       const oldCap = vals!.length;
+       const newCap = oldCap << 1;
+-      const nKeys = new Int32Array(newCap << 1);
+-      const nVals = new Array<V | undefined>(newCap).fill(undefined);
++      const nKeys = takeNumbers(newCap << 1);
+       const nMask = (newCap - 1) | 0;
+-      for (let j = 0; j < oldCap; j = (j + 1) | 0) {
++      // The values move within their array, which grows in place. Taken in probe order from behind an empty
++      // slot, an entry goes to one of the new slots or no further than it was, never to the slot of an entry
++      // still to come.
++      vals!.length = newCap;
++      vals!.fill(undefined, oldCap);
++      let empty = 0 | 0;
++      while ((keys[empty << 1]! | 0) !== 0) empty = (empty + 1) | 0;
++      for (let n = 1 | 0; n < oldCap; n = (n + 1) | 0) {
++        const j = (empty + n) & (oldCap - 1);
+         const jp = j << 1;
+         const oa = keys[jp]! | 0;
+         if (oa === 0) continue;
+@@ -568,10 +576,13 @@ export class TypeListCache<V> {
+         const np = ni << 1;
+         nKeys[np] = oa;
+         nKeys[np + 1] = ob;
+-        nVals[ni] = vals![j];
++        if (ni !== j) {
++          vals![ni] = vals![j];
++          vals![j] = undefined;
++        }
+       }
++      giveNumbers(keys);
+       this.twoKeys = keys = nKeys;
+-      this.twoVals = vals = nVals;
+     }
+     const mask = (vals!.length - 1) | 0;
+     let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
+@@ -756,7 +767,7 @@ export class TypeListCache<V> {
+         values![0] = value;
+         return;
+       }
+-      slots = new Int32Array(16);
++      slots = takeNumbers(16);
+       this.slots = slots;
+       this.mask = 7;
+       this.growAt = 4;
+@@ -813,7 +824,7 @@ export class TypeListCache<V> {
+     const oldSlots = this.slots!;
+     const oldLen = oldSlots.length;
+     const newCap = oldLen;
+-    const slots = new Int32Array(newCap << 1);
++    const slots = takeNumbers(newCap << 1);
+     const mask = (newCap - 1) | 0;
+     for (let j = 0; j < oldLen; j = (j + 2) | 0) {
+       const e1 = oldSlots[j + 1]! | 0;
+@@ -825,6 +836,7 @@ export class TypeListCache<V> {
+       slots[p] = h;
+       slots[p + 1] = e1;
+     }
++    giveNumbers(oldSlots);
+     this.slots = slots;
+     this.mask = mask;
+     this.growAt = newCap >> 1;
+@@ -936,7 +948,7 @@ export class ReferenceCache {
+     let keys = this.twoKeys;
+     let vals = this.twoVals;
+     if (keys === undefined) {
+-      keys = new Int32Array(16);
++      keys = takeNumbers(16);
+       vals = new Array<TypeReference | undefined>(8).fill(undefined);
+       this.twoKeys = keys;
+       this.twoVals = vals;
+@@ -944,10 +956,15 @@ export class ReferenceCache {
+     } else if (this.twoCount >= (vals!.length >> 1)) {
+       const oldCap = vals!.length;
+       const newCap = oldCap << 1;
+-      const nKeys = new Int32Array(newCap << 1);
+-      const nVals = new Array<TypeReference | undefined>(newCap).fill(undefined);
++      const nKeys = takeNumbers(newCap << 1);
+       const nMask = (newCap - 1) | 0;
+-      for (let j = 0; j < oldCap; j = (j + 1) | 0) {
++      // The values move within their array, which grows in place. (TypeListCache.set2Table has the order's reason.)
++      vals!.length = newCap;
++      vals!.fill(undefined, oldCap);
++      let empty = 0 | 0;
++      while ((keys[empty << 1]! | 0) !== 0) empty = (empty + 1) | 0;
++      for (let n = 1 | 0; n < oldCap; n = (n + 1) | 0) {
++        const j = (empty + n) & (oldCap - 1);
+         const jp = j << 1;
+         const oa = keys[jp]! | 0;
+         if (oa === 0) continue;
+@@ -958,10 +975,13 @@ export class ReferenceCache {
+         const np = ni << 1;
+         nKeys[np] = oa;
+         nKeys[np + 1] = ob;
+-        nVals[ni] = vals![j];
++        if (ni !== j) {
++          vals![ni] = vals![j];
++          vals![j] = undefined;
++        }
+       }
++      giveNumbers(keys);
+       this.twoKeys = keys = nKeys;
+-      this.twoVals = vals = nVals;
+     }
+     const mask = (vals!.length - 1) | 0;
+     let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
+@@ -1047,7 +1067,7 @@ export class ReferenceCache {
+         this.first = reference;
+         return;
+       }
+-      slots = new Int32Array(16);
++      slots = takeNumbers(16);
+       this.slots = slots;
+       this.mask = 7;
+       this.growAt = 4;
+@@ -1074,7 +1094,7 @@ export class ReferenceCache {
+     const oldSlots = this.slots!;
+     const oldLen = oldSlots.length;
+     const newCap = oldLen;
+-    const slots = new Int32Array(newCap << 1);
++    const slots = takeNumbers(newCap << 1);
+     const mask = (newCap - 1) | 0;
+     for (let j = 0; j < oldLen; j = (j + 2) | 0) {
+       const e1 = oldSlots[j + 1]! | 0;
+@@ -1086,6 +1106,7 @@ export class ReferenceCache {
+       slots[p] = h;
+       slots[p + 1] = e1;
+     }
++    giveNumbers(oldSlots);
+     this.slots = slots;
+     this.mask = mask;
+     this.growAt = newCap >> 1;
+--- a/packages/tsc-ts/src/compiler/flow-keys.ts
++++ b/packages/tsc-ts/src/compiler/flow-keys.ts
+@@ -4,6 +4,7 @@
+ // and of its flow container, then a '.' and a name for each property. A text for each lookup was as much
+ // garbage as the types found; a table of the texts' parts gives the same references the same number.
+ import type { ProgramLifetime } from '@scriptc/types';
++import { giveNumbers, takeNumbers } from './table-pool.js';
+ 
+ const enum KeyKind {
+   // A reference's fourth word is its flow container's node id, 0 or more, when it has no property.
+@@ -88,8 +89,9 @@ export class FlowKeyTable implements ProgramLifetime {
+   private addKey(slot: number, a: number, b: number, c: number, d: number): number {
+     const at = (this.count << 2) | 0;
+     if (at === this.words.length) {
+-      const words = new Int32Array(at * 2);
++      const words = takeNumbers(at * 2);
+       words.set(this.words);
++      giveNumbers(this.words);
+       this.words = words;
+     }
+     const words = this.words;
+@@ -105,7 +107,7 @@ export class FlowKeyTable implements ProgramLifetime {
+   }
+ 
+   private growSlots(): void {
+-    const slots = new Int32Array(this.slots.length * 2);
++    const slots = takeNumbers(this.slots.length * 2);
+     const words = this.words;
+     const mask = (slots.length - 1) | 0;
+     for (let key = 1 | 0; key <= this.count; key = (key + 1) | 0) {
+@@ -114,6 +116,7 @@ export class FlowKeyTable implements ProgramLifetime {
+       while (slots[slot] !== 0) slot = (slot + 1) & mask;
+       slots[slot] = key;
+     }
++    giveNumbers(this.slots);
+     this.slots = slots;
+   }
+ }
+--- a/packages/tsc-ts/src/compiler/relations.ts
++++ b/packages/tsc-ts/src/compiler/relations.ts
+@@ -242,6 +242,7 @@ import {
+   maybeTypeOfKind,
+ } from './checker-utilities.js';
+ import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, internalSymbolNamePrefix, type Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
++import { giveNumbers, takeNumbers } from './table-pool.js';
+ 
+ // ---- Results and caches
+ 
+@@ -345,8 +346,8 @@ export class Relation {
+ 
+   private init(): void {
+     const cap = this.initialCap | 0;
+-    this.slots = new Int32Array(cap << 1);
+-    this.tags = new Int32Array(cap >> 2);
++    this.slots = takeNumbers(cap << 1);
++    this.tags = takeNumbers(cap >> 2);
+     this.groupMask = ((cap >> 2) - 1) | 0;
+     this.growAt = (cap * 5) >>> 3;
+   }
+@@ -388,8 +389,8 @@ export class Relation {
+     const oldTags = this.tags;
+     const oldGroups = oldTags.length | 0;
+     const groups = (oldGroups <= 16384 ? oldGroups << 2 : oldGroups << 1) | 0;
+-    const slots = new Int32Array(groups << 3);
+-    const tags = new Int32Array(groups);
++    const slots = takeNumbers(groups << 3);
++    const tags = takeNumbers(groups);
+     const mask = (groups - 1) | 0;
+     for (let g0 = 0; g0 < oldGroups; g0 = (g0 + 1) | 0) {
+       let m = oldTags[g0]! & 0x80808080;
+@@ -413,6 +414,8 @@ export class Relation {
+         slots[p + 1] = sW;
+       }
+     }
++    giveNumbers(oldSlots);
++    giveNumbers(oldTags);
+     this.slots = slots;
+     this.tags = tags;
+     this.groupMask = mask;
+--- a/packages/tsc-ts/src/compiler/scanner.ts
++++ b/packages/tsc-ts/src/compiler/scanner.ts
+@@ -394,14 +394,18 @@ function finishHash(hash: number): number {
+ // nothing (a parse thread's arena, a checker inside its young budget) would otherwise keep a copy of
+ // every large text it scanned, natively 6 MB for `checker.ts`, each time a scanner is made for it.
+ const emptyCodeUnits = new Uint16Array(4);
+-// A buffer that has to grow is made twice as large up to this many units, so ever larger small
+-// texts make few buffers; past it, as large as the text.
+-const doublingCodeUnits = 262144;
++// The room of a pool's first buffer: texts of any usual length. A buffer this large is zero pages the host maps
++// (garnet does from a megabyte on, Node through calloc), and only those a text reaches become memory, so one of
++// them is less than the ever larger buffers on the way to a program's largest text would leave behind.
++const reservedCodeUnits = 4194304;
+ let pooledChars: Uint16Array | undefined = undefined;
+ let pooledCharsBuf: Buffer | undefined = undefined;
+ // The buffer of a scanner that copies code units on demand, all zero: `loadUnits` copies into it,
+ // and the scanner reads the zeros where it has copied nothing as the end of the text.
+ let pooledDemandChars: Uint16Array | undefined = undefined;
++// Whether the pools have had their first buffer. Another scanner made while it is taken gets one as large as its text.
++let madeReservedChars = false;
++let madeReservedDemandChars = false;
+ /** What the scanner takes of its host, garnet's `__garnet_node`; undefined under Node. */
+ interface ScannerHost {
+   /** Fills code units with zeros and gives their memory back to the system until they are written again. */
+@@ -452,7 +456,9 @@ class CookedValue {
+   }
+ 
+   private grow(length: number): void {
+-    const units = new Uint16Array(Math.max(length, this.units.length * 2));
++    // Past the short ones the next buffer is one of mapped pages, with room for any usual text.
++    const size = this.units.length < 16384 ? this.units.length * 8 : reservedCodeUnits;
++    const units = new Uint16Array(Math.max(length, size));
+     units.set(this.units);
+     this.units = units;
+     this.bytes = Buffer.from(units.buffer);
+@@ -461,9 +467,12 @@ class CookedValue {
+   take(): string {
+     const length = this.length | 0;
+     if (length < 2) return length === 0 ? '' : String.fromCharCode(this.units[0]!);
+-    return readString !== undefined
+-      ? readString(this.bytes, 0, length * 2, 1)
+-      : this.bytes.toString('utf16le', 0, length * 2);
++    const value =
++      readString !== undefined
++        ? readString(this.bytes, 0, length * 2, 1)
++        : this.bytes.toString('utf16le', 0, length * 2);
++    if (zeroPages !== undefined && length >= largeCodeUnits) zeroPages(this.units);
++    return value;
+   }
+ }
+ const cooked = new CookedValue();
+@@ -994,9 +1003,9 @@ export class Scanner {
+       pooledChars = undefined;
+       pooledCharsBuf = undefined;
+     } else {
+-      // The pool's smaller buffer stays there: the larger of the two is pooled when this one is released.
+-      const cap = pooled !== undefined && needed <= doublingCodeUnits ? Math.max(needed, pooled.length * 2) : needed;
+-      chars = new Uint16Array(cap);
++      // A pool's smaller buffer stays there: the larger of the two is pooled when this one is released.
++      chars = new Uint16Array(madeReservedChars ? needed : Math.max(needed, reservedCodeUnits));
++      madeReservedChars = true;
+       buf = Buffer.from(chars.buffer);
+     }
+     buf.write(text, 'utf16le');
+@@ -1017,7 +1026,8 @@ export class Scanner {
+       this.chars = pooled;
+       pooledDemandChars = undefined;
+     } else {
+-      this.chars = new Uint16Array(needed);
++      this.chars = new Uint16Array(madeReservedDemandChars ? needed : Math.max(needed, reservedCodeUnits));
++      madeReservedDemandChars = true;
+     }
+     this.charsBuf = undefined;
+     this.loadedBlocks = new Uint8Array(((text.length + unitBlockSize - 1) / unitBlockSize) | 0);
+new file mode 100644
+--- /dev/null
++++ b/packages/tsc-ts/src/compiler/table-pool.ts
+@@ -0,0 +1,48 @@
++// The arrays of numbers hash tables grew out of, for the next tables that grow to their sizes.
++//
++// A table that doubles leaves the array it was in, and over its life leaves as much as it has. A compile collects
++// little or nothing before it ends: over the instantiation caches of a large program these arrays were a
++// twentieth of its memory. Each thread has its own pool. Lengths are powers of two.
++
++/** The bytes of an array nothing reads any more, all zero. (The buffer and not the array: what `takeNumbers` answers is
++ *  then an array it makes, as far as the native compiler can see, and a table's reads test nothing.) */
++class SpareNumbers {
++  buffer: ArrayBufferLike | undefined = undefined;
++  next: SpareNumbers | undefined = undefined;
++}
++
++class TablePool {
++  /** By the logarithm of the arrays' length. */
++  readonly spare: (SpareNumbers | undefined)[] = [];
++  /** The list cells whose buffer is in use again. */
++  unused: SpareNumbers | undefined = undefined;
++
++  constructor() {
++    for (let i = 0; i < 32; i++) this.spare.push(undefined);
++  }
++}
++const pool = new TablePool();
++
++/** An array of `length` zeros. */
++export function takeNumbers(length: number): Int32Array {
++  const size = 31 - Math.clz32(length);
++  const cell = pool.spare[size];
++  if (cell === undefined) return new Int32Array(length);
++  const buffer = cell.buffer!;
++  pool.spare[size] = cell.next;
++  cell.buffer = undefined;
++  cell.next = pool.unused;
++  pool.unused = cell;
++  return new Int32Array(buffer);
++}
++
++/** Takes an array nothing reads or writes after this. */
++export function giveNumbers(array: Int32Array): void {
++  array.fill(0);
++  const size = 31 - Math.clz32(array.length);
++  const cell = pool.unused ?? new SpareNumbers();
++  pool.unused = cell.next;
++  cell.buffer = array.buffer;
++  cell.next = pool.spare[size];
++  pool.spare[size] = cell;
++}
