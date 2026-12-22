@@ -406,3 +406,34 @@ is zeroed again (the scanner reads the zeros where it copied nothing as the end 
 (`scripts/compare_typecheck.py`, nine rounds): the compiler project 296 -> 278 MB on one thread, 465 -> 435 MB with
 four checkers, 542 -> 525 MB as it starts; Hono and Vue 1-10 MB less (no text of theirs is that large). One thread's
 instructions and cycles the same (-0.04%, -0.3%), wall times within the noise; outputs the same in 25 of 25.
+
+### `0046` One checker that skips declaration files leaves their `@see` and `@link` comments unparsed
+
+The JSDoc comments of a declaration file that hold `@see` or `@link` are parsed for one reader, the check of that
+file, and under `skipLibCheck` (or `skipDefaultLibCheck`) there is none: parsing them was some 2% of one thread's
+cycles. Two things see that they were not parsed. Several checkers share out the files by their node counts, as tsgo
+does, and `--diagnostics` / `--extendedDiagnostics` print the program's identifier count, so those runs still parse
+them. For these `utf8Length` loops over a token's units before it asks `Buffer.byteLength`, a runtime call for every
+JSDoc token that was about half of that parse. One thread (compiler, Vue, Playwright): instructions -2.7 to -2.9%,
+cycles -1.5 to -1.9%; outputs the same in 25 of 25.
+
+### `0047` The parser looks ahead by the next character
+
+What follows a token was asked by scanning it and rewinding: for every member of an interface or a type literal,
+every keyword type, every type that begins with an identifier, every statement. `peekNextCharacter` answers most of
+these from the character after the token, and says "unknown" where it cannot (a comment, a conflict marker, an
+escape, a character outside ASCII), where the scan still decides. Whatever the scanner comes to skip beside white
+space has to be unknown to it as well. One thread: instructions -0.3% on the compiler project and Vue, -0.9% on
+Playwright. TypeScript's own 12,400 compiler and conformance cases print the same diagnostics, JavaScript and
+declarations, 4,962 syntax errors among them.
+
+### `0048` The binder lists what the checker walked each file twice to find
+
+The checker walked the whole tree of a file once for the identifiers assigned to (narrowing asks whether a variable
+is reassigned) and once for the scopes that declare what may be unused: 1.3% of one thread's cycles. The binder
+visits all of these nodes, so it lists them on the source file (`assignmentTargets`, by position, and
+`unusedIdentifierScopes`; a declaration file lists no scope). A new form of assignment, or a new declaration whose
+unused names are reported, has to be listed there: neither pass finds it by itself any more. A build that kept both
+walks beside the lists and compared them at each use found no difference on TypeScript's own cases (with strict and
+unused-name errors on, in batches and one by one) nor on seven projects. One thread: instructions -1.0% on the
+compiler project, -0.8% on Vue, -0.3% on Playwright.

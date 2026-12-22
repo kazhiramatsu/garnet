@@ -1,0 +1,135 @@
+One checker that skips declaration files leaves their @see and @link comments unparsed
+
+Only the check of a declaration file reads these comments, and parsing them was some 2% of one thread's cycles. Their
+nodes also weigh the files that several checkers share out as tsgo does, and their identifiers are in the count that
+`--diagnostics` and `--extendedDiagnostics` print, so those runs still parse them. For them `utf8Length` loops over a
+token's units before it asks `Buffer.byteLength`, which was about half of that parse.
+
+One thread on the compiler project, Vue and Playwright: instructions -2.7 to -2.9%, cycles -1.5 to -1.9%; outputs the
+same in 25 of 25 comparisons.
+
+--- a/packages/tsc-ts/src/compiler/ast.ts
++++ b/packages/tsc-ts/src/compiler/ast.ts
+@@ -478,17 +478,24 @@ export class ParseOptions {
+   readonly externalModuleIndicatorOptions: ExternalModuleIndicatorOptions;
+   /** Skip parsing `.d.ts` interface and type-literal member bodies until first checked (`--fast`). */
+   readonly lazyDtsMembers: boolean;
++  /**
++   * Leave the comments of a `.d.ts` file that hold `@see` or `@link` unparsed, as the other comments of a
++   * TypeScript file are: the parse then counts fewer nodes and identifiers than tsgo's.
++   */
++  readonly skipDtsJSDoc: boolean;
+ 
+   constructor(
+     path: string,
+     scriptKind: ScriptKind,
+     externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
+     lazyDtsMembers = false,
++    skipDtsJSDoc = lazyDtsMembers,
+   ) {
+     this.path = path;
+     this.scriptKind = scriptKind;
+     this.externalModuleIndicatorOptions = externalModuleIndicatorOptions;
+     this.lazyDtsMembers = lazyDtsMembers;
++    this.skipDtsJSDoc = skipDtsJSDoc;
+   }
+ }
+ 
+--- a/packages/tsc-ts/src/compiler/file-loader.ts
++++ b/packages/tsc-ts/src/compiler/file-loader.ts
+@@ -143,6 +143,8 @@ export class CompilerHost extends ModuleResolutionHost {
+   loadingSourceFileMetadata: SourceFileMetadata | undefined = undefined;
+   /** Whether `.d.ts` interface/type-literal member bodies are parsed on demand (`--fast` + `skipLibCheck`). */
+   lazyDtsMembers = false;
++  /** Whether the `@see` and `@link` comments of declaration files stay unparsed (`ParseOptions.skipDtsJSDoc`). */
++  skipDtsJSDoc = false;
+ 
+   /** Parses a file, or returns `undefined` if it can't be read. */
+   getSourceFile(
+@@ -161,7 +163,7 @@ export class CompilerHost extends ModuleResolutionHost {
+     return parseSourceFile(
+       fileName,
+       text,
+-      new ParseOptions(path, scriptKind, externalModuleIndicatorOptions, this.lazyDtsMembers),
++      new ParseOptions(path, scriptKind, externalModuleIndicatorOptions, this.lazyDtsMembers, this.skipDtsJSDoc),
+     );
+   }
+ 
+@@ -691,6 +693,15 @@ export class FileLoader {
+     this.options = options;
+     host.lazyDtsMembers =
+       isFastMode() && (options.skipLibCheck === true || options.noCheck === true) && process.env.TSC_TS_LAZY_DTS !== '0';
++    // Only the check of a declaration file reads these comments. Their nodes are in the weights that spread
++    // the files over the checkers, and their identifiers in a count that is printed: where neither is used,
++    // the parse leaves them out.
++    host.skipDtsJSDoc =
++      host.lazyDtsMembers ||
++      ((options.skipLibCheck === true || options.noCheck === true) &&
++        (options.singleThreaded === true || options.checkers === 1) &&
++        options.diagnostics !== true &&
++        options.extendedDiagnostics !== true);
+     this.defaultLibraryPath = getNormalizedAbsolutePath(host.defaultLibraryPath, host.currentDirectory);
+     this.supportedExtensions = getSupportedExtensions(options);
+     this.supportedExtensionsWithJson = getSupportedExtensionsWithJsonIfResolveJsonModule(options);
+@@ -1531,7 +1542,7 @@ export class FileLoader {
+     task.file = parseSourceFile(
+       task.normalizedFilePath,
+       text,
+-      new ParseOptions(task.path, ScriptKind.TS, options, this.host.lazyDtsMembers),
++      new ParseOptions(task.path, ScriptKind.TS, options, this.host.lazyDtsMembers, this.host.skipDtsJSDoc),
+     );
+   }
+ 
+--- a/packages/tsc-ts/src/compiler/jsdoc.ts
++++ b/packages/tsc-ts/src/compiler/jsdoc.ts
+@@ -1370,7 +1370,10 @@ function trimEndUnicodeSpace(s: string): string {
+ 
+ /** The UTF-8 length of `s`, as tsgo measures text (a lone surrogate counts as U+FFFD). */
+ function utf8Length(s: string): number {
+-  return Buffer.byteLength(s, 'utf8');
++  // The tokens of a comment are short and nearly always ASCII: the loop costs less than the call.
++  const length = s.length;
++  for (let i = 0; i < length; i++) if (s.charCodeAt(i) > 0x7f) return Buffer.byteLength(s, 'utf8');
++  return length;
+ }
+ 
+ /** `s` from the UTF-8 byte offset `offset` on (rounded up to a character boundary). */
+--- a/packages/tsc-ts/src/compiler/parse-thread.ts
++++ b/packages/tsc-ts/src/compiler/parse-thread.ts
+@@ -123,6 +123,7 @@ class PreparingHost extends CompilerHost {
+           ? new ExternalModuleIndicatorOptions(externalModuleIndicatorOptions.jsx, externalModuleIndicatorOptions.force)
+           : externalModuleIndicatorOptions,
+         this.lazyDtsMembers,
++        this.skipDtsJSDoc,
+       ),
+     );
+     const t2 = timeline ? performance.now() : 0;
+--- a/packages/tsc-ts/src/compiler/parser.ts
++++ b/packages/tsc-ts/src/compiler/parser.ts
+@@ -443,7 +443,8 @@ export function parseSourceFile(fileName: string, text: string, options?: ParseO
+   const moduleOptions =
+     options === undefined ? new ExternalModuleIndicatorOptions(false, false) : options.externalModuleIndicatorOptions;
+   const lazyDtsMembers = options !== undefined && options.lazyDtsMembers;
+-  const p = new Parser(fileName, path, text, scriptKind, moduleOptions, false, lazyDtsMembers);
++  const skipDtsJSDoc = options !== undefined && options.skipDtsJSDoc;
++  const p = new Parser(fileName, path, text, scriptKind, moduleOptions, false, lazyDtsMembers, skipDtsJSDoc);
+   p.nextToken();
+   if (scriptKind === ScriptKind.JSON) {
+     // Like other files (parseSourceFileWorker): reading the caches later never writes to the file.
+@@ -588,6 +589,7 @@ export class Parser extends ScannerErrorReporter {
+     /** The scanner copies the code units of only the ranges it is asked to (`Scanner.loadUnits`). */
+     unitsOnDemand = false,
+     lazyDtsMembers = false,
++    skipDtsJSDoc = false,
+   ) {
+     super();
+     if (scriptKind === ScriptKind.Unknown) throw new Error('ScriptKind must be specified when parsing ' + fileName);
+@@ -600,7 +602,7 @@ export class Parser extends ScannerErrorReporter {
+     // Skipped declaration files are never checked for unused identifiers.
+     // Keep @see and @link on the ordinary on-demand path with the other TS
+     // comments, retaining the flags needed for @deprecated and documentation.
+-    this.skipJSDocAttach = lazyDtsMembers && isDeclarationFileName(fileName);
++    this.skipJSDocAttach = skipDtsJSDoc && isDeclarationFileName(fileName);
+     this.lazyDtsMembers = lazyDtsMembers && isDeferredDtsFileName(fileName);
+     this.lastObjectMembersDeferred = false;
+     this.diagnostics = [];

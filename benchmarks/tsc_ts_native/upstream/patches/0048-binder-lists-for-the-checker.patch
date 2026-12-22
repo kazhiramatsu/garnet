@@ -1,0 +1,564 @@
+The binder lists what the checker walked each file twice to find
+
+For every file the checker walked the whole tree once for the identifiers assigned to (narrowing asks whether a
+variable is reassigned) and once for the scopes that declare what may be unused. The binder visits all of these nodes
+anyway, so it lists them on the source file. A new form of assignment, or a new declaration whose unused names are
+reported, has to be listed in the binder: neither pass would find it any more.
+
+Checked by a build that kept both walks beside the lists and compared them at each use: no difference on TypeScript's
+own cases, with strict and unused-name errors on, nor on seven projects. Instructions on one thread: -1.0% on the
+compiler project, -0.8% on Vue, -0.3% on Playwright.
+
+--- a/packages/tsc-ts/src/compiler/ast.ts
++++ b/packages/tsc-ts/src/compiler/ast.ts
+@@ -8463,6 +8463,15 @@ export class SourceFile extends Node {
+   aliasMarkerNeedsFullWalk: boolean;
+   /** Set by the binder when a property of a function or object is assigned, an expando declaration. */
+   hasExpandoAssignment: boolean;
++  // The binder lists the nodes the checker looks for in a whole file, so that it doesn't walk the tree again.
++  /** The identifiers assigned to and the export specifiers, by position (`markAssignments`, checker-narrowing.ts). */
++  assignmentTargets: readonly Node[];
++  /** Whether one of `assignmentTargets` is in an enum, an interface, a type alias or a type. */
++  hasAssignmentInType: boolean;
++  /** The scopes and declarations below the file that declare what may be unused; none in a declaration file. */
++  unusedIdentifierScopes: readonly Node[];
++  /** Whether the file has a decorator or a `with` statement, whose children may be left unchecked. */
++  hasDecoratorOrWith: boolean;
+ 
+   // Set by the grammar checks of a parse thread (checker-grammar.ts).
+   /** The diagnostics the parse thread's grammar walk reported for this file. */
+@@ -8528,6 +8537,10 @@ export class SourceFile extends Node {
+     this.globalExports = undefined;
+     this.aliasMarkerNeedsFullWalk = false;
+     this.hasExpandoAssignment = false;
++    this.assignmentTargets = emptyNodes;
++    this.hasAssignmentInType = false;
++    this.unusedIdentifierScopes = emptyNodes;
++    this.hasDecoratorOrWith = false;
+     this.grammarDiagnostics = undefined;
+     this.grammarResidualNodes = undefined;
+     this.grammarAmbientReports = emptyNumbers;
+--- a/packages/tsc-ts/src/compiler/binder.ts
++++ b/packages/tsc-ts/src/compiler/binder.ts
+@@ -316,6 +316,86 @@ class ExpandoAssignment {
+   }
+ }
+ 
++function listAssignedIdentifiers(target: Node, targets: Node[]): void {
++  switch (target.kind) {
++    case SyntaxKind.Identifier:
++      targets.push(target);
++      return;
++    case SyntaxKind.ParenthesizedExpression:
++    case SyntaxKind.NonNullExpression:
++    case SyntaxKind.SpreadElement:
++    case SyntaxKind.SpreadAssignment:
++      listAssignedIdentifiers(getExpression(target)!, targets);
++      return;
++    case SyntaxKind.ShorthandPropertyAssignment:
++      listAssignedIdentifiers(getName(target)!, targets);
++      return;
++    case SyntaxKind.PropertyAssignment:
++      listAssignedIdentifiers(getInitializer(target)!, targets);
++      return;
++    case SyntaxKind.ArrayLiteralExpression:
++    case SyntaxKind.ObjectLiteralExpression: {
++      const list = target.kind === SyntaxKind.ArrayLiteralExpression ? getElements(target)! : getProperties(target)!;
++      for (let i = 0, end = list.length | 0; i < end; i++) listAssignedIdentifiers(list.slots[list.start + i]!, targets);
++    }
++  }
++}
++
++/** Whether what is below `node`, a type or a declaration of one, is left out of the marking of assignments. */
++export function isUnmarkedAssignmentScope(node: Node): boolean {
++  switch (node.kind) {
++    case SyntaxKind.InterfaceDeclaration:
++    case SyntaxKind.TypeAliasDeclaration:
++    case SyntaxKind.JSTypeAliasDeclaration:
++    case SyntaxKind.EnumDeclaration:
++      return true;
++  }
++  return node.kind >= SyntaxKind.FirstTypeNode && node.kind <= SyntaxKind.LastTypeNode;
++}
++
++/** Whether `node`, a container the binder has bound, declares what may be unused. */
++function declaresPotentiallyUnused(node: Node): boolean {
++  switch (node.kind) {
++    // The type parameters of a class or an interface, and the members of a class, are its symbol's.
++    case SyntaxKind.ClassDeclaration:
++    case SyntaxKind.ClassExpression:
++    case SyntaxKind.InterfaceDeclaration:
++      return true;
++    case SyntaxKind.ModuleDeclaration:
++      if (getBody(node) === undefined || isGlobalScopeAugmentation(node)) return false;
++      break;
++    case SyntaxKind.TypeAliasDeclaration:
++    case SyntaxKind.JSTypeAliasDeclaration: {
++      const type = (node as TypeAliasDeclaration).type;
++      if (type !== undefined && type.kind === SyntaxKind.IntrinsicKeyword) return false;
++      break;
++    }
++    case SyntaxKind.Block:
++    case SyntaxKind.CaseBlock:
++    case SyntaxKind.ForStatement:
++    case SyntaxKind.ForInStatement:
++    case SyntaxKind.ForOfStatement:
++    case SyntaxKind.ClassStaticBlockDeclaration:
++    case SyntaxKind.Constructor:
++    case SyntaxKind.FunctionExpression:
++    case SyntaxKind.FunctionDeclaration:
++    case SyntaxKind.ArrowFunction:
++    case SyntaxKind.MethodDeclaration:
++    case SyntaxKind.GetAccessor:
++    case SyntaxKind.SetAccessor:
++    case SyntaxKind.MethodSignature:
++    case SyntaxKind.CallSignature:
++    case SyntaxKind.ConstructSignature:
++    case SyntaxKind.FunctionType:
++    case SyntaxKind.ConstructorType:
++      break;
++    default:
++      return false;
++  }
++  const locals = getLocals(node);
++  return locals !== undefined && locals.size !== 0;
++}
++
+ /** Binds `file` unless it is already bound. */
+ export function bindSourceFile(file: SourceFile): void {
+   if (file.isBound) return;
+@@ -324,6 +404,22 @@ export function bindSourceFile(file: SourceFile): void {
+   if (binder.expandoAssignments !== undefined) binder.bindDeferredExpandoAssignments(binder.expandoAssignments);
+   file.symbolCount = binder.symbolCount;
+   file.checkWeight = binder.checkWeight;
++  const targets = binder.assignmentTargets;
++  if (targets.length !== 0) {
++    // Function declarations are bound before the statements around them.
++    let last = -1;
++    for (const target of targets) {
++      if (target.pos < last) {
++        targets.sort((a, b) => a.pos - b.pos);
++        break;
++      }
++      last = target.pos;
++    }
++    file.assignmentTargets = targets;
++    file.hasAssignmentInType = binder.hasAssignmentInType;
++  }
++  file.unusedIdentifierScopes = binder.unusedIdentifierScopes;
++  file.hasDecoratorOrWith = binder.hasDecoratorOrWith;
+   file.isBound = true;
+ }
+ 
+@@ -429,6 +525,11 @@ class Binder extends NodeVisitor {
+   checkWeight = 0;
+   notConstEnumOnlyModules: Set<Symbol> | undefined;
+   expandoAssignments: ExpandoAssignment[] | undefined;
++  // What later passes over the file look for (`SourceFile.assignmentTargets`).
++  readonly assignmentTargets: Node[] = [];
++  hasAssignmentInType = false;
++  readonly unusedIdentifierScopes: Node[] = [];
++  hasDecoratorOrWith = false;
+   /** For the module instance states of the file's module declarations (`getModuleInstanceState`). */
+   private statementsByName: StatementsByName | undefined;
+   /** When lazily binding deferred `.d.ts` type members, redirect writes for `deferredContainer` to `deferredMembers`. */
+@@ -962,6 +1063,8 @@ class Binder extends NodeVisitor {
+             break;
+         }
+         this.checkStrictModeBinaryExpression(node as BinaryExpression);
++        if (isAssignmentOperator((node as BinaryExpression).operatorToken.kind))
++          this.listAssignment(node, (node as BinaryExpression).left);
+         break;
+       case SyntaxKind.CatchClause:
+         this.checkStrictModeCatchClause(node as CatchClause);
+@@ -971,14 +1074,30 @@ class Binder extends NodeVisitor {
+         break;
+       case SyntaxKind.PostfixUnaryExpression:
+         this.checkStrictModeEvalOrArguments(node, (node as PostfixUnaryExpression).operand);
++        this.listAssignment(node, (node as PostfixUnaryExpression).operand);
+         break;
+       case SyntaxKind.PrefixUnaryExpression: {
+         const operator = (node as PrefixUnaryExpression).operator;
+-        if (operator === SyntaxKind.PlusPlusToken || operator === SyntaxKind.MinusMinusToken)
++        if (operator === SyntaxKind.PlusPlusToken || operator === SyntaxKind.MinusMinusToken) {
+           this.checkStrictModeEvalOrArguments(node, (node as PrefixUnaryExpression).operand);
++          this.listAssignment(node, (node as PrefixUnaryExpression).operand);
++        }
++        break;
++      }
++      case SyntaxKind.ForInStatement:
++      case SyntaxKind.ForOfStatement: {
++        const initializer = (node as ForInOrOfStatement).initializer;
++        if (initializer.kind !== SyntaxKind.VariableDeclarationList) this.listAssignment(node, initializer);
+         break;
+       }
++      case SyntaxKind.Decorator:
++        this.hasDecoratorOrWith = true;
++        break;
++      case SyntaxKind.InferType:
++        if (!this.file.isDeclarationFile) this.unusedIdentifierScopes.push(node);
++        break;
+       case SyntaxKind.WithStatement:
++        this.hasDecoratorOrWith = true;
+         this.errorOnFirstToken(node, Diagnostics.X_with_statements_are_not_allowed_in_strict_mode, noArgs);
+         break;
+       case SyntaxKind.LabeledStatement: {
+@@ -1110,10 +1229,13 @@ class Binder extends NodeVisitor {
+       case SyntaxKind.ModuleDeclaration:
+         this.bindModuleDeclaration(node as ModuleDeclaration);
+         break;
++      case SyntaxKind.ExportSpecifier:
++        this.assignmentTargets.push(node);
++        this.noteAssignmentInType(node);
++      // falls through
+       case SyntaxKind.ImportEqualsDeclaration:
+       case SyntaxKind.NamespaceImport:
+       case SyntaxKind.ImportSpecifier:
+-      case SyntaxKind.ExportSpecifier:
+         this.declareSymbolAndAddToSymbolTable(node, SymbolFlags.Alias, SymbolFlags.AliasExcludes);
+         break;
+       case SyntaxKind.NamespaceExportDeclaration:
+@@ -1158,6 +1280,23 @@ class Binder extends NodeVisitor {
+     }
+   }
+ 
++  /** Lists the identifiers `target` assigns to: all of those `getAssignmentTarget` answers `assignment` for. */
++  listAssignment(assignment: Node, target: Node): void {
++    const targets = this.assignmentTargets;
++    const start = targets.length;
++    if (target.kind === SyntaxKind.Identifier) targets.push(target);
++    else listAssignedIdentifiers(target, targets);
++    if (targets.length !== start) this.noteAssignmentInType(assignment);
++  }
++
++  /** Notes for the marking whether `node`, an assignment or an export specifier, is in what it leaves out. */
++  private noteAssignmentInType(node: Node): void {
++    if (this.hasAssignmentInType) return;
++    let outer = node.parent;
++    while (outer !== undefined && !isUnmarkedAssignmentScope(outer)) outer = outer.parent;
++    if (outer !== undefined) this.hasAssignmentInType = true;
++  }
++
+   /**
+    * Binds the children of a container. Containers are chained in declaration order for the
+    * checker's local name lookups.
+@@ -1188,7 +1327,10 @@ class Binder extends NodeVisitor {
+       this.seenThisKeyword = saveSeenThisKeyword;
+     } else this.bindChildren(node);
+     if (node.kind === SyntaxKind.SourceFile) this.finishSourceFile(node as SourceFile);
+-    else if (isAmbientModule(node)) this.bindCommonJSTypeExports(getSymbol(node));
++    else {
++      if (isAmbientModule(node)) this.bindCommonJSTypeExports(getSymbol(node));
++      if (!this.file.isDeclarationFile && declaresPotentiallyUnused(node)) this.unusedIdentifierScopes.push(node);
++    }
+     this.container = saveContainer;
+     this.thisContainer = saveThisContainer;
+     this.blockScopeContainer = saveBlockScopeContainer;
+--- a/packages/tsc-ts/src/compiler/checker-narrowing.ts
++++ b/packages/tsc-ts/src/compiler/checker-narrowing.ts
+@@ -14,6 +14,7 @@ import {
+   type PrefixUnaryExpression,
+   type PropertyAccessExpression,
+   type QualifiedName,
++  type SourceFile,
+   type SwitchStatement,
+   type ShorthandPropertyAssignment,
+   getExpression,
+@@ -24,7 +25,6 @@ import {
+   ExportSpecifier,
+   ModifierFlags,
+   NodeFlags,
+-  NodeVisitor,
+   getArguments,
+   getDotDotDotToken,
+   getParameters,
+@@ -129,7 +129,7 @@ import {
+ import { instantiateType, isNodeDescendantOf } from './instantiation.js';
+ import { IterationUse, checkIteratedTypeOrElementType } from './checker-iteration.js';
+ import { checkSuperExpression } from './checker-super.js';
+-import { getSymbolNameForPrivateIdentifier } from './binder.js';
++import { getSymbolNameForPrivateIdentifier, isUnmarkedAssignmentScope } from './binder.js';
+ import {
+   getTemplateTypeFromMappedType,
+   isNoInferType,
+@@ -3724,6 +3724,7 @@ function ensureAssignmentsMarked(c: Checker, symbol: Symbol): void {
+   if ((links.flags & NodeCheckFlags.AssignmentsMarked) !== 0) return;
+   links.flags |= NodeCheckFlags.AssignmentsMarked;
+   // An enclosing function already marked everything inside it.
++  let root = parent;
+   let outer = parent.parent;
+   while (outer !== undefined) {
+     if (
+@@ -3731,65 +3732,77 @@ function ensureAssignmentsMarked(c: Checker, symbol: Symbol): void {
+       ((c.existingNodeLinks(outer)?.flags ?? 0) & NodeCheckFlags.AssignmentsMarked) !== 0
+     )
+       return;
++    root = outer;
+     outer = outer.parent;
+   }
+-  c.assignmentMarker.visitNode(parent);
++  markAssignments(c, root as SourceFile, parent);
+ }
+ 
+ const maxAssignmentPos = 2147483647;
+ 
+-/** Records the last assignment position of parameters and mutable locals in one walk. */
+-export class AssignmentMarker extends NodeVisitor {
+-  readonly c: Checker;
++/**
++ * Records the last assignment position of the parameters and mutable locals `container`, a function or the file,
++ * assigns to. An assignment in a type below it, or in the declaration of one, doesn't count.
++ */
++function markAssignments(c: Checker, file: SourceFile, container: Node): void {
++  const targets = file.assignmentTargets;
++  if (targets.length === 0) return;
++  const inType = file.hasAssignmentInType;
++  if (inType && isUnmarkedAssignmentScope(container)) return;
++  const start = container.pos;
++  const end = container.end;
++  let low = 0;
++  let high = targets.length;
++  while (low < high) {
++    const middle = (low + high) >> 1;
++    if (targets[middle]!.pos < start) low = middle + 1;
++    else high = middle;
++  }
++  for (let i = low; i < targets.length; i++) {
++    const node = targets[i]!;
++    if (node.pos >= end) return;
++    if (inType && isInUnmarkedAssignmentScope(node, container)) continue;
++    if (node.kind === SyntaxKind.Identifier) markAssignment(c, node);
++    else markExportSpecifier(c, node as ExportSpecifier);
++  }
++}
+ 
+-  constructor(c: Checker) {
+-    super();
+-    this.c = c;
++function isInUnmarkedAssignmentScope(node: Node, container: Node): boolean {
++  let outer = node.parent!;
++  while (outer !== container) {
++    if (isUnmarkedAssignmentScope(outer)) return true;
++    outer = outer.parent!;
+   }
++  return false;
++}
+ 
+-  visitNode(node: Node): boolean {
+-    const c = this.c;
+-    switch (node.kind) {
+-      case SyntaxKind.Identifier: {
+-        const kind = getAssignmentTargetKind(node);
+-        if (kind === AssignmentKind.None) return false;
+-        const symbol = getResolvedSymbol(c, node);
+-        if (!isParameterOrMutableLocalVariable(c, symbol)) return false;
+-        const links = c.symbolLinks(symbol);
+-        if (links.lastAssignmentPos !== maxAssignmentPos) {
+-          const referencing = findFunctionOrSourceFile(node);
+-          const declaring = findFunctionOrSourceFile(symbol.valueDeclaration);
+-          links.lastAssignmentPos =
+-            referencing === declaring ? extendAssignmentPosition(node, symbol.valueDeclaration!) : maxAssignmentPos;
+-        }
+-        if (kind === AssignmentKind.Definite) links.hasDefiniteAssignment = true;
+-        return false;
+-      }
+-      case SyntaxKind.ExportSpecifier: {
+-        const specifier = node as ExportSpecifier;
+-        const declaration = specifier.parent!.parent as ExportDeclaration;
+-        const name = specifier.propertyName ?? specifier.name;
+-        if (
+-          !specifier.isTypeOnly &&
+-          !declaration.isTypeOnly &&
+-          declaration.moduleSpecifier === undefined &&
+-          name.kind !== SyntaxKind.StringLiteral
+-        ) {
+-          const symbol = resolveEntityName(c, name, SymbolFlags.Value, true, true, undefined);
+-          if (symbol !== undefined && isParameterOrMutableLocalVariable(c, symbol))
+-            c.symbolLinks(symbol).lastAssignmentPos = maxAssignmentPos;
+-        }
+-        return false;
+-      }
+-      case SyntaxKind.InterfaceDeclaration:
+-      case SyntaxKind.TypeAliasDeclaration:
+-      case SyntaxKind.JSTypeAliasDeclaration:
+-      case SyntaxKind.EnumDeclaration:
+-        return false;
+-    }
+-    if (node.kind >= SyntaxKind.FirstTypeNode && node.kind <= SyntaxKind.LastTypeNode) return false;
+-    return node.forEachChild(this);
++function markAssignment(c: Checker, node: Node): void {
++  const symbol = getResolvedSymbol(c, node);
++  if (!isParameterOrMutableLocalVariable(c, symbol)) return;
++  const links = c.symbolLinks(symbol);
++  if (links.lastAssignmentPos !== maxAssignmentPos) {
++    const referencing = findFunctionOrSourceFile(node);
++    const declaring = findFunctionOrSourceFile(symbol.valueDeclaration);
++    links.lastAssignmentPos =
++      referencing === declaring ? extendAssignmentPosition(node, symbol.valueDeclaration!) : maxAssignmentPos;
+   }
++  if (getAssignmentTargetKind(node) === AssignmentKind.Definite) links.hasDefiniteAssignment = true;
++}
++
++/** An exported variable can be assigned to until the module ends. */
++function markExportSpecifier(c: Checker, specifier: ExportSpecifier): void {
++  const declaration = specifier.parent!.parent as ExportDeclaration;
++  const name = specifier.propertyName ?? specifier.name;
++  if (
++    specifier.isTypeOnly ||
++    declaration.isTypeOnly ||
++    declaration.moduleSpecifier !== undefined ||
++    name.kind === SyntaxKind.StringLiteral
++  )
++    return;
++  const symbol = resolveEntityName(c, name, SymbolFlags.Value, true, true, undefined);
++  if (symbol !== undefined && isParameterOrMutableLocalVariable(c, symbol))
++    c.symbolLinks(symbol).lastAssignmentPos = maxAssignmentPos;
+ }
+ 
+ function extendAssignmentPosition(nodeIn: Node, declaration: Node): number {
+--- a/packages/tsc-ts/src/compiler/checker-unused.ts
++++ b/packages/tsc-ts/src/compiler/checker-unused.ts
+@@ -16,7 +16,6 @@ import {
+   type ShorthandPropertyAssignment,
+   type VariableDeclarationList,
+   NodeFlags,
+-  NodeVisitor,
+   type SourceFile,
+   type TypeAliasDeclaration,
+   getBody,
+@@ -233,80 +232,31 @@ function isFunctionLikeDeclaration(node: Node): boolean {
+ /** Reports the unused identifiers of a checked file; declaration files have none. */
+ export function checkUnusedIdentifiers(c: Checker, file: SourceFile): void {
+   if (file.isDeclarationFile) return;
+-  const collector = new PotentiallyUnusedCollector(c.legacyDecorators);
+-  collector.visitNode(file);
+-  for (const node of collector.nodes) {
+-    checkUnusedIdentifiersOfNode(c, node);
++  const mayBeUnchecked = file.hasDecoratorOrWith;
++  for (const node of file.unusedIdentifierScopes) {
++    if (!mayBeUnchecked || !isInUncheckedCode(c, node)) checkUnusedIdentifiersOfNode(c, node);
+   }
++  if (isExternalOrCommonJSModule(file)) checkUnusedLocalsAndParameters(c, file);
+ }
+ 
+-/** The checked declarations and scopes that can declare unused identifiers. */
+-class PotentiallyUnusedCollector extends NodeVisitor {
+-  readonly nodes: Node[] = [];
+-  private readonly legacyDecorators: boolean;
+-
+-  constructor(legacyDecorators: boolean) {
+-    super();
+-    this.legacyDecorators = legacyDecorators;
+-  }
+-
+-  visitNode(node: Node): boolean {
+-    // The body of a `with` statement isn't checked.
+-    if (node.kind === SyntaxKind.WithStatement) this.visitNode(getExpression(node)!);
+-    else if (!this.isUnchecked(node)) node.forEachChild(this);
+-    if (isPotentiallyUnusedContainer(node)) this.nodes.push(node);
+-    return false;
+-  }
+-
+-  /**
+-   * Whether the checker skips the children of `node`: a decorator of a declaration that can't be decorated
+-   * is reported as an error and not checked further. (The expression of a `return` outside a function
+-   * body, or in a class static block, is still checked.)
+-   */
+-  private isUnchecked(node: Node): boolean {
+-    if (node.kind !== SyntaxKind.Decorator) return false;
+-    const declaration = node.parent!;
+-    return !nodeCanBeDecorated(this.legacyDecorators, declaration, declaration.parent, declaration.parent?.parent);
+-  }
+-}
+-
+-function isPotentiallyUnusedContainer(node: Node): boolean {
+-  switch (node.kind) {
+-    case SyntaxKind.SourceFile:
+-      return isExternalOrCommonJSModule(node as SourceFile);
+-    case SyntaxKind.Block:
+-    case SyntaxKind.CaseBlock:
+-    case SyntaxKind.ForStatement:
+-    case SyntaxKind.ForInStatement:
+-    case SyntaxKind.ForOfStatement:
+-    case SyntaxKind.ClassStaticBlockDeclaration: {
+-      const locals = getLocals(node);
+-      return locals !== undefined && locals.size !== 0;
+-    }
+-    case SyntaxKind.ModuleDeclaration:
+-      return getBody(node) !== undefined && !isGlobalScopeAugmentation(node);
+-    case SyntaxKind.TypeAliasDeclaration:
+-    case SyntaxKind.JSTypeAliasDeclaration: {
+-      const type = (node as TypeAliasDeclaration).type;
+-      return type === undefined || type.kind !== SyntaxKind.IntrinsicKeyword;
++/**
++ * Whether the checker skips code around `node`: the body of a `with` statement, and a decorator of a declaration
++ * that can't be decorated, which is an error of its own. (The expression of a `return` outside a function body,
++ * or in a class static block, is still checked.)
++ */
++function isInUncheckedCode(c: Checker, node: Node): boolean {
++  let child = node;
++  let parent = node.parent;
++  while (parent !== undefined) {
++    if (parent.kind === SyntaxKind.WithStatement) {
++      if (getExpression(parent) !== child) return true;
++    } else if (parent.kind === SyntaxKind.Decorator) {
++      const declaration = parent.parent!;
++      if (!nodeCanBeDecorated(c.legacyDecorators, declaration, declaration.parent, declaration.parent?.parent))
++        return true;
+     }
+-    case SyntaxKind.ClassDeclaration:
+-    case SyntaxKind.ClassExpression:
+-    case SyntaxKind.InterfaceDeclaration:
+-    case SyntaxKind.InferType:
+-    case SyntaxKind.Constructor:
+-    case SyntaxKind.FunctionExpression:
+-    case SyntaxKind.FunctionDeclaration:
+-    case SyntaxKind.ArrowFunction:
+-    case SyntaxKind.MethodDeclaration:
+-    case SyntaxKind.GetAccessor:
+-    case SyntaxKind.SetAccessor:
+-    case SyntaxKind.MethodSignature:
+-    case SyntaxKind.CallSignature:
+-    case SyntaxKind.ConstructSignature:
+-    case SyntaxKind.FunctionType:
+-    case SyntaxKind.ConstructorType:
+-      return true;
++    child = parent;
++    parent = parent.parent;
+   }
+   return false;
+ }
+@@ -318,7 +268,6 @@ function checkUnusedIdentifiersOfNode(c: Checker, node: Node): void {
+       checkUnusedClassMembers(c, node);
+       checkUnusedTypeParameters(c, node);
+       return;
+-    case SyntaxKind.SourceFile:
+     case SyntaxKind.ModuleDeclaration:
+     case SyntaxKind.Block:
+     case SyntaxKind.CaseBlock:
+--- a/packages/tsc-ts/src/compiler/checker.ts
++++ b/packages/tsc-ts/src/compiler/checker.ts
+@@ -133,7 +133,6 @@ import { TypeNodeVisitor, checkSourceFile, produceDeferredDiagnostics } from './
+ import { checkObjectLiteralDeprecations } from './checker-deprecation.js';
+ import { InferenceCaches } from './checker-inference.js';
+ import {
+-  AssignmentMarker,
+   type FlowLoopInfo,
+   type FlowMemoEntry,
+   type FlowState,
+@@ -909,7 +908,6 @@ export class Checker implements TypeChecking {
+   lastFlowNodeReachable = false;
+   /** Symbols whose explicit type is being found, for flow analysis of self-referential `for...of`. */
+   readonly resolvingExplicitTypeOfSymbol = new Set<Symbol>();
+-  readonly assignmentMarker: AssignmentMarker;
+   readonly primitiveTypeAliasSuggestions = new Map<string, Symbol>();
+ 
+   /** Renamed binding elements in parameters of bodiless signatures, checked for use with their file. */
+@@ -1047,7 +1045,6 @@ export class Checker implements TypeChecking {
+     this.resolver = new CheckerNameResolver(this);
+     this.suggestionResolver = new SuggestionNameResolver(this);
+     this.typeNodeVisitor = new TypeNodeVisitor(this);
+-    this.assignmentMarker = new AssignmentMarker(this);
+ 
+     this.anyType = this.newIntrinsicType(TypeFlags.Any, 'any', ObjectFlags.None);
+     this.autoType = this.newIntrinsicType(TypeFlags.Any, 'any', ObjectFlags.NonInferrableType);
