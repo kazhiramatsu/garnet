@@ -22822,8 +22822,8 @@ fn int32_narrow_enabled() -> bool {
 /// int local whose fact's range lies within int32 (its value always fits, so the storage is
 /// exact), an int32-use local (ToInt32 by definition), and a wrap-safe local: an int local
 /// whose every use is a bitwise operand, `~`, a copy into another wrap-safe local, or an
-/// operand of `+`, `-` or `*` whose result is a narrow local, and whose every definition is
-/// `+`, `-`, `*`, a bitwise operator, `~` or a copy of a narrow local. Such a local is
+/// operand of `+`, `-` (unary too) or `*` whose result is a narrow local, and whose every definition
+/// is `+`, `-`, `*`, a bitwise operator, `~` or a copy of a narrow local. Such a local is
 /// observed only modulo 2^32, and the wrapping arithmetic on the low 32 bits (a ring
 /// homomorphism) gives every consumer the value it would have seen. Parameters keep the
 /// long long of the direct entries. The C compiler vectorizes an int32 chain with 32-bit
@@ -22871,7 +22871,7 @@ fn int32_narrow_locals(f: &Function, facts: &BTreeMap<u32, NumFact>, int_local: 
     wrap.retain(|&x| {
         defs_of(x).all(|inst| match inst {
             Inst::BinOp { dst, op, .. } if dst.0 == x => matches!(op.as_str(), "+" | "-" | "*") || is_bitwise_op(op),
-            Inst::UnOp { dst, op, .. } if dst.0 == x => op == "~",
+            Inst::UnOp { dst, op, .. } if dst.0 == x => op == "~" || op == "-",
             Inst::Copy { dst, src } if dst.0 == x => exact.contains(&src.0) || int_local.contains(&src.0),
             other => inst_def_local(other) != Some(x),
         })
@@ -22892,7 +22892,9 @@ fn int32_narrow_locals(f: &Function, facts: &BTreeMap<u32, NumFact>, int_local: 
                             && int_local.contains(&dst.0)
                             && (exact.contains(&dst.0) || snapshot.contains(&dst.0)))
                 }
-                Inst::UnOp { operand, op, .. } if operand.0 == x => op == "~",
+                Inst::UnOp { dst, operand, op } if operand.0 == x => {
+                    op == "~" || (op == "-" && int_local.contains(&dst.0) && (exact.contains(&dst.0) || snapshot.contains(&dst.0)))
+                }
                 Inst::Copy { dst, src } if src.0 == x => snapshot.contains(&dst.0),
                 Inst::If { cond, .. } | Inst::Loop { cond, .. } => cond.0 != x,
                 Inst::TryCatch { .. } => true,
@@ -22938,7 +22940,7 @@ fn int32_narrow_locals(f: &Function, facts: &BTreeMap<u32, NumFact>, int_local: 
                     !(arith_or_cmp && !wide_int(other) && !wide_int(dst.0))
                 }
                 Inst::BinOp { .. } => false,
-                Inst::UnOp { operand, op, .. } if operand.0 == x => op != "~",
+                Inst::UnOp { dst, operand, op } if operand.0 == x => op != "~" && (op != "-" || !int_local.contains(&dst.0) || wide_int(dst.0)),
                 Inst::UnOp { .. } => false,
                 Inst::Copy { dst, src } if src.0 == x => !snapshot.contains(&dst.0),
                 Inst::Copy { .. } => false,
@@ -23225,11 +23227,11 @@ fn infer_numeric_analysis(
     }
     let mut int32_by_definition: BTreeSet<u32> = def_ok.iter().filter(|(_, ok)| **ok).map(|(x, _)| *x).collect();
     retain_proven_copies(&mut int32_by_definition, &copy_users);
-    // Whether every use of `x` absorbs a negative zero: `+`/`-` with an int32-by-definition
-    // local or an integer constant as the other operand (x + 0 and 0 + x are +0 when x is -0 and
-    // the other side is an integer value, never -0), a bitwise operand (ToInt32(-0) is 0), or a
-    // comparison. A copy, a store, a return, a call argument or any other use could observe the
-    // sign, so the product stays a double.
+    // Whether every use of `x` absorbs a negative zero: a bitwise operand (ToInt32(-0) is 0), a
+    // comparison, or `x + c`, `c + x` and `c - x` with an int32-by-definition local or an integer
+    // constant `c` (never -0 itself, so the result is +0 where both are zero). `x - c` is -0 for
+    // x = -0 and c = 0: only a constant other than 0 absorbs there. A copy, a store, a return, a
+    // call argument or any other use could observe the sign, so the value stays a double.
     let negzero_absorbed = |x: u32, consts: &BTreeMap<u32, i64>| -> bool {
         let mut any = false;
         for inst in &flat {
@@ -23240,7 +23242,10 @@ fn infer_numeric_analysis(
                     if is_bitwise_op(op) || matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==") {
                         continue;
                     }
-                    if (op == "+" || op == "-") && other != x && (int32_by_definition.contains(&other) || consts.contains_key(&other)) {
+                    if other != x && (op == "+" || (op == "-" && rhs.0 == x)) && (int32_by_definition.contains(&other) || consts.contains_key(&other)) {
+                        continue;
+                    }
+                    if op == "-" && consts.get(&other).map_or(false, |c| *c != 0) {
                         continue;
                     }
                     return false;
@@ -23346,7 +23351,7 @@ fn infer_numeric_analysis(
                                         .map(NumFact::int_const)
                                         .unwrap_or_else(NumFact::unknown)
                                 }
-                            } else if a.i64_safe && !a.maybe_zero {
+                            } else if a.i64_safe && (!a.maybe_zero || negzero_absorbed(dst.0, &int_consts)) {
                                 let (min_i64, max_i64) = range_of(&a)
                                     .and_then(|(min, max)| {
                                         checked_range(-(max as i128), -(min as i128))
@@ -23356,7 +23361,7 @@ fn infer_numeric_analysis(
                                 NumFact {
                                     i64_safe: true,
                                     nonneg: false,
-                                    maybe_zero: false,
+                                    maybe_zero: a.maybe_zero,
                                     const_i64: None,
                                     min_i64,
                                     max_i64,
@@ -45423,6 +45428,15 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         dst.0,
                         &format!("ts_is_undefined_fast({})", ctx.val(operand.0)),
                     ));
+                }
+                "-" if ctx.int_local.contains(&dst.0) && ctx.int_local.contains(&operand.0) => {
+                    // an integer whose zero no use tells from -0 (or that is never zero)
+                    let expr = if ctx.narrow.contains(&dst.0) {
+                        format!("(int32_t)(0u - (uint32_t)d{})", operand.0)
+                    } else {
+                        format!("(-(long long)d{})", operand.0)
+                    };
+                    let _ = writeln!(s, "  d{} = {};", dst.0, expr);
                 }
                 _ => {
                     if op == "!" {
