@@ -2322,6 +2322,26 @@ static void gc_config_init(void){
   gc_config_init_once();
 #endif
 }
+/* A program's own request for a larger young generation (`garnet:shared`'s youngBudget). A young collection
+   costs by what survives it, so in a phase whose objects mostly live, a collection is work for nothing, and one
+   late collection of a large nursery costs more than many small ones (its survivors have left the caches): the
+   request is worth making only for a budget the phase fits in. The full collection's trigger keeps a nursery
+   above the heap, as its pacing does, or it would run in the middle of the budget asked for. */
+static void gc_request_young(uint32_t young_mb){
+  if (!g_gc_config_inited) gc_config_init();
+  size_t want = (size_t)young_mb << 20;
+  if (g_young_bytes_env || want <= g_young_cap_bytes) return;
+  g_young_cap_bytes = want;
+  if (!g_young_cells_env) g_young_threshold = want / GC_YOUNG_BYTES_PER_CELL;
+  if (!g_payload_budget_env && want > g_payload_budget_bytes) g_payload_budget_bytes = want;
+  if (!g_full_threshold_forced){
+    size_t floor = g_heap_bytes + TS_GC_MIN_FULL_BYTES + want;
+    if (g_full_threshold_bytes < floor) g_full_threshold_bytes = floor;
+  }
+  if (g_gc_trace)
+    fprintf(stderr, "[gc] pid=%d kind=request young_bytes=%zu young_cells=%zu payload_bytes=%zu full_bytes=%zu\n",
+            (int)getpid(), g_young_cap_bytes, g_young_threshold, g_payload_budget_bytes, g_full_threshold_bytes);
+}
 /* the representation this runtime was compiled for (ts_rt.h: every unit refers to it) */
 #if TSAOT_SELECTOR_PAIRS
 const char ts_value_rep_2 = 2;
@@ -31902,6 +31922,11 @@ static tsv garnet_end_shared_phase_fn(tsv* a, int n){
 #endif
   return TS_UNDEFINED;
 }
+static tsv garnet_young_budget_fn(tsv* a, int n){
+  double mb = (n > 0 && ts_is_num(a[0])) ? ts_to_num(a[0]) : 0.0;
+  if (mb >= 1.0 && mb <= 1048576.0) gc_request_young((uint32_t)mb);
+  return TS_UNDEFINED;
+}
 static tsv garnet_publish_fn(tsv* a, int n){ return ts_publish(n > 0 ? a[0] : TS_UNDEFINED); }
 static tsv garnet_is_published_fn(tsv* a, int n){ return ts_bool(ts_is_published(n > 0 ? a[0] : TS_UNDEFINED)); }
 /* The `__garnet` global the garnet:shared module calls (lib/garnet/shared.ts). */
@@ -31972,8 +31997,10 @@ static void ts_garnet_global_init(tsv global){
   ts_set_fn_meta(f12, 0u, "arenaEnd"); ts_set_cstr(g, "arenaEnd", f12);
   tsv f13 = ts_make_fn_t(garnet_end_shared_phase_fn, NULL, 0, 0); ts_gc_root(&f13);
   ts_set_fn_meta(f13, 1u, "endSharedPhase"); ts_set_cstr(g, "endSharedPhase", f13);
+  tsv f14 = ts_make_fn_t(garnet_young_budget_fn, NULL, 0, 0); ts_gc_root(&f14);
+  ts_set_fn_meta(f14, 1u, "youngBudget"); ts_set_cstr(g, "youngBudget", f14);
   ts_set_cstr(global, "__garnet", g);
-  ts_gc_unroot(16);
+  ts_gc_unroot(17);
 }
 /* The `__garnet_json` global the garnet:json module calls (lib/garnet/json.ts,
    docs/typed_json_design.md): `layout(keys)` interns a key sequence as a
@@ -33052,7 +33079,7 @@ static void ts_iso_seal_init_blocks(ts_iso_full* iso){
 
 static void ts_iso_end_shared_phase(uint32_t new_young_mb){
   if (g_arena_depth) ts_abort_msg("cannot end shared phase inside an active arena");
-  ts_iso_young_budget(ISO(), new_young_mb);
+  if (((size_t)new_young_mb << 20) > ISO()->young_cap_bytes) ts_iso_young_budget(ISO(), new_young_mb);
   if (!g_region_mode){
     if (g_gc_trace && new_young_mb) ts_iso_trace_budget(ISO());
     return;

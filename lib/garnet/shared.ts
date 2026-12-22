@@ -19,6 +19,7 @@ declare global {
     publish(graph: unknown): unknown;
     isPublished(value: unknown): boolean;
     endSharedPhase?(youngMb?: number): void;
+    youngBudget?(youngMb: number): void;
     sharesGraphs: boolean;
     sharesPostMessage?: boolean;
   };
@@ -31,6 +32,15 @@ declare global {
  */
 export function endSharedPhase(youngMb?: number): void {
   if (__garnet.endSharedPhase !== undefined) __garnet.endSharedPhase(youngMb);
+}
+
+/**
+ * Asks for a young generation of `youngMb` MiB on the calling isolate. A program whose objects mostly live
+ * until it exits (a compiler that checks once) gains nothing from collecting them in between. Only raises the
+ * budget, and changes nothing about what is shared; the environment's GC settings have priority.
+ */
+export function youngBudget(youngMb: number): void {
+  if (__garnet.youngBudget !== undefined) __garnet.youngBudget(youngMb);
 }
 
 /** Makes the graph reachable from `graph` immutable and returns `graph`. */

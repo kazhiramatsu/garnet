@@ -72,3 +72,20 @@ The compiler: full collections 3 -> 2 (16.8 -> 13.4 MB, 2 ms; 53.6 -> 48.7 MB,
 8 ms, 9% reclaimed, next threshold 780 MB), pauses 163 -> 118 ms. A/B, four
 alternating pairs, outputs identical: 25.13 -> 24.59 G instructions (-2.2%),
 cycles -4.7%, wall 1.45 -> 1.36 s; peak RSS 602 MB both.
+
+## A program's own request (session 376)
+
+A young collection costs by what survives it. A compiler that checks once keeps most of what it makes until it
+exits: tsc-ts on one thread spent 23 ms (the compiler project), 30 (Vue), 53 (Zod), 40 (Playwright) and 481
+(vscode) in collections that reclaimed little, a tenth of its cycles. The runtime cannot know that from the first
+collections (a parser's tree survives in a language server too, where the next request makes it garbage), the
+program does: `youngBudget(mb)` of `garnet:shared` raises the calling isolate's young budget, in bytes, cells and
+payload, and the full collection's trigger above the heap plus that budget, since a full collection in the middle
+of it is the work the request is there to avoid. It never lowers a budget, and the environment's settings win.
+
+- The budget has to hold the phase. One late collection of a large nursery marks survivors that have left the
+  caches: 256 MB cost the five projects more (one collection, 64 to 178 ms) than the default's many.
+- tsc-ts's driver asks for an eighth of the memory limit, at most 4 GB, and only where that is 1 GB or more; not
+  under `--watch`, `--build` or the API server, whose programs die one after another.
+- One thread, five projects: instructions x0.925, cycles x0.920. Peak resident set 266 -> 290 MB (the compiler),
+  368 -> 455 (Vue), 155 -> 161 (Hono), 747 -> 868 (Zod), 495 -> 557 (Playwright).

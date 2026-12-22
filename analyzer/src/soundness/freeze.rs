@@ -12545,7 +12545,7 @@ where
                     let mname = method_field.map(|mf| world.field_name(mf.0)).unwrap_or("");
                     if let Some(r) = recv {
                         if garnet_locs.contains(&r.0)
-                            && matches!(mname, "publish" | "arenaBegin" | "arenaEnd" | "endSharedPhase")
+                            && matches!(mname, "publish" | "arenaBegin" | "arenaEnd" | "endSharedPhase" | "youngBudget")
                         {
                             return Vec::new();
                         }
@@ -19007,7 +19007,7 @@ where
                                                 }
                                             }
                                             continue;
-                                        } else if matches!(mname, "arenaBegin" | "arenaEnd" | "endSharedPhase") {
+                                        } else if matches!(mname, "arenaBegin" | "arenaEnd" | "endSharedPhase" | "youngBudget") {
                                             continue;
                                         }
                                     }
@@ -22779,7 +22779,7 @@ where
                                     let mut handled = false;
                                     if let Some(r) = recv {
                                         if garnet_locs.contains(&r.0)
-                                            && matches!(mname, "publish" | "arenaBegin" | "arenaEnd" | "endSharedPhase")
+                                            && matches!(mname, "publish" | "arenaBegin" | "arenaEnd" | "endSharedPhase" | "youngBudget")
                                         {
                                             handled = true;
                                         } else if !node_host_patched

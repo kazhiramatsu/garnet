@@ -2,10 +2,11 @@
 // command line through upstream's `runEntry`; a worker runs this file again. Parse threads are shared
 // workers (docs/published_graphs_design.md), checker threads get a young budget their run fits in.
 import { arena } from 'garnet:arena';
-import { endSharedPhase, sharesPostMessage } from 'garnet:shared';
+import { endSharedPhase, sharesPostMessage, youngBudget } from 'garnet:shared';
 import { availableParallelism, totalmem } from 'node:os';
-import { Worker } from 'node:worker_threads';
+import { Worker, isMainThread } from 'node:worker_threads';
 import { runServer } from '../src/api/server.js';
+import { memoryLimit } from '../src/compiler/parallel-check.js';
 import { runEntry } from '../src/entry.js';
 import type { ThreadData } from '../src/compiler/thread-entry.js';
 
@@ -55,6 +56,21 @@ function spawnThread(data: ThreadData, together = false): Worker {
   }
   return new Worker(new URL(import.meta.url), { workerData: data, shared: false, start: !together });
 }
+
+/**
+ * A one-shot compile keeps most of what it makes until it exits: collected as it goes, one thread spends a
+ * tenth of its cycles marking the same live objects. Its main thread gets a young generation the run fits in.
+ * Not the runs that compile again and again, whose earlier programs die, and not a machine whose share would
+ * be too small to hold the run: a late collection of a large nursery costs more than the small ones.
+ */
+function budgetMainThread(args: readonly string[]): void {
+  for (const arg of args) {
+    if (arg === '--api' || arg === 'doctor' || /^--?(?:w|watch|b|build)$/i.test(arg)) return;
+  }
+  const budgetMb = Math.min(4096, Math.floor(memoryLimit() / (8 * 1024 * 1024)));
+  if (budgetMb >= 1024) youngBudget(budgetMb);
+}
+if (isMainThread) budgetMainThread(process.argv.slice(2));
 
 // `runEntry` takes the arguments after the second with the patches (the threads started together, a parse
 // thread's work on a file in an arena: docs/arena_design.md, and worker pre-warming when OS threads share
