@@ -95,6 +95,8 @@ mod tests {
             stable: true,
             reasons: vec![],
             field_types: BTreeMap::new(),
+            compact_fields: Default::default(),
+            compact_objects: Default::default(),
             error_proto_kind: None,
             is_internal_ctx: false,
             specialization_of: None,

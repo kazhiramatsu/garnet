@@ -13076,6 +13076,63 @@ class Exporter {
     return out;
   }
 
+  /** The own fields whose declared type admits heap objects and undefined only: what the analyzer may store as
+   *  four-byte references (docs/compact_refs_design.md). A type a primitive or any function also satisfies (`{}`,
+   *  `object`, `{ length: number }`, `Iterable<string>`, a type parameter) is not one; a function that has the
+   *  members of an interface by its own properties (a class with statics) still does, which is why each store
+   *  checks what it is given. With `always`, those whose type leaves undefined out too. */
+  compactFieldIds(c: ClassInfo, always: boolean): number[] {
+    const decl = this.classNodeOfId.get(c.id);
+    if (!decl || !decl.name) return [];
+    const out: number[] = [];
+    try {
+      const classSym = this.checker.getSymbolAtLocation(decl.name);
+      if (!classSym) return [];
+      const inst = this.checker.getDeclaredTypeOfSymbol(classSym);
+      for (const fname of c.ownFields) {
+        const prop = this.checker.getPropertyOfType(inst, fname);
+        if (!prop) continue;
+        const type = this.checker.getTypeOfSymbolAtLocation(prop, decl);
+        if (!this.holdsOnlyHeapObjects(type)) continue;
+        const nullable = (type.flags & ts.TypeFlags.Union ? (type as ts.UnionType).types : [type]).some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0);
+        if (!always || !nullable) out.push(this.internField(fname));
+      }
+    } catch { return []; }
+    return out;
+  }
+  /** The member names of each kind of value that is no heap object: a type with no other member may hold one. */
+  primitiveMembers(): Set<string>[] {
+    if (!this.primitiveMembersCache) {
+      const c = this.checker;
+      const kinds = [c.getStringType(), c.getNumberType(), c.getBooleanType(), c.getBigIntType(), c.getESSymbolType()]
+        .map((t) => new Set(c.getPropertiesOfType(c.getApparentType(t)).map((p) => p.name)));
+      const fn = c.resolveName("Function", undefined, ts.SymbolFlags.Interface, false);
+      if (fn) kinds.push(new Set(c.getPropertiesOfType(c.getDeclaredTypeOfSymbol(fn)).map((p) => p.name)));
+      this.primitiveMembersCache = kinds;
+    }
+    return this.primitiveMembersCache;
+  }
+  primitiveMembersCache: Set<string>[] | undefined;
+  holdsOnlyHeapObjects(t: ts.Type): boolean {
+    const F = ts.TypeFlags;
+    const members = t.flags & F.Union ? (t as ts.UnionType).types : [t];
+    let some = false;
+    for (const m of members) {
+      if (m.flags & F.Undefined) continue;
+      if (!(m.flags & F.Object)) return false;
+      if (this.checker.isArrayType(m) || this.checker.isTupleType(m)) { some = true; continue; }
+      if (m.getCallSignatures().length > 0 || m.getConstructSignatures().length > 0) return false;
+      const props = m.getProperties();
+      if (props.length === 0 || this.primitiveMembers().some((names) => props.every((p) => names.has(p.name)))) return false;
+      // the library's interfaces of the primitives and of functions
+      const sym = m.getSymbol();
+      if (sym && ["String", "Number", "Boolean", "Symbol", "BigInt", "Function", "Object", "CallableFunction", "NewableFunction"].includes(sym.name) &&
+          (sym.declarations ?? []).some((d) => d.getSourceFile().isDeclarationFile)) return false;
+      some = true;
+    }
+    return some;
+  }
+
   /** Lower a prototype argument: `C.prototype` -> the constructor value's current
    *  prototype object; anything else lowers normally. */
   /** Classify a receiver expression as a builtin "string"/"array" type, or
@@ -19984,6 +20041,8 @@ class Exporter {
         stable: c.stable,
         reasons: c.reasons,
         fieldTypes,
+        compactFields: isSpecializationClone || hasSpecializations ? [] : this.compactFieldIds(c, false),
+        compactObjects: isSpecializationClone || hasSpecializations ? [] : this.compactFieldIds(c, true),
         errorProtoKind: errorProtoKind ?? null,
       };
     });

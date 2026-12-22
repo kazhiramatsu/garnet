@@ -10,7 +10,9 @@ conf	40	scripts/gate.sh conf all
 conf-strict	40	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
 conf-units	45	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
 conf-proof	40	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+conf-compact	40	TSAOT_COMPACT_REFS=all TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
 misc	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
 gc	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
 gc-knobs	40	TSAOT_GC_STRESS_BASE=0 scripts/gate.sh gc
+gc-compact	40	TSAOT_COMPACT_REFS=all TSAOT_GC_STRESS_RUNTIME_ASAN=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
 threads	25	scripts/gate.sh threads

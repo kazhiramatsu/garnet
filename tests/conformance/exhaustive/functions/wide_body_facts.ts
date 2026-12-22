@@ -3,6 +3,7 @@
 // read `id__wide(p).v` through `id`'s return fact (untested), and stored an untested argument into a field read
 // without a test elsewhere (a fault each; V8 throws a TypeError). A wide body trusts no callee's return now, and its
 // store of a field with a fact takes the runtime's checking store. Session 374's review.
+// conf: whole fields (null into a field typed with a class: a TypeError under TSAOT_COMPACT_REFS)
 class Nd {
   v: string;
   constructor(v: string) { this.v = v; }

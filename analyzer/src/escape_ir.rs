@@ -231,6 +231,13 @@ pub struct ClassDef {
     /// Empty/absent fields default to the boxed tsv representation.
     #[serde(default)]
     pub field_types: std::collections::BTreeMap<String, String>,
+    /// Field ids whose declared type admits heap objects and undefined only (no string, function, null, type
+    /// parameter): what may be stored in four bytes (docs/compact_refs_design.md).
+    #[serde(default)]
+    pub compact_fields: std::collections::BTreeSet<u32>,
+    /// Those of them whose declared type leaves undefined out.
+    #[serde(default)]
+    pub compact_objects: std::collections::BTreeSet<u32>,
     /// Diagnostic: why the class was demoted to unstable (empty if stable).
     #[serde(default)]
     pub reasons: Vec<String>,

@@ -197,6 +197,11 @@ Rust in §315; selfhost is kept as a performance metric).
   guard tested is undefined behavior, not a clean fault (`xs[5].show()` was a SIGSEGV until Session 373). A
   class-typed receiver is an object only where something made it one: an allocation in the function, a guard,
   the object test of `nullish_receivers` (a parameter's access, a resolved call's receiver).
+- **An object type admits more than objects, and a local more than its instructions define.** A string is assignable to
+  `{ length: number }`, a function to an interface of its members: a field may be stored as a reference only when no
+  primitive and no function has all of its type's members (`exporter.ts` `holdsOnlyHeapObjects`). A fact about a local
+  made from its definitions leaves out its parameters and what a `catch` binds, which no instruction defines
+  (`compact_value_locals`; a caught value was taken for an object, Session 376).
 - **`ts_to_num` is a raw bit reinterpretation (not ToNumber).** `undefined`→NaN matches JS, but
   `null`→NaN does not.
 - **Gate a new feature behind a single predictable branch** (e.g. `if (g_has_proxies && ...)`) = zero
@@ -308,6 +313,10 @@ Rust in §315; selfhost is kept as a performance metric).
   nothing, unfrozen parameters) cannot be checked at run time and are off, not sound as built
   (`tests/open_cases/freeze_elision/`): `TSAOT_FROZEN_ELIDE_V2=1` is for a measurement, and so is
   `TSAOT_INSTANCEOF_INTERVAL_ONLY=1` (`instanceof` by the class interval alone).
+- `TSAOT_COMPACT_REFS=<list>|all` (the tsc-ts build asks for it with a list; `docs/compact_refs_design.md`, Session 376):
+  a class field whose declared type holds heap objects and undefined only is stored in four bytes, and a store of
+  another value into it (a cast, `any`, a computed key) is a TypeError that names the field where V8 stores the value.
+  The heap of such a program lies at a fixed address, 32 GB at most, or the program stops at its start.
 - A function's `prototype` replaced through `Object.defineProperty(F, "prototype", { value: inst })` is not what
   `new F()` links (`o instanceof Base` false where V8 says true; an assignment `F.prototype = inst` is honored, or
   stops loudly in a program of closed receivers).

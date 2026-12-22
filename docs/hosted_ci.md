@@ -13,7 +13,7 @@ of them, in parallel; the development machine keeps what only it can measure.
 |---|---|---|
 | the build, a conformance smoke, the fixtures the change is about, **the benchmark budgets** | local: `scripts/gate.sh local [filter]` | before a push, about a minute |
 | the tsc-ts instruction A/B, wall times, profiles | local | when the change is about speed |
-| unit, ci, conformance (default, strict, units, proof-check), syntax, bundler, the benchmarks' outputs, the real projects, the GC stress | hosted: `.github/workflows/ci.yml` | every push, about half an hour |
+| unit, ci, conformance (default, strict, units, proof-check, four-byte references), syntax, bundler, the benchmarks' outputs, the real projects, the threads, the GC stress | hosted: `.github/workflows/ci.yml` | every push, about half an hour |
 
 A time is measured on the development machine and nowhere else: a runner is a three-core virtual machine with
 neighbours, its times say nothing. So the benchmark budgets (`gate.sh bench`) and every A/B stay local, and the
@@ -76,8 +76,8 @@ the same `scripts/gate.sh` commands a developer does, with nothing of their own.
 - **The GC stress is hosted only** (Kaz, 2026-12-13: "GCストレスは重いのでローカルから外せませんか"). It is the
   heaviest gate (every allocation a collection, under ASan too), so `scripts/gate.sh gc` refuses to run on a
   development machine (`TSAOT_GC_STRESS_LOCAL=1` is the way past, for a failure that only reproduces there). A
-  change to the collector, to rooting or to a cell's layout is pushed and read from the `gc` and `gc-knobs`
-  suites; what runs locally for it is the one program that shows the problem, under
+  change to the collector, to rooting or to a cell's layout is pushed and read from the `gc`, `gc-knobs` and
+  `gc-compact` suites; what runs locally for it is the one program that shows the problem, under
   `TSAOT_GC_YOUNG_THRESHOLD=1`, not the fixtures as a set.
 
 ## Adding a gate
@@ -117,5 +117,5 @@ development machine at the first attempt, under the runner's bash 3.2 and a Rust
 ## Costs and limits
 
 The repository is public: standard runners are free of charge. The limits that shape the workflow are the
-concurrency of macOS jobs (five at a time on the free plan, so the nine suites run in two waves) and a job's
+concurrency of macOS jobs (five at a time on the free plan, so the twelve suites run in three waves) and a job's
 six hours. An artifact (the built tools) is kept one day.

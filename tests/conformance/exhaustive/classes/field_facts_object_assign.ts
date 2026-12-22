@@ -2,6 +2,7 @@
 // (which TypeScript accepts for a field typed `D`) or `Reflect.set` stores without one: the next `c.f.g` or `if (x !==
 // undefined) x.g` read the field without the object test (a fault; V8 throws a TypeError). Those facts are asked for
 // now (TSAOT_OBJECT_FIELDS=1, which checks such a store where it runs). Session 374's review.
+// conf: whole fields (null into a field typed with a class: a TypeError under TSAOT_COMPACT_REFS)
 class D { g: string = "dg"; }
 class C1 { f1: D; constructor() { this.f1 = new D(); } get(): string { return this.f1.g; } }
 class C2 { f2: D; constructor() { this.f2 = new D(); } get(): string { return this.f2.g; } }

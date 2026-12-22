@@ -638,6 +638,38 @@ static inline void* ts_obj_ptr(tsv v) {
 #endif
   return (void*)(uintptr_t)v;
 }
+/* ---- compact references (docs/compact_refs_design.md) ----
+   A class field whose declared type admits heap objects and undefined only may take four bytes: the cell's
+   distance from the cage's base in units of eight bytes, 0 for undefined (no cell lies at the base). The base is
+   one constant of the program, so a load decodes without a memory access, and a test of the value against
+   undefined, or for an object, is a test of the code. */
+#define TS_CAGE_BASE 0x400000000000ull
+#define TS_CREF_SPAN_SHIFT 35   /* the codes reach 32 GB */
+typedef struct { uint32_t code; } ts_cref;   /* (a type of its own: a read or a write that does not convert is an error) */
+void ts_use_compact_fields(void);   /* the program has such fields: before the first allocation */
+TS_RT_NORETURN void ts_throw_cref_field(tsv v, uint32_t key);
+TS_RT_ALWAYS_INLINE tsv ts_cref_load(ts_cref c){
+  return c.code ? (tsv)(TS_CAGE_BASE | ((uint64_t)c.code << 3)) : TS_UNDEFINED;
+}
+/* (a field that holds an object at every read) */
+TS_RT_ALWAYS_INLINE tsv ts_cref_load_object(ts_cref c){ return (tsv)(TS_CAGE_BASE | ((uint64_t)c.code << 3)); }
+/* (the proof-check build: a read before the field's first store has no object to give) */
+void ts_proof_check_compact_object(uint32_t code, const char* at);
+TS_RT_ALWAYS_INLINE tsv ts_cref_load_object_proof(ts_cref c, const char* at){
+  ts_proof_check_compact_object(c.code, at);
+  return ts_cref_load_object(c);
+}
+TS_RT_ALWAYS_INLINE ts_cref ts_cref_of_object_k(tsv v, uint32_t key){
+  uint64_t off = v - TS_CAGE_BASE;
+  if (TS_RT_UNLIKELY((off >> TS_CREF_SPAN_SHIFT) != 0)) ts_throw_cref_field(v, key);
+  return (ts_cref){ (uint32_t)(off >> 3) };
+}
+TS_RT_ALWAYS_INLINE ts_cref ts_cref_of_k(tsv v, uint32_t key){
+  uint64_t off = v - TS_CAGE_BASE;
+  if (TS_RT_LIKELY((off >> TS_CREF_SPAN_SHIFT) == 0)) return (ts_cref){ (uint32_t)(off >> 3) };
+  if (TS_RT_UNLIKELY(v != TS_UNDEFINED)) ts_throw_cref_field(v, key);
+  return (ts_cref){ 0 };
+}
 /* Every compiled unit refers to the symbol for its selector layout. A mixed
    runtime and generated unit must fail to link, including rollback builds. */
 #if TSAOT_SELECTOR_PAIRS
@@ -3639,7 +3671,8 @@ tsv ts_instanceof_dyn(tsv obj, tsv ctorv);  /* x instanceof <runtime constructor
    representation used by TSAOT_PACK_STRUCTS=0. */
 enum {
   TS_FIELD_BOXED, TS_FIELD_DOUBLE, TS_FIELD_INT32, TS_FIELD_INTEGER,
-  TS_FIELD_WIDE_INT32 = 5
+  TS_FIELD_COMPACT,   /* a compact reference (ts_cref) */
+  TS_FIELD_WIDE_INT32
 };
 /* `fact`: what the compiler proved of the field from the program's stores and now reads without a test
    (emit_c.rs `field_fact_level`): TS_FIELD_FACT_ARRAY_OR_NULLISH, an array, undefined or null;
@@ -3657,11 +3690,12 @@ enum {
 };
 typedef struct { uint32_t name_id; size_t offset; int numeric; int fact; } ts_class_field;
 static inline size_t ts_class_field_width(int kind){
-  if (kind == TS_FIELD_INT32) return sizeof(int32_t);
+  if (kind == TS_FIELD_INT32 || kind == TS_FIELD_COMPACT) return sizeof(int32_t);
   return sizeof(tsv);
 }
 TS_RT_ALWAYS_INLINE tsv ts_class_field_read(const void* at, int kind){
   if (TS_RT_LIKELY(kind == TS_FIELD_BOXED)){ tsv v; memcpy(&v, at, sizeof v); return v; }
+  if (kind == TS_FIELD_COMPACT){ ts_cref c; memcpy(&c, at, sizeof c); return ts_cref_load(c); }
   if (kind == TS_FIELD_INT32){ int32_t i; memcpy(&i, at, sizeof i); return ts_num_nonnan((double)i); }
   if (kind == TS_FIELD_DOUBLE){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
   long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
@@ -6154,3 +6188,17 @@ tsv ts_asyncgen_new_fn(tsv cv, uint32_t fnid);
 tsv ts_iter_result(tsv value, int done);
 int ts_is_gen_return_completion(tsv v);
 tsv ts_gen_return_completion_value(tsv v);
+#ifdef TS_PROGRAM_COMPACT_FIELDS
+/* A local of the generated code that holds an object or undefined by every definition, one of them a load of a
+   compact field (emit_c.rs `compact_value_locals`). It is a word like any tsv, declared with the other 64-bit
+   integer type so that the object test of it can be the comparison with undefined: over a decoded value the C
+   compiler folds that one into a test of the field's code, where the test of the selector needs the value made. */
+#if __SIZEOF_LONG__ == 8 && defined(__APPLE__)
+typedef unsigned long ts_refv;
+#else
+typedef unsigned long long ts_refv;
+#endif
+_Static_assert(sizeof(ts_refv) == sizeof(tsv) && !__builtin_types_compatible_p(ts_refv, tsv), "ts_refv is a type of its own");
+static inline int ts_refv_is_obj(tsv v){ return v != TS_UNDEFINED; }
+#define ts_is_obj(v) _Generic((v), ts_refv: ts_refv_is_obj, default: ts_is_obj)(v)
+#endif

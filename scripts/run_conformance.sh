@@ -155,11 +155,15 @@ while IFS=$'\t' read -r slug path; do
   # TSAOT_CONF_UNHANDLED_REJECTIONS=none (test262): a rejection nothing handles is no failure, for V8 and for garnet
   [[ -n "${TSAOT_CONF_UNHANDLED_REJECTIONS:-}" ]] && nodeflags="$nodeflags --unhandled-rejections=$TSAOT_CONF_UNHANDLED_REJECTIONS"
   v8="$(LC_ALL=en_US.UTF-8 watchdog node $nodeflags "$jsref" 2>&1 | tr '\n' '|')"
+  # Under TSAOT_COMPACT_REFS a test that stores what a field's declared type leaves out keeps its fields whole:
+  # the store is a TypeError there, by design (docs/compact_refs_design.md; tests/compact_refs_gate.sh has those).
+  crefs="${TSAOT_COMPACT_REFS:-0}"
+  if [[ "$crefs" != 0 ]] && grep -q '^// conf: whole fields' "$path"; then crefs=0; fi
   if [[ "$UNITS" == 1 ]]; then
-    "$TSAOT" "$prog" emit --units "$WORK/$slug.units" > /dev/null 2>"$WORK/$slug.an.err" || { echo "[conf] FAIL ${slug}: analyze"; cat "$WORK/$slug.an.err"|head -2; nfail=$((nfail+1)); fail=1; continue; }
+    TSAOT_COMPACT_REFS="$crefs" "$TSAOT" "$prog" emit --units "$WORK/$slug.units" > /dev/null 2>"$WORK/$slug.an.err" || { echo "[conf] FAIL ${slug}: analyze"; cat "$WORK/$slug.an.err"|head -2; nfail=$((nfail+1)); fail=1; continue; }
     CFILE="$WORK/$slug.units/prog.h"
   else
-    "$TSAOT" "$prog" emit > "$WORK/$slug.c" 2>"$WORK/$slug.an.err" || { echo "[conf] FAIL ${slug}: analyze"; cat "$WORK/$slug.an.err"|head -2; nfail=$((nfail+1)); fail=1; continue; }
+    TSAOT_COMPACT_REFS="$crefs" "$TSAOT" "$prog" emit > "$WORK/$slug.c" 2>"$WORK/$slug.an.err" || { echo "[conf] FAIL ${slug}: analyze"; cat "$WORK/$slug.an.err"|head -2; nfail=$((nfail+1)); fail=1; continue; }
     CFILE="$WORK/$slug.c"
   fi
   if ! tsaot_prepare_regexp_objs "$CFILE" "$WORK" 2>"$WORK/$slug.rx.err"; then

@@ -40,6 +40,11 @@ fi
 # It is the frozen tests of those classes' stores back: -0.6% of one thread's instructions.
 # TSAOT_FROZEN_CLASSES=0 builds without it.
 export TSAOT_FROZEN_CLASSES="${TSAOT_FROZEN_CLASSES:-1}"
+# Class fields that hold a reference in four bytes (docs/compact_refs_design.md): the list beside the patches names
+# them, -12% of one thread's peak memory. TSAOT_COMPACT_REFS=0 builds without them.
+if [[ "${TSAOT_TSC_TS_ENTRY:-}" -ef "$ROOT/benchmarks/tsc_ts_native/upstream" ]]; then
+  export TSAOT_COMPACT_REFS="${TSAOT_COMPACT_REFS:-$ROOT/benchmarks/tsc_ts_native/upstream/compact_refs.txt}"
+fi
 mkdir -p "${2:-$ROOT/build/tsc_ts_native}"
 WORK="$(cd "${2:-$ROOT/build/tsc_ts_native}" && pwd)"
 SOURCE="$WORK/source"

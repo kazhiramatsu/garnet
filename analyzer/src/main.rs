@@ -7,6 +7,7 @@
 //!                                     order is printed, one unit per line
 //!   tsaot <program.json> escape    -> print escape result JSON
 //!   tsaot <program.json> report    -> print codegen strategy report JSON
+mod compact_refs;
 mod c_tmpl;
 mod c_units;
 mod call_graph;
@@ -73,6 +74,7 @@ fn main() {
     let de = serde_stacker::Deserializer::new(&mut de);
     let mut prog: Program = serde::Deserialize::deserialize(de).expect("parse Program json");
     report_phase(timings, &mut phase_started, "parse");
+    compact_refs::select(&mut prog);
     let _ = run_devirt(&mut prog, true);
     report_phase(timings, &mut phase_started, "devirt");
     if mode == "emit" {

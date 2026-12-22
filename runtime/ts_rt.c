@@ -501,11 +501,30 @@ static void gc_payload_log_run(char* start, char* end, uint32_t size){
   }
   g_payload_runs[g_payload_runs_len++] = (gc_prun){ start, end, size };
 }
+/* A program with compact fields (docs/compact_refs_design.md): its cage lies at the address the generated code has as
+   a constant, and leaves the first GB out, so that neither 0 nor a small integer is a cell's code. */
+static int g_compact_fields = 0;
+#define GC_COMPACT_FIRST_BLOCK ((uint32_t)(((size_t)1u << 30) >> GC_BLOCK_SHIFT))
+void ts_use_compact_fields(void){
+  if (g_cage_base && g_cage_base != (char*)(uintptr_t)TS_CAGE_BASE) ts_abort_msg("the heap was made before the program said it has compact fields");
+  g_compact_fields = 1;
+}
 static void gc_cage_init_once(void){
   size_t want = (size_t)64u << 30;
   const char* gb = getenv("TSAOT_GC_CAGE_GB");
   if (gb && gb[0]){ unsigned long v = strtoul(gb, NULL, 10); if (v) want = (size_t)v << 30; }
-  for (; want >= ((size_t)1u << 28); want >>= 1){
+  if (g_compact_fields){
+    if (want > ((size_t)1u << TS_CREF_SPAN_SHIFT)) want = (size_t)1u << TS_CREF_SPAN_SHIFT;
+    if (want < ((size_t)2u << 30)) want = (size_t)2u << 30;
+    for (; !g_cage_base && want >= ((size_t)2u << 30); want >>= 1){
+      void* m = mmap((void*)(uintptr_t)TS_CAGE_BASE, want, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+      if (m == MAP_FAILED) continue;
+      if (m != (void*)(uintptr_t)TS_CAGE_BASE){ munmap(m, want); break; }
+      g_cage_base = (char*)m; g_cage_bytes = want;
+    }
+    if (!g_cage_base) ts_abort_msg("cannot reserve the heap cage at the address the program's compact references count from (built with TSAOT_COMPACT_REFS)");
+    g_cage_frontier = g_cage_committed = GC_COMPACT_FIRST_BLOCK;
+  } else for (; want >= ((size_t)1u << 28); want >>= 1){
     void* m = mmap(NULL, want + GC_BLOCK_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (m == MAP_FAILED) continue;
     uintptr_t base = ((uintptr_t)m + GC_BLOCK_BYTES - 1u) & ~(uintptr_t)(GC_BLOCK_BYTES - 1u);
@@ -3872,6 +3891,14 @@ void ts_proof_check_object(tsv v, const char* fn, int param){
   if (nseen < 256){ seen[nseen].fn = fn; seen[nseen].param = param; nseen++; }
   fprintf(stderr, "garnet: proof check: %s, parameter %d is proven an object and holds %s\n", fn, param,
           ts_is_undef(v) ? "undefined" : ts_is_null(v) ? "null" : "a non-object");
+  if (!report){ fflush(NULL); abort(); }
+}
+/* A compact field proven to hold an object at every read: a zero code is a read before its first store. */
+void ts_proof_check_compact_object(uint32_t code, const char* at){
+  if (code) return;
+  static int report = -1;
+  if (report < 0){ const char* e = getenv("TSAOT_PROOF_CHECK"); report = e && strcmp(e, "report") == 0; }
+  fprintf(stderr, "garnet: proof check: %s is proven to hold an object and was never stored\n", at);
   if (!report){ fflush(NULL); abort(); }
 }
 void ts_proof_check_unfrozen(tsv v, const char* fn, int param){
@@ -10366,9 +10393,19 @@ static void gc_mark_conservative_word(uint64_t w, gc_mark_mode mode){
   if (gc_marking_young(mode) && ts_hdr_gen(h) == TS_GEN_OLD) return;
   gc_mark_visit_slow(h, mode, 0);
 }
+/* A program with compact fields: where the C compiler would have kept a reference it may keep the field's code (in
+   either half of a word), or the code shifted, the base still to be added. */
+static void gc_mark_conservative_codes(uint64_t w, gc_mark_mode mode){
+  const uint64_t first = (uint64_t)GC_COMPACT_FIRST_BLOCK << GC_BLOCK_SHIFT;   /* a cell's distance from the base */
+  uint64_t lo = (w & 0xFFFFFFFFu) << 3, hi = (w >> 32) << 3;
+  if (lo >= first) gc_mark_conservative_word(TS_CAGE_BASE | lo, mode);
+  if (hi >= first) gc_mark_conservative_word(TS_CAGE_BASE | hi, mode);
+  if (w >= first && (w >> TS_CREF_SPAN_SHIFT) == 0) gc_mark_conservative_word(TS_CAGE_BASE | w, mode);
+}
 __attribute__((noinline, no_sanitize("address")))
 static void gc_scan_stack_words(const uint64_t* lo, const uint64_t* hi, gc_mark_mode mode){
   for (const uint64_t* p = lo; p < hi; p++){ g_scan_cur = p; gc_mark_conservative_word(*p, mode); }
+  if (g_compact_fields) for (const uint64_t* p = lo; p < hi; p++){ g_scan_cur = p; gc_mark_conservative_codes(*p, mode); }
 }
 __attribute__((noinline, no_sanitize("address")))
 static void gc_scan_stack_from_here(gc_mark_mode mode){
@@ -19099,6 +19136,7 @@ struct ts_class_reg {
      of its kind for every field, numbers included. */
   uint32_t* ref_offs;
   int nrefs;
+  int ncrefs;   /* the compact references' offsets, behind the boxed fields' in ref_offs */
 };
 typedef struct ts_class_reg ts_class_reg;
 #if !TS_ISO_MODE
@@ -19137,7 +19175,7 @@ typedef struct {
   ts_class_field* fields;
   int nfields;
   size_t min_size;
-  int nrefs;
+  int nrefs, ncrefs;
   uint32_t* ref_offs;
 } ts_init_class_snap;
 static int g_init_class_snap_ready = 0;
@@ -19156,7 +19194,7 @@ static void ts_capture_init_class_snap(void){
       snap[i].fields = g_class_regs[i].fields;
       snap[i].nfields = g_class_regs[i].nfields;
       snap[i].min_size = g_class_regs[i].min_size;
-      snap[i].nrefs = g_class_regs[i].nrefs;
+      snap[i].nrefs = g_class_regs[i].nrefs; snap[i].ncrefs = g_class_regs[i].ncrefs;
       snap[i].ref_offs = g_class_regs[i].ref_offs;
     }
     g_init_class_regs = snap;
@@ -19216,7 +19254,7 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
     const ts_init_class_snap* mreg = &g_init_class_regs[g_class_reg_len];
     if (g_init_fact_fields) g_fact_fields = 1;
     reg->min_size = mreg->min_size;
-    reg->nrefs = mreg->nrefs;
+    reg->nrefs = mreg->nrefs; reg->ncrefs = mreg->ncrefs;
     reg->ref_offs = mreg->ref_offs;
   } else
 #endif
@@ -19228,11 +19266,18 @@ void ts_register_class(tsv proto, ts_class_field* fields, int nfields){
       size_t end = fields[i].offset + width;
       if (end > reg->min_size) reg->min_size = end;
     }
-    reg->nrefs = 0;
-    for (int i = 0; i < nfields; i++) if (!fields[i].numeric) reg->nrefs++;
-    reg->ref_offs = reg->nrefs ? (uint32_t*)malloc(sizeof(uint32_t) * (size_t)reg->nrefs) : NULL;
-    if (reg->nrefs && !reg->ref_offs) ts_abort_msg("out of memory registering a class");
-    for (int i = 0, k = 0; i < nfields; i++) if (!fields[i].numeric) reg->ref_offs[k++] = (uint32_t)fields[i].offset;
+    reg->nrefs = reg->ncrefs = 0;
+    for (int i = 0; i < nfields; i++){
+      reg->nrefs += fields[i].numeric == TS_FIELD_BOXED;
+      reg->ncrefs += fields[i].numeric == TS_FIELD_COMPACT;
+    }
+    size_t nr = (size_t)reg->nrefs + (size_t)reg->ncrefs;
+    reg->ref_offs = nr ? (uint32_t*)malloc(sizeof(uint32_t) * nr) : NULL;
+    if (nr && !reg->ref_offs) ts_abort_msg("out of memory registering a class");
+    for (int i = 0, k = 0, ck = reg->nrefs; i < nfields; i++){
+      if (fields[i].numeric == TS_FIELD_BOXED) reg->ref_offs[k++] = (uint32_t)fields[i].offset;
+      else if (fields[i].numeric == TS_FIELD_COMPACT) reg->ref_offs[ck++] = (uint32_t)fields[i].offset;
+    }
   }
   class_reg_index_put((uint32_t)g_class_reg_len);
   g_class_reg_len++;
@@ -19420,7 +19465,7 @@ static void ts_mem_stats_prefix_estimate(int collected){
 static void ts_heap_snapshot(const char* path){
   FILE* f = fopen(path, "wb");
   if (!f){ fprintf(stderr, "[mem_stats] no snapshot: cannot write %s\n", path); return; }
-  const uint32_t first = 0;
+  uint32_t first = g_compact_fields ? GC_COMPACT_FIRST_BLOCK : 0u;
   uint32_t n = g_cage_frontier > first ? g_cage_frontier - first : 0u;
   uint64_t head[8] = { 0x50414E5354414E52ull, TS_HEAP_SNAPSHOT_VERSION, (uint64_t)(uintptr_t)g_cage_base + ((uint64_t)first << GC_BLOCK_SHIFT), n,
                        (uint64_t)g_pclass_n, g_class_of_word_n, GC_BLOCK_BITMAP_WORDS, sizeof(gc_block) };
@@ -20097,6 +20142,15 @@ void ts_throw_int32_field(double d){
   char msg[128]; snprintf(msg, sizeof msg, "an integer-typed field receives %s", buf);
   ts_throw_type_error_msg(msg);
 }
+void ts_throw_cref_field(tsv v, uint32_t key){
+  const char* nm = ts_field_name(key);
+  char msg[288];
+  /* (undefined reaches this only from a field whose type leaves it out) */
+  snprintf(msg, sizeof msg, "the field '%s' holds %s, and receives %s (garnet: its declared type holds no other value; the program was compiled with TSAOT_COMPACT_REFS)", nm ? nm : "?",
+           ts_is_undef(v) ? "an object at every read" : "objects of the heap or undefined",
+           ts_is_undef(v) ? "undefined" : ts_is_null(v) ? "null" : ts_is_func(v) ? "a function" : ts_is_str(v) ? "a string" : ts_is_obj(v) ? "an object outside the heap" : "a primitive");
+  ts_throw_type_error_msg(msg);
+}
 void ts_throw_int_field_key(double d, uint32_t key){
   char buf[64]; ts_fmt_num(d, buf, sizeof buf);
   const char* nm = ts_field_name(key);
@@ -20125,6 +20179,14 @@ static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_ke
     case TS_FIELD_INTEGER: { long long i = ts_int_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_WIDE_INT32: { long long i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_DOUBLE: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
+    case TS_FIELD_COMPACT: {
+      if (TS_RT_UNLIKELY(g_fact_fields)){
+        int level = fact_level_of(o, key);
+        if (level == TS_FIELD_FACT_OBJECT){ if (ts_is_undef(v)) ts_throw_cref_field(v, key); }   /* (the encoding refuses the rest) */
+        else if (level) fact_store_check(level, v, key);
+      }
+      ts_cref c = ts_cref_of_k(v, key); memcpy(at, &c, sizeof c); ts_write_barrier(ts_obj(o), v); break;
+    }
     default:
       /* a field the compiler reads as an array without a test keeps holding one */
       if (TS_RT_UNLIKELY(g_fact_fields)){ int level = fact_level_of(o, key); if (level) fact_store_check(level, v, key); }
@@ -20236,7 +20298,12 @@ TS_RT_ALWAYS_INLINE void gc_mark_class_fields_ctx(ts_object* o, gc_mark_ctx ctx,
   if (!reg) return;
   char* base = (char*)o;
   const uint32_t* offs = reg->ref_offs;
-  for (int i = 0, n = reg->nrefs; i < n; i++) gc_visit_slot_ctx((tsv*)(base + offs[i]), ctx, mode, depth, stable);
+  int i = 0;
+  for (int n = reg->nrefs; i < n; i++) gc_visit_slot_ctx((tsv*)(base + offs[i]), ctx, mode, depth, stable);
+  for (int n = i + reg->ncrefs; i < n; i++){
+    ts_cref c; memcpy(&c, base + offs[i], sizeof c);
+    if (c.code) gc_mark_visit_ctx(ts_cref_load_object(c), ctx, mode, depth);
+  }
 }
 
 /* ---- canonical own-enumeration (property_model_redesign §3.2, A-2b-2) ----
@@ -31256,7 +31323,12 @@ static void publish_children(publish_walk* w, ts_gc_header* h){
       ts_class_reg* reg = class_reg_for_sized_in(o);
       if (reg){
         char* base = (char*)o; const uint32_t* offs = reg->ref_offs; const int region = g_region_mode;
-        for (int i = 0, n = reg->nrefs; i < n; i++) publish_push_in(w, *(tsv*)(base + offs[i]), region);
+        int i = 0;
+        for (int n = reg->nrefs; i < n; i++) publish_push_in(w, *(tsv*)(base + offs[i]), region);
+        for (int n = i + reg->ncrefs; i < n; i++){
+          ts_cref c; memcpy(&c, base + offs[i], sizeof c);
+          if (c.code) publish_push_in(w, ts_cref_load_object(c), region);
+        }
       }
     }
     publish_common_props(w, o);
