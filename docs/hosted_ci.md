@@ -66,7 +66,9 @@ the same `scripts/gate.sh` commands a developer does, with nothing of their own.
   (`scripts/gate.sh local '^array_fields'`). It builds, runs the smoke and the filter (default and strict) and
   the benchmark budgets. A change about speed adds its A/B.
 - **Before main**: the hosted run that covers the commit is green (`scripts/gate.sh hosted wait`). Main is
-  fast-forwarded to a commit that was tested; the push to main then runs nothing.
+  fast-forwarded to a commit that was tested; the push to main then runs nothing. With documentation on top of the
+  tested commit, push the tested commit to main first and the documentation after it: the plan knows a green run
+  by its commit only, and main at the documentation's commit runs every suite again (Session 376).
 - A red hosted run is the next thing to fix, before more work lands on top of it. A run that is red for the
   runner's reasons (a download, a cancelled job) is run again with `rerun`, and a test that is red there and
   green here is a finding about the test or about the platform's version: it is investigated, not rerun until
