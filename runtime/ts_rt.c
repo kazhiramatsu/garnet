@@ -17447,7 +17447,9 @@ static inline int field_is_hidden(uint32_t k){
 #endif
 }
 #if TS_ISO_MODE
-#define TS_FIELD_ISO_MAX (1u << 20)
+/* The tables of names are read by every isolate without a lock, so they don't move: room for 64 M names is reserved
+   (1.4 GB of addresses; the pages are the names' that exist). A program that makes more stops loudly. */
+#define TS_FIELD_ISO_MAX (1u << 26)
 typedef struct { uint32_t cap; uint32_t slots[]; } ts_field_idx;
 static ts_field_idx* g_field_idx = NULL;
 static uint32_t field_name_hash(const char* name, uint32_t len){
@@ -17574,10 +17576,10 @@ void ts_init_fields(const char* const* names, const uint32_t* lens, uint32_t cou
   uint32_t cap = TS_FIELD_ISO_MAX;
   if (count >= cap) cap = count * 2u;
   g_field_cap = cap;
-  g_field_names = (const char**)mmap(NULL, sizeof(char*) * cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  g_field_lens = (uint32_t*)mmap(NULL, sizeof(uint32_t) * cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  g_field_strings = (tsv*)mmap(NULL, sizeof(tsv) * cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  g_field_hidden = (uint8_t*)mmap(NULL, (size_t)cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  g_field_names = (const char**)mmap(NULL, sizeof(char*) * cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  g_field_lens = (uint32_t*)mmap(NULL, sizeof(uint32_t) * cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  g_field_strings = (tsv*)mmap(NULL, sizeof(tsv) * cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  g_field_hidden = (uint8_t*)mmap(NULL, (size_t)cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if ((void*)g_field_names == MAP_FAILED || (void*)g_field_lens == MAP_FAILED ||
       (void*)g_field_strings == MAP_FAILED || (void*)g_field_hidden == MAP_FAILED)
     ts_abort_msg("cannot reserve the field tables");
@@ -22601,6 +22603,10 @@ int ts_has_prop_dyn(tsv obj, tsv keyv){
     if (ts_num_array_index(ts_to_num(keyv), &index) && (ts_array_has_index(obj, index) || !g_proto_elements)) return ts_array_has_index(obj, index);
     /* any other number is a property key (ToString), below */
   }
+  if (ts_is_num(keyv) && ts_is_typed_array(obj)){
+    uint32_t index;
+    return ts_num_array_index(ts_to_num(keyv), &index) && index < ((ts_typedarray*)ts_ptr(obj))->length;
+  }
   ts_gc_root(&obj);
   ts_key key;
   int ok = ts_key_from_value(keyv, &key);
@@ -25311,8 +25317,7 @@ static tsv ab_get_key(tsv obj, ts_key key){
 static void ta_set_key(tsv obj, ts_key key, tsv val){
   uint32_t idx;
   if (ta_numeric_key(key, &idx)){
-    if (idx != UINT32_MAX){ ts_ta_set(obj, idx, val); return; }
-    (void)ts_number_coerce(val);
+    ts_ta_set(obj, idx, val);   /* UINT32_MAX, no element: the value is converted as the view's elements are */
     return;
   }
   if (key == g_ta_k_length || key == g_ta_k_byte_length || key == g_ta_k_byte_offset || key == g_ta_k_buffer){
@@ -27881,6 +27886,22 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
   }
   ts_set(obj, key, val);
 }
+/* An element by a number where the site's type hides what is read (a view as a `Buffer`, a view or a string as `any`):
+   by the index itself. The way through the key makes a property name of every index, which lives as long as the
+   run, and under the OS-thread workers the table of names has a fixed room: a program that read a 3 MB Buffer byte
+   by byte stopped there. A number that is no index names no element of a view: a read is undefined, a store
+   only converts its value. A string answers its own code units here, any other index is its prototype's. */
+static inline int dyn_element_by_number(tsv obj, tsv keyv, tsv* out){
+  uint32_t i;
+  int is_index = ts_num_array_index(ts_to_num(keyv), &i);
+  if (ts_is_typed_array(obj)){ *out = is_index ? ts_ta_get(obj, i) : TS_UNDEFINED; return 1; }
+  if (is_index && ts_is_str(obj) && i < ts_str_len_typed(obj)){ *out = ts_string_slice_view(obj, i, 1); return 1; }
+  return 0;
+}
+static inline void ta_set_by_number(tsv view, tsv keyv, tsv v){
+  uint32_t i;
+  ts_ta_set(view, ts_num_array_index(ts_to_num(keyv), &i) ? i : UINT32_MAX, v);
+}
 tsv ts_get_dyn_checked(tsv obj, tsv keyv){
   if (ts_is_null(obj) || ts_is_undef(obj)){
     char tmp[128]; const char* prop = NULL;
@@ -27904,9 +27925,12 @@ tsv ts_get_dyn(tsv obj, tsv keyv){
   /* An index on an array uses the element path; any other number is a
      property key (ToString) below, except on fixed-kind storage, where a
      numeric non-index key reads undefined (integer-indexed exotic). */
-  if (ts_is_indexed_array_fast(obj) && ts_is_num(keyv)) {
+  if (ts_is_num(keyv)){
     uint32_t index;
-    if (ts_num_array_index(ts_to_num(keyv), &index)) return ts_array_get(obj, index);
+    tsv r;
+    if (ts_is_indexed_array_fast(obj)){
+      if (ts_num_array_index(ts_to_num(keyv), &index)) return ts_array_get(obj, index);
+    } else if (dyn_element_by_number(obj, keyv, &r)) return r;
   }
   /* numeric/dynamic key on a string still goes through ToPropertyKey, so
      (s as any)[0] and (s as any)["0"] both read the String exotic index. */
@@ -27933,7 +27957,11 @@ tsv ts_get_dyn(tsv obj, tsv keyv){
 tsv ts_get_dyn_pic_checked(tsv obj, tsv keyv, ts_prop_ic* ic){
   if (ts_is_null(obj) || ts_is_undef(obj)) return ts_get_dyn_checked(obj, keyv);
   if (g_has_proxies && ts_is_proxy(obj)) return ts_get_dyn(obj, keyv);
-  if (ts_is_indexed_array_fast(obj) && ts_is_num(keyv)) return ts_get_dyn(obj, keyv);
+  if (ts_is_num(keyv)){
+    tsv r;
+    if (ts_is_indexed_array_fast(obj)) return ts_get_dyn(obj, keyv);
+    if (dyn_element_by_number(obj, keyv, &r)) return r;
+  }
   if (ts_is_str(keyv) || ts_is_str(obj) || ts_is_obj(obj) || ts_is_func(obj) || ts_is_num(obj) || ts_is_bool(obj)){
     ts_key key;
     int ok;
@@ -27965,6 +27993,7 @@ void ts_set_dyn(tsv obj, tsv keyv, tsv v){
     if (ts_num_array_index(ts_to_num(keyv), &index)){ ts_array_set(obj, index, v); return; }
     /* any other number is a property key (ToString), below */
   }
+  if (ts_is_num(keyv) && ts_is_typed_array(obj)){ ta_set_by_number(obj, keyv, v); return; }
   /* non-string key on an object: ToPropertyKey. Number keys become string/index
      keys; symbol keys stay symbols. */
   if (ts_is_obj(obj) || ts_is_func(obj)){
@@ -27977,7 +28006,10 @@ void ts_set_dyn(tsv obj, tsv keyv, tsv v){
 }
 void ts_set_dyn_pic(tsv obj, tsv keyv, tsv v, ts_prop_ic* ic){
   if (g_has_proxies && ts_is_proxy(obj)){ ts_set_dyn(obj, keyv, v); return; }
-  if (ts_is_indexed_array_fast(obj) && ts_is_num(keyv)){ ts_set_dyn(obj, keyv, v); return; }
+  if (ts_is_num(keyv)){
+    if (ts_is_indexed_array_fast(obj)){ ts_set_dyn(obj, keyv, v); return; }
+    if (ts_is_typed_array(obj)){ ta_set_by_number(obj, keyv, v); return; }
+  }
   if (ts_is_str(keyv) || ts_is_obj(obj) || ts_is_func(obj)){
     ts_gc_root(&obj); ts_gc_root(&v);
     ts_key key;

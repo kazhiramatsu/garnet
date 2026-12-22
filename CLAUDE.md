@@ -324,7 +324,8 @@ Rust in §315; selfhost is kept as a performance metric).
   A sparse array past 2^29 elements stays sparse and a generic method over it (`indexOf`, `join`) is a RangeError
   where V8 walks its dictionary; its own keys, values and `console.log` come from the table. `new Float64Array(2 ** 33)` is a RangeError where V8 maps it lazily. V8's cycle error
   has the path in its message, garnet's is the first line; a cycle past 1024 levels is found up to 1024 levels late.
-- A property name is interned for the life of the run: a program that makes unbounded distinct dynamic keys grows, and stops loudly at 1.9 G of them.
+- A property name is interned for the life of the run: a program that makes unbounded distinct dynamic keys grows, and stops loudly at 1.9 G of them (64 M
+  under the OS-thread workers, whose tables of names do not move).
   A dense integer-keyed plain object is a dictionary of those names (V8: elements), x35 of Node on a million keys.
 - A dead-zone read of a class binding other than `new` and `instanceof` is undefined, and the static analysis sees through an import cycle only
   for an import that names the module's own `let` / `const` back (`docs/tdz_design.md`). `Number.prototype.valueOf` installed on a typed `Date` instance is not seen by `d.valueOf()` (a builtin receiver's method is static).
