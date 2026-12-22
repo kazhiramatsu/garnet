@@ -177,6 +177,11 @@ run_local() {
     (cd "$ROOT/exporter" && nice -n 12 ./node_modules/.bin/tsc exporter.ts class_extract.ts --module commonjs --target es2020 \
        --skipLibCheck --moduleResolution node --esModuleInterop) || die "local: exporter build FAILED"
   fi
+  # (what they read is the text of the runtime: two seconds, and otherwise ten minutes away on a runner)
+  echo "[gate] local: the runtime's source gates"
+  for f in runtime_inline_policy header_bytes propmap_access header_access value_rep; do
+    bash "$ROOT/tests/${f}_gate.sh" || rc=1
+  done
   echo "[gate] local: conformance smoke"
   nice -n 12 bash "$S/run_conformance.sh" basic || rc=1
   if [ -n "$filter" ]; then

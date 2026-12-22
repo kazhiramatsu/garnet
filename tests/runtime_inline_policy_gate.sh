@@ -47,6 +47,11 @@ while IFS= read -r name; do
   [ -n "$name" ] || continue
   case "$name" in
     ts_prop_ic_probe_fixed_inline | \
+    ts_cref_load | \
+    ts_cref_load_object | \
+    ts_cref_load_object_proof | \
+    ts_cref_of_k | \
+    ts_cref_of_object_k | \
     ts_prop_is_accessor_inline | \
     ts_get_pic_checked_inline | \
     ts_set_pic_inline | \
