@@ -13,8 +13,7 @@ async function main(): Promise<void> {
   setTimeout(tag("t30"), 30);
   setTimeout(tag("t10a"), 10);
   setTimeout(tag("t10b"), 10);
-  const t0 = setTimeout(() => { log.push("t0"); setTimeout(tag("inner-t0"), 0); setImmediate(tag("inner-imm")); }, 0);
-  setTimeout((a: number, b: string) => { log.push("args:" + a + b); }, 1, 7, "x");
+  const t0 = setTimeout((a: number, b: string) => { log.push("t0:" + a + b); }, 0, 7, "x");
   const cancelled = setTimeout(tag("cancelled"), 5);
   clearTimeout(cancelled);
   clearTimeout(undefined);
@@ -28,6 +27,8 @@ async function main(): Promise<void> {
   setTimeout(() => { setImmediate((v: string) => { log.push("imm:" + v); }, "arg"); }, 30);
   await new Promise<void>((resolve) => setTimeout(resolve, 60));
   log.push("after-60");
+  // a timer and an immediate made in a timer, with no other timer whose due time the clock could put between them
+  await new Promise<void>((resolve) => setTimeout(() => { setTimeout(() => { log.push("inner-t0"); resolve(); }, 0); setImmediate(tag("inner-imm")); }, 0));
   // the interval on its own, so its ticks race nothing
   await new Promise<void>((resolve) => { let n = 0; const iv = setInterval(() => { n++; log.push("iv" + n); if (n === 3) { clearInterval(iv); resolve(); } }, 5); });
   const v = await sleep(5, "slept");
