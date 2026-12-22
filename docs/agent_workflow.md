@@ -724,3 +724,21 @@ experiment that is not a delta (four minutes: two builds kept by the sources' tr
 side, the counts, 400 cases). Its verdict is by instructions, which do not follow the machine's
 load; `--wall N` adds the wall clock for a quiet machine, and a change to the schedule needs it.
 One lock serializes every build and run of every invocation.
+
+### Freeing disk: what nothing has used for a week
+
+```sh
+scripts/clean_disk.sh            # what would go, what keeps the rest; the list is saved as .git/clean_disk.plan
+scripts/clean_disk.sh --apply    # removes what that list holds and nothing else, each item checked again (for a day)
+```
+
+It looks at the worktrees (through `scripts/clean_worktrees.sh`), every tree's `build/unit-cache` (the
+objects and ThinLTO files no build hit in 7 days, which a build drops only when it ends) and every tree's
+`build/` entries. A use is what can be seen: a file a process has open, a file written, a build output run or
+mapped, an uncommitted change. APFS sets a file's access time at an exec, at an mmap and at the first read
+after a write, never at a later read: a report that was only read for a week looks unused. What the times
+cannot tell, a name or a file tells, and the entry stays: `build/NAME` spelled in a tree's files (docs/TODO.md
+included), a `.keep` at its top, a git checkout in it, or a note, a patch, a backup or an archive git does not
+have (`scripts/lib/saved_work.sh`: a handoff's RESUME.md, a review's proposals, an experiment's diff). A locked
+worktree stays (`git worktree lock --reason "<who>: <what for>"`). Work that must outlive a quiet week goes
+where one of those finds it.
