@@ -23,6 +23,7 @@ mod string_accum;
 mod string_materialization;
 mod string_metrics;
 mod string_plan;
+mod transient;
 
 use devirt::run_devirt;
 use escape_ir::Program;
@@ -77,7 +78,7 @@ fn main() {
     compact_refs::select(&mut prog);
     let _ = run_devirt(&mut prog, true);
     report_phase(timings, &mut phase_started, "devirt");
-    if mode == "emit" {
+    if matches!(mode, "emit" | "transient") {
         emit_c::optimize_ir_before_escape(&mut prog);
         emit_c::elide_repeated_data_reads(&mut prog);
     }
@@ -85,7 +86,7 @@ fn main() {
     report_phase(timings, &mut phase_started, "escape");
     // Scalar-replace NoEscape class instances + inline their methods/ctors before
     // codegen, so the object is eliminated and emit_c keeps everything in scalars.
-    if mode == "emit" {
+    if matches!(mode, "emit" | "transient") {
         sroa::run_sroa(&mut prog, &res);
         emit_c::prune_unused_closures(&mut prog);
         report_phase(timings, &mut phase_started, "sroa");
@@ -129,6 +130,11 @@ fn main() {
             sroa::run_sroa(&mut prog, &res);
         emit_c::prune_unused_closures(&mut prog);
             print!("{}", serde_json::to_string(&prog).unwrap());
+        }
+        // what the transient-array pass picks (docs/transient_arrays_design.md)
+        "transient" => {
+            let strat = codegen::decide(&prog, &res).into_iter().map(|d| (d.site.0, d.strategy)).collect();
+            transient::report(&prog, &strat);
         }
         "escape" => println!("{}", serde_json::to_string(&res).unwrap()),
         "report" => println!(

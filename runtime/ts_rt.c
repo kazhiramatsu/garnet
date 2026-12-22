@@ -97,6 +97,7 @@ static inline int gc_marking_young(gc_mark_mode mode){
   return mode == GC_MARK_YOUNG || mode == GC_MARK_GENERIC_YOUNG;
 }
 static int g_gc_mark_fast = 1;
+static int g_tr_check = 0;   /* TSAOT_TRANSIENT_CHECK=1 (docs/transient_arrays_design.md) */
 static int g_arena_word_mark = 1;
 #if !TS_ISO_MODE
 static size_t g_young_threshold=262144;
@@ -2284,11 +2285,21 @@ static void ts_mem_stats_init(void){
     atexit(ts_mem_stats_dump);
   }
 }
+/* The transient check's last collection, on the thread of the program's main: where main returned (ts_user_main_run), and
+   for an exit() called inside it, as an exit handler. */
+static void tr_check_exit(void){
+  static int done;
+  if (!g_tr_check || done) return;
+  done = 1;
+  ts_gc_collect();
+}
 static void gc_config_init_once(void){
   prof_pc_init();
   ts_mem_stats_init();
   const char* trace = getenv("TSAOT_GC_TRACE");
   g_gc_trace = trace && trace[0] == '1';
+  { const char* trc = getenv("TSAOT_TRANSIENT_CHECK");
+    if (trc && trc[0] == '1'){ g_tr_check = 1; g_has_atexit_hooks = 1; atexit(tr_check_exit); } }
   size_t yt = 262144u, yc = (size_t)16u * 1024u * 1024u, pb = 0, ft = (size_t)512u * 1024u * 1024u;
   {
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
@@ -2365,7 +2376,7 @@ static void gc_config_init_once(void){
   const char* sparse = getenv("TSAOT_SPARSE_ELEMENTS");
   if (sparse && sparse[0] && strcmp(sparse, "0") == 0) g_sparse_elements = 0;
   const char* mark_fast = getenv("TSAOT_GC_MARK_FAST");
-  if (mark_fast && strcmp(mark_fast, "0") == 0) g_gc_mark_fast = 0;
+  if ((mark_fast && strcmp(mark_fast, "0") == 0) || g_tr_check) g_gc_mark_fast = 0;
   const char* tenured = getenv("TSAOT_TENURED_INLINE");
   g_tenured_inline = !tenured || strcmp(tenured, "0") != 0;
   const char* word_mark = getenv("TSAOT_ARENA_WORD_MARK");
@@ -4666,6 +4677,7 @@ static void array_free_data(ts_array* a){
 }
 /* A dying array: its buffers are payloads, released by not being marked. */
 static void array_release_dead(ts_array* a){
+  if (TS_RT_UNLIKELY(ts_hdr_transient(&a->o.h) == TS_TR_RELEASED)) return;
   if (ts_array_sparse(a)) gc_owned_release_dead(array_sparse_table(a));
   else if (a->data && !array_uses_inline(a)) gc_owned_release_dead(array_base(a));
 }
@@ -4884,7 +4896,119 @@ static void ts_array_set_length(tsv arr, uint32_t newlen){
    gets the extent from the allocation, and array_uses_inline excludes
    this tail from payload marking and card tracking. */
 #define TS_ARRAY_COMPACT_MAX 64u
+/* ---- transient arrays (docs/transient_arrays_design.md; what the generated code does is with the declarations) ----
+   The log is a stack: the entries at a function's mark and above it were pushed by its activation or by one it called,
+   after a drop too (they are pushed again from 0, below the mark). The free cells are kept by size class; each is an
+   empty array without capacity, so a stale word of a stack that names one still names an array, and its first element
+   slot links the next. Both are dropped where cells change hands: at a collection, which also makes the young cells
+   old, at an arena's begin, at a publish, at a shared worker's start. What was logged is then ordinary garbage. */
+#define TS_TR_LOG_FIRST 1024u
+#define TS_TR_LOG_MAX 65536u   /* a frame that makes more than this before it returns leaves the rest to the collector */
+#if !TS_ISO_MODE
+uint32_t g_tr_top = 0;
+static ts_array** g_tr_log = NULL;
+static uint32_t g_tr_cap = 0, g_tr_size = 0;   /* cap: what may be used now, 0 inside an arena */
+static ts_array* g_tr_free[GC_PAYLOAD_NCLASS];
+#endif
+/* TSAOT_TRANSIENT_CHECK=1: a cell given back is never used again, its elements are unreadable memory, and a collection
+   (one runs at exit) that reaches it from anything but a word of the native stack says so and stops. */
+#define TS_TR_CHECK_CAP (1u << 27)
+static tsv* tr_check_page(void){
+  static tsv* page = NULL;
+  tsv* p = __atomic_load_n(&page, __ATOMIC_ACQUIRE);
+  if (p) return p;
+  p = (tsv*)mmap(NULL, sizeof(tsv) * (size_t)TS_TR_CHECK_CAP, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (p == (tsv*)MAP_FAILED) ts_abort_msg("no address space for the transient check");
+  __atomic_store_n(&page, p, __ATOMIC_RELEASE);
+  return p;
+}
+static void tr_drop(void){
+  g_tr_top = 0;
+  memset(g_tr_free, 0, sizeof g_tr_free);
+}
+/* An arena keeps what is made in it: nothing is logged until one after its end asks for room (tr_grow). */
+static void tr_suspend(void){ tr_drop(); g_tr_cap = 0; }
+__attribute__((noinline)) static int tr_grow(void){
+  if (g_arena_depth || g_region_mode) return 0;
+  if (g_tr_cap < g_tr_size){ g_tr_cap = g_tr_size; return 1; }
+  if (g_tr_size >= TS_TR_LOG_MAX) return 0;
+  uint32_t n = g_tr_size ? g_tr_size * 4u : TS_TR_LOG_FIRST;
+  ts_array** grown = (ts_array**)realloc(g_tr_log, sizeof(ts_array*) * n);
+  if (!grown) return 0;
+  g_tr_log = grown; g_tr_size = n; g_tr_cap = n;
+  return 1;
+}
+static inline void tr_push(ts_array* a){
+  uint32_t top = g_tr_top;
+  if (TS_RT_UNLIKELY(top >= g_tr_cap) && !tr_grow()) return;
+  ts_hdr_set_transient(&a->o.h, TS_TR_LOGGED);
+  g_tr_log[top] = a; g_tr_top = top + 1u;
+}
+/* A free cell for an array of `cap` elements in the cell (TS_ARRAY_INLINE_CAP to TS_ARRAY_COMPACT_MAX), its length,
+   capacity, elements and site to be written; NULL when there is none. */
+static inline ts_array* tr_take(uint32_t cap){
+  size_t bytes = ts_array_cell_bytes(cap);
+  unsigned cls = TS_RT_LIKELY(bytes <= 512u) ? ts_gc_small_cls(bytes) : g_pclass_of[(bytes + (GC_GRANULE_BYTES - 1u)) >> GC_GRANULE_SHIFT];
+  ts_array* a = g_tr_free[cls];
+  if (!a) return NULL;
+  tsv next = a->inline_data[0];
+  g_tr_free[cls] = ts_is_obj(next) ? (ts_array*)ts_obj_ptr(next) : NULL;
+  ts_hdr_set_transient(&a->o.h, TS_TR_NONE);
+  return a;
+}
+/* The cell of a dead logged array. One that something was done to which this does not undo (a property or a prototype
+   of its own, frozen, sparse, old, a cell of its own block) is left to the collector. */
+static inline void tr_give_back(ts_array* a){
+  ts_gc_header* h = &a->o.h;
+  ts_hdr_set_transient(h, TS_TR_NONE);
+  if (TS_RT_UNLIKELY(ts_hdr_gen(h) != TS_GEN_YOUNG || (h->flags & (uint8_t)~(TS_HDR_SIDECAR | TS_HDR_YOUNG_LOGGED)) ||
+                     ts_shape_word(&a->o) != (TS_SHAPE_COMPACT_BIT | TS_SHAPE_EMPTY) || ts_obj_cls(&a->o) || ts_kw_spare(h))) return;
+  const gc_block* b = gc_cell_block(h);
+  if (TS_RT_UNLIKELY(b->state != GC_BLK_CELL)) return;
+  if (TS_RT_UNLIKELY(a->data != a->inline_data)){
+    if (a->data) gc_owned_free(array_base(a));
+    ts_array_set_front(a, 0);
+    a->data = a->inline_data;
+  }
+  a->len = 0; a->cap = 0;
+  if (TS_RT_UNLIKELY(g_tr_check)){
+    a->data = tr_check_page(); a->cap = TS_TR_CHECK_CAP;
+    ts_hdr_set_transient(h, TS_TR_RELEASED);
+    return;
+  }
+  ts_array* next = g_tr_free[b->cls];
+  a->inline_data[0] = next ? ts_obj(next) : TS_UNDEFINED;
+  ts_hdr_set_transient(h, TS_TR_FREE);
+  g_tr_free[b->cls] = a;
+}
+TS_RT_SLOW_CALL void ts_tr_release(uint32_t mark, tsv ret){
+  ts_array** log = g_tr_log;
+  const ts_array* keep = ts_is_obj(ret) ? (const ts_array*)ts_obj_ptr(ret) : NULL;
+  uint32_t top = g_tr_top, to = mark;
+  for (uint32_t i = mark; i < top; i++){
+    ts_array* a = log[i];
+    if (ts_hdr_transient(&a->o.h) != TS_TR_LOGGED) continue;   /* a cell of the heap has it */
+    if (a == keep) log[to++] = a; else tr_give_back(a);
+  }
+  g_tr_top = to;
+}
+/* The fresh array a builtin answered. A species constructor, a trap of a Proxy or a user's Symbol.split may answer an
+   array that is not fresh: nothing is logged in a program that has met one. */
+void ts_tr_log(tsv v){
+  if (!ts_is_indexed_array_fast(v) || TS_RT_UNLIKELY(g_species || g_has_proxies || g_regexp_protocol)) return;
+  ts_array* a = (ts_array*)ts_obj_ptr(v);
+  if (ts_hdr_gen(&a->o.h) == TS_GEN_YOUNG && ts_hdr_transient(&a->o.h) == TS_TR_NONE) tr_push(a);
+}
 static tsv ts_new_array_impl(uint32_t len, int pretenured){
+  if (len <= TS_ARRAY_COMPACT_MAX && !pretenured){
+    ts_array* a = tr_take(len > TS_ARRAY_INLINE_CAP ? len : TS_ARRAY_INLINE_CAP);
+    if (a){
+      a->len = len; a->cap = len > TS_ARRAY_INLINE_CAP ? len : TS_ARRAY_INLINE_CAP;
+      ts_kw_set_site(&a->o.h, 0);
+      array_fill_holes(a->data, a->cap);
+      return ts_obj(a);
+    }
+  }
   if (len > TS_ARRAY_INLINE_CAP && len <= TS_ARRAY_COMPACT_MAX){
     size_t sz = ts_array_cell_bytes(len);
     ts_array* a = pretenured ? gc_alloc_pretenured(sz, TS_KIND_ARRAY) : gc_alloc(sz, TS_KIND_ARRAY);
@@ -5036,6 +5160,42 @@ tsv ts_new_array_lit_site(uint32_t n, const tsv* vals, uint32_t site){
 }
 tsv ts_new_array_site(uint32_t len, uint32_t site){
   return gc_site_note(ts_new_array_impl(len, gc_site_tenured(site)), site);
+}
+/* The literals of the sites the analyzer picked (transient arrays, above). A site whose arrays turned out to live on
+   (tenured) makes them old, and an old array is not logged. */
+static inline void tr_site(ts_array* a, uint32_t site){
+  if (site > TS_ALLOC_SITE_MAX) site = 0;
+  ts_kw_set_site(&a->o.h, (uint16_t)site);
+  ts_alloc_site* as = g_alloc_sites;
+  if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
+}
+static inline tsv tr_logged(tsv v){
+  ts_array* a = (ts_array*)ts_obj_ptr(v);
+  if (TS_RT_LIKELY(ts_hdr_gen(&a->o.h) == TS_GEN_YOUNG)) tr_push(a);
+  return v;
+}
+tsv ts_tr_new4(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site){
+  uint32_t cap = n <= TS_ARRAY_INLINE_CAP ? TS_ARRAY_INLINE_CAP : (n <= 4u ? n : 4u);
+  ts_array* arr = tr_take(cap);
+  if (TS_RT_UNLIKELY(!arr)) return tr_logged(ts_new_array_lit4_site(n, a, b, c, d, site));
+  arr->len = n; arr->cap = cap;
+  arr->data[0] = a; arr->data[1] = b;
+  if (cap >= 3u) arr->data[2] = n >= 3u ? c : TS_ARRAY_HOLE;
+  if (cap >= 4u) arr->data[3] = n >= 4u ? d : TS_ARRAY_HOLE;
+  tr_site(arr, site);
+  tr_push(arr);
+  return ts_obj(arr);
+}
+tsv ts_tr_new_lit(uint32_t n, const tsv* vals, uint32_t site){
+  uint32_t cap = n > TS_ARRAY_INLINE_CAP ? n : TS_ARRAY_INLINE_CAP;
+  ts_array* arr = cap <= TS_ARRAY_COMPACT_MAX ? tr_take(cap) : NULL;
+  if (TS_RT_UNLIKELY(!arr)) return tr_logged(ts_new_array_lit_site(n, vals, site));
+  arr->len = n; arr->cap = cap;
+  for (uint32_t i = 0; i < n; i++) arr->data[i] = vals[i];
+  for (uint32_t i = n; i < cap; i++) arr->data[i] = TS_ARRAY_HOLE;
+  tr_site(arr, site);
+  tr_push(arr);
+  return ts_obj(arr);
 }
 int ts_is_array(tsv v){ return ts_is_array_fast(v); }
 uint32_t ts_array_len(tsv arr){ return ts_is_indexed_array_fast(arr) ? ((ts_array*)ts_obj_ptr(arr))->len : 0; }
@@ -6145,7 +6305,7 @@ static int lookup_prop_chain(tsv receiver, ts_object* o, ts_key key, tsv* out){
       if (is_accessor(*s)){
         ts_accessor* ac=(ts_accessor*)ts_ptr(*s);
         if (ts_is_func(ac->getter)){
-          if (ac->g_this){ tsv a0=receiver; *out = ts_call(ac->getter, &a0, 1); }
+          if (ac->g_this){ tsv a0=receiver; ts_tr_keep(receiver); *out = ts_call(ac->getter, &a0, 1); }
           else *out = ts_call(ac->getter, NULL, 0);
         } else {
           *out = TS_UNDEFINED;
@@ -6174,7 +6334,7 @@ static int lookup_prop_chain_until(tsv receiver, ts_object* o, ts_object* stop, 
       if (is_accessor(*s)){
         ts_accessor* ac=(ts_accessor*)ts_ptr(*s);
         if (ts_is_func(ac->getter)){
-          if (ac->g_this){ tsv a0=receiver; *out = ts_call(ac->getter, &a0, 1); }
+          if (ac->g_this){ tsv a0=receiver; ts_tr_keep(receiver); *out = ts_call(ac->getter, &a0, 1); }
           else *out = ts_call(ac->getter, NULL, 0);
         } else {
           *out = TS_UNDEFINED;
@@ -6486,7 +6646,7 @@ static void invoke_setter(ts_accessor* ac, tsv obj, ts_key key, tsv val){
     ts_throw_getter_only_write(obj, key);
     return;
   }
-  if (ac->s_this){ tsv a[2]={obj,val}; ts_call(ac->setter,a,2); }
+  if (ac->s_this){ tsv a[2]={obj,val}; ts_tr_keep(obj); ts_call(ac->setter,a,2); }
   else { tsv a0=val; ts_call(ac->setter,&a0,1); }
 }
 /* Strict-mode write errors (TS/ESM are always strict): a write to a frozen object
@@ -10246,6 +10406,21 @@ __attribute__((noinline)) static void gc_mark_visit_noncage(tsv v, gc_mark_mode 
   }
   gc_mark_visit_slow(h, mode, depth);
 }
+/* TSAOT_TRANSIENT_CHECK=1 (the generic marking modes): an exact root or a cell refers to an array that was given back,
+   so the analyzer missed what stored it. */
+static __thread const ts_gc_header* g_tr_scanning = NULL;   /* the cell whose slots are being visited, NULL for a root */
+__attribute__((noinline, cold)) TS_RT_NORETURN static void tr_check_failed(const ts_gc_header* h){
+  const ts_gc_header* o = g_tr_scanning;
+  fprintf(stderr, "tsaot: transient check: an array of the allocation site %u was given back and %s", (unsigned)ts_kw_site(h),
+          o ? "a cell refers to it" : "a root refers to it");
+  if (o){
+    const char* name = o->kind == TS_KIND_OBJECT ? ts_class_name_of_word(ts_obj_cls((const ts_object*)o) & ~TS_CLS_RELINKED) : NULL;
+    fprintf(stderr, " (kind %u%s%s, site %u)", (unsigned)o->kind, name ? ", an instance of " : "", name ? name : "", (unsigned)ts_cell_site(o));
+  }
+  fprintf(stderr, "\n");
+  fflush(stderr);
+  abort();
+}
 /* Per-edge fast filter stays inline (tag test + hoisted cage/isolate check + single 32-bit
    header load); non-cage pointers and mark+scan go through outlined slow paths so scan loops
    stay compact and never spill or call out of line for non-heap / old / marked / published edges. */
@@ -10313,6 +10488,7 @@ TS_RT_ALWAYS_INLINE void gc_mark_visit_ctx(tsv v, gc_mark_ctx ctx, gc_mark_mode 
 #else
   if (TS_RT_UNLIKELY(g_shared_regions_exist) && gc_cell_block(h)->state == GC_BLK_REGION) return;
 #endif
+  if (mode != GC_MARK_FULL && TS_RT_UNLIKELY(g_tr_check) && h->kind == TS_KIND_ARRAY && ts_hdr_transient(h) == TS_TR_RELEASED) tr_check_failed(h);
   if (ts_hdr_mark(h)) return;
   if (mode == GC_MARK_GENERIC_YOUNG && ts_hdr_gen(h) == TS_GEN_OLD){
     RT_STAT_INC(mark_old_edges);
@@ -10787,7 +10963,10 @@ TS_RT_ALWAYS_INLINE void gc_scan_cell_impl(ts_gc_header* h, gc_mark_mode mode, i
 static void gc_scan_cell_young(ts_gc_header* h, int depth){ gc_scan_cell_impl(h, GC_MARK_YOUNG, depth); }
 static void gc_scan_cell_full(ts_gc_header* h, int depth){ gc_scan_cell_impl(h, GC_MARK_FULL, depth); }
 static void gc_scan_cell_generic(ts_gc_header* h, gc_mark_mode mode, int depth){
+  const ts_gc_header* outer = g_tr_scanning;
+  g_tr_scanning = h;
   gc_scan_cell_impl(h, gc_marking_young(mode) ? GC_MARK_GENERIC_YOUNG : GC_MARK_GENERIC_FULL, depth);
+  g_tr_scanning = outer;
 }
 static inline void gc_scan_cell(ts_gc_header* h, gc_mark_mode mode, int depth){
   if (mode == GC_MARK_YOUNG) gc_scan_cell_young(h, depth);
@@ -11159,6 +11338,7 @@ static void gc_trace_pause(const char* kind, const char* limit, double start){
 }
 void ts_gc_collect_young(void){
   if (TS_RT_UNLIKELY(g_gc_hold || g_arena_depth)) return;
+  tr_drop();
   gc_alloc_count_all();
   /* Record the first exhausted limit in gc_before_alloc's order, before
      the cycle resets its counters. An explicit collection can have none. */
@@ -11313,6 +11493,7 @@ void ts_gc_collect_young(void){
 }
 void ts_gc_collect(void){
   if (TS_RT_UNLIKELY(g_gc_hold || g_arena_depth)) return;
+  tr_drop();
   const double start = g_gc_trace ? fork_trace_now_ms() : 0;
   const char* limit = g_gc_trace && g_heap_bytes >= g_full_threshold_bytes ? "heap" : "none";
   RT_STAT_INC(full_gc); RT_STAT_GC_T0;
@@ -12660,6 +12841,7 @@ static tsv array_species_call(tsv arr, const char* name, const tsv* args, int n)
   tsv argv[8];
   argv[0] = arr;
   for (int i = 0; i < n && i < 7; i++) argv[i + 1] = args[i];
+  for (int i = 0; i <= n && i < 8; i++) ts_tr_keep(argv[i]);   /* a program's function gets them (transient arrays) */
   return ts_call_method(fn, argv, n + 1);
 }
 #define ARRAY_SPECIES(arr, name, args, n) \
@@ -17900,7 +18082,7 @@ static tsv enum_resolve_value(tsv receiver, tsv stored){
   if (!is_accessor(stored)) return stored;
   ts_accessor* ac = (ts_accessor*)ts_ptr(stored);
   if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
-  if (ac->g_this){ tsv a0=receiver; return ts_call(ac->getter, &a0, 1); }
+  if (ac->g_this){ tsv a0=receiver; ts_tr_keep(receiver); return ts_call(ac->getter, &a0, 1); }
   return ts_call(ac->getter, NULL, 0);
 }
 
@@ -21392,6 +21574,7 @@ void ts_array_push_all(tsv dst, tsv src){
     if (!ts_is_callable(itf)){ ts_gc_unroot(2); ts_throw_type_error_msg("Value is not iterable"); }
     ts_gc_root(&itf);
     tsv a0 = src;
+    ts_tr_keep(src);
     tsv iter = ts_call_method(itf, &a0, 1);
     ts_gc_unroot(1);
     array_push_iter(dst, iter);
@@ -21575,6 +21758,7 @@ static tsv forof_open_limit(tsv v, double limit){
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = v;
+      ts_tr_keep(v);
       r = ts_call_method(itf, &a0, 1);
       ts_gc_unroot(1);
       if (!ts_iter_object(r)) ts_throw_type_error_msg("Result of the Symbol.iterator method is not an object");
@@ -21656,6 +21840,7 @@ tsv ts_array_from(tsv src){
     if (ts_is_callable(itf)){
       ts_gc_root(&itf);
       tsv a0 = src;
+      ts_tr_keep(src);
       tsv iter = ts_call_method(itf, &a0, 1);
       ts_gc_unroot(1);
       array_push_iter(dst, iter);
@@ -22150,7 +22335,7 @@ static tsv module_ns_value(tsv obj, ts_pref p){
   if (!pref_is_accessor(p)) return pref_val(p);
   ts_accessor* ac = (ts_accessor*)ts_ptr(pref_val(p));
   if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
-  if (ac->g_this){ tsv a0 = obj; return ts_call(ac->getter, &a0, 1); }
+  if (ac->g_this){ tsv a0 = obj; ts_tr_keep(obj); return ts_call(ac->getter, &a0, 1); }
   return ts_call(ac->getter, NULL, 0);
 }
 static tsv module_ns_descriptor(tsv obj, ts_key key){
@@ -25463,7 +25648,7 @@ static tsv ta_slot_value(tsv recv, tsv slot){
   if (!is_accessor(slot)) return slot;
   ts_accessor* ac = (ts_accessor*)ts_ptr(slot);
   if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
-  if (ac->g_this){ tsv a0 = recv; return ts_call(ac->getter, &a0, 1); }
+  if (ac->g_this){ tsv a0 = recv; ts_tr_keep(recv); return ts_call(ac->getter, &a0, 1); }
   return ts_call(ac->getter, NULL, 0);
 }
 /* ts_get of a view: elements, the prototype's accessors, then properties. */
@@ -26525,7 +26710,7 @@ static tsv proxy_priv_get(tsv obj, ts_key key){
   if (is_accessor(*s)){
     ts_accessor* ac = (ts_accessor*)ts_ptr(*s);
     if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
-    if (ac->g_this){ tsv a0 = obj; return ts_call(ac->getter, &a0, 1); }
+    if (ac->g_this){ tsv a0 = obj; ts_tr_keep(obj); return ts_call(ac->getter, &a0, 1); }
     return ts_call(ac->getter, NULL, 0);
   }
   return *s;
@@ -26911,7 +27096,7 @@ tsv ts_method_dynamic(tsv recv, const char* name, const tsv* args, int nargs){
   tsv* argv = nargs + 1 <= 8 ? stack_argv : (tsv*)malloc(sizeof(tsv) * (size_t)(nargs + 1));
   argv[0] = recv;
   for (int i = 0; i < nargs; i++) argv[i + 1] = args[i];
-  for (int i = 0; i <= nargs; i++) ts_gc_root(&argv[i]);
+  for (int i = 0; i <= nargs; i++){ ts_tr_keep(argv[i]); ts_gc_root(&argv[i]); }
   tsv r = ts_call_method(fn, argv, nargs + 1);
   ts_gc_unroot(nargs + 1 + 2);
   if (argv != stack_argv) free(argv);
@@ -27273,7 +27458,7 @@ static tsv prop_ic_read(tsv receiver, ts_pref p){
   if (!pref_is_accessor(p)) return value;
   ts_accessor* ac = (ts_accessor*)ts_ptr(value);
   if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
-  if (ac->g_this){ tsv a0 = receiver; return ts_call(ac->getter, &a0, 1); }
+  if (ac->g_this){ tsv a0 = receiver; ts_tr_keep(receiver); return ts_call(ac->getter, &a0, 1); }
   return ts_call(ac->getter, NULL, 0);
 }
 /* absent-property cache (defined with the addition cache below) */
@@ -28326,7 +28511,7 @@ static int ordinary_set_recv(tsv t, ts_key key, tsv v, tsv r){
         if (is_accessor(*s)){
           ts_accessor* ac = (ts_accessor*)ts_ptr(*s);
           if (!ts_is_func(ac->setter)){ ok = 0; goto done; }
-          if (ac->s_this){ tsv a[2] = { r, v }; ts_call(ac->setter, a, 2); }
+          if (ac->s_this){ tsv a[2] = { r, v }; ts_tr_keep(r); ts_call(ac->setter, a, 2); }
           else { tsv a0 = v; ts_call(ac->setter, &a0, 1); }
           goto done;
         }
@@ -31787,6 +31972,7 @@ tsv ts_publish(tsv v){
   if (w.dlen){
     prop_add_epoch_bump();
     memset(g_payload_freelist, 0, sizeof g_payload_freelist);
+    tr_drop();
   }
   if (pt0 && w.dlen >= 50000){
     unsigned long long pi1 = 0, pc1 = 0; fork_trace_self_counts(&pi1, &pc1);
@@ -31869,6 +32055,7 @@ static inline int gc_arena_stamp(ts_gc_header* h){
 void ts_arena_begin(void){
   if (g_arena_depth++) return;
   if (TS_RT_UNLIKELY(g_gc_hold)) ts_abort_msg("an arena inside a collection hold");
+  tr_suspend();
   gc_old_count_all();
   memset(g_payload_freelist, 0, sizeof g_payload_freelist);
   if (!g_runs_on){
@@ -34010,6 +34197,7 @@ static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftr
       }
       g_free_blocks = 0; g_large_head = 0; g_large_cell_head = 0; g_alloc_dirty_len = 0; g_alloc_dirty_written = 0;
       g_runs_len = 0; memset(g_run_cur, 0, sizeof g_run_cur); g_arena_depth = 0;
+      tr_suspend();
       g_next_shape = child_shape_lo; g_shape_limit = child_shape_hi; g_shape_ranges_end = 0;
       g_shared_workers_alive = 0; g_shape_log_len = 0; g_prefork_frozen_len = 0; g_compact_ext_log_len = 0;
       /* What a shared worker allocates is mostly the graph it publishes, and the publish promotes
@@ -36236,7 +36424,9 @@ static __attribute__((noinline)) int ts_user_main_run(int argc, char** argv){
   ts_iso_init_runtime(&ts_iso_main, 0, 0u, 0, NULL);
 #endif
   ts_fault_install();
-  return ((ts_user_main_fn)ts_user_main)(argc, argv);
+  int rc = ((ts_user_main_fn)ts_user_main)(argc, argv);
+  tr_check_exit();
+  return rc;
 }
 static int ts_user_main_call(int argc, char** argv){
 #if TS_ISO_MODE
@@ -36452,7 +36642,10 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
        next isolate to make a cell at that address freed its vectors again (an abort in a worker's start; their
        buffers, SharedArrayBuffer references and RegExp programs leaked). The teardown runs on the isolate's own
        thread. */
-    if (ISO() == &iso->pub) gc_alloc_count_all();
+    if (ISO() == &iso->pub){
+      if (TS_RT_UNLIKELY(g_tr_check)) ts_gc_collect();
+      gc_alloc_count_all();
+    }
     /* 1. Young logged cells */
     for (size_t i = 0; i < iso->young_log_len; i++){
       ts_gc_header* h = iso->young_log[i];
@@ -36543,6 +36736,7 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
   free(iso->published_keep);
   free(iso->sab_cells);
   free(iso->young_log);
+  free(iso->tr_log);
   free(iso->survivors);
   free(iso->roots);
   free(iso->static_roots);

@@ -174,6 +174,7 @@ typedef struct ts_iso {
   struct ts_short_key_entry* short_key_cache;
   void* rx_state;
   int pretenure_ctors;
+  uint32_t tr_top;   /* the log of transient arrays: its length */
 } ts_iso;
 #if TS_ISO_MODE == 1
 extern __thread ts_iso* ts_iso_cur;
@@ -265,6 +266,7 @@ extern int g_class_relinked_any;
 #define g_class_word_cache ((ts_class_word_cache_entry*)(TS_ISO()->class_word_cache))
 #define g_ts_short_key_cache (TS_ISO()->short_key_cache)
 #define g_pretenure_ctors (TS_ISO()->pretenure_ctors)
+#define g_tr_top (TS_ISO()->tr_top)
 void ts_register_iso_hooks(void (*init_fn)(int is_worker), void (*cleanup_fn)(ts_iso* iso));
 #else
 #define g_proto_elements_any g_proto_elements
@@ -595,6 +597,11 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
    (ts_register_class_sites): the id is the class's base plus the ordinal. The collector reads ts_cell_site (ts_rt.c). */
 #define ts_compact_set_site(h, s, ord) ((void)((void)(s), (h)->TS_HDR_CSITE_FIELD = (uint8_t)(ord)))
 #define ts_hdr_csite(h) ((h)->TS_HDR_CSITE_FIELD)
+/* The same byte of an array: TS_TR_LOGGED while it is in the log of transient arrays and nothing of the heap has referred
+   to it (docs/transient_arrays_design.md). */
+#define ts_hdr_transient(h) ((h)->TS_HDR_CSITE_FIELD)
+#define ts_hdr_set_transient(h, v) ((void)((h)->TS_HDR_CSITE_FIELD = (v)))
+enum { TS_TR_NONE = 0, TS_TR_LOGGED = 1, TS_TR_FREE = 2, TS_TR_RELEASED = 3 /* under TSAOT_TRANSIENT_CHECK: never used again */ };
 void ts_register_class_sites(const uint16_t* base_by_word, uint32_t n);
 /* The minor collection's filter (ts_rt.c, the young marker's visit) loads the first four bytes as one
    little-endian word: the state byte is its byte 1 (mark and gen its low three bits), the flags byte 3. */
@@ -2893,6 +2900,46 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit_site_in(uint32_t n, const tsv* vals, ui
   }
   tsv r = ts_new_array_lit_site(n, vals, site);
   if (!ts_is_obj(r)) __builtin_unreachable();
+  return r;
+}
+/* ---- Transient arrays (docs/transient_arrays_design.md) ----
+   An array that no cell of the heap, global, captured variable or coroutine ever referred to is dead when the
+   activation that made it returns, or the one it was returned to. A literal the analyzer picked is made by
+   ts_tr_new4 / ts_tr_new_lit, a fresh array a builtin answers is handed to ts_tr_log: the array is marked in its
+   header and logged. Whatever may store a reference to it is preceded by ts_tr_keep, which clears the mark. A function
+   that logs takes the log's length before (TS_TR_MARK) and returns through ts_tr_leave: what was logged since then and
+   is still marked goes back to the free cells, all but the array the function returns, which stays logged for the
+   caller. A leave that does not happen (a throw) leaves its arrays to an outer one or to the collector; a keep that is
+   missing is a dangling reference, which TSAOT_TRANSIENT_CHECK=1 finds. */
+#if !TS_ISO_MODE
+extern uint32_t g_tr_top;
+#endif
+tsv  ts_tr_new4(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site);
+tsv  ts_tr_new_lit(uint32_t n, const tsv* vals, uint32_t site);
+void ts_tr_log(tsv v);
+TS_RT_SLOW_CALL void ts_tr_release(uint32_t mark, tsv ret);
+#define TS_TR_MARK(m) do { uint32_t _top = g_tr_top; if (_top < (m)) (m) = _top; } while (0)
+static inline void ts_tr_leave(uint32_t mark, tsv ret){
+  if (TS_RT_UNLIKELY(g_tr_top > mark)) ts_tr_release(mark, ret);
+}
+static inline void ts_tr_keep(tsv v){
+  if (!ts_is_obj(v)) return;
+  ts_gc_header* h = (ts_gc_header*)ts_obj_ptr(v);
+  if (h->kind == TS_KIND_ARRAY && TS_RT_UNLIKELY(ts_hdr_transient(h) == TS_TR_LOGGED)) ts_hdr_set_transient(h, TS_TR_NONE);
+}
+/* The literals as the generated code writes them: what the in-line allocation told the C compiler of its array. */
+static inline tsv ts_tr_new4_in(uint32_t n, tsv a, tsv b, tsv c, tsv d, uint32_t site){
+  tsv r = ts_tr_new4(n, a, b, c, d, site);
+  if (!ts_is_obj(r)) __builtin_unreachable();
+  const ts_array* arr = (const ts_array*)ts_obj_ptr(r);
+  if (arr->o.h.kind != TS_KIND_ARRAY || arr->len != n) __builtin_unreachable();
+  return r;
+}
+static inline tsv ts_tr_new_lit_in(uint32_t n, const tsv* vals, uint32_t site){
+  tsv r = ts_tr_new_lit(n, vals, site);
+  if (!ts_is_obj(r)) __builtin_unreachable();
+  const ts_array* arr = (const ts_array*)ts_obj_ptr(r);
+  if (arr->o.h.kind != TS_KIND_ARRAY || arr->len != n) __builtin_unreachable();
   return r;
 }
 tsv  ts_new_uint16_array(tsv input);

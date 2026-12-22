@@ -2828,6 +2828,117 @@ int main(){
     ts_gc_unroot(2);
     CK("payload freelist respects epoch/cursor across minor GC (no aliasing)", !alias_bad);
   }
+  /* Transient arrays (docs/transient_arrays_design.md): what a leave gives back, what it must not, and what drops the log. */
+  {
+    /* a mode that collects at every allocation drops the log and the free cells each time, and the check never uses a cell again */
+    int reuse = !getenv("TSAOT_GC_YOUNG_THRESHOLD") && !getenv("TSAOT_GC_PROTECT") && !getenv("TSAOT_TRANSIENT_CHECK");
+    ts_gc_collect();
+    uint32_t m = UINT32_MAX;
+    TS_TR_MARK(m);
+    tsv a = ts_tr_new4(2, ts_num(1), ts_num(2), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&a);
+    int fresh = ts_array_len(a) == 2 && ts_to_num(ts_array_get(a, 0)) == 1 && ts_to_num(ts_array_get(a, 1)) == 2;
+    ts_gc_unroot(1);
+    ts_tr_leave(m, TS_UNDEFINED);
+    tsv b = ts_tr_new4(1, ts_num(7), TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0);
+    CK("transient: a leave gives the cell back and the next literal has it whole",
+       fresh && (!reuse || a == b) && ts_array_len(b) == 1 && ts_to_num(ts_array_get(b, 0)) == 7 && ts_array_get(b, 1) == TS_UNDEFINED);
+    ts_tr_leave(m, TS_UNDEFINED);
+
+    m = UINT32_MAX; TS_TR_MARK(m);
+    tsv k = ts_tr_new4(3, ts_num(1), ts_num(2), ts_num(3), TS_ARRAY_HOLE, 0); ts_gc_root(&k);
+    ts_tr_keep(k); ts_tr_keep(TS_UNDEFINED); ts_tr_keep(ts_num(1)); ts_tr_keep(ts_new_string("s", 1));
+    ts_tr_leave(m, TS_UNDEFINED);
+    tsv other = ts_tr_new4(3, ts_num(9), ts_num(9), ts_num(9), TS_ARRAY_HOLE, 0);
+    CK("transient: a kept array is not given back", other != k && ts_array_len(k) == 3 && ts_to_num(ts_array_get(k, 2)) == 3);
+    ts_tr_leave(m, TS_UNDEFINED); ts_gc_unroot(1);
+
+    /* the array an inner activation returns is the outer one's */
+    uint32_t outer = UINT32_MAX; TS_TR_MARK(outer);
+    tsv ret;
+    {
+      uint32_t inner = UINT32_MAX; TS_TR_MARK(inner);
+      tsv dead1 = ts_tr_new4(2, ts_num(1), ts_num(1), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); (void)dead1;
+      ret = ts_tr_new4(2, ts_num(5), ts_num(6), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&ret);
+      tsv dead2 = ts_tr_new4(2, ts_num(1), ts_num(1), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); (void)dead2;
+      ts_tr_leave(inner, ret);
+    }
+    tsv n1 = ts_tr_new4(2, ts_num(8), ts_num(8), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&n1);
+    tsv n2 = ts_tr_new4(2, ts_num(8), ts_num(8), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0);
+    int whole = n1 != ret && n2 != ret && n1 != n2 && ts_to_num(ts_array_get(ret, 0)) == 5 && ts_to_num(ts_array_get(ret, 1)) == 6;
+    ts_gc_unroot(2);
+    ts_tr_leave(outer, TS_UNDEFINED);
+    int back = 0;
+    for (int i = 0; i < 4; i++) back |= ts_tr_new4(2, ts_num(0), ts_num(0), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0) == ret;
+    CK("transient: a returned array stays logged for its caller", whole && (!reuse || back));
+    ts_tr_leave(outer, TS_UNDEFINED);
+
+    /* an array that grew gives its elements back too; one with a property of its own is left alone */
+    m = UINT32_MAX; TS_TR_MARK(m);
+    tsv g = ts_tr_new4(0, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&g);
+    for (int i = 0; i < 1000; i++) ts_array_push(g, ts_num(i));
+    int grown = ts_array_len(g) == 1000 && ts_to_num(ts_array_get(g, 999)) == 999;
+    tsv named = ts_tr_new4(0, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&named);
+    ts_set(named, ts_intern_field("own", 3), ts_num(3));
+    ts_gc_unroot(2);
+    ts_tr_leave(m, TS_UNDEFINED);
+    int seen = 0;
+    for (int i = 0; i < 6; i++){
+      tsv e = ts_tr_new4(0, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0);
+      if (e == named) seen = 1;
+      if (ts_array_len(e) != 0 || ts_array_get(e, 0) != TS_UNDEFINED || ts_get(e, ts_intern_field("own", 3)) != TS_UNDEFINED) grown = 0;
+      ts_gc_root(&e);
+      for (int j = 0; j < 40; j++) ts_array_push(e, ts_num(i * 100 + j));
+      if (ts_array_len(e) != 40 || ts_to_num(ts_array_get(e, 39)) != i * 100 + 39) grown = 0;
+      ts_gc_unroot(1);
+    }
+    CK("transient: a grown array and one with a property of its own", grown && (!reuse || !seen));
+    ts_tr_leave(m, TS_UNDEFINED);
+
+    /* a collection drops the log: what was logged before it is the collector's, and the mark on it is harmless */
+    m = UINT32_MAX; TS_TR_MARK(m);
+    tsv s1 = ts_tr_new4(2, ts_num(1), ts_num(2), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&s1);
+    ts_gc_collect_young();
+    uint32_t after = UINT32_MAX; TS_TR_MARK(after);
+    ts_tr_leave(m, TS_UNDEFINED);
+    ts_tr_log(s1);
+    tsv s2 = ts_tr_new4(2, ts_num(3), ts_num(4), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0);
+    CK("transient: a collection drops the log", after == 0 && s1 != s2 && ts_to_num(ts_array_get(s1, 1)) == 2);
+    ts_gc_unroot(1);
+    ts_tr_leave(0, TS_UNDEFINED);
+
+    /* a builtin's result, and the long literals */
+    m = UINT32_MAX; TS_TR_MARK(m);
+    tsv vals[80]; for (int i = 0; i < 80; i++) vals[i] = ts_num(i);
+    int lits = 1;
+    for (uint32_t n = 5; n <= 80; n += 25){
+      for (int round = 0; round < 3; round++){
+        tsv l = ts_tr_new_lit(n, vals, 0); ts_gc_root(&l);
+        tsv sl = ts_array_slice(l, 1, 0, 0);
+        ts_tr_log(sl);
+        if (ts_array_len(l) != n || ts_to_num(ts_array_get(l, n - 1)) != n - 1 || ts_array_len(sl) != n - 1 || ts_to_num(ts_array_get(sl, 0)) != 1) lits = 0;
+        ts_gc_unroot(1);
+        ts_tr_leave(m, TS_UNDEFINED);
+      }
+    }
+    CK("transient: long literals and a builtin's result", lits);
+
+    /* nothing is logged inside an arena, and a leave of before it finds nothing */
+    m = UINT32_MAX; TS_TR_MARK(m);
+    tsv before = ts_tr_new4(2, ts_num(1), ts_num(2), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&before);
+    ts_arena_begin();
+    tsv in = ts_tr_new4(2, ts_num(3), ts_num(4), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0); ts_gc_root(&in);
+    ts_tr_log(in);
+    ts_tr_leave(0, TS_UNDEFINED);
+    tsv in2 = ts_tr_new4(2, ts_num(5), ts_num(6), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0);
+    int arena = in != in2 && ts_to_num(ts_array_get(in, 0)) == 3;
+    ts_arena_end();
+    ts_tr_leave(m, TS_UNDEFINED);
+    tsv next = ts_tr_new4(2, ts_num(7), ts_num(8), TS_ARRAY_HOLE, TS_ARRAY_HOLE, 0);
+    CK("transient: an arena keeps what is made in it", arena && next != before && next != in && ts_to_num(ts_array_get(before, 0)) == 1 && ts_to_num(ts_array_get(in, 1)) == 4);
+    ts_gc_unroot(2);
+    ts_tr_leave(0, TS_UNDEFINED);
+    ts_gc_collect();
+  }
   printf("\n%s\n", fail==0?"ALL RUNTIME TESTS PASS":"FAILURES");
   return fail?1:0;
 }

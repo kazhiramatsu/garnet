@@ -199,6 +199,10 @@ typedef struct ts_iso_full {
   uint32_t payload_epoch;
   ts_gc_pclass pclass[GC_PAYLOAD_NCLASS];
   void* payload_freelist[GC_PAYLOAD_NCLASS];
+  /* transient arrays (tr_top is the generated code's: ts_iso) */
+  struct ts_array** tr_log;
+  uint32_t tr_cap, tr_size;
+  struct ts_array* tr_free[GC_PAYLOAD_NCLASS];
   ts_gc_pclass cclass[GC_PAYLOAD_NCLASS];
   ts_gc_pclass cclass_old[GC_PAYLOAD_NCLASS];
   ts_gc_pclass cclass_sized[GC_PAYLOAD_NCLASS];
@@ -469,6 +473,10 @@ typedef struct ts_iso_full {
 #define g_payload_epoch (ISO()->payload_epoch)
 #define g_pclass (ISO()->pclass)
 #define g_payload_freelist (ISO()->payload_freelist)
+#define g_tr_log (ISO()->tr_log)
+#define g_tr_cap (ISO()->tr_cap)
+#define g_tr_size (ISO()->tr_size)
+#define g_tr_free (ISO()->tr_free)
 #define g_run_classes (ISO()->run_classes)
 #define g_payload_runs (*(gc_prun**)&ISO()->payload_runs)
 #define g_payload_runs_len (ISO()->payload_runs_len)

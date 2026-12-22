@@ -28,6 +28,7 @@ use crate::string_metrics::{
     StringMetricPlan,
 };
 use crate::string_plan::{LoopPath, PathEdge, PathSegment};
+use crate::transient;
 
 /// Dynamic-path property keys for methods are offset by a base (TS_METHOD_KEY_BASE)
 /// so they never collide with field-id keys (which start at 0) in the runtime
@@ -403,6 +404,22 @@ fn emit_program_with_string_plans(
     string_metric_plan: &StringMetricPlan,
     string_materialization_plan: &StringMaterializationPlan,
 ) -> String {
+    let on = transient::enabled();
+    let text = emit_program_text(program, result, string_metric_plan, string_materialization_plan, on);
+    let Some(why) = transient::finish() else { return text };
+    // a body with a use of a marked array the emitter wrote by a path of its own (docs/transient_arrays_design.md)
+    assert!(std::env::var("TSAOT_TRANSIENT_STRICT").as_deref() != Ok("1"), "[transient] {why}");
+    eprintln!("[transient] off for this program: {why}");
+    emit_program_text(program, result, string_metric_plan, string_materialization_plan, false)
+}
+
+fn emit_program_text(
+    program: &Program,
+    result: &EscapeResult,
+    string_metric_plan: &StringMetricPlan,
+    string_materialization_plan: &StringMaterializationPlan,
+    transient_arrays: bool,
+) -> String {
     let strat: BTreeMap<u32, AllocStrategy> = decide(program, result)
         .into_iter()
         .map(|d| (d.site.0, d.strategy))
@@ -641,6 +658,15 @@ fn emit_program_with_string_plans(
         }
     }
     let needs_generic = |id| direct_sigs.get(&id).map_or(true, |sig| sig.needs_generic);
+    transient::install(transient_arrays.then(|| {
+        let (by_name, by_class) = (methods_by_name(program), methods_by_class(program, &classes));
+        let young = |site: SiteId| alloc_site_id(site.0, strat.get(&site.0).copied().unwrap_or(AllocStrategy::Heap)).is_some();
+        let methods = |class: u32, method: u32, stable: bool| {
+            callee_method_targets(class, method, stable, &by_name, &by_class).unwrap_or(&[]).to_vec()
+        };
+        let direct = |f: u32| direct_sigs.contains_key(&f);
+        transient::analyze(program, &transient::Host { site: &young, direct: &direct, methods: &methods })
+    }));
     for f in &program.functions {
         if needs_generic(f.id.0) {
             let _ = writeln!(s, "{}static tsv {}(tsv* args, int nargs);", keeps_calls(f), cname(f));
@@ -10686,6 +10712,11 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
         })
         .collect();
     let call = format!("{}_d({})", cname(f), parts.join(", "));
+    if transient::returning() && sig.ret == RetKind::Boxed {
+        // (the caller is one the transient-array pass does not see: the result is its to store)
+        let _ = writeln!(s, "  tsv _r = {call};\n  ts_tr_keep(_r);\n  return _r;\n}}\n");
+        return;
+    }
     let boxed = match sig.ret {
         RetKind::Boxed => call,
         RetKind::F64 => format!("ts_num({})", call),
@@ -11384,6 +11415,14 @@ fn emit_entry_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge, full
             n.leaves = last_ret_leaves;
             n.probes = last_ret_probes;
             leave(s, n, inst, "(budget)");
+            return true;
+        }
+        if transient::leaves_entry(inst) {
+            s.truncate(last_ret_s);
+            n.insts = last_ret_insts;
+            n.leaves = last_ret_leaves;
+            n.probes = last_ret_probes;
+            leave(s, n, inst, "(a transient array)");
             return true;
         }
         if entry_inst_counts_toward_budget(inst, ctx.entry_epure_ret) {
@@ -25453,6 +25492,8 @@ fn emit_i64_function(
     string_materialization_plan: Option<&FunctionMaterializationPlan>,
     typed_keys: Option<&TypedKeyLocals>,
 ) {
+    let _transient = transient::enter(f, false);
+    transient::frameless(&cname(f));
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
         if let Some(p0) = this_param(f) {
@@ -25730,6 +25771,8 @@ fn emit_f64_function(
     string_materialization_plan: Option<&FunctionMaterializationPlan>,
     typed_keys: Option<&TypedKeyLocals>,
 ) {
+    let _transient = transient::enter(f, false);
+    transient::frameless(&cname(f));
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
         if let Some(p0) = this_param(f) {
@@ -26053,6 +26096,7 @@ fn emit_function(
     string_materialization_plan: Option<&FunctionMaterializationPlan>,
     typed_keys: Option<&TypedKeyLocals>,
 ) -> &'static str {
+    let _transient = transient::enter(f, EPURE_PREPASS.with(|p| p.get()));
     let mut local_class = local_class_map(f);
     if let Some(&c) = fclass.get(&f.id.0) {
         if let Some(p0) = this_param(f) {
@@ -26796,7 +26840,7 @@ fn emit_function(
     ctx.frozen_elide = frozen_elision_for(f, &ctx, use_param_facts);
     ctx.narrowed_obj_fields = non_nullish_narrowing_for(f, &ctx, use_param_facts);
     let attr = if leaf_attributes && dsig.is_some() && direct_entry_storage(f) == "static"
-        && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() {
+        && !use_frame_roots && nroot == 0 && method_this_check(f, "").is_empty() && !transient::writes() {
         leaf_attribute(&f.body, &ctx).unwrap_or("")
     } else { "" };
     if !attr.is_empty() {
@@ -26883,8 +26927,17 @@ fn emit_function(
             eprintln!("[entry] fn {}: none ({})", cname(f), why);
         }
     }
+    // the function's mark in the log of transient arrays, and what it gives back (docs/transient_arrays_design.md)
+    match transient::frame() {
+        transient::Frame::None => {}
+        transient::Frame::Late => s.push_str("  uint32_t _tm = UINT32_MAX;\n"),
+        transient::Frame::Early => s.push_str("  const uint32_t _tm = g_tr_top;\n"),
+    }
     emit_proof_checks(s, f, &ctx, use_param_facts);
     emit_seq(s, &f.body, &ctx, PathEdge::Function);
+    if transient::release_end() {
+        s.push_str("  ts_tr_leave(_tm, TS_UNDEFINED);\n");
+    }
     emit_json_cleanup(s, &ctx);
     let cleanup = ctx.root_cleanup();
     if !cleanup.is_empty() {
@@ -31629,6 +31682,11 @@ fn emit_guarded(s: &mut String, body: &[Inst], ctx: &Ctx, fc: &FinCtx, loop_dept
     for inst in body {
         match inst {
             Inst::Return { src } => {
+                // (what the function gives back it gives back after the finally block: `emit_plain_finally`)
+                if let Some(h) = transient::hook(inst) {
+                    emit_transient_keeps(s, &h.keep, ctx);
+                    transient::written(inst);
+                }
                 let v = match src {
                     Some(v) => ctx.ret_val(v.0),
                     None => "TS_UNDEFINED".to_string(),
@@ -31868,7 +31926,8 @@ fn emit_plain_finally(
                 RetKind::Bool => format!("ts_truthy_fast({})", pendv),
             }
         };
-        let _ = writeln!(s, "    case 1: {}{} return {};", pop_str, cleanup, ret_expr);
+        let release = if transient::frame() != transient::Frame::None { format!("ts_tr_leave(_tm, {pendv}); ") } else { String::new() };
+        let _ = writeln!(s, "    case 1: {}{}{} return {};", release, pop_str, cleanup, ret_expr);
     }
     // A throw resumes the active EH chain, including an enclosing catch.
     // Jump completions only run outer finally blocks they actually leave.
@@ -40456,7 +40515,48 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
     emit_inst_with_field_guard(s, inst, ctx, false);
 }
 
+/// `ts_tr_keep` of the locals a following use may store.
+fn emit_transient_keeps(s: &mut String, locals: &[u32], ctx: &Ctx) {
+    for l in locals {
+        if !ctx.unboxed.contains(l) && !ctx.json_locals.contains(l) {
+            let _ = writeln!(s, "  ts_tr_keep({});", ctx.val(*l));
+        }
+    }
+}
+
+/// An instruction with its part of the transient arrays' bookkeeping (docs/transient_arrays_design.md): the keeps of the
+/// locals it may store, the mark before the first logged allocation of a path, the release before a `return`, the log of
+/// a builtin's new array.
 fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven: bool) {
+    let Some(h) = transient::hook(inst) else {
+        return emit_inst_unhooked(s, inst, ctx, field_guard_proven);
+    };
+    emit_transient_keeps(s, &h.keep, ctx);
+    if ctx.entry_leave.is_none() {
+        if h.mark {
+            s.push_str("  TS_TR_MARK(_tm);\n");
+        }
+        if let Some(ret) = h.release {
+            let ret = ret.filter(|l| !ctx.unboxed.contains(l)).map_or("TS_UNDEFINED".to_string(), |l| ctx.val(l));
+            let _ = writeln!(s, "  ts_tr_leave(_tm, {ret});");
+        }
+        transient::written(inst);
+    }
+    let log = h.log.filter(|d| !ctx.unboxed.contains(d) && !ctx.json_locals.contains(d));
+    if let Some(d) = log {
+        // (a path that leaves the result out must not log what the local held before)
+        s.push_str(&ctx.set_val(d, "TS_UNDEFINED"));
+    }
+    emit_inst_unhooked(s, inst, ctx, field_guard_proven);
+    if let Some(d) = log {
+        let _ = writeln!(s, "  ts_tr_log({});", ctx.val(d));
+    }
+    if let Some(d) = h.keep_result {
+        emit_transient_keeps(s, &[d], ctx);
+    }
+}
+
+fn emit_inst_unhooked(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven: bool) {
     ctx.cur_inst.set(inst as *const Inst as usize);
     // an array literal's element store, done by the allocation (array_lits_for)
     if !ctx.array_lits.skip.is_empty() && ctx.array_lits.skip.contains(&(inst as *const Inst as usize)) {
@@ -40769,7 +40869,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     let call = match alloc_site_id(site.0, st) {
                         Some(sid) => format!(
                             "{}({}u, {}, {}u)",
-                            if inline_alloc_enabled() { "ts_new_array_lit4_site_in" } else { "ts_new_array_lit4_site" },
+                            if transient::site(inst) { "ts_tr_new4_in" }
+                            else if inline_alloc_enabled() { "ts_new_array_lit4_site_in" } else { "ts_new_array_lit4_site" },
                             n,
                             regs.join(", "),
                             sid
@@ -40786,7 +40887,8 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 let call = match alloc_site_id(site.0, st) {
                     Some(sid) => format!(
                         "{}({}u, _al, {}u)",
-                        if inline_alloc_enabled() { "ts_new_array_lit_site_in" } else { "ts_new_array_lit_site" },
+                        if transient::site(inst) { "ts_tr_new_lit_in" }
+                        else if inline_alloc_enabled() { "ts_new_array_lit_site_in" } else { "ts_new_array_lit_site" },
                         n,
                         sid
                     ),
@@ -40810,7 +40912,16 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 return;
             }
             if let Some(sid) = alloc_site_id(site.0, st) {
-                if inline_alloc_enabled() {
+                if transient::site(inst) {
+                    let _ = writeln!(
+                        s,
+                        "  {} = ts_tr_new4_in(0u, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, TS_ARRAY_HOLE, {}u); /* site {} {:?}: empty, logged */",
+                        ctx.vname(dst.0),
+                        sid,
+                        site.0,
+                        st
+                    );
+                } else if inline_alloc_enabled() {
                     // an empty array (`[]`, or one its elements are pushed into): the literal's
                     // in-line allocation with no element, its four inline slots holes, as
                     // ts_new_array_site(0) lays it out. It was the one allocation of a compiler's
