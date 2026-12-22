@@ -336,7 +336,7 @@ static inline int ts_has_number_selector(tsv v) {
 static inline tsv ts_num(double d) {
   uint64_t b; memcpy(&b, &d, 8);
   /* a NaN whose word would read as a selector (its top 16 bits are 0xFFF8 to 0xFFFF): the canonical NaN */
-  if ((b & 0x7FF8000000000000ULL) == 0x7FF8000000000000ULL && (uint16_t)(b >> 48) >= 0xFFF8U)
+  if (TS_RT_UNLIKELY((b & 0x7FF8000000000000ULL) == 0x7FF8000000000000ULL) && (uint16_t)(b >> 48) >= 0xFFF8U)
     b = 0x7FF8000000000000ULL;
   tsv r = (tsv)(b ^ TS_NUM_XOR);
 #if TSAOT_NUM_NONNAN
@@ -1482,7 +1482,7 @@ static inline int ts_short_str_eq_bytes(tsv ss, const char* p, uint32_t len){
   return len == 0u || (uint8_t)p[0] == (uint8_t)bits;
 }
 static inline int ts_str_region_eq(ts_strview xs, uint32_t xi, ts_strview ns, uint32_t ni, uint32_t len){
-  if (len == 0) return 1;
+  if (TS_RT_UNLIKELY(len == 0)) return 1;
   if (xs.data && ns.data){
     if (ts_str_same_storage_width(xs, ns)){
       uint32_t w = ts_str_unit_size_flags(xs.flags);
@@ -1567,7 +1567,7 @@ static inline tsv ts_recv_coercible(tsv s){
 }
 static inline ts_strview ts_str_view_typed(tsv s){
   if (TS_RT_UNLIKELY(!ts_is_heap_str(s))){
-    if (!ts_is_short_str(s)) ts_throw_receiver(s);
+    if (TS_RT_UNLIKELY(!ts_is_short_str(s))) ts_throw_receiver(s);
     uint32_t len = ts_short_str_len(s);
     ts_strview v = { NULL, len, len > 4u ? ts_short_str_byte(s, 4) : 0,
                      TS_STR_FLAG_ASCII, 0 };
@@ -1602,14 +1602,14 @@ static inline uint32_t ts_str_flags_typed(tsv s){
 }
 
 static inline uint32_t ts_str_len_fast(tsv s){
-  if (!ts_is_str(s)) return 0;
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return 0;
   return TS_RT_UNLIKELY(ts_is_short_str(s))
     ? ts_short_str_len(s)
     : ts_str_ptr_typed(s)->len;
 }
 static inline uint32_t ts_str_len_typed(tsv s){
   if (TS_RT_LIKELY(ts_is_heap_str(s))) return ts_str_ptr_typed(s)->len;
-  if (ts_is_short_str(s)) return ts_short_str_len(s);
+  if (TS_RT_LIKELY(ts_is_short_str(s))) return ts_short_str_len(s);
   ts_throw_receiver(s);
 }
 static inline long long ts_i64_decimal_len_nonneg(long long x){
@@ -1742,7 +1742,7 @@ TS_RT_ALWAYS_INLINE double ts_str_charcodeat_typed(tsv s, double idx){
         uint16_t cu; memcpy(&cu, p->data + (size_t)off * 2u, 2); return (double)cu;
       }
     }
-  } else if (ts_is_short_str(s)){
+  } else if (TS_RT_LIKELY(ts_is_short_str(s))){
     uint32_t len = ts_short_str_len(s);
     if (TS_RT_LIKELY(idx >= 0 && idx < (double)len)) return (double)ts_short_str_byte(s, (uint32_t)idx);
   }
@@ -1761,7 +1761,7 @@ static inline long long ts_str_charcodeat_i64_typed(tsv s, long long i){
       uint32_t u = (uint32_t)i;
       uint32_t fl = x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16);
       if (TS_RT_LIKELY(fl == 0)) return (long long)(unsigned char)x->data[u];
-      if (fl == TS_STR_FLAG_UTF16){
+      if (TS_RT_UNLIKELY(fl == TS_STR_FLAG_UTF16)){
         uint16_t cu; memcpy(&cu, x->data + (size_t)u * 2u, 2); return (long long)cu;
       }
       if (TS_RT_LIKELY(ts_is_heap_str(x->parent))){
@@ -1772,7 +1772,7 @@ static inline long long ts_str_charcodeat_i64_typed(tsv s, long long i){
       }
     }
     return 0;
-  } else if (ts_is_short_str(s)){
+  } else if (TS_RT_LIKELY(ts_is_short_str(s))){
     uint32_t len = ts_short_str_len(s);
     return TS_RT_LIKELY((unsigned long long)i < (unsigned long long)len) ? (long long)ts_short_str_byte(s, (uint32_t)i) : 0;
   }
@@ -1812,7 +1812,7 @@ TS_RT_ALWAYS_INLINE int ts_str_charcodeat_i64_pure_try(tsv s, long long i, long 
       uint32_t u = (uint32_t)i;
       uint32_t fl = x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16);
       if (TS_RT_LIKELY(fl == 0)){ *out = (long long)(unsigned char)x->data[u]; return 1; }
-      if (fl == TS_STR_FLAG_UTF16){ uint16_t cu; memcpy(&cu, x->data + (size_t)u * 2u, 2); *out = (long long)cu; return 1; }
+      if (TS_RT_UNLIKELY(fl == TS_STR_FLAG_UTF16)){ uint16_t cu; memcpy(&cu, x->data + (size_t)u * 2u, 2); *out = (long long)cu; return 1; }
       if (TS_RT_LIKELY(ts_is_heap_str(x->parent))){
         const ts_string* p = ts_str_ptr_typed(x->parent);
         uint32_t off = x->offset + u;
@@ -1823,7 +1823,7 @@ TS_RT_ALWAYS_INLINE int ts_str_charcodeat_i64_pure_try(tsv s, long long i, long 
     }
     *out = 0;
     return 1;
-  } else if (ts_is_short_str(s)){
+  } else if (TS_RT_LIKELY(ts_is_short_str(s))){
     uint32_t len = ts_short_str_len(s);
     *out = TS_RT_LIKELY((unsigned long long)i < (unsigned long long)len) ? (long long)ts_short_str_byte(s, (uint32_t)i) : 0;
     return 1;
@@ -1858,9 +1858,9 @@ static inline long long ts_index_ll(double d){
    collapses to memchr at generated call sites. */
 long long ts_str_find_forward_view_slow(ts_strview xs, ts_strview ns, long long start);
 static inline long long ts_str_find_forward_view(ts_strview xs, ts_strview ns, long long start){
-  if (start < 0) start = 0;
-  if (ns.len == 0) return start > (long long)xs.len ? (long long)xs.len : start;
-  if (ns.len > xs.len || start > (long long)xs.len - (long long)ns.len) return -1;
+  if (TS_RT_UNLIKELY(start < 0)) start = 0;
+  if (TS_RT_UNLIKELY(ns.len == 0)) return start > (long long)xs.len ? (long long)xs.len : start;
+  if (TS_RT_UNLIKELY(ns.len > xs.len) || TS_RT_UNLIKELY(start > (long long)xs.len - (long long)ns.len)) return -1;
   /* a one-unit needle in one-byte storage, or an immediate (`s.indexOf(",")`: a short literal has
      no data pointer, its first unit is the low byte of `immediate`): one memchr over a one-byte text */
   if (ns.len == 1 && xs.data && !((xs.flags | ns.flags) & TS_STR_FLAG_UTF16)){
@@ -1884,7 +1884,7 @@ static inline long long ts_str_find_backward_view(ts_strview xs, ts_strview ns, 
 }
 double ts_str_search_coerce(tsv s, tsv needle, double from, int has_from, int last);   /* a receiver or a needle that is not a string */
 static inline double ts_str_indexof_fast(tsv s, tsv needle, double from, int has_from){
-  if (!ts_is_str(s) || !ts_is_str(needle)) return ts_str_search_coerce(s, needle, from, has_from, 0);
+  if (TS_RT_UNLIKELY(!ts_is_str(s)) || TS_RT_UNLIKELY(!ts_is_str(needle))) return ts_str_search_coerce(s, needle, from, has_from, 0);
   ts_strview xs = ts_str_view_typed(s), ns = ts_str_view_typed(needle);
   long long start = has_from ? ts_index_ll(from) : 0;
   return (double)ts_str_find_forward_view(xs, ns, start);
@@ -1946,7 +1946,7 @@ static inline tsv* ts_array_cell_elements(ts_array* a){
 }
 
 static inline int ts_is_indexed_array_fast(tsv v){
-  return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_ARRAY;
+  return TS_RT_LIKELY(ts_is_obj(v)) && TS_RT_LIKELY(((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_ARRAY);
 }
 /* A dictionary array (`sparse` == TS_ARRAY_DICT, docs/dictionary_arrays_design.md): an element with an accessor or
    an attribute of its own, or a read-only length, moved every element to the property map under its index key. cap is
@@ -1970,7 +1970,7 @@ static inline void ts_array_dirty_clear(ts_array* a){
   if (!ts_array_sparse(a) && a->data != a->inline_data) a->inline_data[0] = 0;
 }
 static inline int ts_is_plain_array(tsv v){
-  return ts_is_indexed_array_fast(v) && ts_array_sparse((ts_array*)ts_obj_ptr(v)) != TS_ARRAY_DICT;
+  return TS_RT_LIKELY(ts_is_indexed_array_fast(v)) && TS_RT_LIKELY(ts_array_sparse((ts_array*)ts_obj_ptr(v)) != TS_ARRAY_DICT);
 }
 static inline int ts_array_is_empty(tsv v){ return ts_is_plain_array(v) && ((ts_array*)ts_obj_ptr(v))->len == 0; }
 /* Typed arrays (docs/typed_arrays_design.md): a buffer owns bytes outside the
@@ -2007,7 +2007,7 @@ typedef struct ts_typedarray {
 _Static_assert(sizeof(ts_arraybuffer) <= 64, "ArrayBuffer cells fit the 64-byte cell class");
 _Static_assert(sizeof(ts_typedarray) <= 64, "TypedArray cells fit the 64-byte cell class");
 static inline int ts_is_typed_array(tsv v){
-  return ts_is_obj(v) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_TYPEDARRAY;
+  return TS_RT_LIKELY(ts_is_obj(v)) && ((ts_gc_header*)ts_obj_ptr(v))->kind == TS_KIND_TYPEDARRAY;
 }
 /* One test for both kinds (they are adjacent). */
 static inline int ts_kind_is_buffer_or_view(uint8_t kind){
@@ -2645,7 +2645,7 @@ TS_RT_ALWAYS_INLINE tsv ts_call_method_inline(tsv fn, tsv* args, int nargs){
   return ts_call_method(fn, args, nargs);
 }
 /* a function value (the method-call fallback tests it on every dynamic call) */
-static inline int ts_is_callable(tsv v){ return ts_is_func(v) || ts_is_callable_proxy(v); }
+static inline int ts_is_callable(tsv v){ return TS_RT_LIKELY(ts_is_func(v)) || ts_is_callable_proxy(v); }
 tsv  ts_new_sized(size_t size);
 tsv  ts_new_sized_pretenured(size_t size);
 /* Allocation-site pretenuring (docs/site_pretenuring_design.md): a generated
@@ -2709,14 +2709,14 @@ extern tsv g_function_proto_v; /* Rooted Function.prototype, shared by runtime a
    16-byte steps from 144..256 B (classes 15..22), 32-byte steps from 288..512 B
    (classes 23..30). Constant-folds when `size` is constant. */
 static inline size_t ts_gc_small_csz(size_t size){
-  if (size <= 16u) return 16u;
-  if (size <= 128u) return (size + 7u) & ~(size_t)7u;
+  if (TS_RT_UNLIKELY(size <= 16u)) return 16u;
+  if (TS_RT_LIKELY(size <= 128u)) return (size + 7u) & ~(size_t)7u;
   if (size <= 256u) return (size + 15u) & ~(size_t)15u;
   return (size + 31u) & ~(size_t)31u;
 }
 static inline unsigned ts_gc_small_cls(size_t size){
-  if (size <= 16u) return 0u;
-  if (size <= 128u) return (unsigned)(((size + 7u) >> 3) - 2u);
+  if (TS_RT_UNLIKELY(size <= 16u)) return 0u;
+  if (TS_RT_LIKELY(size <= 128u)) return (unsigned)(((size + 7u) >> 3) - 2u);
   if (size <= 256u) return (unsigned)(14u + ((size - 128u + 15u) >> 4));
   return (unsigned)(22u + ((size - 256u + 31u) >> 5));
 }
@@ -2758,8 +2758,8 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
     size_t csz = ts_gc_small_csz(size);
     unsigned cls = ts_gc_small_cls(size);
     ts_alloc_site* as = g_alloc_sites;
-    int old = as && site && as[site].state == TS_SITE_TENURED;
-    ts_gc_pclass* c = old ? &g_cclass_old_sized[cls]
+    int old = TS_RT_LIKELY(as) && TS_RT_LIKELY(site) && TS_RT_UNLIKELY(as[site].state == TS_SITE_TENURED);
+    ts_gc_pclass* c = TS_RT_UNLIKELY(old) ? &g_cclass_old_sized[cls]
                           : &g_cclass_sized[cls];
     char* p = c->ptr;
     if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)c->limit)){
@@ -2769,7 +2769,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_compact_site_in(size_t size, uint32_t site, uint3
       ts_compact_set_site(&ch->h, (uint16_t)site, ord);
       ts_hdr_init_compact(&ch->h, size);
       ts_obj_set_cls(ch, cls_word); ts_shape_store(ch, TS_SHAPE_COMPACT_BIT);
-      if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
+      if (TS_RT_LIKELY(as) && TS_RT_LIKELY(site)){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
       return ts_obj(ch);
     }
   }
@@ -2811,8 +2811,8 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
   size_t csz = ts_gc_small_csz(raw);
   unsigned cls = ts_gc_small_cls(raw);
   ts_alloc_site* as = g_alloc_sites;
-  int old = as && site && as[site].state == TS_SITE_TENURED;
-  ts_gc_pclass* cl = old ? &g_cclass_old[cls] : &g_cclass[cls];
+  int old = TS_RT_LIKELY(as) && TS_RT_LIKELY(site) && TS_RT_UNLIKELY(as[site].state == TS_SITE_TENURED);
+  ts_gc_pclass* cl = TS_RT_UNLIKELY(old) ? &g_cclass_old[cls] : &g_cclass[cls];
   char* p = cl->ptr;
   if (TS_RT_LIKELY((uintptr_t)p + csz <= (uintptr_t)cl->limit)){
     if (TS_RT_UNLIKELY(old && n > 0u)){
@@ -2831,7 +2831,7 @@ TS_RT_ALWAYS_INLINE tsv ts_new_array_lit4_site_in(uint32_t n, tsv a, tsv b, tsv 
     arr->data[0] = a; arr->data[1] = b;
     if (cap >= 3u) arr->data[2] = n >= 3u ? c : TS_ARRAY_HOLE;
     if (cap >= 4u) arr->data[3] = n >= 4u ? d : TS_ARRAY_HOLE;
-    if (as && site){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
+    if (TS_RT_LIKELY(as) && TS_RT_LIKELY(site)){ ts_alloc_site* s = &as[site]; s->allocs++; TS_SITE_STAT_TOTAL(s); }
     return ts_obj(arr);
   }
 slow:;
@@ -2998,7 +2998,7 @@ TS_RT_COLD_CALL double ts_number_coerce_slow(tsv v);
 /* JS ToNumber. The number case is the overwhelmingly common one at emitted
    sites; strings, objects and the remaining primitives convert out of line. */
 static inline double ts_number_coerce(tsv v){
-  return ts_is_num(v) ? ts_to_num(v) : ts_number_coerce_slow(v);
+  return TS_RT_LIKELY(ts_is_num(v)) ? ts_to_num(v) : ts_number_coerce_slow(v);
 }
 double ts_parse_float(tsv v);
 double ts_parse_int(tsv v, double radix);
@@ -3066,12 +3066,12 @@ TS_RT_ALWAYS_INLINE int ts_str_startswith_i64_pure_try(tsv s, tsv pre, long long
     uint32_t xfl = x->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16);
     if (TS_RT_UNLIKELY(xfl & TS_STR_FLAG_VIEW)) return 0;
     uint32_t xlen = x->len;
-    uint32_t start = pos <= 0 ? 0u : ((uint64_t)pos > xlen ? xlen : (uint32_t)pos);
+    uint32_t start = pos <= 0 ? 0u : (TS_RT_UNLIKELY((uint64_t)pos > xlen) ? xlen : (uint32_t)pos);
     uint32_t rem = xlen - start;
     if (TS_RT_LIKELY(xfl == 0)){
       if (ts_is_short_str(pre)){
         uint32_t plen = ts_short_str_len(pre);
-        *out = plen <= rem && (plen == 0 || ts_short_str_eq_bytes(pre, x->data + start, plen));
+        *out = plen <= rem && (TS_RT_UNLIKELY(plen == 0) || ts_short_str_eq_bytes(pre, x->data + start, plen));
         return 1;
       }
       if (TS_RT_LIKELY(ts_is_heap_str(pre))){
@@ -3085,8 +3085,8 @@ TS_RT_ALWAYS_INLINE int ts_str_startswith_i64_pure_try(tsv s, tsv pre, long long
           if (TS_RT_LIKELY(!(par->flags & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))) pd = par->data + p->offset;
           else return 0;
         } else return 0;
-        if (plen > rem){ *out = 0; return 1; }
-        *out = plen == 0 || (plen <= 16u ? ts_str_bytes_eq(x->data + start, pd, plen) : memcmp(x->data + start, pd, plen) == 0);
+        if (TS_RT_UNLIKELY(plen > rem)){ *out = 0; return 1; }
+        *out = TS_RT_UNLIKELY(plen == 0) || (plen <= 16u ? ts_str_bytes_eq(x->data + start, pd, plen) : memcmp(x->data + start, pd, plen) == 0);
         return 1;
       }
       return 0;
@@ -3314,7 +3314,7 @@ double ts_json_string_len(tsv v);
 /* INT64_MAX rounds up to 2^63 as a Number. Test the range before casting.
    Larger values need shortest-decimal formatting even if they fit in i64. */
 static inline int ts_fits_decimal_i64(double d){
-  return d < 9e15 && d > -9e15 && d == (double)(long long)d;
+  return TS_RT_LIKELY(d < 9e15) && TS_RT_LIKELY(d > -9e15) && TS_RT_LIKELY(d == (double)(long long)d);
 }
 static inline double ts_json_num_len_fast(double d) {
   if (d!=d || d==1.0/0.0 || d==-1.0/0.0) return 4.0;
@@ -3506,7 +3506,7 @@ TS_RT_ALWAYS_INLINE int ts_strict_eq(tsv a, tsv b){
    everything, -0 equals +0), so the boxed side's tag and payload answer in
    line with no boxing of n. */
 TS_RT_ALWAYS_INLINE int ts_eq_num(tsv x, double n){
-  return ts_is_num(x) && ts_to_num(x) == n;
+  return TS_RT_LIKELY(ts_is_num(x)) && ts_to_num(x) == n;
 }
 /* True when two heap strings are proven unequal by their cached 32-bit hashes.
    In TS_ISO_MODE, published strings cache non-zero hashes atomically without
@@ -3556,7 +3556,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_str_pure_try(tsv a, tsv b, int* out){
     if (ts_str_hash_ne(x, y)){ *out = 0; return 1; }
     return 0;
   }
-  if (!ts_is_str(a) || !ts_is_str(b)){ *out = 0; return 1; }
+  if (TS_RT_UNLIKELY(!ts_is_str(a)) || TS_RT_UNLIKELY(!ts_is_str(b))){ *out = 0; return 1; }
   uint32_t la = ts_is_short_str(a) ? ts_short_str_len(a) : ts_str_ptr_typed(a)->len;
   uint32_t lb = ts_is_short_str(b) ? ts_short_str_len(b) : ts_str_ptr_typed(b)->len;
   if (la != lb){ *out = 0; return 1; }
@@ -3571,7 +3571,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_strlit_pure_try(tsv x, tsv lit, uint32_t len, int*
     if (!ts_is_short_str(lit) && ts_str_hash_ne(s, ts_str_ptr_typed(lit))){ *out = 0; return 1; }
     return 0;
   }
-  if (ts_is_short_str(x)){
+  if (TS_RT_LIKELY(ts_is_short_str(x))){
     if (ts_is_short_str(lit) || ts_short_str_len(x) != len){ *out = 0; return 1; }
     if (len == 0){ *out = 1; return 1; }
     return 0;
@@ -3588,7 +3588,7 @@ TS_RT_ALWAYS_INLINE int ts_eq_str(tsv a, tsv b){
     if (ts_str_hash_ne(x, y)) return 0;
     return ts_strict_eq_str(a, b);
   }
-  return ts_is_str(a) && ts_is_str(b) && ts_strict_eq_str(a, b);
+  return TS_RT_LIKELY(ts_is_str(a)) && TS_RT_LIKELY(ts_is_str(b)) && ts_strict_eq_str(a, b);
 }
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int  ts_relational_slow(tsv a, tsv b, int op);
 /* `<` `<=` `>` `>=` on boxed operands (op 0:< 1:<= 2:> 3:>=): two numbers in
@@ -3851,9 +3851,9 @@ void ts_frame_restore(ts_frame_hdr* frame);
    most stores go to young owners, so the owner is tested first. */
 static inline void ts_write_barrier(tsv owner, tsv value){
   if (!ts_is_heap_ref(value)) return;
-  if (!ts_is_heap_ref(owner)) return;
+  if (TS_RT_UNLIKELY(!ts_is_heap_ref(owner))) return;
   uint64_t op = ts_payload(owner), vp = ts_payload(value);
-  if (!op || !vp) return;
+  if (TS_RT_UNLIKELY(!op) || TS_RT_UNLIKELY(!vp)) return;
   ts_gc_header* oh = (ts_gc_header*)(uintptr_t)op;
   if (!ts_hdr_is_old(oh) || !ts_hdr_barrier_young((const ts_gc_header*)(uintptr_t)vp)) return;
   ts_gc_remember(oh);
@@ -4761,7 +4761,7 @@ TS_RT_ALWAYS_INLINE void ts_set_static3_inline_lazy(tsv obj, ts_key key, uint32_
    path for an index and the dynamic property path for any other number. */
 #define TS_ARRAY_INDEX_LIMIT 4294967295ull
 static inline int ts_num_array_index(double d, uint32_t* out){
-  if (d >= 0.0 && d < 4294967295.0){ uint32_t i = (uint32_t)d; if ((double)i == d){ *out = i; return 1; } }
+  if (TS_RT_LIKELY(d >= 0.0) && TS_RT_LIKELY(d < 4294967295.0)){ uint32_t i = (uint32_t)d; if (TS_RT_LIKELY((double)i == d)){ *out = i; return 1; } }
   return 0;
 }
 TS_RT_SLOW_CALL tsv ts_array_get_key_i64(tsv arr, int64_t i);
@@ -4776,9 +4776,9 @@ TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_array_set_key_f64(tsv arr, double d, ts
    bytes move through memcpy: views of different element types alias one
    buffer. */
 static inline ts_typedarray* ts_ta_as(tsv v, int elem){
-  if (!ts_is_obj(v)) return NULL;
+  if (TS_RT_UNLIKELY(!ts_is_obj(v))) return NULL;
   ts_typedarray* t = (ts_typedarray*)ts_obj_ptr(v);
-  return t->o.h.kind == TS_KIND_TYPEDARRAY && t->elem == (uint8_t)elem ? t : NULL;
+  return TS_RT_LIKELY(t->o.h.kind == TS_KIND_TYPEDARRAY) && TS_RT_LIKELY(t->elem == (uint8_t)elem) ? t : NULL;
 }
 static inline uint8_t ts_ta_clamp_u8(double d){
   if (!(d > 0)) return 0;           /* NaN, -0, negatives */
@@ -4923,7 +4923,7 @@ TS_RT_ALWAYS_INLINE int ts_ta_try_load_i(tsv v, int64_t i, int elem, double* out
 }
 TS_RT_ALWAYS_INLINE int ts_ta_try_load_f(tsv v, double d, int elem, double* out){
   uint32_t i;
-  return ts_num_array_index(d, &i) && ts_ta_try_load_i(v, (int64_t)i, elem, out);
+  return TS_RT_LIKELY(ts_num_array_index(d, &i)) && TS_RT_LIKELY(ts_ta_try_load_i(v, (int64_t)i, elem, out));
 }
 /* An integer element as ToInt32 of its value (Uint32 wraps), for a destination
    that holds ToInt32 anyway: no double in between. Integer kinds only. */
@@ -4959,7 +4959,7 @@ TS_RT_ALWAYS_INLINE int ts_ta_try_store_i(tsv v, int64_t i, double x, int elem){
 }
 TS_RT_ALWAYS_INLINE int ts_ta_try_store_f(tsv v, double d, double x, int elem){
   uint32_t i;
-  return ts_num_array_index(d, &i) && ts_ta_try_store_i(v, (int64_t)i, x, elem);
+  return TS_RT_LIKELY(ts_num_array_index(d, &i)) && TS_RT_LIKELY(ts_ta_try_store_i(v, (int64_t)i, x, elem));
 }
 /* `view.length`: any view without own properties (an own `length` would
    shadow the accessor). */
@@ -4978,8 +4978,8 @@ TS_RT_ALWAYS_INLINE int ts_ta_try_store_f(tsv v, double d, double x, int elem){
 #define TS_MAPSET_NEG_ZERO TS_NUM_NEG_ZERO_WORD
 TS_RT_ALWAYS_INLINE uint32_t sv0_hash_num_d(double d){
   uint64_t bits;
-  if (d == 0) d = 0;                            /* -0 -> +0 */
-  if (d != d) bits = 0x7FF8000000000000ull;     /* canonical NaN */
+  if (TS_RT_UNLIKELY(d == 0)) d = 0;                            /* -0 -> +0 */
+  if (TS_RT_UNLIKELY(d != d)) bits = 0x7FF8000000000000ull;     /* canonical NaN */
   else memcpy(&bits, &d, sizeof bits);
   bits ^= bits >> 32; bits *= 0x9E3779B97F4A7C15ull;
   return (uint32_t)(bits >> 32);
@@ -5043,7 +5043,7 @@ TS_RT_ALWAYS_INLINE uint32_t ts_str_hash_fast(tsv s){
 #if TS_ISO_MODE
   uint32_t ch = __atomic_load_n(&x->hash, __ATOMIC_RELAXED);
   if (TS_RT_LIKELY(ch != 0u)) return ch;
-  if (x->flags & TS_STR_FLAG_HASHED) return 0u;
+  if (TS_RT_UNLIKELY(x->flags & TS_STR_FLAG_HASHED)) return 0u;
 #else
   if (TS_RT_LIKELY(x->flags & TS_STR_FLAG_HASHED)) return x->hash;
 #endif
@@ -5064,9 +5064,9 @@ static inline int ts_mapset_key_eq_fast(tsv key, tsv k){
   if (TS_RT_LIKELY(ts_is_heap_str(key) && ts_is_heap_str(k))){
     const ts_string* a = ts_str_ptr_typed(key);
     const ts_string* b = ts_str_ptr_typed(k);
-    if (a->len != b->len) return 0;
+    if (TS_RT_UNLIKELY(a->len != b->len)) return 0;
     if (TS_RT_LIKELY(!((a->flags | b->flags) & (TS_STR_FLAG_VIEW | TS_STR_FLAG_UTF16)))){
-      if (ts_str_hash_ne(a, b)) return 0;
+      if (TS_RT_UNLIKELY(ts_str_hash_ne(a, b))) return 0;
       return memcmp(a->data, b->data, a->len) == 0;
     }
   }
@@ -5080,10 +5080,10 @@ TS_RT_ALWAYS_INLINE void ts_mapset_probe_inline(const uint32_t* index, uint32_t 
   for (;;){
     uint32_t w = index[slot];
     if (w == 0u){ *out = -1; return; }
-    if (w != 1u && ((w ^ h) & ~mask) == 0u){
+    if (TS_RT_LIKELY(w != 1u) && ((w ^ h) & ~mask) == 0u){
       uint32_t di = (w & mask) - 2u;
       tsv key = keys[di];
-      if (key == k || (!identity_only && ts_mapset_key_eq_fast(key, k))){ *out = (long)di; return; }
+      if (key == k || (!identity_only && TS_RT_LIKELY(ts_mapset_key_eq_fast(key, k)))){ *out = (long)di; return; }
     }
     slot = (slot + 1u) & mask;
   }
@@ -5104,7 +5104,7 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_str(tsv mv, tsv k, long* out){
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
   if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak)) return 0;
   if (TS_RT_UNLIKELY(!ts_is_str(k))) return 0;
-  if (m->is_direct || !m->len){ *out = -1; return 1; }
+  if (TS_RT_UNLIKELY(m->is_direct) || TS_RT_UNLIKELY(!m->len)){ *out = -1; return 1; }
   uint32_t h = ts_str_hash_fast(k);
   if (m->index){
     ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, h, 0, out);
@@ -5134,7 +5134,7 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_ref(tsv mv, tsv k, long* out){
      address: the test stood after the linear scan only, so an equal BigInt in another cell was absent
      from an indexed map and from a small one whose filter did not happen to hold its address bits. */
   if (TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_bigint(k)) return 0;
-  if (m->is_direct || !m->len){ *out = -1; return 1; }
+  if (TS_RT_UNLIKELY(m->is_direct) || TS_RT_UNLIKELY(!m->len)){ *out = -1; return 1; }
   if (m->index){
     ts_mapset_probe_inline(m->index, m->index_cap, m->keys, k, ts_ref_hash(k), 1, out);
     return 1;
@@ -5197,7 +5197,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_str(tsv sv, tsv k, long* out){
   ts_set_t* s = (ts_set_t*)ts_obj_ptr(sv);
   if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || ts_set_is_weak(s))) return 0;
   if (TS_RT_UNLIKELY(!ts_is_str(k))) return 0;
-  if (!s->len){ *out = -1; return 1; }
+  if (TS_RT_UNLIKELY(!s->len)){ *out = -1; return 1; }
   uint32_t h = ts_str_hash_fast(k);
   if (s->index_cap){
     ts_mapset_probe_inline(s->index, s->index_cap, s->elems, k, h, 0, out);
@@ -5257,25 +5257,25 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_num(tsv mv, double d, long* out){
     TS_RT_STAT_MAPPROBE(1); *out = -1; return 1;
   }
   if (TS_RT_UNLIKELY(!m->index)){
-    if (!m->len){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
+    if (TS_RT_UNLIKELY(!m->len)){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
     uint32_t b = ts_mapset_bloom32(sv0_hash_num_d(d));
     if ((m->bloom & b) != b){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
     if (TS_RT_UNLIKELY(d != d)) return 0;
-    tsv k = ts_num(d == 0 ? 0.0 : d);
+    tsv k = ts_num(TS_RT_UNLIKELY(d == 0) ? 0.0 : d);
     for (uint32_t i = 0, n = m->len; i < n; i++){
       if (m->keys[i] == k){ TS_RT_STAT_MAPPROBE(2); *out = (long)i; return 1; }
     }
     TS_RT_STAT_MAPPROBE(3); *out = -1; return 1;
   }
-  tsv k = ts_num(d == 0 ? 0.0 : d);
+  tsv k = ts_num(TS_RT_UNLIKELY(d == 0) ? 0.0 : d);
   uint32_t h = sv0_hash_num_d(d);
   uint32_t mask = m->index_cap - 1u, slot = h & mask;
   for (;;){
     uint32_t w = m->index[slot];
     if (w == 0u){ TS_RT_STAT_MAPPROBE(3); *out = -1; return 1; }
-    if (w != 1u && ((w ^ h) & ~mask) == 0u){
+    if (TS_RT_LIKELY(w != 1u) && ((w ^ h) & ~mask) == 0u){
       uint32_t di = (w & mask) - 2u;
-      if (m->keys[di] == k){ TS_RT_STAT_MAPPROBE(2); *out = (long)di; return 1; }
+      if (TS_RT_LIKELY(m->keys[di] == k)){ TS_RT_STAT_MAPPROBE(2); *out = (long)di; return 1; }
       return 0;
     }
     slot = (slot + 1u) & mask;
@@ -5314,7 +5314,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_num(tsv sv, double d, long* out){
   for (;;){
     uint32_t w = s->index[slot];
     if (w == 0u){ *out = -1; return 1; }
-    if (w != 1u && ((w ^ h) & ~mask) == 0u){
+    if (TS_RT_LIKELY(w != 1u) && ((w ^ h) & ~mask) == 0u){
       uint32_t di = (w & mask) - 2u;
       if (s->elems[di] == k){ *out = (long)di; return 1; }
       return 0;
@@ -5334,7 +5334,7 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_str_pure_try(tsv mv, tsv k, long* out){
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
   if (TS_RT_UNLIKELY(m->o.h.kind != TS_KIND_MAP || m->weak)) return 0;
   if (TS_RT_UNLIKELY(!ts_is_str(k))) return 0;
-  if (m->is_direct || !m->len){ *out = -1; return 1; }
+  if (TS_RT_UNLIKELY(m->is_direct) || !m->len){ *out = -1; return 1; }
   uint32_t h;
   if (TS_RT_UNLIKELY(!ts_str_hash_pure_try(k, &h))) return 0;
   if (m->index){
@@ -5344,7 +5344,7 @@ TS_RT_ALWAYS_INLINE int ts_map_probe_str_pure_try(tsv mv, tsv k, long* out){
     for (;;){
       uint32_t w = idx[slot];
       if (w == 0u){ *out = -1; return 1; }
-      if (w != 1u && ((w ^ h) & ~mask) == 0u){
+      if (TS_RT_LIKELY(w != 1u) && ((w ^ h) & ~mask) == 0u){
         uint32_t di = (w & mask) - 2u;
         tsv key = keys[di];
         if (TS_RT_LIKELY(key == k)){ *out = (long)di; return 1; }
@@ -5369,7 +5369,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_str_pure_try(tsv sv, tsv k, long* out){
   ts_set_t* s = (ts_set_t*)ts_obj_ptr(sv);
   if (TS_RT_UNLIKELY(s->o.h.kind != TS_KIND_SET || ts_set_is_weak(s))) return 0;
   if (TS_RT_UNLIKELY(!ts_is_str(k))) return 0;
-  if (!s->len){ *out = -1; return 1; }
+  if (TS_RT_UNLIKELY(!s->len)){ *out = -1; return 1; }
   uint32_t h;
   if (TS_RT_UNLIKELY(!ts_str_hash_pure_try(k, &h))) return 0;
   if (s->index_cap){
@@ -5379,7 +5379,7 @@ TS_RT_ALWAYS_INLINE int ts_set_probe_str_pure_try(tsv sv, tsv k, long* out){
     for (;;){
       uint32_t w = idx[slot];
       if (w == 0u){ *out = -1; return 1; }
-      if (w != 1u && ((w ^ h) & ~mask) == 0u){
+      if (TS_RT_LIKELY(w != 1u) && ((w ^ h) & ~mask) == 0u){
         uint32_t di = (w & mask) - 2u;
         tsv key = elems[di];
         if (TS_RT_LIKELY(key == k)){ *out = (long)di; return 1; }
@@ -5462,9 +5462,9 @@ static inline int ts_ta_no_own_props(const ts_typedarray* t){
   return TS_RT_LIKELY(!t->o.dyn) || t->o.dyn->len == 0;
 }
 static inline int ts_ta_try_length_u32(tsv v, uint32_t* out){
-  if (!ts_is_obj(v)) return 0;
+  if (TS_RT_UNLIKELY(!ts_is_obj(v))) return 0;
   ts_typedarray* t = (ts_typedarray*)ts_obj_ptr(v);
-  if (t->o.h.kind != TS_KIND_TYPEDARRAY || !ts_ta_no_own_props(t)) return 0;
+  if (TS_RT_UNLIKELY(t->o.h.kind != TS_KIND_TYPEDARRAY) || TS_RT_UNLIKELY(!ts_ta_no_own_props(t))) return 0;
   *out = t->length;
   return 1;
 }
@@ -5559,7 +5559,7 @@ static inline tsv ts_array_get_inline(tsv arr, int64_t i){
   /* a measurement, unsound: the receiver of an element read taken for an array (docs/receiver_proofs_design.md) */
   if (1){
 #else
-  if (ts_is_indexed_array_fast(arr)){
+  if (TS_RT_LIKELY(ts_is_indexed_array_fast(arr))){
 #endif
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     if (TS_RT_HOT_BRANCH((uint64_t)i < a->cap)){ tsv v = a->data[i]; return TS_RT_COLD_BRANCH(array_is_hole(v)) ? ts_array_hole_value(arr, i) : v; }
@@ -5619,7 +5619,7 @@ static inline void ts_array_set_inline(tsv arr, int64_t i, tsv v){
     if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity((ts_object*)a) == 0u)){
       uint32_t u = (uint32_t)i;
       a->data[u] = v;
-      if (u >= a->len) a->len = u + 1u;
+      if (TS_RT_UNLIKELY(u >= a->len)) a->len = u + 1u;
       ts_array_remember_inline(a, u, v);
       return;
     }
@@ -5650,7 +5650,7 @@ static inline void ts_array_set_known(tsv arr, int64_t i, tsv v){
   if (TS_RT_LIKELY((uint64_t)i < a->cap && ts_obj_integrity((ts_object*)a) == 0u)){
     uint32_t u = (uint32_t)i;
     a->data[u] = v;
-    if (u >= a->len) a->len = u + 1u;
+    if (TS_RT_UNLIKELY(u >= a->len)) a->len = u + 1u;
     ts_array_remember_inline(a, u, v);
     return;
   }
@@ -5698,7 +5698,7 @@ static inline void ts_array_push_maybe(tsv arr, tsv v){
    through the property cache and missed it at every call (an array's `length` is no slot): a list emptied
    for its next use (`list.length = 0`) paid a hundred instructions for one store. */
 static inline int ts_array_set_length_try(tsv arr, tsv val){
-  if (TS_RT_LIKELY(ts_is_indexed_array_fast(arr)) && ts_is_num(val)){
+  if (TS_RT_LIKELY(ts_is_indexed_array_fast(arr)) && TS_RT_LIKELY(ts_is_num(val))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
     double d = ts_to_num(val);
     uint32_t old = a->len;
@@ -5737,7 +5737,7 @@ static inline double ts_array_indexof_fast(tsv arr, tsv v){
     if (TS_RT_LIKELY(ts_array_sparse(a) == 0)){
       const tsv* d = a->data;
       uint32_t n = a->len;
-      for (uint32_t i = 0; i < n; i++) if (d[i] == v) return (double)i;
+      for (uint32_t i = 0; i < n; i++) if (TS_RT_UNLIKELY(d[i] == v)) return (double)i;
       return -1.0;
     }
   }
