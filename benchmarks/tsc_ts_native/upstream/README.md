@@ -437,3 +437,14 @@ unused names are reported, has to be listed there: neither pass finds it by itse
 walks beside the lists and compared them at each use found no difference on TypeScript's own cases (with strict and
 unused-name errors on, in batches and one by one) nor on seven projects. One thread: instructions -1.0% on the
 compiler project, -0.8% on Vue, -0.3% on Playwright.
+
+### `0049` A relation's result is found by a word of tags
+
+The checker keeps the result of every relation it decides (`Relation`, relations.ts), on Vue 540,000 of them behind
+1.4 million lookups. The table was probed one slot after another, and the number of slots a lookup visits is nothing a
+processor can predict: 0.6 mispredicted branches an operation in a simulation of Vue's lookups. Now four slots share a
+word of four one-byte tags, tested by one comparison: 0.17 an operation. Keeping the results of one source together
+was simulated too and is far worse: a few sources have most of the results. A lookup ends at the first group with a
+free slot, so `delete` frees a slot only where the group has another free one; elsewhere the slot stays taken by no
+key until the table grows. One thread: cycles -2.6% on Vue, the compiler project and Playwright within 1%; with the
+profile -3.1%, -1.0% and -0.6%.

@@ -1,0 +1,474 @@
+Find a relation's result by a word of tags, not slot by slot
+
+The table of relation results was probed one slot after another, and how many slots a lookup visits is nothing a
+processor can predict: a simulation of Vue's lookups (1.4 million, and 540,000 results kept) gives 0.6 mispredicted
+branches an operation. The slots are in groups of four now, each with a word of four one-byte tags that one comparison
+tests: 0.17 an operation.
+
+A lookup ends at the first group with a free slot. So `delete` frees a slot only where the group has another free one;
+in a full group the slot stays taken by no key (its source id is 0, which no type has) until the table grows.
+
+One thread on Vue: cycles -2.6%, for 1.2% more instructions; the compiler project and Playwright within 1%.
+TypeScript's own compiler and conformance cases and five projects print the same, and random operations agree with
+those of a `Map`.
+
+(garnet patch 0049-relation-results-by-tags)
+
+--- a/packages/tsc-ts/src/compiler/relations.ts
++++ b/packages/tsc-ts/src/compiler/relations.ts
+@@ -258,14 +258,19 @@ export const enum RelationComparisonResult {
+ 
+ /**
+  * Cached results of one relation by two-word relation key (see getRelationKey): an open-addressing
+- * table packing `(hi, lo | result)` into adjacent 32-bit words of a single `Int32Array` (8 bytes
+- * per slot, one cache line per hit). `hi` is never 0 (positive type id for packed keys, negative
+- * interned id otherwise), so `hi === 0` marks a free slot. `lo` holds the remaining 26 key bits
+- * shifted left by 6, leaving the low 6 bits for `RelationComparisonResult`.
++ * table in groups of four slots. `slots` packs `(hi, lo | result)` into adjacent 32-bit words: `hi`
++ * is never 0 (positive type id for packed keys, negative interned id otherwise), `lo` holds the
++ * remaining 26 key bits shifted left by 6, leaving the low 6 bits for `RelationComparisonResult`.
++ * `tags` has one word per group, a byte per slot: 0 for a free slot, else 0x80 and seven bits of the
++ * key's hash. One word answers most questions about a pair that was not compared yet, without reading
++ * the slots and without a loop whose end the processor has to guess: over the pairs of vue (half a
++ * million, more than half of the lookups find nothing) probing slot by slot mispredicted 0.6 branches
++ * a lookup, each at the price of a cache miss.
+  */
+ export class Relation {
+-  slots: Int32Array = new Int32Array(2);
+-  mask = 0;
++  private slots: Int32Array = new Int32Array(8);
++  private tags: Int32Array = new Int32Array(1);
++  private groupMask = 0;
+   private count = 0;
+   private growAt = 0;
+   private readonly initialCap: number;
+@@ -277,128 +282,101 @@ export class Relation {
+   get(hi: number, lo: number): number {
+     const kHi = hi | 0;
+     const kLo = lo | 0;
+-    const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-    const slots = this.slots;
+-    const mask = this.mask;
+-    const i = (h ^ (h >>> 15)) & mask;
+-    const p0 = i << 1;
+-    const sHi0 = slots[p0]! | 0;
+-    if (sHi0 === kHi) {
+-      const w0 = slots[p0 + 1]! | 0;
+-      if ((w0 & ~63) === kLo) return w0 & 63;
+-    } else if (sHi0 === 0) {
+-      return RelationComparisonResult.None;
+-    }
+-    return this.getFrom(kHi, kLo, (i + 1) & mask);
+-  }
+-
+-  /** Continues probing from slot `i` after a slot-0 collision (no re-hash). */
+-  getFrom(kHi: number, kLo: number, i: number): number {
+-    kHi = kHi | 0;
+-    kLo = kLo | 0;
+-    i = i | 0;
+-    const slots = this.slots;
+-    const mask = this.mask;
++    const h = relationHash(kHi, kLo);
++    const tag = relationTag(h);
++    const mask = this.groupMask;
++    let g = (h ^ (h >>> 15)) & mask;
+     for (;;) {
+-      const p = i << 1;
+-      const sHi = slots[p]! | 0;
+-      if (sHi === kHi) {
+-        const w = slots[p + 1]! | 0;
+-        if ((w & ~63) === kLo) return w & 63;
+-      } else if (sHi === 0) {
+-        return RelationComparisonResult.None;
++      const w = this.tags[g]! | 0;
++      const x = w ^ tag;
++      // The high bit of each byte of `x` that is 0 (and of some that are not: the slot decides).
++      let m = (x - 0x01010101) & ~x & 0x80808080;
++      while (m !== 0) {
++        const p = ((g << 2) | firstTag(m)) << 1;
++        if ((this.slots[p]! | 0) === kHi) {
++          const e = this.slots[p + 1]! | 0;
++          if ((e & ~63) === kLo) return e & 63;
++        }
++        m = m & (m - 1);
+       }
+-      i = (i + 1) & mask;
++      if ((~w & 0x80808080) !== 0) return RelationComparisonResult.None;
++      g = (g + 1) & mask;
+     }
+   }
+ 
+   /** Sets the result of `(hi, lo)`, and returns whether the key is new. */
+   set(hi: number, lo: number, result: number): boolean {
+-    let mask = this.mask;
+-    if (mask === 0) {
+-      this.init();
+-      mask = this.mask;
+-    }
++    if (this.growAt === 0) this.init();
+     const kHi = hi | 0;
+     const kLo = lo | 0;
+-    const r = result & 63;
++    const e = kLo | (result & 63);
++    const h = relationHash(kHi, kLo);
++    const tag = relationTag(h);
++    const mask = this.groupMask;
+     const slots = this.slots;
+-    const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-    let i = (h ^ (h >>> 15)) & mask;
+-    const p0 = i << 1;
+-    const sHi0 = slots[p0]! | 0;
+-    if (sHi0 === 0) {
+-      slots[p0] = kHi;
+-      slots[p0 + 1] = kLo | r;
+-      const count = (this.count + 1) | 0;
+-      this.count = count;
+-      if (count > this.growAt) this.grow();
+-      return true;
+-    }
+-    if (sHi0 === kHi && ((slots[p0 + 1]! | 0) & ~63) === kLo) {
+-      slots[p0 + 1] = kLo | r;
+-      return false;
+-    }
++    let g = (h ^ (h >>> 15)) & mask;
+     for (;;) {
+-      i = (i + 1) & mask;
+-      const p = i << 1;
+-      const sHi = slots[p]! | 0;
+-      if (sHi === 0) {
++      const w = this.tags[g]! | 0;
++      const x = w ^ tag;
++      let m = (x - 0x01010101) & ~x & 0x80808080;
++      while (m !== 0) {
++        const p = ((g << 2) | firstTag(m)) << 1;
++        if ((slots[p]! | 0) === kHi && ((slots[p + 1]! | 0) & ~63) === kLo) {
++          slots[p + 1] = e;
++          return false;
++        }
++        m = m & (m - 1);
++      }
++      const free = ~w & 0x80808080;
++      if (free !== 0) {
++        const k = firstTag(free);
++        const p = ((g << 2) | k) << 1;
++        this.tags[g] = w | ((tag & 255) << (k << 3));
+         slots[p] = kHi;
+-        slots[p + 1] = kLo | r;
++        slots[p + 1] = e;
+         const count = (this.count + 1) | 0;
+         this.count = count;
+         if (count > this.growAt) this.grow();
+         return true;
+       }
+-      if (sHi === kHi && ((slots[p + 1]! | 0) & ~63) === kLo) {
+-        slots[p + 1] = kLo | r;
+-        return false;
+-      }
++      g = (g + 1) & mask;
+     }
+   }
+ 
+   private init(): void {
+     const cap = this.initialCap | 0;
+     this.slots = new Int32Array(cap << 1);
+-    this.mask = (cap - 1) | 0;
++    this.tags = new Int32Array(cap >> 2);
++    this.groupMask = ((cap >> 2) - 1) | 0;
+     this.growAt = (cap * 5) >>> 3;
+   }
+ 
+-  /** Removes `(hi, lo)`, moving later entries of its probe run back so lookups still find them. */
++  /**
++   * Removes `(hi, lo)`. A lookup goes on to the next group only past a full one, so a slot of a group with
++   * another free slot becomes free; in a full group the slot stays taken, by no key, until the table grows.
++   */
+   delete(hi: number, lo: number): void {
+     const kHi = hi | 0;
+     const kLo = lo | 0;
++    const h = relationHash(kHi, kLo);
+     const slots = this.slots;
+-    const mask = this.mask;
+-    let i = relationSlot(kHi, kLo) & mask;
+-    for (;;) {
+-      const p = i << 1;
+-      const sHi = slots[p]! | 0;
+-      if (sHi === 0) return;
+-      if (sHi === kHi && ((slots[p + 1]! | 0) & ~63) === kLo) break;
+-      i = (i + 1) & mask;
+-    }
+-    let j = (i + 1) & mask;
++    const mask = this.groupMask;
++    let g = (h ^ (h >>> 15)) & mask;
+     for (;;) {
+-      const jp = j << 1;
+-      const jHi = slots[jp]! | 0;
+-      if (jHi === 0) break;
+-      const jW = slots[jp + 1]! | 0;
+-      // An entry stays where it is when its home slot is cyclically after the freed slot and at or before it.
+-      const home = relationSlot(jHi, jW & ~63) & mask;
+-      if (!(i <= j ? i < home && home <= j : i < home || home <= j)) {
+-        const ip = i << 1;
+-        slots[ip] = jHi;
+-        slots[ip + 1] = jW;
+-        i = j;
++      const w = this.tags[g]! | 0;
++      for (let k = 0; k < 4; k++) {
++        const p = ((g << 2) | k) << 1;
++        if ((slots[p]! | 0) !== kHi || ((slots[p + 1]! | 0) & ~63) !== kLo) continue;
++        slots[p] = 0;
++        slots[p + 1] = 0;
++        if ((~w & 0x80808080) !== 0) this.tags[g] = w & ~(255 << (k << 3));
++        else this.growAt = (this.growAt - 1) | 0;
++        this.count = (this.count - 1) | 0;
++        return;
+       }
+-      j = (j + 1) & mask;
++      if ((~w & 0x80808080) !== 0) return;
++      g = (g + 1) & mask;
+     }
+-    const ip = i << 1;
+-    slots[ip] = 0;
+-    slots[ip + 1] = 0;
+-    this.count = (this.count - 1) | 0;
+   }
+ 
+   size(): number {
+@@ -407,31 +385,54 @@ export class Relation {
+ 
+   private grow(): void {
+     const oldSlots = this.slots;
+-    const oldLen = oldSlots.length | 0;
+-    const newCap = (oldLen <= 131072 ? oldLen << 1 : oldLen) | 0;
+-    const slots = new Int32Array(newCap << 1);
+-    const mask = (newCap - 1) | 0;
+-    for (let j = 0; j < oldLen; j = (j + 2) | 0) {
+-      const sHi = oldSlots[j]! | 0;
+-      if (sHi === 0) continue;
+-      const sW = oldSlots[j + 1]! | 0;
+-      const h = Math.imul(sHi ^ Math.imul(sW >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-      let i = (h ^ (h >>> 15)) & mask;
+-      while ((slots[i << 1]! | 0) !== 0) i = (i + 1) & mask;
+-      const p = i << 1;
+-      slots[p] = sHi;
+-      slots[p + 1] = sW;
++    const oldTags = this.tags;
++    const oldGroups = oldTags.length | 0;
++    const groups = (oldGroups <= 16384 ? oldGroups << 2 : oldGroups << 1) | 0;
++    const slots = new Int32Array(groups << 3);
++    const tags = new Int32Array(groups);
++    const mask = (groups - 1) | 0;
++    for (let g0 = 0; g0 < oldGroups; g0 = (g0 + 1) | 0) {
++      let m = oldTags[g0]! & 0x80808080;
++      while (m !== 0) {
++        const p0 = ((g0 << 2) | firstTag(m)) << 1;
++        m = m & (m - 1);
++        const sHi = oldSlots[p0]! | 0;
++        if (sHi === 0) continue;
++        const sW = oldSlots[p0 + 1]! | 0;
++        const h = relationHash(sHi, sW);
++        let g = (h ^ (h >>> 15)) & mask;
++        let w = tags[g]! | 0;
++        while ((~w & 0x80808080) === 0) {
++          g = (g + 1) & mask;
++          w = tags[g]! | 0;
++        }
++        const k = firstTag(~w & 0x80808080);
++        const p = ((g << 2) | k) << 1;
++        tags[g] = w | ((relationTag(h) & 255) << (k << 3));
++        slots[p] = sHi;
++        slots[p + 1] = sW;
++      }
+     }
+     this.slots = slots;
+-    this.mask = mask;
+-    this.growAt = (newCap * 5) >>> 3;
++    this.tags = tags;
++    this.groupMask = mask;
++    this.growAt = (groups * 5) >>> 1;
+   }
+ }
+ 
+-/** Mixes a two-word relation key `(kHi, kLo)` into a 32-bit probe hash. */
+-function relationSlot(kHi: number, kLo: number): number {
+-  const h = Math.imul((kHi | 0) ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-  return h ^ (h >>> 15);
++/** Mixes a two-word relation key into 32 bits; the result bits of `kLo` have no part in it. */
++function relationHash(kHi: number, kLo: number): number {
++  return Math.imul((kHi | 0) ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
++}
++
++/** The tag of a key with the hash `h`, in each byte of a word. */
++function relationTag(h: number): number {
++  return Math.imul((h >>> 25) | 0x80, 0x01010101);
++}
++
++/** The index of the lowest byte whose high bit is set in `m`, which has no other bits. */
++function firstTag(m: number): number {
++  return Math.imul((m & -m) >>> 7, 0x00010203) >>> 24;
+ }
+ 
+ /** Lossless 50-bit numeric key for `maybeKeysSet` fallback when a relation stack is deep. */
+@@ -608,24 +609,6 @@ function recordReliabilityAndReturn(c: Checker, related: number): boolean {
+   return (related & RelationComparisonResult.Succeeded) !== 0;
+ }
+ 
+-function isObjectTypeRelatedToCollision(
+-  c: Checker,
+-  source: Type,
+-  target: Type,
+-  relation: Relation,
+-  kHi: number,
+-  kLo: number,
+-  nextSlot: number,
+-): boolean {
+-  const related = relation.getFrom(kHi, kLo, nextSlot);
+-  if (related !== RelationComparisonResult.None) {
+-    c.reliabilityFlags |=
+-      related & (RelationComparisonResult.ReportsUnmeasurable | RelationComparisonResult.ReportsUnreliable);
+-    return (related & RelationComparisonResult.Succeeded) !== 0;
+-  }
+-  return checkTypeRelatedTo(c, source, target, relation, undefined, undefined, undefined);
+-}
+-
+ export function isTypeRelatedTo(c: Checker, source: Type, target: Type, relation: Relation): boolean {
+   if (source === target) return true;
+   if (isFreshLiteralType(source)) source = (source as LiteralType).regularType;
+@@ -655,29 +638,12 @@ export function isTypeRelatedTo(c: Checker, source: Type, target: Type, relation
+       (tId >>> 0) < RelationKeyIdLimit
+     ) {
+       const kLo = (tId << 8) | 0;
+-      const slots = relation.slots;
+-      const mask = relation.mask;
+-      const h = Math.imul(sId ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-      const i0 = (h ^ (h >>> 15)) & mask;
+-      const p0 = i0 << 1;
+-      const sHi0 = slots[p0]! | 0;
+-      if (sHi0 === sId) {
+-        const w0 = slots[p0 + 1]! | 0;
+-        if ((w0 & ~63) === kLo) {
+-          const related = w0 & 63;
+-          if (related !== RelationComparisonResult.None) {
+-            if (
+-              (related & (RelationComparisonResult.ReportsUnmeasurable | RelationComparisonResult.ReportsUnreliable)) !==
+-              0
+-            )
+-              return recordReliabilityAndReturn(c, related);
+-            return (related & RelationComparisonResult.Succeeded) !== 0;
+-          }
+-        }
+-        return isObjectTypeRelatedToCollision(c, source, target, relation, sId, kLo, (i0 + 1) & mask);
+-      }
+-      if (sHi0 === 0) return checkTypeRelatedTo(c, source, target, relation, undefined, undefined, undefined);
+-      return isObjectTypeRelatedToCollision(c, source, target, relation, sId, kLo, (i0 + 1) & mask);
++      const related = relation.get(sId, kLo);
++      if (related === RelationComparisonResult.None)
++        return checkTypeRelatedTo(c, source, target, relation, undefined, undefined, undefined);
++      if ((related & (RelationComparisonResult.ReportsUnmeasurable | RelationComparisonResult.ReportsUnreliable)) !== 0)
++        return recordReliabilityAndReturn(c, related);
++      return (related & RelationComparisonResult.Succeeded) !== 0;
+     }
+   }
+   return isTypeRelatedToGeneral(c, source, target, relation);
+@@ -2189,90 +2155,24 @@ export class Relater extends TypeComparer {
+         t = tmp;
+       }
+       const idLo = (((t << 2) | intersectionState) << 6) | 0;
+-      const h = Math.imul(s ^ Math.imul(idLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+-      const slots = rel.slots;
+-      const mask = rel.mask;
+-      const i0 = (h ^ (h >>> 15)) & mask;
+-      const p0 = i0 << 1;
+-      const sHi0 = slots[p0]! | 0;
+       const basePacked = ((reportErrors ? 1 : 0) | ((intersectionState & 3) << 1) | ((recursionFlags & 3) << 3)) | 0;
+-      if (sHi0 === s) {
+-        const w0 = slots[p0 + 1]! | 0;
+-        if ((w0 & ~63) === idLo) {
+-          const entry = w0 & 63;
+-          if (
+-            entry !== RelationComparisonResult.None &&
+-            (entry &
+-              (RelationComparisonResult.ReportsUnmeasurable |
+-                RelationComparisonResult.ReportsUnreliable |
+-                RelationComparisonResult.Overflow)) ===
+-              0 &&
+-            (!reportErrors || (entry & RelationComparisonResult.Failed) === 0)
+-          ) {
+-            return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+-          }
+-          return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
+-        }
+-        return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i0 + 1) & mask);
+-      }
+-      if (sHi0 === 0) {
+-        return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
+-      }
+-      const i1 = (i0 + 1) & mask;
+-      const p1 = i1 << 1;
+-      const sHi1 = slots[p1]! | 0;
+-      if (sHi1 === 0) {
+-        return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
+-      }
+-      if (sHi1 === s) {
+-        const w1 = slots[p1 + 1]! | 0;
+-        if ((w1 & ~63) === idLo) {
+-          const entry = w1 & 63;
+-          if (
+-            entry !== RelationComparisonResult.None &&
+-            (entry &
+-              (RelationComparisonResult.ReportsUnmeasurable |
+-                RelationComparisonResult.ReportsUnreliable |
+-                RelationComparisonResult.Overflow)) ===
+-              0 &&
+-            (!reportErrors || (entry & RelationComparisonResult.Failed) === 0)
+-          ) {
+-            return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+-          }
+-          return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
+-        }
++      const entry = rel.get(s, idLo);
++      if (
++        entry !== RelationComparisonResult.None &&
++        (entry &
++          (RelationComparisonResult.ReportsUnmeasurable |
++            RelationComparisonResult.ReportsUnreliable |
++            RelationComparisonResult.Overflow)) ===
++          0 &&
++        (!reportErrors || (entry & RelationComparisonResult.Failed) === 0)
++      ) {
++        return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+       }
+-      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i1 + 1) & mask);
++      return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
+     }
+     return this.recursiveTypeRelatedToSlowKey(source, target, reportErrors, intersectionState, recursionFlags);
+   }
+ 
+-  private recursiveTypeRelatedToProbe(
+-    source: Type,
+-    target: Type,
+-    packed: number,
+-    idHi: number,
+-    idLo: number,
+-    nextSlot: number,
+-  ): Ternary {
+-    packed = packed | 0;
+-    idHi = idHi | 0;
+-    idLo = idLo | 0;
+-    const entry = this.relation.getFrom(idHi, idLo, nextSlot | 0) | 0;
+-    if (
+-      entry !== RelationComparisonResult.None &&
+-      (entry &
+-        (RelationComparisonResult.ReportsUnmeasurable |
+-          RelationComparisonResult.ReportsUnreliable |
+-          RelationComparisonResult.Overflow)) ===
+-        0 &&
+-      ((packed & 1) === 0 || (entry & RelationComparisonResult.Failed) === 0)
+-    ) {
+-      return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+-    }
+-    return this.recursiveTypeRelatedToMiss(source, target, packed | (entry << 6), idHi, idLo);
+-  }
+-
+   private recursiveTypeRelatedToSlowKey(
+     source: Type,
+     target: Type,
