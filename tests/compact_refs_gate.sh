@@ -3,7 +3,7 @@
 # declared type admits heap objects and undefined only takes four bytes, which hold nothing else. A store of another
 # value (a cast, a computed key, a call the program does not resolve) is a TypeError that names the field where V8
 # stores the value, and what the field held stays.
-#   1. the refusals under TSAOT_COMPACT_REFS=all;
+#   1. the refusals under TSAOT_COMPACT_REFS=all, and what must not be refused;
 #   2. without the variable: no such field, the same program as V8 runs it;
 #   3. a list: the classes and fields it names, its exceptions, and an entry the program does not have is said;
 #   4. a graph kept by such fields alone under a collection at every allocation, freed cells filled.
@@ -61,6 +61,80 @@ grep -q 'ts_cref_load(' build/dt.c || { echo "[compact-refs] FAIL: no compact lo
 grep -q 'ts_cref_load_object(' build/dt.c || { echo "[compact-refs] FAIL: no field that holds an object at every read"; fail=1; }
 got=$(./build/dt 2>&1)
 if [[ "$got" != "$WANT" ]]; then echo "[compact-refs] FAIL: the refusals"; diff <(echo "$WANT") <(echo "$got") | head -30; fail=1; fi
+
+# 1a. a field whose stores prove no more than "an array, or undefined", and whose type leaves undefined out
+ARRAYS='class Source { items: number[] | undefined; view: Float64Array | undefined; }
+class Box {
+  items: number[] = [1];
+  view: Float64Array = new Float64Array(2);
+  take(s: Source): void {
+    if (s.items !== undefined) this.items = s.items;
+    if (s.view !== undefined) this.view = s.view;
+  }
+}
+function attempt(label: string, f: () => unknown): void {
+  try { console.log(label + ": " + String(f())); }
+  catch (e) { console.log(label + ": " + (e as Error).constructor.name + ": " + (e as Error).message.split(" (garnet")[0]); }
+}
+const s = new Source(), b = new Box(), keep: object[] = [s, b];
+s.items = [4, 5]; s.view = new Float64Array(5); b.take(s);
+function clear(x: object, k: string): void { Reflect.set(x, k, undefined); }
+attempt("undefined for an array", () => { clear(b, "items"); return b.items === undefined; });
+attempt("undefined for a typed array", () => { clear(b, "view"); return b.view === undefined; });
+attempt("the arrays after it", () => b.items.length + b.view.length + keep.length);'
+TSAOT_COMPACT_REFS=all DT_EXPORT_FLAGS=--strict dt compact_refs_arrays "$ARRAYS" > /dev/null 2>&1
+got=$(./build/dt 2>&1)
+WANT="undefined for an array: TypeError: the array field 'items' receives a value that is not an array
+undefined for a typed array: TypeError: the typed-array field 'view' receives a value of another kind
+the arrays after it: 9"
+if [[ "$got" != "$WANT" ]]; then echo "[compact-refs] FAIL: undefined for an array"; diff <(echo "$WANT") <(echo "$got") | head -30; fail=1; fi
+
+# 1b. well-typed programs that no such field may refuse: types a string, a number or a function has as well (a member
+# may be optional, or one of Object's own), and an element that is missing where the type says nothing of it
+VALID='interface Len { length: number; label?: string }
+interface Printable { toString(): string; label?: string }
+interface Owner { hasOwnProperty(k: PropertyKey): boolean }
+interface Made { constructor: Function }
+interface Options { port?: number; host?: string }
+interface Named { name: string; displayName?: string }
+interface Token { text: string }
+class Holder {
+  len: Len | undefined; printable: Printable | undefined; owner: Owner | undefined; made: Made | undefined;
+  options: Options | undefined; named: Named | undefined;
+}
+class Parser {
+  token: Token; last: Token; at = 0;
+  constructor(readonly tokens: Token[]) { this.token = tokens[0]; this.last = this.token; }
+  peek(): Token { return this.tokens[this.at + 1]; }
+  next(): void { this.last = this.token; this.token = this.peek(); this.at++; }
+}
+class Cursor {
+  constructor(readonly tokens: Token[], public current: Token, public seen: Token, public done = false) {}
+  move(to: number): void {
+    const t = this.tokens[to];
+    if (t === undefined) this.done = true;
+    this.current = t;
+    [this.seen] = this.tokens.slice(to);
+  }
+}
+const h = new Holder(), keep: object[] = [h];
+h.len = "abc"; h.printable = 5; h.owner = "abc"; h.made = 5; h.named = function foo() { return 1; };
+const five: {} = 5; h.options = five;
+console.log(h.len.length, h.printable.toString(), h.owner.hasOwnProperty("length"), h.made.constructor === Number, h.options.port, h.named.name);
+const p = new Parser([{ text: "a" }, { text: "b" }]); keep.push(p);
+let text = "";
+while (p.token !== undefined) { text += p.token.text; p.next(); }
+console.log(text, p.last.text, p.token, keep.length);
+const c = new Cursor(p.tokens, p.tokens[0], p.tokens[1]); keep.push(c);
+c.move(1); console.log(c.current.text, c.seen.text, c.done);
+c.move(2); console.log(c.current, c.seen, c.done, keep.length);'
+out=$(TSAOT_COMPACT_REFS=all DT_EXPORT_FLAGS=--strict dt compact_refs_valid "$VALID" 2>&1)
+[[ "$out" == *" OK"* ]] || { echo "[compact-refs] FAIL: a well-typed program is refused"; echo "$out" | head -4 | cut -c1-600; fail=1; }
+grep -q 'ts_cref_load(' build/dt.c || { echo "[compact-refs] FAIL: the parser's token is not compact"; fail=1; }
+UNTYPED='class N { next: N; constructor(next: N) { this.next = next; } }
+const n = new N(new N(null)); console.log(n.next.next);'
+out=$(TSAOT_UNTYPED=1 TSAOT_COMPACT_REFS=all dt compact_refs_untyped "$UNTYPED" 2>&1)
+[[ "$out" == *" OK"* ]] || { echo "[compact-refs] FAIL: a program compiled without its types has compact fields"; echo "$out" | head -4 | cut -c1-600; fail=1; }
 
 # 2. not asked for: none, as V8
 out=$(DT_EXPORT_FLAGS=--strict dt compact_refs_off "$PROGRAM" 2>&1)

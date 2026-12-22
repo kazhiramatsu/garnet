@@ -9288,6 +9288,7 @@ class Exporter {
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       const lhs = this.unwrapAssignTarget(node.left);
+      this.noteStoredValue(lhs, node.right);
       // JS evaluates the assignment TARGET reference before the RHS. For element
       // access and plain-field property access (the targets with runtime
       // object/key), pre-evaluate object/key first and snapshot them if the RHS
@@ -9378,6 +9379,7 @@ class Exporter {
       const kind = node.operatorToken.kind;
       // the target's reference is evaluated once, whatever is read and written through it
       const target = this.unwrapAssignTarget(node.left);
+      this.noteStoredValue(target, node.right);
       const pre = ts.isElementAccessExpression(target) || (ts.isPropertyAccessExpression(target) && this.isPlainFieldStoreTarget(target))
         ? this.lowerAssignRefPre(ctx, target, this.mayHaveSideEffect(node.right), true) : undefined;
       const cur = pre ? this.lowerReadFromRef(ctx, target, pre) : this.lowerExpr(ctx, node.left);
@@ -13080,10 +13082,11 @@ class Exporter {
    *  four-byte references (docs/compact_refs_design.md). A type a primitive or any function also satisfies (`{}`,
    *  `object`, `{ length: number }`, `Iterable<string>`, a type parameter) is not one; a function that has the
    *  members of an interface by its own properties (a class with statics) still does, which is why each store
-   *  checks what it is given. With `always`, those whose type leaves undefined out too. */
+   *  checks what it is given. With `always`, those whose type leaves undefined out too, and that no assignment gives
+   *  an element that may be missing. */
   compactFieldIds(c: ClassInfo, always: boolean): number[] {
     const decl = this.classNodeOfId.get(c.id);
-    if (!decl || !decl.name) return [];
+    if (!decl || !decl.name || this.untyped) return []; // (untyped: the declared types claim nothing)
     const out: number[] = [];
     try {
       const classSym = this.checker.getSymbolAtLocation(decl.name);
@@ -13095,20 +13098,89 @@ class Exporter {
         const type = this.checker.getTypeOfSymbolAtLocation(prop, decl);
         if (!this.holdsOnlyHeapObjects(type)) continue;
         const nullable = (type.flags & ts.TypeFlags.Union ? (type as ts.UnionType).types : [type]).some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0);
-        if (!always || !nullable) out.push(this.internField(fname));
+        const own = prop.valueDeclaration;
+        const init = own && ts.isPropertyDeclaration(own) ? own.initializer : undefined;
+        const missing = this.missingStores.has(fname) || (own && this.missingStores.has(own)) || (init && this.mayBeMissing(init));
+        if (!always || (!nullable && !missing)) out.push(this.internField(fname));
       }
     } catch { return []; }
     return out;
   }
-  /** The member names of each kind of value that is no heap object: a type with no other member may hold one. */
+  /** The properties an assignment gives a value that may be undefined whatever its type says: a class's declaration of
+   *  one, or the name where the assignment sees no class. */
+  missingStores = new Set<ts.Node | string>();
+  noteStoredValue(target: ts.Expression, value: ts.Expression): void {
+    const note = (t: ts.PropertyAccessExpression): void => {
+      const property = this.checker.getSymbolAtLocation(t.name);
+      const d = property?.valueDeclaration;
+      if (d && (ts.isClassLike(d.parent) || (ts.isParameter(d) && ts.isConstructorDeclaration(d.parent)))) { this.missingStores.add(d); return; }
+      // (a property with undefined in its type is no class's of a type without it: a store through a wider view)
+      const type = property && this.checker.getTypeOfSymbolAtLocation(property, t);
+      const admits = ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Any;
+      if (property && type && (type.flags & ts.TypeFlags.Union ? (type as ts.UnionType).types : [type]).some((m) => m.flags & admits)) return;
+      this.missingStores.add(t.name.text);
+    };
+    if (ts.isPropertyAccessExpression(target)) {
+      if (this.mayBeMissing(value)) note(target);
+    } else if (ts.isArrayLiteralExpression(target)) {
+      for (const el of target.elements) if (ts.isPropertyAccessExpression(el)) note(el);
+    }
+  }
+  /** Whether a value comes from an element read, which has the element's type past the end of the array too
+   *  (`this.token = this.tokens[++this.at]`): directly, through a variable, or returned by a function
+   *  whose body is known. With a `!` behind it the program says that it is there. */
+  mayBeMissing(e: ts.Expression): boolean {
+    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) e = e.expression;
+    if (ts.isElementAccessExpression(e)) return true;
+    if (ts.isConditionalExpression(e)) return this.mayBeMissing(e.whenTrue) || this.mayBeMissing(e.whenFalse);
+    if (ts.isBinaryExpression(e)) {
+      const op = e.operatorToken.kind;
+      return (op === ts.SyntaxKind.EqualsToken || op === ts.SyntaxKind.CommaToken || op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.AmpersandAmpersandToken) && this.mayBeMissing(e.right);
+    }
+    let from: ts.Node | undefined;
+    if (ts.isIdentifier(e)) from = this.checker.getSymbolAtLocation(e)?.valueDeclaration;
+    else if (ts.isCallExpression(e)) from = this.checker.getResolvedSignature(e)?.declaration;
+    if (!from) return false;
+    const known = this.mayBeMissingOf.get(from);
+    if (known !== undefined) return known;
+    this.mayBeMissingOf.set(from, false); // (a function that returns its own result)
+    let missing = false;
+    if (ts.isVariableDeclaration(from)) missing = from.initializer !== undefined && this.mayBeMissing(from.initializer);
+    else if (ts.isBindingElement(from)) {
+      missing = ts.isArrayBindingPattern(from.parent) && from.initializer === undefined && from.dotDotDotToken === undefined;
+    } else if (ts.isFunctionLike(from)) {
+      const signature = this.checker.getSignatureFromDeclaration(from as ts.SignatureDeclaration);
+      const type = signature && this.checker.getReturnTypeOfSignature(signature);
+      const body = (from as ts.FunctionLikeDeclaration).body;
+      const walk = (n: ts.Node): void => {
+        if (missing || ts.isFunctionLike(n) || ts.isClassLike(n)) return;
+        if (ts.isReturnStatement(n)) { if (n.expression && this.mayBeMissing(n.expression)) missing = true; return; }
+        ts.forEachChild(n, walk);
+      };
+      // (a return type with undefined in it says so itself)
+      if (type && (type.flags & ts.TypeFlags.Union ? (type as ts.UnionType).types : [type]).some((m) => m.flags & ts.TypeFlags.Undefined)) { /* not missing */ }
+      else if (body && ts.isBlock(body)) ts.forEachChild(body, walk);
+      else if (body) missing = this.mayBeMissing(body as ts.Expression);
+    }
+    this.mayBeMissingOf.set(from, missing);
+    return missing;
+  }
+  mayBeMissingOf = new Map<ts.Node, boolean>();
+  /** The member names of each kind of value that is no heap object: a type that asks for no other member may hold
+   *  one. Every value also has the members of `Object`. */
   primitiveMembers(): Set<string>[] {
     if (!this.primitiveMembersCache) {
       const c = this.checker;
-      const kinds = [c.getStringType(), c.getNumberType(), c.getBooleanType(), c.getBigIntType(), c.getESSymbolType()]
-        .map((t) => new Set(c.getPropertiesOfType(c.getApparentType(t)).map((p) => p.name)));
-      const fn = c.resolveName("Function", undefined, ts.SymbolFlags.Interface, false);
-      if (fn) kinds.push(new Set(c.getPropertiesOfType(c.getDeclaredTypeOfSymbol(fn)).map((p) => p.name)));
-      this.primitiveMembersCache = kinds;
+      const names = (t: ts.Type): string[] => c.getPropertiesOfType(t).map((p) => p.name);
+      const library = (name: string): string[] => {
+        const sym = c.resolveName(name, undefined, ts.SymbolFlags.Interface, false);
+        return sym ? names(c.getDeclaredTypeOfSymbol(sym)) : [];
+      };
+      const every = library("Object");
+      this.primitiveMembersCache = [c.getStringType(), c.getNumberType(), c.getBooleanType(), c.getBigIntType(), c.getESSymbolType()]
+        .map((t) => new Set([...names(c.getApparentType(t)), ...every]));
+      this.primitiveMembersCache.push(new Set([...library("Function"), ...every]));
     }
     return this.primitiveMembersCache;
   }
@@ -13122,7 +13194,8 @@ class Exporter {
       if (!(m.flags & F.Object)) return false;
       if (this.checker.isArrayType(m) || this.checker.isTupleType(m)) { some = true; continue; }
       if (m.getCallSignatures().length > 0 || m.getConstructSignatures().length > 0) return false;
-      const props = m.getProperties();
+      // (a value without an optional member has the type all the same)
+      const props = m.getProperties().filter((p) => !(p.flags & ts.SymbolFlags.Optional));
       if (props.length === 0 || this.primitiveMembers().some((names) => props.every((p) => names.has(p.name)))) return false;
       // the library's interfaces of the primitives and of functions
       const sym = m.getSymbol();

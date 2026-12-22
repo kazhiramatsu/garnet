@@ -2183,11 +2183,18 @@ fn emit_vtable_call(s: &mut String, ctx: &Ctx, plan: &VtPlan, argv: &[u32], dst:
 /// body's, which stores what its parameters' facts did not test) is checked against this level where it
 /// runs (`fact_store_check`): a value that does not fit is a TypeError naming the field, where V8 stores it.
 fn field_fact_level(cid: u32, fid: u32, classes: &BTreeMap<u32, &ClassDef>) -> u32 {
+    // a four-byte field read as an object at every read takes no undefined, where the array it holds may be proven
+    // no further than "an array or undefined" (the static stores of such a field refuse undefined by themselves)
+    let object = field_kind(cid, fid, classes) == FieldKind::CompactObject;
     let arr = ARRAY_FACTS.read().unwrap().field_level(cid, fid, classes);
     if arr != ARR_NONE {
-        return arr as u32;
+        return if object { ARR_ALWAYS as u32 } else { arr as u32 };
     }
-    let ta = TA_FACTS.read().unwrap().field_c_fact(cid, fid, classes);
+    let ta = match TA_FACTS.read().unwrap().field_level(cid, fid, classes) {
+        TaLevel::Maybe(e) if object => TaLevel::Always(e),
+        level => level,
+    }
+    .c_fact();
     if ta != 0 {
         return ta as u32;
     }
@@ -12274,9 +12281,6 @@ impl TypedArrayFacts {
         self.owner(class, field, classes)
             .and_then(|k| self.fields.get(&k).copied())
             .unwrap_or(TaLevel::None)
-    }
-    fn field_c_fact(&self, class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> u8 {
-        self.field_level(class, field, classes).c_fact()
     }
 }
 static TA_FACTS: std::sync::RwLock<TypedArrayFacts> =

@@ -12,9 +12,14 @@ the instances are the peak. Of the 129 MB of class instances tsc-ts made on the 
 
 A field may be compact when its **declared type admits heap objects and undefined only** (`exporter.ts`
 `compactFieldIds`, `holdsOnlyHeapObjects`): each member of the type is undefined, an array, a tuple, or an object type
-with members that no primitive and no function has all of. A string, a function, null, a number, `any`, a type
-parameter, `{}`, `{ length: number }` in the type leaves the field whole, and so does a generic class with
-specializations. `ClassDef::compact_fields` carries them, `compact_objects` those whose type leaves undefined out.
+that asks for members no primitive and no function has all of. (An optional member asks for nothing, and every value has
+the members of `Object`: `{ length: number; label?: string }` holds a string, `{ constructor: Function }` a number.) A
+string, a function, null, a number, `any`, a type parameter, `{}` in the type leaves the field whole, and so do a generic
+class with specializations and a program compiled without its types (`TSAOT_UNTYPED=1`).
+
+`ClassDef::compact_fields` carries them, `compact_objects` those that hold an object at every read as far as the types
+say: the type leaves undefined out, and no assignment gives the field an element read, whose type says nothing of the end
+of the array (`this.token = this.tokens[++this.at]`, `mayBeMissing`).
 
 `TSAOT_COMPACT_REFS` says which of the eligible fields are made compact (`analyzer/src/compact_refs.rs`):
 
@@ -54,9 +59,14 @@ test. It is the array fields' argument (`docs/receiver_proofs_design.md`), held 
 **The declared type is the program's claim, and every store checks it.** A generated store encodes with
 `ts_cref_of_k` (or `_object_k`): the distance from the base must be below 32 GB, which no other kind of value and no
 object outside the heap satisfies, else the value must be undefined, else a TypeError names the field. A store by a
-computed key, `Object.assign`, `Reflect.set` goes through `struct_field_set`, which encodes with the same function. So
-what V8 stores and garnet cannot is loud: `tests/compact_refs_gate.sh`. A valid program can meet the refusal (a value
-that reached the field through `any`, a function with the members of an interface), which is why it is asked for.
+computed key, `Object.assign`, `Reflect.set` goes through `struct_field_set`, which encodes with the same function and
+keeps the field's fact; for a field that holds an object at every read no fact lets undefined through, whatever the
+stores prove of the array it holds (`field_fact_level`: it did, and the next read made an address of code 0). So what V8
+stores and garnet cannot is loud: `tests/compact_refs_gate.sh`.
+
+A valid program can meet the refusal, which is why it is asked for: a value that reached the field through `any`, null
+from outside the types (`JSON.parse`), a function or a class with the members of an interface by its own properties, an
+element past the end of an array that a call brought to a field whose type leaves undefined out.
 
 An object on the C stack (an allocation the escape analysis proved local) is never a value of a field: a site stored
 into any container is a heap site.
