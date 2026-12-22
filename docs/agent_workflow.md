@@ -458,6 +458,23 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   build's `sites.json`, their files by the `/* site N */` comment of the
   generated C and the `/* src: */` of the function around it).
 
+### Where a program's memory is
+
+`TSAOT_MEM_STATS=1` prints the heap's blocks, kinds and classes at the exit (levels 2 to 4 more:
+`ts_mem_stats_dump`). For the questions after that, take the heap itself:
+
+```bash
+TSAOT_MEM_STATS=1 TSAOT_MEM_STATS_GC=1 TSAOT_HEAP_SNAPSHOT=/path/h.snap ./program   # any build, no flags
+scripts/heap_snapshot.py /path/h.snap                # by kind and class: alive, garbage
+scripts/heap_snapshot.py /path/h.snap arrays         # lengths, slack, which fields hold them (buffers: typed arrays)
+scripts/heap_snapshot.py /path/h.snap unreferenced   # garbage no word of the heap refers to: it was never stored
+scripts/heap_snapshot.py /path/h.snap fields top:10  # what each field of the largest classes holds
+```
+
+The file is as large as the heap. "Alive" is what the collection at the exit marked, so the garbage of a program that
+never collected is what it allocated in vain: its peak is the sum. What is outside the heap (mimalloc's, shown by
+vmmap as IOAccelerator, the binary, the stacks) is in `footprint <pid>` under `TSAOT_MEM_STATS_PAUSE=<s>`.
+
 ## 8. 30-second summary (the shortest single-bug fix)
 
 1. Read the tail of `docs/TODO.md`.

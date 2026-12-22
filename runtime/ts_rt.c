@@ -1873,12 +1873,15 @@ static int g_gc_config_inited = 0;
 #endif
 static const char* ts_class_name_of_word(uint32_t w);
 static void ts_mem_stats_prefix_estimate(int collected);
+static void ts_heap_snapshot(const char* path);
 /* TSAOT_MEM_STATS=<level>, at exit (docs/TODO.md, Session 374 (5) and (6)): 1 the cage's resident pages by block state
    and by owner, the cells by kind, size class and class, the ArrayBuffers' bytes and how many of them are resident;
    2 adds arrays by length and allocation site, strings and closures; 3 adds what each isolate holds of its own and
    what is published, every isolate's own cells by class and their payloads by the owner's kind; 4 adds what the live
    cells would take with an object prefix 8 bytes shorter (docs/cell_header_design.md, H3). TSAOT_MEM_STATS_GC=1
-   collects this isolate first, TSAOT_MEM_STATS_PAUSE=<s> then holds the process for vmmap or footprint. */
+   collects this isolate first, TSAOT_HEAP_SNAPSHOT=<file> writes the heap for scripts/heap_snapshot.py (which cells
+   of which class, what refers to them, what nothing refers to), TSAOT_MEM_STATS_PAUSE=<s> then holds the process for
+   vmmap or footprint. */
 static void ts_mem_stats_dump(void){
   if (!g_cage_base) return;
   const char* ev = getenv("TSAOT_MEM_STATS");
@@ -2246,6 +2249,8 @@ static void ts_mem_stats_dump(void){
   }
 #endif
   if (ev && atoi(ev) >= 4) ts_mem_stats_prefix_estimate(collected);
+  const char* snapshot = getenv("TSAOT_HEAP_SNAPSHOT");
+  if (snapshot && snapshot[0]) ts_heap_snapshot(snapshot);
   /* TSAOT_MEM_STATS_PAUSE=<s>: stay that long after the dump, for vmmap or footprint on the process as it ends */
   const char* pause_s = getenv("TSAOT_MEM_STATS_PAUSE");
   if (pause_s && atoi(pause_s) > 0){
@@ -19407,6 +19412,41 @@ static void ts_mem_stats_prefix_estimate(int collected){
     fprintf(stderr, "\n");
   }
   free(cls_save); free(cls_cnt);
+}
+/* The cage as it is, for scripts/heap_snapshot.py: a header, the size classes, the class of each class word, the
+   blocks' descriptors and mark bits (with TSAOT_MEM_STATS_GC=1 the bit of every live cell), the blocks' bytes; and
+   beside it, in <file>.classes, each class's name, size and fields. */
+#define TS_HEAP_SNAPSHOT_VERSION 1u
+static void ts_heap_snapshot(const char* path){
+  FILE* f = fopen(path, "wb");
+  if (!f){ fprintf(stderr, "[mem_stats] no snapshot: cannot write %s\n", path); return; }
+  const uint32_t first = 0;
+  uint32_t n = g_cage_frontier > first ? g_cage_frontier - first : 0u;
+  uint64_t head[8] = { 0x50414E5354414E52ull, TS_HEAP_SNAPSHOT_VERSION, (uint64_t)(uintptr_t)g_cage_base + ((uint64_t)first << GC_BLOCK_SHIFT), n,
+                       (uint64_t)g_pclass_n, g_class_of_word_n, GC_BLOCK_BITMAP_WORDS, sizeof(gc_block) };
+  int ok = fwrite(head, sizeof head, 1, f) == 1;
+  ok &= fwrite(g_pclass_size, sizeof g_pclass_size[0], (size_t)g_pclass_n, f) == (size_t)g_pclass_n;
+  ok &= fwrite(g_class_of_word, sizeof g_class_of_word[0], g_class_of_word_n, f) == g_class_of_word_n;
+  ok &= fwrite(g_blocks + first, sizeof(gc_block), n, f) == n;
+  ok &= fwrite(g_cage_bitmaps + (size_t)first * GC_BLOCK_BITMAP_WORDS, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS, n, f) == n;
+  ok &= fwrite(g_cage_base + ((size_t)first << GC_BLOCK_SHIFT), GC_BLOCK_BYTES, n, f) == n;
+  if (fclose(f) != 0 || !ok) fprintf(stderr, "[mem_stats] the snapshot %s is not complete\n", path);
+  char names[1040];
+  snprintf(names, sizeof names, "%s.classes", path);
+  f = fopen(names, "w");
+  if (!f) return;
+  for (uint32_t w = 1; w < g_class_of_word_n; w++){
+    uint32_t c = g_class_of_word[w];
+    if (!c || c - 1u >= g_class_meta_cap || !g_class_size) continue;
+    const char* name = ts_class_name_of_word(w);
+    fprintf(f, "%u %u %zu %s", w, c - 1u, g_class_size[c - 1u], name ? name : "?");
+    for (int i = 0; i < g_class_nfields[c - 1u]; i++){
+      const ts_class_field* cf = &g_class_fields[c - 1u][i];
+      fprintf(f, " %s:%zu:%d", ts_field_name(cf->name_id), cf->offset, cf->numeric);
+    }
+    fprintf(f, "\n");
+  }
+  fclose(f);
 }
 /* A compact class instance's extent: its allocation class's struct size, by its class word (a relinked
    instance's layout is still its allocation class's), the header alone for a class the registry does not know. */
