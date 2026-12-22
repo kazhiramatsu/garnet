@@ -22,6 +22,7 @@
 #   TSAOT_UNITS_CACHE_DAYS  cache entries unused this many days are removed (default 7)
 #   TSAOT_UNITS_INIT_OPT    the init units' optimization flags (default -O1, native)
 #   TSAOT_UNITS_INLINE_THRESHOLD  the ThinLTO link's inlining threshold (default 600; 0: the C compiler's)
+#   TSAOT_UNITS_EXT_TSP     0: LLVM's default block placement at the ThinLTO link (default 1: ext-TSP)
 #   TSAOT_STACK_PROTECTOR   1 keeps the compiler's default stack protection
 # A `-fprofile-use=<file>` in the compile command keys the objects by the
 # profile's content too (docs/pgo_design.md).
@@ -93,6 +94,11 @@ EOF
     # import limit alone (-import-instr-limit) changes nothing.
     local inl="${TSAOT_UNITS_INLINE_THRESHOLD:-600}"
     [[ "$inl" != "0" ]] && linklto+=("-Wl,-mllvm,-inline-threshold=$inl")
+    # The blocks of a function laid out by the ext-TSP model (LLVM's own; TSAOT_UNITS_EXT_TSP=0: its
+    # default placement). A compiler's generated code is limited by its fetch, a third of tsc-ts's cycles on
+    # one thread: cycles -1.3% on five projects (-0.9 to -1.6) with the instructions unchanged. Placing the
+    # functions by an order file, or splitting their cold blocks away on top of this, gained nothing.
+    [[ "${TSAOT_UNITS_EXT_TSP:-1}" != "0" ]] && linklto+=("-Wl,-mllvm,-enable-ext-tsp-block-placement=1")
     # The ThinLTO cache keys an object by its module and its imports, not by the LLVM options of
     # the link (-Wl,-mllvm,...): a link with another inlining threshold and the same imports was
     # handed the objects of the first (Session 373: an A/B that compared a binary with itself).

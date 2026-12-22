@@ -17073,3 +17073,20 @@ builds (`up-*`, 0.1 to 0.4 GB each of their own beside the objects they share wi
 - Merged to main (`ad71742`) once its hosted run was green in all twelve jobs (Kaz: "緑になったらマージしてください").
 - Open: three worktrees nothing records the owner of (`wt_h3review`, `wt_rev`, `wt_tsrs_fix`). A `git worktree lock
   --reason` by whoever makes one would tell the next cleaner; the scripts keep a locked worktree.
+
+### Session 376 (1): one thread against tsrs: H3 measured, no collection in a one-shot compile, block placement (Kaz: "パフォーマンスチューニングを実行してください。tsrsより全ての面において高速にしてください。")
+
+Plain builds (`TSAOT_PGO=off`) against tsrs 7.1.0-beta.tsrs3 without PGO, five projects, interleaved runs, an M5 (4P+6E).
+
+- **H3 (Session 374), the measurements that waited for a free machine**, against main on one thread: wall x0.987, cycles x0.991,
+  instructions x1.014, peak resident set -4 to -10%; the 25 output comparisons of `scripts/tsc_ts_up_same.sh` the same.
+- **One thread was the shape where every project lost** (x1.30 of tsrs's wall; four checkers x0.98, a default run x0.85).
+  A tenth of its cycles was the collector marking what lives until the exit. `youngBudget` of `garnet:shared` and the
+  driver's request (`docs/full_gc_pacing_design.md`, "A program's own request"): wall x0.920, instructions x0.925, cycles
+  x0.920, for +4 to +24% of peak resident set.
+- **ext-TSP block placement at the ThinLTO link** (`TSAOT_UNITS_EXT_TSP`): cycles x0.987. An order file for the functions, and
+  hot-cold splitting on top, gained nothing.
+- **What is left on one thread, x1.19 of tsrs's wall**, by phase (ms, five projects summed, tsrs / garnet): parse 351 / 566, bind
+  119 / 127, check 1924 / 2105. The parse is a fifth of the run and over half of the gap: the scanner costs twice tsrs's
+  cycles (a multiply and an exit misprediction per identifier), string helpers and the interning table come next. In the
+  check the L1D misses are 2.1 to 2.8 times tsrs's, spread over many sites.
