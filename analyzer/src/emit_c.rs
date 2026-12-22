@@ -43918,7 +43918,17 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 let i = if int_key { format!("d{}", index.0) } else { ctx.num(index.0) };
                 let arr_known = ctx.known_arrays.contains(&arr.0)
                     || (ctx.maybe_arrays.contains(&arr.0) && ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize)));
+                // A view's element from a value the types leave a number or undefined (`to[i] = from[j]!`): the number
+                // takes the view's store in line, and what a read past the end gave the runtime's, with its ToNumber.
+                let view = *elem != 0 && inline_index_enabled();
+                if view {
+                    let _ = writeln!(s, "  if (TS_RT_LIKELY(ts_is_num({}))) {{", ctx.val(src.0));
+                    emit_view_store(s, ctx, arr.0, index.0, src.0, *elem - 1);
+                    s.push_str("  } else {\n");
+                }
                 let f = match (inline_index_enabled(), int_key) {
+                    (true, true) if view => "ts_array_set_key_i64",
+                    (true, false) if view => "ts_array_set_key_f64",
                     (true, true) if arr_known => "ts_array_set_known",
                     (true, true) if ctx.maybe_arrays.contains(&arr.0) => "ts_array_set_maybe",
                     (true, true) => "ts_array_set_inline",
@@ -43927,6 +43937,9 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     (false, false) => "ts_array_set_key_f64",
                 };
                 let _ = writeln!(s, "  {}({}, {}, {});", f, ctx.val(arr.0), i, ctx.val(src.0));
+                if view {
+                    s.push_str("  }\n");
+                }
                 return;
             }
             let _ = writeln!(
