@@ -109,6 +109,9 @@ two waves, and which suite starts first is the scheduler's choice: the GC stress
 split into its two halves (`gc`: the focused fixtures at -O2 and under ASan; `gc-knobs`: protect mode, the
 string scale, the cell header's knobs) so that no job is the run's length by itself.
 
+With the suites added since (11dc3da, 2026-12-22) the run takes 34 minutes: conf-compact 12 min 05 s and gc-compact
+11 min 49 s (the four-byte references), threads 3 min 39 s; the longest job is conf-units, 19 min 01 s.
+
 The first hosted run (fcf9971) failed one fixture of 937 in every profile, `modules/llama_metal_matmul`: a
 runner's GPU is a virtual one that compiles the Metal 4 tensor library and refuses to build its pipelines, a
 state the fixture's probe did not know (the library's own probe did). Everything else agreed with the

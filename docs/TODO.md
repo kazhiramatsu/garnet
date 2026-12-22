@@ -17090,3 +17090,71 @@ Plain builds (`TSAOT_PGO=off`) against tsrs 7.1.0-beta.tsrs3 without PGO, five p
   119 / 127, check 1924 / 2105. The parse is a fifth of the run and over half of the gap: the scanner costs twice tsrs's
   cycles (a multiply and an exit misprediction per identifier), string helpers and the interning table come next. In the
   check the L1D misses are 2.1 to 2.8 times tsrs's, spread over many sites.
+
+### Session 376 (2): where the memory is, a fifth of it gone, every shape faster; adopted for main (Kaz: "消費メモリが多いのがずっと課題です。徹底的に調査してください。何か無駄があるのです"; "PGOを入れて不利にならないようにしてくださいね"; "これまでで最速のcommitまでで採用してください")
+
+**Adopted: everything up to `11dc3da`**, the fastest state in every shape measured and the smallest (Session 374's H3 is in it; the
+hosted suites are green on it). Plain builds against main before it (`6a6033d`), interleaved runs, five projects; the peak resident
+set in MB:
+
+| shape | wall | cycles | compiler | vue | playwright | effect | next |
+|---|---|---|---|---|---|---|---|
+| one thread | x0.825 | x0.826 | 296 -> 227 | 393 -> 370 | 517 -> 460 | 658 -> 592 | 917 -> 875 |
+| four checkers | x0.914 | x0.912 | 463 -> 344 | 644 -> 526 | 820 -> 643 | 1154 -> 856 | 1441 -> 1171 |
+| default (every core) | x0.904 | x0.908 | 541 -> 427 | 730 -> 604 | 923 -> 734 | 1318 -> 992 | 1583 -> 1313 |
+
+The walls of the states before it, in the table's order: `780bbc9` x0.842, x0.931, x0.965; `9eac8c9` x0.838, x0.936, x1.012. The 25 outputs of
+`scripts/tsc_ts_up_same.sh` are main's, under `TSAOT_ARENA_CHECK=1` too.
+
+- **PGO builds are not slower for it**: against main's PGO build x0.843 of the cycles on one thread, x0.939 with four checkers; against
+  the PGO build of `9eac8c9`, before the four-byte fields and patch 0052, x1.002 and x0.988, which is noise.
+- **Against tsrs 7.1.0-beta.tsrs3 without PGO the goal is not reached**: one thread x1.12 (cycles x1.13), four checkers x1.00, default
+  x0.83 (best runs, beside another project's tests); the peak 1.7 to 1.9 times tsrs's on one thread, 1.8 to 2.3 with four checkers, 2.0
+  to 2.8 by default. Ahead only where every core works.
+- Not measured with the last two batches: `--fast`, the vscode project, PGO in the default shape.
+
+**Where one thread's memory is** (MB, compiler / effect; `TSAOT_HEAP_SNAPSHOT=<file>` writes the heap at the exit, `scripts/heap_snapshot.py`
+reads it). Nothing is collected before the end (`youngBudget`), so what is made is held; 81 / 73% of the cells' bytes are alive at the end.
+
+- Class instances 90 / 223, of which dead 7 / 31. Alive on the compiler project: AST nodes 39, identifiers 18, links 15, types and members
+  14, symbols 12, node lists 9, checker tables 5, signatures 5, flow nodes 5; the source text 17.
+- Arrays 26 / 108 in cells (dead 16 / 57) and 25 / 52 in storage of their own (dead 5 / 13). To 84 / 70% of the dead cells' bytes nothing in the
+  heap refers: temporaries.
+- Strings 25 / 65 (dead 4 / 14). Maps 3 / 12 in cells; the live ones' tables 12 / 38, of which 8 / 28 used.
+- What was waste and is gone: the collector's bitmaps of a heap it never walks (`ed49d75`), the scanners' copies of the texts and other
+  temporaries (patches 0050, 0051), whole words for class fields that hold a heap reference or undefined (`docs/compact_refs_design.md`),
+  tables and buffers that were outgrown (0052).
+
+**What gave the time** beside (1): comments nobody reads and two walks over each file (0046 to 0048), the relation table probed by a word of tags
+(0049), the usual side of 226 tests of the runtime (`609b956`: -2.6% of a plain build's cycles, nothing under PGO, as meant).
+
+**Built and not merged: transient arrays** (branch `s376-transient-arrays`, `docs/transient_arrays_design.md` there): an array nothing stored goes
+back at its function's return. The peak falls 5 to 6% more and the cycles rise 4 to 6%; 5205 of its keeps stand before field reads, whose
+receivers are mostly class instances: the first thing to take out.
+
+**Tried and rejected**: the checker's link tables as shared runs with bitmaps (+2.3 to +8.2% instructions); collecting inside the checkers
+(+15% time for -7% memory); branch-free scanning and interning; function order, alignment and `-Os` beyond ext-TSP; branch hints read off
+one program's counters (a profile that does not say it is one).
+
+**Fixed on the way, main had them**: `1 / (a * b - c)` with a product of -0 and `c` = 0 was Infinity (silent, `4920692`); "too many distinct property
+names" on a composite project with an error in a large file (`0a5183f`); a timer callback with typed parameters refused without
+`@types/node` (`7728e2a`).
+
+**Open: five differences from V8 that main has too**, found by the review of the four-byte fields and by the attacks on transient arrays, not
+fixed; the silent ones first. `Leaf` is `class Leaf { v = 1 }`; 1 needs `--strict`, the others show in both modes.
+
+1. `class N { next: N | undefined }`, `function g<T extends N>(s: string) { const n: T = JSON.parse(s); const x = n.next; return (x ? "yes " : "no ") + String(x); }`:
+   `g('{"next":""}')` and `g('{"next":0}')` say yes (V8: no). The object test stands for the truth test and the value is no object; with `n: N`,
+   or with `x` used once, the answer is right.
+2. `class P { child: Leaf = new Leaf() }`, `class T extends P { child!: Leaf }`: `new T().child` is the parent's Leaf (V8 with ES2022 fields: undefined,
+   the redeclaration resets it).
+3. `Array.prototype[1]` defined with a getter only: `a.push(8)` on `a = [7]` stores the element (V8: a TypeError).
+4. `class A { a = 1 }`, `class B extends A { child = new Leaf(); get() { return this.child.v } }`, `x = Reflect.construct(A, [], B)`: `x instanceof B` narrows, `x.get()` is
+   a fault (V8: a TypeError; B's fields were never made).
+5. `class L { child!: Leaf; constructor(c: boolean) { if (c) this.child = new Leaf(); } }`: a `catch` around `new L(false).child.v` receives undefined, and in a
+   larger program it was a trap (V8: a TypeError).
+
+**Next**: the keeps of transient arrays; then the smaller slices (MB, compiler / effect): array cells of one element 2 / 10, small Maps' first
+table 2 / 3 to 6, large arrays growing by less than a doubling - / 6, a typed array's ArrayBuffer made when asked for 1 / 2; arrays with four-byte
+elements 21 / 40 or more, a large runtime project. For the time on one thread: scanning, JSDoc text, identifiers, next's directory walk. README's
+tables are of `13f9d53` (2026-12-19): the six tools want a new measurement on a free machine.
