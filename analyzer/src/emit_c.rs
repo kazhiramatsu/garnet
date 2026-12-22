@@ -12411,7 +12411,9 @@ fn infer_typed_array_facts(
     let classes = &world.classes;
     let fclass = &world.fclass;
     let arr_facts = ARRAY_FACTS.read().unwrap();
+    // TSAOT_TA_FIELDS_LOG=1 prints the facts, =2 also what took one away, in the order it happened: the first is the cause
     let log = std::env::var("TSAOT_TA_FIELDS_LOG").ok();
+    let why = log.as_deref() == Some("2");
     facts.family = world.family.clone();
     let ctor_class = &world.ctor_class;
 
@@ -12455,115 +12457,6 @@ fn infer_typed_array_facts(
         }
     }
 
-    // Seed candidate fields by finding direct stores of typedarray.new/of/from (plus helper returns).
-    let empty_facts = TypedArrayFacts::default();
-    let mut seed_returns: BTreeMap<u32, TaLevel> = BTreeMap::new();
-    for f in &program.functions {
-        if f.is_async || f.is_generator {
-            continue;
-        }
-        let local_class = local_class_map(f);
-        let this_local = this_local_of(f, &fclass);
-        let fresh = fresh_object_locals(f);
-        let lv = ta_locals(f, &empty_facts, &local_class, &classes, this_local, &fresh, false);
-        let mut flat = Vec::new();
-        flatten_inst(&f.body, &mut flat);
-        let mut ret = if always_returns(&f.body) { TaLevel::Top } else { TaLevel::Nullish };
-        let mut any_ret = false;
-        for inst in &flat {
-            if let Inst::Return { src } = inst {
-                any_ret = true;
-                ret = ret.meet(src.map_or(TaLevel::Nullish, |v| lv.get(&v.0).copied().unwrap_or(TaLevel::None)));
-            }
-        }
-        if any_ret && matches!(ret, TaLevel::Always(_) | TaLevel::Maybe(_)) {
-            seed_returns.insert(f.id.0, ret);
-        }
-    }
-    let mut seed_facts = TypedArrayFacts { fields: BTreeMap::new(), returns: seed_returns, params: BTreeMap::new(), family: facts.family.clone() };
-    let mut cand_elem: BTreeMap<(u32, u32), TaLevel> = BTreeMap::new();
-    // Iterate seeding to a fixpoint so mutually-recursive field pools (e.g. `Scanner.chars` <->
-    // module-level `pooledChars`) are both seeded before the sound refinement fixpoint verifies all stores.
-    for _seed_round in 0..4 {
-        let before_cand = cand_elem.len();
-        for f in &program.functions {
-            let mut local_class = local_class_map(f);
-            if let Some(&c) = fclass.get(&f.id.0) {
-                if let Some(p0) = this_param(f) {
-                    local_class.insert(p0.0, c);
-                }
-            }
-            let this_local = this_local_of(f, &fclass);
-            let fresh = fresh_object_locals(f);
-            let lv = ta_locals(f, &seed_facts, &local_class, &classes, this_local, &fresh, false);
-            let mut flat = Vec::new();
-            flatten_inst(&f.body, &mut flat);
-            // Also seed fields assigned from a reused local that has a direct TypedArray ctor def
-            // (e.g. `let s = this.slots; if (!s) { s = new Int32Array(16); this.slots = s; }`);
-            // the refinement fixpoint below verifies all stores soundly.
-            let mut any_ta_def: BTreeMap<u32, TaLevel> = BTreeMap::new();
-            for inst in &flat {
-                if let Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } = inst {
-                    if let Some(e) = ta_ctor_elem(builtin) {
-                        let cur = any_ta_def.entry(d.0).or_insert(TaLevel::Always(e));
-                        *cur = cur.meet(TaLevel::Always(e));
-                    }
-                }
-            }
-            if !any_ta_def.is_empty() {
-                loop {
-                    let before = any_ta_def.len();
-                    for inst in &flat {
-                        if let Inst::Copy { dst, src } = inst {
-                            if let Some(&slv) = any_ta_def.get(&src.0) {
-                                let cur = any_ta_def.entry(dst.0).or_insert(slv);
-                                *cur = cur.meet(slv);
-                            }
-                        }
-                    }
-                    if any_ta_def.len() == before {
-                        break;
-                    }
-                }
-            }
-            for inst in &flat {
-                if let Inst::StoreField { obj, field, src, cls, .. } = inst {
-                    let slv = lv
-                        .get(&src.0)
-                        .copied()
-                        .or_else(|| any_ta_def.get(&src.0).copied());
-                    let Some(slv) = slv else { continue };
-                    let e = match slv {
-                        TaLevel::Always(e) | TaLevel::Maybe(e) => e,
-                        _ => continue,
-                    };
-                    if let Some(c) = direct_only_class(&local_class, &classes, this_local, &fresh, obj.0, *cls, field.0) {
-                        if let Some(k) = facts.owner(c, field.0, &classes) {
-                            if let Some(&first) = eligible.get(&k) {
-                                let init = if first { TaLevel::Always(e) } else { TaLevel::Maybe(e) };
-                                let cur = cand_elem.entry(k).or_insert(init);
-                                *cur = cur.meet(init);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if cand_elem.len() == before_cand {
-            break;
-        }
-        seed_facts.fields.clear();
-        for (&k, &lv) in &cand_elem {
-            if matches!(lv, TaLevel::Always(_) | TaLevel::Maybe(_)) {
-                seed_facts.fields.insert(k, lv);
-            }
-        }
-    }
-    for (k, lv) in cand_elem {
-        if matches!(lv, TaLevel::Always(_) | TaLevel::Maybe(_)) {
-            facts.fields.insert(k, lv);
-        }
-    }
     let by_name = methods_by_name(program);
     let by_class = methods_by_class(program, &classes);
     let targets_of = |callee: &CalleeRef| -> Vec<u32> {
@@ -12592,6 +12485,99 @@ fn infer_typed_array_facts(
             }
         }
     }
+
+    // The candidates: the fields a typed array can reach, over copies, fields, arguments and returns, and its
+    // element kind. This proves nothing (the fixpoint below validates every store of a candidate), it says what to
+    // try: a field no function stores a new array into was never tried, and the arrays a program keeps in a free
+    // list, which only a parameter brings there, took the fact from every field they came back to.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Place {
+        Local(u32, u32),
+        Field(u32, u32),
+        Return(u32),
+    }
+    let eligible_ids: BTreeSet<u32> = eligible.keys().map(|k| k.1).collect();
+    let mut flows: std::collections::HashMap<Place, Vec<Place>> = std::collections::HashMap::new();
+    let mut work: Vec<(Place, Option<u8>)> = Vec::new(); // None: arrays of more than one element kind
+    for f in &program.functions {
+        let mut local_class = local_class_map(f);
+        if let Some(&c) = fclass.get(&f.id.0) {
+            if let Some(p0) = this_param(f) {
+                local_class.insert(p0.0, c);
+            }
+        }
+        let this_local = this_local_of(f, &fclass);
+        let fresh = fresh_object_locals(f);
+        let local = |x: u32| Place::Local(f.id.0, x);
+        let owner = |obj: u32, cls: u32, field: u32| {
+            if !eligible_ids.contains(&field) {
+                return None;
+            }
+            direct_only_class(&local_class, &classes, this_local, &fresh, obj, cls, field)
+                .and_then(|c| facts.owner(c, field, &classes))
+                .map(|k| Place::Field(k.0, k.1))
+        };
+        let mut flat = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in &flat {
+            match inst {
+                Inst::CallBuiltinStatic { dst: Some(d), builtin, .. } => {
+                    if let Some(e) = ta_ctor_elem(builtin) {
+                        work.push((local(d.0), Some(e)));
+                    }
+                }
+                Inst::Copy { dst, src } => flows.entry(local(src.0)).or_default().push(local(dst.0)),
+                Inst::LoadField { dst, obj, field, cls, .. } => {
+                    if let Some(from) = owner(obj.0, *cls, field.0) {
+                        flows.entry(from).or_default().push(local(dst.0));
+                    }
+                }
+                Inst::StoreField { obj, field, src, cls, .. } => {
+                    if let Some(to) = owner(obj.0, *cls, field.0) {
+                        flows.entry(local(src.0)).or_default().push(to);
+                    }
+                }
+                Inst::Call { dst, callee, recv, args, .. } => {
+                    let argv: Vec<u32> = recv.iter().map(|r| r.0).chain(args.iter().map(|a| a.0)).collect();
+                    for t in targets_of(callee) {
+                        if let Some(d) = dst {
+                            flows.entry(Place::Return(t)).or_default().push(local(d.0));
+                        }
+                        let Some(fps) = fn_params.get(&t) else { continue };
+                        for (a, p) in argv.iter().zip(fps) {
+                            flows.entry(local(*a)).or_default().push(Place::Local(t, *p));
+                        }
+                    }
+                }
+                Inst::Return { src: Some(v) } if !f.is_async && !f.is_generator => {
+                    flows.entry(local(v.0)).or_default().push(Place::Return(f.id.0));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut kinds: std::collections::HashMap<Place, Option<u8>> = std::collections::HashMap::new();
+    while let Some((place, e)) = work.pop() {
+        let kind = match kinds.get(&place) {
+            None => e,
+            Some(&had) if had.is_none() || had == e => continue,
+            Some(_) => None,
+        };
+        kinds.insert(place, kind);
+        if let Some(next) = flows.get(&place) {
+            work.extend(next.iter().map(|&n| (n, kind)));
+        }
+    }
+    for (&(c, field), &first) in &eligible {
+        if let Some(&Some(e)) = kinds.get(&Place::Field(c, field)) {
+            if why && !first {
+                eprintln!("[ta-fields] {}.f{} can be read before its first store", classes.get(&c).and_then(|c| c.name.as_deref()).unwrap_or("?"), field);
+            }
+            facts.fields.insert((c, field), if first { TaLevel::Always(e) } else { TaLevel::Maybe(e) });
+        }
+    }
+    drop(flows);
+    drop(kinds);
     if ta_params_enabled() && wide_entries_enabled() {
         for f in &program.functions {
             if indirect.contains(&f.id.0)
@@ -12675,7 +12661,13 @@ fn infer_typed_array_facts(
                         let sl = lv(src.0);
                         let mut lower = |k: (u32, u32)| {
                             if let Some(cur) = next_fields.get_mut(&k) {
-                                *cur = cur.meet(sl);
+                                let met = cur.meet(sl);
+                                if log.is_some() && met == TaLevel::None && *cur != TaLevel::None {
+                                    eprintln!("[ta-fields] round {}: Class{}.f{} is no typed array for {} (v{})", rounds, k.0, k.1, f.name.as_deref().unwrap_or("?"), src.0);
+                                } else if why && met != *cur {
+                                    eprintln!("[ta-fields] round {}: {}.f{} {:?} -> {:?}: stored by {} (v{})", rounds, classes.get(&k.0).and_then(|c| c.name.as_deref()).unwrap_or("?"), k.1, cur, met, f.name.as_deref().unwrap_or("?"), src.0);
+                                }
+                                *cur = met;
                             }
                         };
                         match direct_only_class(&local_class, &classes, this_local, &fresh, obj.0, *cls, field.0) {
@@ -12713,6 +12705,9 @@ fn infer_typed_array_facts(
                             for (idx, p) in fps.iter().enumerate() {
                                 if let Some(cur) = tp.get_mut(p) {
                                     let al = argv.get(idx).map_or(TaLevel::Nullish, |&a| lv(a));
+                                    if why && matches!(al, TaLevel::Maybe(_)) && facts.params.get(&t).and_then(|ps| ps.get(p)).is_some_and(|had| !matches!(had, TaLevel::Maybe(_) | TaLevel::None)) {
+                                        eprintln!("[ta-fields] round {}: fn_{} parameter {} is {:?}: passed by {}", rounds, t, idx, al, f.name.as_deref().unwrap_or("?"));
+                                    }
                                     *cur = cur.meet(al);
                                 }
                             }
