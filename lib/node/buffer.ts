@@ -165,12 +165,13 @@ function base64DecodedLength(s: string): number {
   return (len * 3) >>> 2;
 }
 function decodeBytes(b: Uint8Array, enc: Encoding, start: number, end: number): string {
+  // utf16le, latin1 and ascii are read by the host straight from the view, as writeString writes them
+  if (enc === "utf16le") return host.readString(b, start, end, 1);
+  if (enc === "latin1") return host.readString(b, start, end, 2);
+  if (enc === "ascii") return host.readString(b, start, end, 3);
   const view = start === 0 && end === b.length ? b : b.subarray(start, end);
   switch (enc) {
     case "utf8": return decoder.decode(view);
-    case "latin1": { let s = ""; for (let i = 0; i < view.length; i++) s += String.fromCharCode(view[i]); return s; }
-    case "ascii": { let s = ""; for (let i = 0; i < view.length; i++) s += String.fromCharCode(view[i] & 127); return s; }
-    case "utf16le": { let s = ""; for (let i = 0; i + 1 < view.length; i += 2) s += String.fromCharCode(view[i] | (view[i + 1] << 8)); return s; }
     case "hex": { let s = ""; for (let i = 0; i < view.length; i++) { const v = view[i]; s += "0123456789abcdef"[v >> 4] + "0123456789abcdef"[v & 15]; } return s; }
     case "base64": case "base64url": {
       const table = enc === "base64" ? B64 : B64URL;

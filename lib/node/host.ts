@@ -87,6 +87,12 @@ export interface GarnetNodeHost {
   /** The bytes of `text` written into `view` at `offset`, at most `max`: kind 0 UTF-8 (whole characters),
    *  1 UTF-16LE (whole units), 2 Latin-1 (the low byte of each unit). Returns the count written. */
   writeString(text: string, view: Uint8Array, offset: number, max: number, kind: number): number;
+  /** The bytes [start, end) of `view` as a string, a code unit each: kind 1 UTF-16LE (whole units), 2 Latin-1,
+   *  3 ASCII (the low seven bits). */
+  readString(view: Uint8Array, start: number, end: number, kind: number): string;
+  /** Fills `view` with zeros and gives the whole pages of a large buffer back to the system: for scratch memory
+   *  that will not soon be as large again (its next writes fault the pages in anew). */
+  zeroPages(view: Uint8Array | Uint16Array | Uint32Array | Int32Array | Float64Array): void;
   /** Object.create for a library object: a prototype chain that reaches a class with fields is a TypeError. */
   createObject(proto: object | null): object;
   /** Object.setPrototypeOf for a library object: a class instance, a class prototype or a chain to a class with fields is a TypeError. */

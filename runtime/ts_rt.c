@@ -403,7 +403,10 @@ typedef struct gc_block {
   uint32_t cursor;     /* next candidate cell offset */
   uint32_t live;       /* marked bytes (payload blocks) */
   uint32_t next;       /* class list, free list or large list: block index + 1 */
-  uint32_t prev;       /* large list back link */
+  union {
+    uint32_t prev;     /* large list back link */
+    uint32_t bits_due; /* a small cell block: the cells handed out whose bits are not written yet (gc_bits_note), or 0 */
+  };
   uint32_t nblocks;    /* large run length in blocks */
   uint32_t slack;      /* large run: its blocks' bytes past the request (below one block) */
 } gc_block;
@@ -430,6 +433,7 @@ static uint64_t* g_cage_alloc_bits = NULL;
 static int g_alloc_bits_pending = 0;  /* allocations tracked before the last switch off */
 static uint32_t* g_alloc_dirty = NULL;     /* cell blocks allocated into since the last collection */
 static size_t g_alloc_dirty_len = 0, g_alloc_dirty_cap = 0;
+static size_t g_alloc_dirty_written = 0;   /* of the list, the blocks whose late bits are written (gc_bits_write_due) */
 static uint32_t g_free_blocks = 0;        /* single free blocks (index + 1) */
 static uint32_t g_large_head = 0;         /* large runs (index + 1) */
 static uint32_t g_payload_epoch = 1;
@@ -609,6 +613,17 @@ static void gc_alloc_bits_fill(const char* lo, const char* hi){
   for (uint32_t i = w0 + 1u; i < w1; i++) w[i] = ~(uint64_t)0;
   w[w1] |= last;
 }
+/* ---- Bits written late ----
+   The two bitmaps are read by a collection, by the allocator in a block a collection has been over, and at an
+   isolate's end. Until one of those, a block taken since the last collection is one run from its start, and
+   it notes where its cells end (`bits_due`: the end in granules << 2, with 2 in a block of old cells, whose
+   mark bits are due too, and 1) where every closed run wrote its bits. A program that never collects writes
+   none: the two bitmaps are a thirty-second of its heap. gc_alloc_count_all, which whatever reads the bits
+   calls first, has them written (gc_bits_write_due). */
+#define GC_BITS_DUE_OLD 2u
+static inline void gc_bits_note(gc_block* b, uint32_t end){
+  b->bits_due = ((end >> GC_GRANULE_SHIFT) << 2) | (b->bits_due & 3u);
+}
 /* A cell block the allocator hands a run from: its bits are settled after
    the next collection (alloc = alloc & marks: the dead young cells go). The
    list is kept whether or not the bits are (a few words per collection), so
@@ -636,7 +651,7 @@ static void gc_alloc_bits_settle(void){
     uint64_t* ab = gc_alloc_bits(bi); const uint64_t* bm = gc_block_bitmap(bi);
     for (uint32_t w = 0; w < GC_BLOCK_BITMAP_WORDS; w++) ab[w] &= bm[w];
   }
-  g_alloc_dirty_len = 0;
+  g_alloc_dirty_len = 0; g_alloc_dirty_written = 0;
   for (int cls = 0; cls < g_pclass_n; cls++){
     for (unsigned fam = 0; fam < GC_RUN_PAYLOAD; fam++){
       gc_pclass* c = &g_run_classes[fam][cls];
@@ -757,6 +772,27 @@ static uint32_t gc_block_take(void){
   if (g_region_mode) iso->region_blocks_used++;
   return bi;
 }
+/* A payload block, the fresh ones from batches of their own: a payload of an old owner gets its mark bit at
+   once (gc_payload_alloc), and a page of the bitmap covers sixteen blocks. Among the cells' blocks, whose
+   bits are written late, every eighth block being a payload block kept the whole bitmap resident. */
+#define GC_PAYLOAD_BLOCK_BATCH 32u
+static uint32_t gc_payload_block_take(void){
+  if (!g_cage_base) gc_cage_init();
+  ts_iso_full* iso = ISO();
+  if (iso->fresh_payload_lo == iso->fresh_payload_hi){
+    pthread_mutex_lock(&g_cage_lock);
+    int reuse = g_free_blocks || g_global_free_blocks || g_global_fresh_blocks || g_cage_frontier + GC_PAYLOAD_BLOCK_BATCH > g_cage_blocks;
+    if (!reuse){
+      iso->fresh_payload_lo = gc_cage_frontier_take_locked(GC_PAYLOAD_BLOCK_BATCH);
+      iso->fresh_payload_hi = iso->fresh_payload_lo + GC_PAYLOAD_BLOCK_BATCH;
+    }
+    pthread_mutex_unlock(&g_cage_lock);
+    if (reuse) return gc_block_take();
+  }
+  g_block_take_fresh = 1;
+  if (g_region_mode) iso->region_blocks_used++;
+  return iso->fresh_payload_lo++;
+}
 #else
 static uint32_t gc_cage_frontier_take(uint32_t n){
   if (TS_RT_UNLIKELY(g_region_mode)) return gc_region_take(n);
@@ -789,6 +825,23 @@ static uint32_t gc_block_take(void){
   }
   g_block_take_fresh = 1;
   return gc_cage_frontier_take(1u);
+}
+/* A payload block, the fresh ones from batches of their own: a payload of an old owner gets its mark bit at
+   once (gc_payload_alloc), and a page of the bitmap covers sixteen blocks. Among the cells' blocks, whose
+   bits are written late, every eighth block being a payload block kept the whole bitmap resident. */
+#define GC_PAYLOAD_BLOCK_BATCH 32u
+static uint32_t g_fresh_payload_lo = 0, g_fresh_payload_hi = 0;
+static uint32_t gc_payload_block_take(void){
+  if (TS_RT_UNLIKELY(g_region_mode)) return gc_block_take();
+  if (g_fresh_payload_lo == g_fresh_payload_hi){
+    if (g_free_blocks) return gc_block_take();
+    if (!g_cage_base) gc_cage_init();
+    if (g_cage_frontier + GC_PAYLOAD_BLOCK_BATCH > g_cage_blocks) return gc_block_take();
+    g_fresh_payload_lo = gc_cage_frontier_take(GC_PAYLOAD_BLOCK_BATCH);
+    g_fresh_payload_hi = g_fresh_payload_lo + GC_PAYLOAD_BLOCK_BATCH;
+  }
+  g_block_take_fresh = 1;
+  return g_fresh_payload_lo++;
 }
 #endif
 /* The next run of unmarked cells of block `bi` at or after its cursor, or 0.
@@ -888,7 +941,7 @@ static char* gc_space_refill_z(gc_pclass* classes, uint8_t state, unsigned cls, 
     c->scan = b->next;
   }
   c->scan_prev = 0;
-  uint32_t bi = gc_block_take();
+  uint32_t bi = state == GC_BLK_PAYLOAD ? gc_payload_block_take() : gc_block_take();
 #if TS_ISO_MODE
   if (state == GC_BLK_CELL && (classes == g_cclass_old || classes == g_cclass_old_sized)){
     __atomic_store_n(&g_cage_block_owner[bi], ISO()->iso_id | GC_BLK_OLD_ONLY_BIT, __ATOMIC_RELEASE);
@@ -905,6 +958,7 @@ static char* gc_space_refill_z(gc_pclass* classes, uint8_t state, unsigned cls, 
     memset(gc_block_bitmap(bi), 0, sizeof(uint64_t) * GC_BLOCK_BITMAP_WORDS);
   }
   b->state = state; b->cls = (uint8_t)cls; b->epoch = g_payload_epoch;
+  if (state == GC_BLK_CELL) b->bits_due = classes == g_cclass_old || classes == g_cclass_old_sized ? 1u | GC_BITS_DUE_OLD : 1u;
   /* new blocks join the head of the class list; c->scan is already 0 and bi is fully handed out */
   b->next = c->head; c->head = bi + 1u;
   uint32_t ncells = (uint32_t)(GC_BLOCK_BYTES / size);
@@ -954,6 +1008,22 @@ static void gc_mark_bits_fill_run(uint32_t bi, unsigned cls, uint32_t g0, uint32
     mask = ~(uint64_t)0;
   }
   g_blocks[bi].live += count * g_pclass_size[cls];
+}
+/* Writes the bits the blocks taken since the last collection note as due. A block is written once: a run
+   closed in it after that writes its own. */
+static void gc_bits_write_due(void){
+  for (size_t i = g_alloc_dirty_written; i < g_alloc_dirty_len; i++){
+    uint32_t bi = g_alloc_dirty[i];
+    gc_block* b = &g_blocks[bi];
+    if (b->state != GC_BLK_CELL || !b->bits_due) continue;
+    uint32_t end = b->bits_due >> 2;
+    int old = (b->bits_due & GC_BITS_DUE_OLD) != 0;
+    b->bits_due = 0;
+    if (!end) continue;
+    if (old) gc_mark_bits_fill_run(bi, b->cls, 0, end);
+    if (g_conservative_roots){ const char* base = gc_block_base(bi); gc_alloc_bits_fill(base, base + ((size_t)end << GC_GRANULE_SHIFT)); }
+  }
+  g_alloc_dirty_written = g_alloc_dirty_len;
 }
 /* ---- the runs the classes hand out (docs/arena_design.md) ----
    An arena keeps what was allocated without tracing it, so it must know where the young cells and
@@ -2473,9 +2543,14 @@ static void gc_old_class_close(gc_pclass* c, unsigned cls){
   if (c->acc == c->ptr) return;
   size_t bytes = (size_t)(c->ptr - c->acc);
   uintptr_t off = (uintptr_t)(c->acc - g_cage_base);
-  uint32_t g0 = (uint32_t)((off & (GC_BLOCK_BYTES - 1u)) >> GC_GRANULE_SHIFT);
-  gc_mark_bits_fill_run((uint32_t)(off >> GC_BLOCK_SHIFT), cls, g0, g0 + (uint32_t)(bytes >> GC_GRANULE_SHIFT));
-  if (g_conservative_roots) gc_alloc_bits_fill(c->acc, c->ptr);
+  uint32_t bi = (uint32_t)(off >> GC_BLOCK_SHIFT), in = (uint32_t)(off & (GC_BLOCK_BYTES - 1u));
+  gc_block* b = &g_blocks[bi];
+  if (b->bits_due) gc_bits_note(b, in + (uint32_t)bytes);
+  else {
+    uint32_t g0 = in >> GC_GRANULE_SHIFT;
+    gc_mark_bits_fill_run(bi, cls, g0, g0 + (uint32_t)(bytes >> GC_GRANULE_SHIFT));
+    if (g_conservative_roots) gc_alloc_bits_fill(c->acc, c->ptr);
+  }
   g_old_bytes += bytes;
   g_heap_bytes += bytes;
   c->acc = c->ptr;
@@ -2593,12 +2668,15 @@ static inline void gc_account_alloc(size_t sz, size_t cap){
    counts every class first and makes every class's next allocation set its limit anew. The debug
    modes (zap, protect, ASan, the statistics build, conservative roots, the stack check) put every
    allocation through the slow path, so a collection comes at the same allocation as before. */
-/* The class's cells handed out in its run since acc closed: their allocation bits, their bytes
-   pending, the grant spent by them. */
+/* The class's cells handed out in its run since acc closed: their allocation bits (or where they end, until
+   the bits are written), their bytes pending, the grant spent by them. */
 static inline void gc_young_class_close(gc_pclass* c){
   if (c->acc && c->ptr > c->acc){
     size_t bytes = (size_t)(c->ptr - c->acc);
-    if (g_conservative_roots) gc_alloc_bits_fill(c->acc, c->ptr);
+    uintptr_t off = (uintptr_t)(c->acc - g_cage_base);
+    gc_block* b = &g_blocks[off >> GC_BLOCK_SHIFT];
+    if (b->bits_due) gc_bits_note(b, (uint32_t)(off & (GC_BLOCK_BYTES - 1u)) + (uint32_t)bytes);
+    else if (g_conservative_roots) gc_alloc_bits_fill(c->acc, c->ptr);
     c->pend += bytes;
     c->allow = c->allow > bytes ? c->allow - bytes : 0u;
   }
@@ -2623,6 +2701,7 @@ static void gc_alloc_count_all(void){
     gc_young_class_count(&g_cclass[cls], (unsigned)cls);
     gc_young_class_count(&g_cclass_sized[cls], (unsigned)cls);
   }
+  gc_bits_write_due();
 }
 /* every cell class's next allocation through the slow path (the counters restarted, or a budget
    crossed elsewhere: a payload's, a debug mode switched on) */
@@ -10892,7 +10971,7 @@ static void gc_cells_sweep_old(void){
   }
 }
 /* Tests: log every young cell (the probe below needs them). */
-void ts_gc_debug_log_young(void){ gc_old_count_all(); g_young_log_kinds = ~0u; g_alloc_every_slow = 1; gc_alloc_limits_force(); }
+void ts_gc_debug_log_young(void){ gc_alloc_count_all(); g_young_log_kinds = ~0u; g_alloc_every_slow = 1; gc_alloc_limits_force(); }
 /* Tests: does `v` still name an allocated cell? A stale reference keeps the
    address of a freed cell; the cell space knows it is free (no mark bit,
    and not a young cell of this cycle). Needs ts_gc_debug_log_young. */
@@ -10902,7 +10981,7 @@ int ts_gc_debug_cell_live(tsv v){
   if (gc_payload_outside_heap(payload)) return 1;   /* a stack or static cell */
   char* p = (char*)(uintptr_t)payload;
   if (!gc_payload_in_cage(p)) return 0;
-  gc_old_count_all();
+  gc_alloc_count_all();
   for (size_t i = 0; i < g_young_log_len; i++) if ((char*)g_young_log[i] == p) return 1;
   gc_block* b = gc_cell_block((ts_gc_header*)p);
   int bit = b->state == GC_BLK_LARGE_CELL ? b->mark != 0
@@ -10976,6 +11055,7 @@ static void g0_dump(FILE* out){
   static const char* minor_phases[6] = { "mark", "weak", "remset_reset", "unpooled_sweep", "nursery_sweep", "rewrite_rest" };
   static const char* full_phases[6] = { "mark", "weak", "remset_reset", "old_sweep", "young_sweep", "rewrite_rest" };
   if (g0_fates_on() && g_cage_base){
+    gc_alloc_count_all();   /* the bits of the cells allocated since the last collection */
     for (int cls = 0; cls < g_pclass_n; cls++)
       for (int set = 0; set < GC_RUN_PAYLOAD; set++){
         gc_pclass_merge_full(&g_run_classes[set][cls], set < 2);
@@ -33725,6 +33805,7 @@ typedef struct worker_start { int id, to_parent, from_parent, shared; uint32_t y
    live cell of the parent old: ts_worker_fork_ex): the region, a run of blocks mapped shared at its cage
    address, which the parent keeps as GC_BLK_REGION; the shape ids partitioned. */
 static void worker_shared_prepare(worker_start* s){
+  gc_alloc_count_all();   /* the child abandons this process's cursors and its list of blocks: what bits are due there are written now */
   uint32_t mb = env_u32("TSAOT_SHARED_REGION_MB", 512u);
   uint32_t nblocks = (uint32_t)(((size_t)mb << 20) >> GC_BLOCK_SHIFT);
   if (!nblocks) nblocks = 1u;
@@ -33815,7 +33896,7 @@ static void worker_child_run(const worker_start* s, tsv entry, tsv data, int ftr
       for (int cls = 0; cls < GC_PAYLOAD_NCLASS; cls++){
         for (unsigned fam = 0; fam < GC_RUN_FAMILIES; fam++) g_run_classes[fam][cls] = (gc_pclass){0};
       }
-      g_free_blocks = 0; g_large_head = 0; g_large_cell_head = 0; g_alloc_dirty_len = 0;
+      g_free_blocks = 0; g_large_head = 0; g_large_cell_head = 0; g_alloc_dirty_len = 0; g_alloc_dirty_written = 0;
       g_runs_len = 0; memset(g_run_cur, 0, sizeof g_run_cur); g_arena_depth = 0;
       g_next_shape = child_shape_lo; g_shape_limit = child_shape_hi; g_shape_ranges_end = 0;
       g_shared_workers_alive = 0; g_shape_log_len = 0; g_prefork_frozen_len = 0; g_compact_ext_log_len = 0;
@@ -36321,13 +36402,16 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
     iso->large_head = 0;
     ts_iso_release_block_list_locked(iso->free_blocks, 0);
     iso->free_blocks = 0;
-    for (uint32_t bi = iso->fresh_blocks_lo; bi < iso->fresh_blocks_hi; bi++){
-      g_blocks[bi].state = GC_BLK_FREE;
-      __atomic_store_n(&g_cage_block_owner[bi], 0u, __ATOMIC_RELEASE);
-      g_blocks[bi].next = g_global_fresh_blocks;
-      g_global_fresh_blocks = bi + 1u;
-    }
+    const uint32_t fresh[2][2] = { { iso->fresh_blocks_lo, iso->fresh_blocks_hi }, { iso->fresh_payload_lo, iso->fresh_payload_hi } };
+    for (int k = 0; k < 2; k++)
+      for (uint32_t bi = fresh[k][0]; bi < fresh[k][1]; bi++){
+        g_blocks[bi].state = GC_BLK_FREE;
+        __atomic_store_n(&g_cage_block_owner[bi], 0u, __ATOMIC_RELEASE);
+        g_blocks[bi].next = g_global_fresh_blocks;
+        g_global_fresh_blocks = bi + 1u;
+      }
     iso->fresh_blocks_lo = iso->fresh_blocks_hi = 0;
+    iso->fresh_payload_lo = iso->fresh_payload_hi = 0;
     pthread_mutex_unlock(&g_cage_lock);
   }
 

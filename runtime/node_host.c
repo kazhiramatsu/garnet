@@ -45,9 +45,12 @@ static char** nh_argv;
    made for it: statKind, readdirEntries, and readFileUtf8 and realpath given their `cached` argument,
    which node:fs never passes (a file the program writes and reads back through node:fs is read from the
    disk). An answer is kept as first given: the caller's contract is a run whose files do not change,
-   and only an answer that is the path's own is kept (nh_vfs_keeps_errno). A slot is claimed by a
-   compare-and-swap and published by one store; nothing is removed. A caller never takes a slot for its
-   own answer: one of the same key may hold another process's (a directory it could not open). */
+   and only an answer that is the path's own is kept (nh_vfs_keeps_errno). An answer is written whole
+   into the arena, then published by a compare-and-swap of its offset into an empty slot; nothing is
+   removed. The slots are four bytes each, for a hash spreads a run's few hundred answers over every page
+   of the table: with the answers in the slots themselves each run touched 4 MB for them. A caller never
+   takes an entry for its own answer: one of the same key may hold another process's (a directory it
+   could not open). */
 enum {
   NH_VFS_STAT_F = 1,
   NH_VFS_STAT_L = 2,
@@ -66,23 +69,27 @@ enum {
 #define NH_VFS_HAS_OTHER   0x80000000u   /* bit 31 of hdr[2] (ns): dir contains a non-REG/DIR/LNK entry */
 #define NH_VFS_HAS_NON_ASCII 0x40000000u /* bit 30 of hdr[2] (ns): dir contains a non-ASCII entry name */
 #define NH_VFS_NS_MASK     0x3FFFFFFFu
-#define NH_VFS_SPIN_MAX    4096u
 
 typedef struct {
-  uint32_t state;    /* atomic: 0=empty, 1=writing, 2=published */
-  uint32_t op_klen;  /* (op << 24) | (klen & 0xFFFFFFu) */
   uint64_t hash;
-  uint32_t key_off;
-  uint32_t val_off;
+  uint32_t op_klen;  /* (op << 24) | (klen & 0xFFFFFFu) */
+  uint32_t val_off;  /* the value's bytes (region offset), 0 where val_len is the whole answer */
   uint32_t val_len;
-  uint32_t _pad;
-} nh_vfs_slot;
+  char key[];        /* klen bytes */
+} nh_vfs_entry;
+
+/* A slot: 0 where empty, or an entry's offset in units of 8 bytes under the top bits of its hash, which
+   tell most entries of other keys apart without reading them. */
+#define NH_VFS_OFF_BITS    23u
+#define NH_VFS_OFF_MASK    ((1u << NH_VFS_OFF_BITS) - 1u)
+_Static_assert(NH_VFS_TOTAL_BYTES <= (8u << NH_VFS_OFF_BITS), "an entry's offset fits a slot");
+#define NH_VFS_TAG(h)      ((uint32_t)((h) >> (32u + NH_VFS_OFF_BITS)) << NH_VFS_OFF_BITS)
 
 typedef struct {
   uint32_t arena_pos; /* atomic bump cursor inside mapped region */
   uint32_t arena_end;
   uint32_t _pad0, _pad1;
-  nh_vfs_slot slots[NH_VFS_SLOTS];
+  uint32_t slots[NH_VFS_SLOTS];   /* atomic */
 } nh_vfs_region;
 
 static nh_vfs_region* g_vfs = NULL;
@@ -110,66 +117,54 @@ static uint32_t nh_vfs_alloc(uint32_t bytes){
       return pos;
   }
 }
-/* A slot being written is published a few instructions later. A writer that died between the two (a
-   worker terminated) leaves it so for good, and a reader waiting on it would hang with it: past the
-   bound the slot is passed over, and the system is asked as for a path not cached. */
-static uint32_t nh_vfs_settle(const nh_vfs_slot* s, uint32_t st){
-  for (uint32_t spin = 0; st == 1u && spin < NH_VFS_SPIN_MAX; spin++) st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
-  return st;
+static inline const nh_vfs_entry* nh_vfs_entry_of(uint32_t slot, uint32_t tag, uint32_t op_klen, const char* key, uint32_t klen, uint64_t h){
+  if ((slot & ~NH_VFS_OFF_MASK) != tag) return NULL;
+  const nh_vfs_entry* e = (const nh_vfs_entry*)((const char*)g_vfs + ((size_t)(slot & NH_VFS_OFF_MASK) << 3));
+  return e->hash == h && e->op_klen == op_klen && memcmp(e->key, key, klen) == 0 ? e : NULL;
 }
-static const nh_vfs_slot* nh_vfs_find(uint8_t op, const char* key, uint32_t klen, uint64_t h){
+static const nh_vfs_entry* nh_vfs_find(uint8_t op, const char* key, uint32_t klen, uint64_t h){
   if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return NULL;
-  uint32_t op_klen = ((uint32_t)op << 24) | klen;
-  const char* base = (const char*)g_vfs;
+  uint32_t op_klen = ((uint32_t)op << 24) | klen, tag = NH_VFS_TAG(h);
   uint32_t idx = (uint32_t)h & NH_VFS_SLOT_MASK;
   for (uint32_t step = 0; step < NH_VFS_PROBE_MAX; step++){
-    nh_vfs_slot* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
-    uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
-    if (st == 0u) return NULL;
-    if (nh_vfs_settle(s, st) != 2u) continue;
-    if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return s;
+    uint32_t slot = __atomic_load_n(&g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK], __ATOMIC_ACQUIRE);
+    if (!slot) return NULL;
+    const nh_vfs_entry* e = nh_vfs_entry_of(slot, tag, op_klen, key, klen, h);
+    if (e) return e;
   }
   return NULL;
 }
 /* Keeps an answer for `key` unless one is kept already: the bytes `val` (`vlen` > 0), or the number
-   `immediate_len` alone. The key and the value are copied when a free slot is first seen, so a full
-   window of slots costs the region nothing. */
+   `immediate_len` alone. The entry is written when a free slot is first seen, so a full window of slots
+   costs the region nothing; one that loses the slot to an entry of the same key stays in the arena unused. */
 static void nh_vfs_put(uint8_t op, const char* key, uint32_t klen, uint64_t h,
                        const void* val, uint32_t vlen, uint32_t immediate_len){
   if (!g_vfs_enabled || !g_vfs || klen > 0xFFFFFFu) return;
-  uint32_t op_klen = ((uint32_t)op << 24) | klen;
-  char* base = (char*)g_vfs;
-  uint32_t key_off = 0, val_off = 0, out_len = immediate_len;
+  uint32_t op_klen = ((uint32_t)op << 24) | klen, tag = NH_VFS_TAG(h);
   uint32_t idx = (uint32_t)h & NH_VFS_SLOT_MASK;
+  uint32_t mine = 0;
   for (uint32_t step = 0; step < NH_VFS_PROBE_MAX; step++){
-    nh_vfs_slot* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
-    uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
-    if (st == 0u){
-      if (!key_off){
-        key_off = nh_vfs_alloc(klen ? klen : 1u);
-        if (!key_off) return;
-        memcpy(base + key_off, key, klen);
-        if (val && vlen > 0){
-          val_off = nh_vfs_alloc(vlen);
-          if (!val_off) return;
-          memcpy(base + val_off, val, vlen);
-          out_len = vlen;
-        }
+    uint32_t* s = &g_vfs->slots[(idx + step) & NH_VFS_SLOT_MASK];
+    uint32_t slot = __atomic_load_n(s, __ATOMIC_ACQUIRE);
+    if (!slot){
+      if (!mine){
+        uint32_t has_val = val && vlen > 0;
+        uint32_t head = ((uint32_t)offsetof(nh_vfs_entry, key) + klen + 7u) & ~7u;
+        if (has_val && vlen > NH_VFS_TOTAL_BYTES) return;
+        uint32_t off = nh_vfs_alloc(head + (has_val ? vlen : 0u));
+        if (!off) return;
+        nh_vfs_entry* e = (nh_vfs_entry*)((char*)g_vfs + off);
+        e->hash = h; e->op_klen = op_klen;
+        memcpy(e->key, key, klen);
+        if (has_val){
+          e->val_off = off + head; e->val_len = vlen;
+          memcpy((char*)g_vfs + off + head, val, vlen);
+        } else { e->val_off = 0; e->val_len = immediate_len; }
+        mine = (off >> 3) | tag;
       }
-      uint32_t expect = 0u;
-      if (__atomic_compare_exchange_n(&s->state, &expect, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)){
-        s->op_klen = op_klen;
-        s->hash = h;
-        s->key_off = key_off;
-        s->val_off = val_off;
-        s->val_len = out_len;
-        __atomic_store_n(&s->state, 2u, __ATOMIC_RELEASE);
-        return;
-      }
-      st = expect;
+      if (__atomic_compare_exchange_n(s, &slot, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     }
-    if (nh_vfs_settle(s, st) != 2u) continue;
-    if (s->hash == h && s->op_klen == op_klen && memcmp(base + s->key_off, key, klen) == 0) return;
+    if (nh_vfs_entry_of(slot, tag, op_klen, key, klen, h)) return;
   }
 }
 /* Whether a failed call's errno is the path's own answer (it names nothing, or nothing this run's
@@ -227,7 +222,7 @@ static int nh_vfs_stat_from_parent(const char* path, uint32_t plen, int follow, 
   if (blen == 0u || (blen == 1u && base[0] == '.') || (blen == 2u && base[0] == '.' && base[1] == '.')) return 0;
   uint32_t dlen = slash == 0u ? 1u : slash;
   uint64_t dh = nh_vfs_hash(NH_VFS_READDIR, path, dlen);
-  const nh_vfs_slot* ds = nh_vfs_find(NH_VFS_READDIR, path, dlen, dh);
+  const nh_vfs_entry* ds = nh_vfs_find(NH_VFS_READDIR, path, dlen, dh);
   if (!ds || ds->val_len == NH_VFS_FOREIGN || ds->val_len == NH_VFS_UNREADABLE) return 0;
   if (ds->val_len == NH_VFS_MISSING){ *out_kind = 0; return 1; }
   if (ds->val_len < 12u) return 0;
@@ -279,7 +274,7 @@ static int nh_stat_kind_raw(const char* path, uint32_t plen, int follow){
   uint64_t h = 0;
   if (g_vfs_enabled){
     h = nh_vfs_hash(op, path, plen);
-    const nh_vfs_slot* s = nh_vfs_find(op, path, plen, h);
+    const nh_vfs_entry* s = nh_vfs_find(op, path, plen, h);
     if (s) return (int)s->val_len;
     int pkind = 0;
     if (nh_vfs_stat_from_parent(path, plen, follow, &pkind)){
@@ -450,7 +445,7 @@ static tsv nh_read_file_utf8(tsv* a, int n){
     if (nh_is_json_path(path, plen)){
       cache_json = 1;
       vh = nh_vfs_hash(NH_VFS_FILE_SM, path, plen);
-      const nh_vfs_slot* s = nh_vfs_find(NH_VFS_FILE_SM, path, plen, vh);
+      const nh_vfs_entry* s = nh_vfs_find(NH_VFS_FILE_SM, path, plen, vh);
       if (s){
         free(owned);
         if (s->val_len == NH_VFS_MISSING){ nh_last_errno = ENOENT; return TS_UNDEFINED; }
@@ -467,7 +462,7 @@ static tsv nh_read_file_utf8(tsv* a, int n){
     } else {
       cache_miss = 1;
       vh = nh_vfs_hash(NH_VFS_STAT_F, path, plen);
-      const nh_vfs_slot* ss = nh_vfs_find(NH_VFS_STAT_F, path, plen, vh);
+      const nh_vfs_entry* ss = nh_vfs_find(NH_VFS_STAT_F, path, plen, vh);
       if (ss && (ss->val_len == 0u || ss->val_len == 2u)){
         free(owned);
         nh_last_errno = ss->val_len == 2u ? EISDIR : ENOENT;
@@ -676,7 +671,7 @@ static tsv nh_file_size(tsv* a, int n){
   uint64_t fh = 0;
   if (g_vfs_enabled){
     fh = nh_vfs_hash(NH_VFS_FILESIZE, path, plen);
-    const nh_vfs_slot* fs = nh_vfs_find(NH_VFS_FILESIZE, path, plen, fh);
+    const nh_vfs_entry* fs = nh_vfs_find(NH_VFS_FILESIZE, path, plen, fh);
     if (fs){
       free(owned);
       return ts_num((double)fs->val_len);
@@ -787,7 +782,7 @@ static int nh_readdir_fetch_packed(const char* path, uint32_t plen,
   uint64_t vh = 0;
   if (g_vfs_enabled){
     vh = nh_vfs_hash(NH_VFS_READDIR, path, plen);
-    const nh_vfs_slot* s = nh_vfs_find(NH_VFS_READDIR, path, plen, vh);
+    const nh_vfs_entry* s = nh_vfs_find(NH_VFS_READDIR, path, plen, vh);
     if (s){
       if (s->val_len == NH_VFS_MISSING || s->val_len == NH_VFS_UNREADABLE) return 0;
       if (s->val_len == NH_VFS_FOREIGN) return 2;
@@ -1308,7 +1303,7 @@ static tsv nh_realpath(tsv* a, int n){
   if (cached){
     plen = (uint32_t)strlen(p);
     vh = nh_vfs_hash(NH_VFS_REALPATH, p, plen);
-    const nh_vfs_slot* s = nh_vfs_find(NH_VFS_REALPATH, p, plen, vh);
+    const nh_vfs_entry* s = nh_vfs_find(NH_VFS_REALPATH, p, plen, vh);
     if (s){
       free(owned);
       if (s->val_len == NH_VFS_MISSING){ nh_last_errno = ENOENT; return TS_UNDEFINED; }
@@ -2686,6 +2681,64 @@ static tsv nh_write_string(tsv* a, int n){
   }
   return ts_num((double)w);
 }
+/* readString(view, start, end, kind): the bytes [start, end) of the Uint8Array `view` as a string of one code
+   unit each: UTF-16LE (kind 1: whole units, an odd last byte left out), Latin-1 (kind 2) or ASCII (kind 3: the
+   low seven bits). Buffer.prototype.toString stands on it for these encodings. */
+static tsv nh_read_string(tsv* a, int n){
+  tsv view = nh_arg(a, n, 0);
+  if (!ts_is_typed_array(view)) ts_throw_type_error_msg("readString: the source must be a Uint8Array");
+  const ts_typedarray* t = (const ts_typedarray*)ts_ptr(view);
+  double sd = nh_num(a, n, 1, 0), ed = nh_num(a, n, 2, (double)t->length);
+  int kind = (int)nh_num(a, n, 3, 0);
+  uint32_t start = sd > 0 ? (sd < (double)t->length ? (uint32_t)sd : t->length) : 0u;
+  uint32_t end = ed > 0 ? (ed < (double)t->length ? (uint32_t)ed : t->length) : 0u;
+  uint32_t len = end > start ? end - start : 0u;
+  const uint8_t* b = t->data + start;
+  uint32_t units = kind == 1 ? len / 2u : len;
+  if (units == 0u) return ts_new_string("", 0);
+  ts_gc_root(&view);   /* the string's cell is made while `b` is read */
+  tsv s;
+  if (kind == 1 && ((uintptr_t)b & 1u) == 0) s = ts_string_from_code_units((const uint16_t*)(const void*)b, units);
+  else {
+    uint16_t local[256];
+    uint16_t* u = units <= 256u ? local : (uint16_t*)malloc((size_t)units * sizeof(uint16_t));
+    if (!u) ts_abort_msg("out of memory decoding a buffer");
+    if (kind == 1) memcpy(u, b, (size_t)units * 2u);
+    else { uint16_t mask = kind == 3 ? 0x7Fu : 0xFFu; for (uint32_t i = 0; i < units; i++) u[i] = b[i] & mask; }
+    s = ts_string_from_code_units(u, units);
+    if (u != local) free(u);
+  }
+  ts_gc_unroot(1);
+  return s;
+}
+/* zeroPages(view): `view.fill(0)`, whose whole pages go back to the system where the buffer has pages of its own
+   (TS_AB_MAPPED_MIN bytes or more): for scratch memory that was as large as it is once, a compiler's copy of its
+   largest source. Each page costs a fault when it is next touched, so memory that is filled and written over
+   again and again wants `fill`. */
+static tsv nh_zero_pages(tsv* a, int n){
+  tsv view = nh_arg(a, n, 0);
+  if (!ts_is_typed_array(view)) ts_throw_type_error_msg("zeroPages: the argument must be a typed array");
+  ts_typedarray* t = (ts_typedarray*)ts_ptr(view);
+  uint8_t* lo = t->data; size_t len = (size_t)t->length * g_ta_size[t->elem];
+  if (len == 0) return TS_UNDEFINED;
+  const ts_arraybuffer* b = (const ts_arraybuffer*)ts_ptr(t->buffer);
+  if (b->mapped && !b->shared){
+    size_t page = (size_t)getpagesize();
+    uint8_t* hi = lo + len;
+    uint8_t* from = (uint8_t*)(((uintptr_t)lo + page - 1u) & ~(uintptr_t)(page - 1u));
+    uint8_t* to = (uint8_t*)((uintptr_t)hi & ~(uintptr_t)(page - 1u));
+    if (to > from){
+      /* fresh zero pages in place of the old ones: MADV_DONTNEED keeps the contents on Darwin */
+      if (mmap(from, (size_t)(to - from), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
+        ts_abort_msg("out of memory replacing a buffer's pages");
+      memset(lo, 0, (size_t)(from - lo));
+      memset(to, 0, (size_t)(hi - to));
+      return TS_UNDEFINED;
+    }
+  }
+  memset(lo, 0, len);
+  return TS_UNDEFINED;
+}
 static void nh_method(tsv host, const char* name, ts_code code, int arity){
   ts_gc_root(&host); tsv fn = ts_make_fn_t(code, NULL, 0, 0); ts_gc_root(&fn);
   ts_set_fn_meta(fn, (uint32_t)arity, name); ts_set_cstr(host, name, fn); ts_gc_unroot(2);
@@ -2771,6 +2824,8 @@ static void ts_garnet_node_global_init(tsv global){
   nh_method(host, "hash", nh_hash, 2);
   nh_method(host, "createObject", nh_object_create, 1);
   nh_method(host, "writeString", nh_write_string, 5);
+  nh_method(host, "readString", nh_read_string, 4);
+  nh_method(host, "zeroPages", nh_zero_pages, 1);
   nh_method(host, "relink", nh_relink, 2);
   nh_method(host, "inspect", nh_inspect, 1);
   nh_method(host, "atExit", nh_at_exit, 1);

@@ -187,11 +187,12 @@ typedef struct ts_iso_full {
   uint32_t shared_workers_alive;
   int alloc_bits_pending;
   uint32_t* alloc_dirty;
-  size_t alloc_dirty_len, alloc_dirty_cap;
+  size_t alloc_dirty_len, alloc_dirty_cap, alloc_dirty_written;
   uint32_t free_blocks;
   uint32_t free_blocks_n;
   uint32_t fresh_blocks_lo;
   uint32_t fresh_blocks_hi;
+  uint32_t fresh_payload_lo, fresh_payload_hi;   /* the same for the payload blocks (gc_payload_block_take) */
   int block_take_fresh;
   uint32_t large_head;
   uint32_t large_cell_head;
@@ -460,6 +461,7 @@ typedef struct ts_iso_full {
 #define g_alloc_dirty (ISO()->alloc_dirty)
 #define g_alloc_dirty_len (ISO()->alloc_dirty_len)
 #define g_alloc_dirty_cap (ISO()->alloc_dirty_cap)
+#define g_alloc_dirty_written (ISO()->alloc_dirty_written)
 #define g_free_blocks (ISO()->free_blocks)
 #define g_block_take_fresh (ISO()->block_take_fresh)
 #define g_large_head (ISO()->large_head)
