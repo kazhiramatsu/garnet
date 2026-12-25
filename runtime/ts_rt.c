@@ -3633,6 +3633,10 @@ static void typed_this_raise(const char* what){
   g_typed_slow |= TS_TYPED_SLOW_THIS;
 }
 void ts_foreign_this_seen(void){ typed_slow_raise("a class method ran with a foreign this"); }
+/* `C.prototype` read as a value: TypeScript types it C, so `proto.m()` calls the method with a `this` of no layout. */
+void ts_class_prototype_seen(void){
+  if (!(g_typed_slow & TS_TYPED_SLOW_THIS)) typed_this_raise("a class's prototype object read as a value");
+}
 static void typed_slow_check_relink(tsv obj, tsv proto);
 static void typed_slow_check_borrow(tsv fn, tsv thisArg);
 static void struct_methods_collect_ex(tsv proto, int known_struct);
@@ -5154,6 +5158,8 @@ static int g_has_class_regs = 0;
    prototype chain (it was a fault, Session 373). A sixth point that raises the flag
    (docs/closed_receivers_design.md); the exporter opens a program that uses a class's prototype as a value. */
 static int proto_chain_has_struct_class(tsv proto);
+static int proto_chain_has_class_of(tsv proto, tsv home);
+static int class_proto_has_fields(tsv proto);
 static void fn_prototype_assigned(tsv fn, tsv proto){
   (void)fn;
   if (g_has_class_regs && !(g_typed_slow & TS_TYPED_SLOW_ANY) && ts_proto_ref(proto) && proto_chain_has_struct_class(proto))
@@ -6724,6 +6730,35 @@ static ts_pref ts_set_named_prop(tsv obj, ts_object* o, ts_key key, tsv val,
     if (obj_shaped(o)) ts_write_barrier_ptr(obj, vp, val); else ts_write_barrier(obj, val); }
   return created;
 }
+/* A store to an index the array has no element at, once a prototype has elements: an accessor or a read-only element up
+   the chain answers it before the array gets one of its own (OrdinarySet). 1: answered. */
+static __attribute__((noinline)) int array_store_inherited(tsv arr, uint32_t i, tsv v){
+  if (ts_array_has_index(arr, i)) return 0;
+  ts_gc_root(&arr); ts_gc_root(&v);
+  ts_key key = array_index_key(i);
+  int done = 0;
+  for (ts_object* p = ts_next_proto((ts_object*)ts_obj_ptr(arr)); p; ){
+    if (chain_link_exotic(p)){
+      ts_object* next;
+      if (chain_exotic_set(p, key, arr, v, &next)){ done = 1; break; }
+      p = next;
+      continue;
+    }
+    ts_pref ip = prop_find(p, key);
+    if (pref_ok(ip)){
+      if (pref_is_accessor(ip)){
+        ts_accessor* ac = (ts_accessor*)ts_ptr(pref_val(ip));
+        if (!ts_is_func(ac->setter)) ts_throw_getter_only_write(ts_obj(p), key);
+        invoke_setter(ac, arr, key, v);
+        done = 1;
+      } else if ((ts_obj_integrity(p) & 1u) || !pref_is_writable(ip)) ts_throw_readonly_write(arr, key);
+      break;
+    }
+    p = ts_next_proto(p);
+  }
+  ts_gc_unroot(2);
+  return done;
+}
 void ts_set(tsv obj, ts_key key, tsv val){
   if (g_has_proxies && ts_is_proxy(obj)){
     if (key_is_private(key)) proxy_priv_set(obj, key, val);
@@ -6789,6 +6824,7 @@ void ts_set(tsv obj, ts_key key, tsv val){
   if (ts_is_indexed_array_fast(obj)){
     uint32_t idx;
     if (prop_key_is_array_index(key, &idx)){
+      if (TS_RT_UNLIKELY(g_proto_elements) && array_store_inherited(obj, idx, val)) return;
       if (frozen){   /* strict: element write to a frozen array throws */
         char buf[96];
         snprintf(buf, sizeof(buf), "Cannot assign to read only property '%u' of object '[object Array]'", idx);
@@ -7432,6 +7468,9 @@ void ts_define_accessor_symkey(tsv obj, tsv sym, tsv getter, tsv setter, int g_t
    flags record the attributes, honored by ts_set (writable), ts_delete_prop
    (configurable), and the enumeration path (enumerable). */
 static int ta_define_index(tsv obj, ts_key key, uint32_t idx, unsigned present, tsv value, int e, int w, int c, int throws);
+enum { DEF_VALUE = 1, DEF_WRITABLE = 2, DEF_ENUMERABLE = 4, DEF_CONFIGURABLE = 8, DEF_GET = 16, DEF_SET = 32 };
+static int class_has_field(ts_object* o, ts_key key);
+static int define_own_property(tsv obj, ts_key key, unsigned present, tsv value, tsv getter, tsv setter, int e, int w, int c, int throws);
 void ts_define_data(tsv obj, ts_key key, tsv value, int e, int w, int c){
   if (!ts_is_obj(obj) && !ts_is_func(obj)) return;
   if (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(obj)){
@@ -7461,6 +7500,12 @@ void ts_define_data(tsv obj, ts_key key, tsv value, int e, int w, int c){
   ts_gc_root(&obj); ts_gc_root(&value);
   if (ts_is_func(obj)) fn_realize_virtual(obj, key);
   ts_object* o = (ts_object*)ts_ptr(obj);
+  if (TS_RT_UNLIKELY(g_has_class_regs && o->h.kind == TS_KIND_OBJECT && class_has_field(o, key))){
+    /* a dynamic subclass's field over one of its parent's layout: the slot is the property */
+    ts_gc_unroot(2);
+    (void)define_own_property(obj, key, DEF_VALUE | DEF_WRITABLE | DEF_ENUMERABLE | DEF_CONFIGURABLE, value, TS_UNDEFINED, TS_UNDEFINED, e, w, c, 1);
+    return;
+  }
   uint8_t flags = (uint8_t)((e?TS_PROP_ENUMERABLE:0) | (w?TS_PROP_WRITABLE:0) | (c?TS_PROP_CONFIGURABLE:0));
   /* A read-only data property rejects inherited writes on every object that
      has this one as a prototype: the addition caches must start over (they
@@ -19613,11 +19658,27 @@ static ts_code g_new_target_code = NULL;   /* the function g_new_target is meant
 static tsv g_dyn_new_target = TS_UNDEFINED, g_dyn_active = TS_UNDEFINED, g_construct_target = TS_UNDEFINED, g_native_new_target = TS_UNDEFINED;
 #endif
 /* the object a constructor made, behind new.target's prototype (Reflect.construct, a dynamic class's super) */
+/* The seventh point that raises the flag (docs/closed_receivers_design.md): `Reflect.construct(A, args, B)` makes A's
+   instance behind B's prototype, and a B with fields of its own finds its methods run on an object that has none of
+   them. `own`: the prototype the constructor's class has by itself, whose chain says which layouts the instance
+   does have (a dynamic subclass's instance is made this way and has its parent's). */
+static void construct_foreign_check(tsv own, tsv proto){
+  if (!g_has_class_regs || (g_typed_slow & TS_TYPED_SLOW_ANY)) return;
+  for (int depth = 0; depth < 64 && ts_proto_ref(proto); depth++){
+    if (class_proto_has_fields(proto)){
+      if (!proto_chain_has_class_of(own, proto)) typed_slow_raise("an instance constructed under another class's new.target");
+      return;
+    }
+    if (chain_link_exotic((ts_object*)ts_ptr(proto))) return;
+    proto = ts_obj_proto((const ts_object*)ts_ptr(proto));
+  }
+}
 static void construct_relink(tsv inst, tsv target){
   if (!ts_is_obj(inst) && !ts_is_func(inst)) return;
   ts_gc_root(&inst);
   tsv proto = ts_get(target, ts_intern_field("prototype", 9));
   if ((ts_is_obj(proto) || ts_is_func(proto)) && ts_get_proto(inst) != proto){
+    construct_foreign_check(TS_UNDEFINED, proto);
     ts_set_proto(inst, proto);
     /* a sized instance of a class behind another prototype: the layout's registration is found through
        its allocation class, as for a program's own Object.setPrototypeOf */
@@ -19731,6 +19792,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
       tsv tp = ts_get(target, ts_intern_field("prototype", 9));
       ts_gc_unroot(1);
       proto = proto_value_is_object(tp) ? tp : ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
+      construct_foreign_check(TS_UNDEFINED, proto);
     }
     /* In-object slack tracking: the first instance gets a generous inline
        area; afterwards the learned count (largest instance so far plus a
@@ -19774,7 +19836,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     ts_gc_unroot(1);
     if (!proto_value_is_object(tp)) tp = ts_object_proto();   /* GetPrototypeFromConstructor(newTarget) */
     tsv orig = ((ts_func*)ts_ptr(ctorv))->prototype_prop;
-    if (tp != orig){ proto = tp; retargeted = 1; } else proto = orig;
+    if (tp != orig){ construct_foreign_check(orig, tp); proto = tp; retargeted = 1; } else proto = orig;
   }
   if (TS_RT_UNLIKELY(retargeted)) ts_gc_root(&proto);
   /* A field-less class allocates the plain shaped instance (see
@@ -19840,6 +19902,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
 }
 /* ---- foreign receivers of typed class-field accesses
    (docs/foreign_receivers_design.md) ---- */
+static int class_proto_has_fields(tsv proto){ ts_class_reg* reg = class_reg_for_proto(proto); return reg && reg->nfields > 0; }
 /* A prototype chain that carries a registered class with struct fields. */
 static int proto_chain_has_struct_class(tsv proto){
   for (int depth = 0; depth < 64 && ts_proto_ref(proto); depth++){
@@ -22348,7 +22411,6 @@ tsv ts_get_own_property_descriptors(tsv obj){
    a writable, enumerable, configurable data property: a value updates it, and
    any other attribute throws (loudly: the struct has no per-field
    attributes). */
-enum { DEF_VALUE = 1, DEF_WRITABLE = 2, DEF_ENUMERABLE = 4, DEF_CONFIGURABLE = 8, DEF_GET = 16, DEF_SET = 32 };
 /* `fmt` takes the property name once (V8's texts). */
 static void define_property_error(const char* fmt, ts_key key){
   const char* nm = ts_field_name(key);
@@ -23158,7 +23220,7 @@ static tsv arrlike_copy_within(tsv recv, double target, double start, double end
 /* A mutator's receiver that is an object but not an array (a Proxy around one, an array-like): the
    generic algorithm (arrlike_*); null and undefined throw, a primitive or a typed array the TypeError. */
 static int arrproto_generic(tsv recv, const char* name){
-  if (TS_RT_LIKELY(ts_is_plain_array(recv))) return 0;
+  if (TS_RT_LIKELY(ts_is_plain_array(recv))) return g_proto_elements;   /* the stores ask the prototypes' elements */
   if (ts_is_null(recv) || ts_is_undef(recv)) arrproto_null_receiver(name);
   if (ts_object_like(recv) && !ts_is_typed_array(recv)) return 1;
   return 0;
@@ -28177,7 +28239,10 @@ void ts_set_dyn(tsv obj, tsv keyv, tsv v){
   }
   if (ts_is_indexed_array_fast(obj) && ts_is_num(keyv)) {
     uint32_t index;
-    if (ts_num_array_index(ts_to_num(keyv), &index)){ ts_array_set(obj, index, v); return; }
+    if (ts_num_array_index(ts_to_num(keyv), &index)){
+      if (TS_RT_UNLIKELY(g_proto_elements) && array_store_inherited(obj, index, v)) return;
+      ts_array_set(obj, index, v); return;
+    }
     /* any other number is a property key (ToString), below */
   }
   if (ts_is_num(keyv) && ts_is_typed_array(obj)){ ta_set_by_number(obj, keyv, v); return; }

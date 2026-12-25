@@ -1,3 +1,4 @@
+// @oracle esnext
 // T14: the common deserializer `load<T>(text): T { return JSON.parse(text) as T; }` with a class for T:
 // the class stays stable, a plain object stands behind it, and a push through the proven field writes where
 // the class's layout says the array is.

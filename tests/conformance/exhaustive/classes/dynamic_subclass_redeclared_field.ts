@@ -1,3 +1,4 @@
+// @oracle esnext
 // T11: a root's array field redeclared, shadowed or re-stored by what is below it.
 const none: number[][] = [];
 function attempt(label: string, f: () => unknown): void {

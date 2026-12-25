@@ -155,7 +155,7 @@ export class ReadableState {
 }
 
 export class Readable extends Stream {
-  override _readableState: ReadableState;
+  declare _readableState: ReadableState;
   private readImpl: ((this: Readable, size: number) => void) | undefined;
   private destroyImpl: ((this: Stream, error: Error | null, callback: (error?: Error | null) => void) => void) | undefined;
   /** Duplex: the writable half ends when the readable half does (allowHalfOpen false). */
@@ -1004,7 +1004,7 @@ function finish(stream: WritableLike, state: WritableState): void {
 }
 
 export class Writable extends Stream {
-  override _writableState: WritableState;
+  declare _writableState: WritableState;
   _writev: ((chunks: { chunk: any; encoding: string }[], callback: Callback) => void) | null = null;
   _final: ((callback: Callback) => void) | null = null;
   private writeImpl: ((this: Writable, chunk: any, encoding: string, callback: Callback) => void) | undefined;
@@ -1067,7 +1067,7 @@ export class Writable extends Stream {
 
 // ======================= Duplex =======================
 export class Duplex extends Readable {
-  override _writableState: WritableState;
+  declare _writableState: WritableState;
   _writev: ((chunks: { chunk: any; encoding: string }[], callback: Callback) => void) | null = null;
   _final: ((callback: Callback) => void) | null = null;
   private writeImpl: ((this: Writable, chunk: any, encoding: string, callback: Callback) => void) | undefined;

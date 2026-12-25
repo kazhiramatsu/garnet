@@ -17158,3 +17158,42 @@ fixed; the silent ones first. `Leaf` is `class Leaf { v = 1 }`; 1 needs `--stric
 table 2 / 3 to 6, large arrays growing by less than a doubling - / 6, a typed array's ArrayBuffer made when asked for 1 / 2; arrays with four-byte
 elements 21 / 40 or more, a large runtime project. For the time on one thread: scanning, JSDoc text, identifiers, next's directory walk. README's
 tables are of `13f9d53` (2026-12-19): the six tools want a new measurement on a free machine.
+
+## Session 377 (2026-12-25): differences from V8 (branch `s377-v8-diffs`)
+
+The five differences listed at the end of Session 376, the five programs of `tests/open_cases/classes/` and five of
+`tests/open_cases/typed_receivers/` now print what V8 prints. Each is a fixture under `tests/conformance/exhaustive/`.
+
+1. **A value out of JSON typed with a type parameter** (`const n: T = JSON.parse(s)`, `T extends N`): the types such data reaches are found
+   through the parameter's constraint (`markForeign`). `json/parse_as_constrained_parameter.ts`.
+2. **A field declared again without a value** (`class T extends P { child!: Leaf }`) is undefined after `super()`, in dynamic subclasses too;
+   one declared again with a value in a dynamic subclass kept the parent's in the layout's slot (`ts_define_data` added a second property).
+   Only where fields are defined (`definesFields`: no tsconfig, or its target or `useDefineForClassFields` says so). No store is emitted
+   where the constructor stores the field before anything can read it. A field over what the Error constructor made (`message!: string`) is
+   defined too, and enumerable. `classes/redeclared_field_reset.ts`, `error_field_redeclared.ts`, `dynamic_subclass_redeclared_field.ts`.
+3. **An index element of Array.prototype or Object.prototype** (a getter only, a setter, read-only) takes part in a store into a hole and in
+   `push` and its relatives, in a program that names such a definition (`checksElementStores`; the runtime side is behind
+   `g_proto_elements`). `arrays/prototype_element_stores.ts`.
+4. **`Reflect.construct(A, args, B)`** opens the program's receivers and raises the flag of the typed accesses (was a fault).
+   `reflect/construct_new_target_layout.ts`.
+5. **An instance replaced by scalars** answers undefined for a field read before its store, and no longer the value of the loop's round
+   before. Only the scalars something may read first are reset (`reset_scalars_read_early`, `sroa.rs`).
+   `classes/unset_field_of_a_scalar_instance.ts`, `fresh_instance_fields_in_a_loop.ts`.
+6. **`super()` in a `try` or under a condition**: `this` is unbound where it did not return, and a second one throws.
+   `classes/super_conditional.ts`, `super_throw_caught.ts`.
+7. **A field defined as an accessor or read-only** (`Object.defineProperty`, `defineProperties`, `Reflect.defineProperty`) in a program compiled
+   with closed receivers aborted: such a definition opens the program. `defineproperty/define_field_closed.ts`, `classes/define_accessor_closed.ts`.
+8. **A method called on `C.prototype`** read a layout that is not there. `classes/method_on_the_prototype_object.ts`. The same object out of
+   `Object.getPrototypeOf` is not covered.
+9. **`load<A>(text)` with `function load<T>(s: string): T { return JSON.parse(s) as T; }`** was wrong values or a fault: a value of no known type
+   that flows into a type parameter reaches the classes its callers pass (`closeParameterFlows`). `generics/any_through_type_parameter.ts`,
+   `generic_load_as_T.ts`, `generic_load_push.ts`.
+10. **Three more routes of a plain value to a class type**, each a fault in typed mode: an overload that answers a class over an
+   implementation that answers a union; `"items" in x` and the false side of a type guard on a union of a class and a plain type; a
+   `thisArg` given to a function with a `this: P`. `classes/overload_answers_class.ts`, `in_narrowing_and_guard.ts`, `this_parameter_thisArg.ts`.
+   A class such a route reaches is unstable: a program with one tests its receivers where it did not.
+
+**tsc-ts**: the generated C is the same but for the order of two stores of undefined in seven stream allocations.
+
+**Left**: siblings behind a class type (`tests/open_cases/typed_receivers/`, the soundness checker's work); a `number` field that was never made
+reads NaN where V8 has undefined (known items).

@@ -1,3 +1,4 @@
+// @oracle esnext
 // T16: a function with an explicit `this: P`, run by an array method with a thisArg of another kind
 // (`thisArg?: any` in the library's declaration: no cast in the program).
 class P {

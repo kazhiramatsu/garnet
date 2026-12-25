@@ -1,3 +1,4 @@
+// @oracle esnext
 // T5: an overload signature answers A where the implementation's return type is a union with a plain shape
 // (no cast, no any): TypeScript asks only that the two be related. The flows relate the return statement to the
 // implementation's type, and nothing to the overload's.

@@ -1293,6 +1293,7 @@ extern int g_typed_slow;
 #define TS_TYPED_SLOW_ANY 1
 #define TS_TYPED_SLOW_THIS 2
 TS_RT_PATH_ATTR(TS_RT_COLD_CALL) void ts_foreign_this_seen(void);
+void ts_class_prototype_seen(void);
 /* Set by a program the exporter proved to have closed receivers
    (docs/closed_receivers_design.md): its typed accesses do not test
    g_typed_slow, so raising it there stops the program instead. */

@@ -1,3 +1,4 @@
+// @oracle esnext
 // T12: `P.prototype` is typed P and is no instance (no cast, no any): its fields are not there.
 class P {
   items: number[] = [1, 2, 3];

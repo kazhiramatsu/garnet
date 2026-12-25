@@ -3,7 +3,7 @@
 // seen where the specification sees it. A program compiles this module when it can pass such a receiver: it names
 // Array.prototype or borrows a method from an array literal. A plain array still takes the runtime's direct method.
 
-import { arrayMethods, toObject, lengthOf, relativeIndex, toIntegerOrInfinity, requireCallable, arrayCreate, MAX_SAFE } from "./species";
+import { arrayMethods, toObject, lengthOf, relativeIndex, toIntegerOrInfinity, requireCallable, arrayCreate, createData, MAX_SAFE } from "./species";
 
 const proto: any = Array.prototype;
 const objectToString = Object.prototype.toString;
@@ -293,7 +293,7 @@ const generic: any = {
     const O = toObject(this);
     const len = lengthOf(O);
     const A = arrayCreate(len);
-    for (let k = 0; k < len; k++) A[k] = O[len - k - 1];
+    for (let k = 0; k < len; k++) createData(A, k, O[len - k - 1]);
     return A;
   },
   toSorted(this: any, comparefn: any): any {
@@ -301,7 +301,7 @@ const generic: any = {
     const O = toObject(this);
     const len = lengthOf(O);
     const A = arrayCreate(len);
-    for (let k = 0; k < len; k++) A[k] = O[k];
+    for (let k = 0; k < len; k++) createData(A, k, O[k]);
     builtinSort.call(A, comparefn);
     return A;
   },
@@ -316,9 +316,9 @@ const generic: any = {
     if (newLen > MAX_SAFE) throw new TypeError("Invalid array length");
     const A = arrayCreate(newLen);
     let i = 0;
-    for (; i < actualStart; i++) A[i] = O[i];
-    for (let j = 0; j < items.length; j++) A[i++] = items[j];
-    for (let r = actualStart + skipCount; i < newLen; i++, r++) A[i] = O[r];
+    for (; i < actualStart; i++) createData(A, i, O[i]);
+    for (let j = 0; j < items.length; j++) createData(A, i++, items[j]);
+    for (let r = actualStart + skipCount; i < newLen; i++, r++) createData(A, i, O[r]);
     return A;
   },
   with(this: any, index: any, value: any): any {
@@ -328,7 +328,7 @@ const generic: any = {
     const actual = rel >= 0 ? rel : len + rel;
     if (actual >= len || actual < 0) throw new RangeError(`Invalid index : ${String(index)}`);
     const A = arrayCreate(len);
-    for (let k = 0; k < len; k++) A[k] = k === actual ? value : O[k];
+    for (let k = 0; k < len; k++) createData(A, k, k === actual ? value : O[k]);
     return A;
   },
 };

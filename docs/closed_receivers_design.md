@@ -28,7 +28,7 @@ slots and the globals, at every access. tsc-ts never raises the flag
 
 ## The fact
 
-The runtime raises `g_typed_slow` at six points:
+The runtime raises `g_typed_slow` at these points:
 
 1. `ts_new_proxy`: any Proxy.
 2. `ts_set_proto_user` (`Object.setPrototypeOf`, `Reflect.setPrototypeOf`,
@@ -43,6 +43,12 @@ The runtime raises `g_typed_slow` at six points:
 6. a function's `prototype` assigned an object behind a class with struct fields (`Old.prototype =
    C.prototype`: what `new Old()` makes has no layout and finds the class's methods; Session 373,
    `fn_prototype_assigned`). The exporter opens a program that uses a class's prototype object as a value.
+7. `Reflect.construct(A, args, B)` whose instance has A's fields behind the prototype of a class with fields of its own
+   (`construct_foreign_check`, Session 377).
+8. a class's prototype object read as a value (`ts_class_prototype_seen`, Session 377): TypeScript types it as an
+   instance, so its methods are called with a `this` that has no layout. (What `Object.getPrototypeOf` answers is not
+   covered.)
+9. an instance made a plain object: a field deleted, or defined as an accessor or read-only (`obj_abandon_layout`).
 
 A program that can reach none of them never raises the flag, so the flag
 term of every typed access is false for the whole run and can be dropped
@@ -56,9 +62,13 @@ module and the host shims included:
   `__proto__` as a property name, an element key or a literal key;
 - `call`, `apply` and `bind` of `Function.prototype` (the members the
   lib declares on `Function`, `CallableFunction`, `NewableFunction`),
-  `Reflect.apply`, `Reflect.construct`, except on a function that cannot
+  `Reflect.apply`, except on a function that cannot
   be a method: a function or arrow expression, a function declaration, a
   `const` initialized with one;
+- `Reflect.construct` with a third argument, with a spread argument, or as a value;
+- `delete` and `Reflect.deleteProperty` on a value that may be an instance; `Object.defineProperty`, `defineProperties` and
+  `Reflect.defineProperty` on one, or as values, except with a descriptor literal that keeps a field the writable data
+  slot it is (no `get`, no `set`, `writable` absent or `true`);
 - a dynamic route to any of them: a property of an `any` or `unknown`
   value named like one of them (`(f as any).call(t)`), an element access
   with a computed key on an `any` or `unknown` value, on a function or on

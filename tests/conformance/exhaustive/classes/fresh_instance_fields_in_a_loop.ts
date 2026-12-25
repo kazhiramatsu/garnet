@@ -1,3 +1,4 @@
+// @oracle esnext
 // T21: instances that do not escape (stack, scalar replacement), read before their array field's store.
 class P {
   f!: number[];

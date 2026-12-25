@@ -42041,6 +42041,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 _ if builtin.starts_with("dynclass.enter:") => (format!("ts_dyn_enter({})", c_string_lit(&builtin["dynclass.enter:".len()..])), false),
                 "dynclass.active" => ("ts_dyn_active()".to_string(), false),
                 "dynclass.this" => (format!("ts_dyn_this({})", v(0)), false),
+                "receivers.prototypeSeen" => ("(ts_class_prototype_seen(), TS_UNDEFINED)".to_string(), false),
                 "dynclass.thisCheck" => (format!("ts_dyn_this_check({})", v(0)), false),
                 "super.set" => (format!("ts_super_set({}, {}, {}, {})", v(0), v(1), v(2), v(3)), false),
                 "class.ownStatics" => (format!("ts_class_own_statics({})", v(0)), false),

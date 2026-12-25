@@ -1,3 +1,4 @@
+// @oracle esnext
 // T19: the root's field redefined as an accessor on one instance of a subclass (Object.defineProperty).
 class P {
   items: number[] = [1, 2, 3];

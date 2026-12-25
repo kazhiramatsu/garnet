@@ -22,7 +22,12 @@
  * Unknowns default to UNSTABLE. We only claim stability we can see.
  */
 import * as ts from "typescript";
+import * as path from "path";
 import { privateBrand } from "./private_names";
+
+const GARNET_LIB = path.resolve(__dirname, "..", "lib") + path.sep;
+/** garnet's own modules (lib/node, lib/garnet). */
+export const isOwnLibrary = (f: ts.SourceFile): boolean => path.resolve(f.fileName).startsWith(GARNET_LIB);
 /** The globals the Node prelude provides as classes of lib/node (exporter.ts NODE_PRELUDE_CTORS). */
 const PRELUDE_CLASS_NAMES = new Set(["Headers", "Request", "Response", "FormData", "DataView", "URL", "URLSearchParams", "Crypto", "SubtleCrypto", "CryptoKey",
   "ReadableStream", "WritableStream", "TransformStream", "ReadableStreamDefaultReader", "WritableStreamDefaultWriter", "ReadableStreamDefaultController", "WritableStreamDefaultController", "TransformStreamDefaultController", "TextEncoderStream", "TextDecoderStream", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "Blob", "File",
@@ -955,6 +960,7 @@ export class ClassExtractor {
       for (let i = 0; i < params.length && i < args.length; i++) {
         const c = params[i].getConstraint();
         if (c) this.flowInto(args[i], c, "flow", n, 0);
+        if (params[i].symbol) this.passedTypes.push({ param: params[i].symbol, arg: args[i], at: n });
       }
     };
     const visit = (n: ts.Node): void => {
@@ -974,6 +980,7 @@ export class ClassExtractor {
           n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.CommaToken));
         if (ts.isExpression(n) && !ts.isParenthesizedExpression(n) && !castOperand && !nameSlot && !passes && !this.emptyLibraryValue(n)) {
           const ct = checker.getContextualType(n);
+          if (ct) this.anyIntoParameter(n, ct, n);
           if (ct && (this.classLeaves(ct).size > 0 || this.signatureNamesClass(ct))) {
             const st = checker.getTypeAtLocation(n);
             // A literal's elements and properties are checked one by one (each
@@ -995,6 +1002,7 @@ export class ClassExtractor {
           }
         }
         if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) {
+          this.anyIntoParameter(this.castSource(n.expression), checker.getTypeFromTypeNode(n.type), n);
           this.flowInto(checker.getTypeAtLocation(this.castSource(n.expression)), checker.getTypeFromTypeNode(n.type), "cast", n, 0);
         }
         // `C.prototype` is typed C and is no instance: used as a value (not as the object of a member's
@@ -1010,7 +1018,7 @@ export class ClassExtractor {
               // and whoever is given it can put it behind an object that is no instance (`Old.prototype =
               // C.prototype; new Old()`), whose methods then run with a `this` that has no layout: the
               // receivers are open (docs/closed_receivers_design.md)
-              if (!this.protocolLibrary(sf)) this.openAt(n, "a class's prototype object as a value");
+              if (!this.protocolLibrary(sf)) { this.openAt(n, "a class's prototype object as a value"); this.prototypeValues.add(n); }
             }
           }
         }
@@ -1056,13 +1064,97 @@ export class ClassExtractor {
             if (cls) { const id = this.byNode.get(cls); if (id !== undefined) from = checker.getTypeAtLocation(cls.name ?? cls); }
           }
           if (from) this.flowInto(from, checker.getTypeFromTypeNode(n.type), "guard", n, 0);
+          // where it answers false, what is left of a union is a class whatever the value was
+          if (from && !n.assertsModifier && this.classIdOfInstanceType(checker.getTypeFromTypeNode(n.type)) === undefined)
+            this.narrowedToClass(from, () => true, () => true, n);
+        }
+        // `"items" in x` leaves the class of `A | Plain`, and a Plain value may have an `items` its type does not say
+        if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InKeyword && ts.isStringLiteralLike(n.left)) {
+          const key = n.left.text;
+          const has = (t: ts.Type): boolean => checker.getPropertyOfType(t, key) !== undefined;
+          this.narrowedToClass(checker.getTypeAtLocation(n.right), has, (t) => !has(t), n);
+        }
+        // an overload answers and takes what it says, the implementation what it says: TypeScript asks that they be related
+        if (ts.isFunctionLike(n) && (n as ts.FunctionLikeDeclaration).body !== undefined && !ts.isArrowFunction(n) && !ts.isFunctionExpression(n) &&
+            !isOwnLibrary(sf)) this.overloadFlows(n);   // (the library's own overloads answer what they say)
+        // `xs.map(f, thisArg)`: the library's `thisArg` is any, the function's `this` is what it says
+        if (ts.isCallExpression(n) && n.arguments.length > 1) {
+          const sig = checker.getResolvedSignature(n);
+          const i = sig?.declaration && this.program.isSourceFileDefaultLibrary(sig.declaration.getSourceFile())
+            ? sig.getParameters().findIndex((p) => p.name === "thisArg") : -1;
+          if (i > 0 && i < n.arguments.length) for (const s of checker.getTypeAtLocation(n.arguments[0]).getCallSignatures()) {
+            const self = s.declaration?.parameters[0];
+            if (self && self.name.getText() === "this")
+              this.flowInto(checker.getTypeAtLocation(n.arguments[i]), checker.getTypeAtLocation(self), "param", n, 0);
+          }
         }
       } catch { /* a checker failure leaves the flow unrecorded */ }
       n.forEachChild(visit);
     };
     visit(sf);
   }
+  /** A union narrowed without a test of what the value is: the classes `left` keeps get the plain members that `stray` admits. */
+  private narrowedToClass(t: ts.Type, left: (t: ts.Type) => boolean, stray: (t: ts.Type) => boolean, at: ts.Node): void {
+    if (!t.isUnion()) return;
+    const plain = t.types.some((m) => (m.flags & ts.TypeFlags.Object) !== 0 && this.classIdOfInstanceType(m) === undefined && stray(m));
+    if (!plain) return;
+    for (const m of t.types) {
+      const c = this.classIdOfInstanceType(m);
+      if (c !== undefined && left(m)) this.seedFlow(c, `a union narrowed by what it is not${this.flowSite(at)}`);
+    }
+  }
+  private overloadFlows(impl: ts.SignatureDeclaration): void {
+    const checker = this.checker;
+    const sym = impl.name ? checker.getSymbolAtLocation(impl.name) : ts.isConstructorDeclaration(impl) ? (impl as unknown as { symbol?: ts.Symbol }).symbol : undefined;
+    const decls = (sym?.declarations ?? []).filter((d): d is ts.SignatureDeclaration => d !== impl && ts.isFunctionLike(d) && (d as ts.FunctionLikeDeclaration).body === undefined && d.kind === impl.kind);
+    if (decls.length === 0) return;
+    const own = checker.getSignatureFromDeclaration(impl);
+    for (const d of decls) {
+      const sig = checker.getSignatureFromDeclaration(d);
+      if (!sig || !own) continue;
+      if (!ts.isConstructorDeclaration(impl)) this.flowInto(checker.getReturnTypeOfSignature(own), checker.getReturnTypeOfSignature(sig), "param", d, 0);
+      const n = Math.min(d.parameters.length, impl.parameters.length);
+      for (let i = 0; i < n; i++) {
+        if (d.parameters[i].dotDotDotToken || impl.parameters[i].dotDotDotToken) break;
+        this.flowInto(checker.getTypeAtLocation(d.parameters[i]), checker.getTypeAtLocation(impl.parameters[i]), "param", d, 0);
+      }
+    }
+  }
+  /** The type arguments the program's calls pass, and the type parameters a value of no known type flows into where they
+   *  are in scope: `function load<T>(s: string): T { return JSON.parse(s) as T; }`, whose caller's `load<A>(s)` is an
+   *  `any` read as an A with no cast in sight. */
+  private passedTypes: { param: ts.Symbol; arg: ts.Type; at: ts.Node }[] = [];
+  private anyParameters = new Set<ts.Symbol>();
+  private parametersIn(t: ts.Type, out: Set<ts.Symbol>, depth = 0): Set<ts.Symbol> {
+    if (depth > 3) return out;
+    if (t.flags & ts.TypeFlags.TypeParameter) { if (t.symbol) out.add(t.symbol); }
+    else if (t.isUnionOrIntersection()) for (const m of t.types) this.parametersIn(m, out, depth);
+    else if ((t.flags & ts.TypeFlags.Object) && ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0) {
+      for (const a of this.checker.getTypeArguments(t as ts.TypeReference)) this.parametersIn(a, out, depth + 1);
+    }
+    return out;
+  }
+  private anyIntoParameter(e: ts.Expression, t: ts.Type, at: ts.Node): void {
+    const params = this.parametersIn(t, new Set());
+    if (params.size === 0 || !this.dynamicType(this.checker.getTypeAtLocation(e))) return;
+    for (const p of params) {
+      if (this.anyParameters.has(p)) continue;
+      const owner = p.declarations?.[0]?.parent;
+      if (owner !== undefined && ts.findAncestor(at, (x) => x === owner)) this.anyParameters.add(p);
+    }
+  }
+  private closeParameterFlows(): void {
+    for (let grew = this.anyParameters.size > 0; grew; ) {
+      grew = false;
+      for (const { param, arg, at } of this.passedTypes) {
+        if (!this.anyParameters.has(param)) continue;
+        for (const c of this.classLeaves(arg).keys()) this.seedFlow(c, `the type argument of a parameter an any value flows into${this.flowSite(at)}`);
+        for (const q of this.parametersIn(arg, new Set())) if (!this.anyParameters.has(q)) { this.anyParameters.add(q); grew = true; }
+      }
+    }
+  }
   private closeStructuralFlows(): void {
+    this.closeParameterFlows();
     const work = [...this.flowSeed.keys()];
     const done = new Set<number>();
     while (work.length > 0) {
@@ -1095,6 +1187,8 @@ export class ClassExtractor {
   // source reaches none of them, by name or by any dynamic route, has closed
   // receivers: the flag stays down for the whole run, so its test can go.
   private openReasons: string[] = [];
+  /** `C.prototype` used as a value: the exporter tells the runtime where one is read. */
+  readonly prototypeValues = new Set<ts.Node>();
   private openCount = 0;
   private openAt(n: ts.Node, what: string): void {
     this.openCount++;
@@ -1217,7 +1311,7 @@ export class ClassExtractor {
       "CallableFunction.apply", "CallableFunction.bind", "NewableFunction.call", "NewableFunction.apply",
       "NewableFunction.bind", "Reflect.apply"]);
     // members reached by name through an `any` receiver or a computed key
-    const NAMES = ["setPrototypeOf", "create", "call", "apply", "bind"];
+    const NAMES = ["setPrototypeOf", "create", "call", "apply", "bind", "construct"];
     const THISARG = new Set(["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap",
       "forEach", "map", "some", "from"]);
     const GLOBALS = new Set(["Proxy", "Function", "Object", "Reflect"]);
@@ -1245,6 +1339,12 @@ export class ClassExtractor {
       if (name === "__proto__") { this.openAt(n, "__proto__"); return; }
       if (GLOBALS.has(name) && this.libValue(sym, name)) { this.openAt(n, `${name} read as a property`); return; }
       const lib = this.libMemberOf(sym);
+      if (lib === "Reflect.construct") {
+        // under another new.target the instance is one class's behind another's prototype
+        const call = callOf(n);
+        if (call === undefined || call.arguments.length > 2 || call.arguments.some((a) => ts.isSpreadElement(a))) this.openAt(n, lib);
+        return;
+      }
       if (lib && RELINK.has(lib)) { if (!nullProto(n, lib)) this.openAt(n, lib); return; }
       if (lib && BORROW.has(lib)) {
         // (a method read directly, `x.m.call(t)`, is pass 5's: it accepts a
@@ -1407,6 +1507,23 @@ export class ClassExtractor {
     }
     return true;
   }
+  /** An object made in place, a function or an indexed value: no class instance. */
+  private noInstance(e: ts.Expression): boolean {
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    if (ts.isSpreadElement(e)) return false;
+    if (ts.isObjectLiteralExpression(e) || ts.isFunctionExpression(e) || ts.isArrowFunction(e)) return true;
+    const t = this.checker.getTypeAtLocation(e);
+    if (this.dynamicType(t)) return false;
+    if (ts.isPropertyAccessExpression(e) && e.name.text === "prototype" && this.checker.getTypeAtLocation(e.expression).getConstructSignatures().length > 0) return true;
+    return t.getCallSignatures().length > 0 || t.getConstructSignatures().length > 0 || this.indexedOnly(e);
+  }
+  /** A descriptor literal under which a data field stays the writable slot it is. */
+  private keepsSlot(d: ts.Expression | undefined): boolean {
+    return d !== undefined && ts.isObjectLiteralExpression(d) && d.properties.every((p) => ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)
+      ? ts.isIdentifier(p.name) && p.name.text !== "get" && p.name.text !== "set" &&
+        (p.name.text !== "writable" || ts.isPropertyAssignment(p) && p.initializer.kind === ts.SyntaxKind.TrueKeyword)
+      : false);
+  }
   private scanMethodEscapes(sf: ts.SourceFile): void {
     const checker = this.checker;
     const methodNames = new Set<string>();
@@ -1494,6 +1611,16 @@ export class ClassExtractor {
             this.libMemberOf(checker.getSymbolAtLocation(n.expression.name)) === "Reflect.deleteProperty" &&
             !(n.arguments[0] !== undefined && this.indexedOnly(n.arguments[0]))) {
           this.openAt(n, "Reflect.deleteProperty of a value that may be a class instance");
+        }
+        // so does a field defined as an accessor or read-only (`define_own_property`): any definition but one with a
+        // descriptor in place that says neither, on a value that may be an instance
+        if (ts.isPropertyAccessExpression(n) && !isOwnLibrary(sf)) {
+          const lib = this.libMemberOf(checker.getSymbolAtLocation(n.name));
+          if (lib === "ObjectConstructor.defineProperty" || lib === "ObjectConstructor.defineProperties" || lib === "Reflect.defineProperty") {
+            const call = callee(n) ? n.parent as ts.CallExpression : undefined;
+            if (call === undefined || call.arguments.length < 2 || !(this.noInstance(call.arguments[0]) || (lib !== "ObjectConstructor.defineProperties" && this.keepsSlot(call.arguments[2]))))
+              this.openAt(n, `${lib} on a value that may be a class instance`);
+          }
         }
         if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
           const lib = this.libMemberOf(checker.getSymbolAtLocation(n.expression.name));

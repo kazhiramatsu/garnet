@@ -19,7 +19,7 @@
 import * as ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
-import { ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, isMultiEvalPrivateClass, dynamicClasses } from "./class_extract";
+import { isOwnLibrary, ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, isMultiEvalPrivateClass, dynamicClasses } from "./class_extract";
 import { jsEarlyErrors } from "./early_errors";
 import { ModuleLinker } from "./module_link";
 import { rewriteUsing } from "./using_rewrite";
@@ -265,6 +265,13 @@ const speciesText = /\bSymbol\s*\.\s*(species|isConcatSpreadable|unscopables)\b|
 /** A program text that can hand an array method another receiver: `Array.prototype.x.call(o)`, `[].x.call(o)`. */
 const ARRAY_GENERIC_TRIGGER = "__garnet_array_generic";
 const arrayGenericText = /\bArray\s*\.\s*prototype\b|\[\s*\]\s*\.\s*\w+\s*\.\s*(call|apply|bind)\b|\bObject\s*\.\s*prototype\s*\[|defineProperty\s*\(\s*Object\s*\.\s*prototype\b/;
+/** A program text that can define an element of Array.prototype or Object.prototype (by itself or through an alias): an
+ *  accessor or a read-only element there answers a store that would make a new element of an array. */
+const protoElementText = /\bdefineProperty\s*\(\s*(Array|Object)\s*\.\s*prototype\s*,|\bdefineProperties\s*\(\s*(Array|Object)\s*\.\s*prototype\b|\b(Array|Object)\s*\.\s*prototype\s*(as\s+any\s*)?\)?\s*\.\s*__define[GS]etter__/;
+const protoAliasText = /(?<![=!])=\s*\(?\s*(Array|Object)\s*\.\s*prototype\s*(?![.\[\w\s])/;
+const isLibraryModule = (f: ts.SourceFile): boolean => isOwnLibrary(f) || /node_prelude/.test(f.fileName);
+/** The array methods that store elements of their receiver. */
+const ARRAY_STORING = new Set(["push", "unshift", "splice", "fill", "copyWithin", "reverse", "sort", "shift"]);
 const PROMISE_PROTOCOL_TRIGGER = "__garnet_promise_protocol";
 const promiseProtocolText = /\bextends\s+Promise\b|defineProperty\s*\([^,]+,\s*["']constructor["']|\bPromise\s*\.\s*\w+\s*\.\s*(call|apply|bind)\b|\bPromise\s*\.\s*resolve\s*=[^=]|\bPromise\s*\.\s*prototype\b|\.\s*then\s*=[^=]|["']then["']|\bPromise\s*\.\s*try\b|\bPromise\s*\.\s*withResolvers\b|\bPromise\s*,/;
 /** A file's text as code, for the text triggers: no comments, and of the literals only the one-word strings
@@ -1174,6 +1181,9 @@ interface FnCtx {
   };
   /** A derived class's constructor, lowered up to its first super(). */
   thisBeforeSuper?: boolean;
+  /** A derived constructor whose super() may not have run where its body goes on (in a `try`, under a condition):
+   *  the local that holds `this` once it has, undefined before. */
+  superBound?: number;
   // A named function expression binds its name only inside its own body:
   // `const f = function self(){ return self(); }`.
   selfFunctionSymbol?: ts.Symbol;
@@ -2956,6 +2966,8 @@ class Exporter {
     if (t === undefined || seen.has(t)) return;
     seen.add(t);
     if (t.isUnionOrIntersection()) { for (const m of t.types) this.markForeign(m, seen, classesOnly); return; }
+    // `const n: T = JSON.parse(s)` with `T extends N`: read as an N
+    if (t.flags & ts.TypeFlags.TypeParameter) { this.markForeign(this.rawChecker.getBaseConstraintOfType(t), seen, classesOnly); return; }
     const decl = t.symbol?.declarations?.[0];
     if (this.rawChecker.isArrayType(t) || this.rawChecker.isTupleType(t) || (decl !== undefined && this.program.isSourceFileDefaultLibrary(decl.getSourceFile()))) {
       for (const a of this.typeArgumentsOf(t)) this.markForeign(a, seen, classesOnly);
@@ -3079,13 +3091,16 @@ class Exporter {
     for (const m of this.modules) reads(m);
   }
   private foreignReceiver(e: ts.Expression): boolean {
-    const t = this.rawChecker.getNonNullableType(this.rawChecker.getTypeAtLocation(e));
+    let t = this.rawChecker.getTypeAtLocation(e);
+    if (t.flags & ts.TypeFlags.TypeParameter) t = this.rawChecker.getBaseConstraintOfType(t) ?? t;
+    t = this.rawChecker.getNonNullableType(t);
     return t.isUnion() ? t.types.some((m) => m.symbol !== undefined && this.foreignTypes.has(m.symbol)) : t.symbol !== undefined && this.foreignTypes.has(t.symbol);
   }
   /** Is a value of this expression's static type possibly no instance of the class the type names? The class's
    *  typed reads, direct calls and `instanceof` would come first otherwise. */
   private foreignClassValue(n: ts.Node): boolean {
-    const t = this.rawChecker.getTypeAtLocation(n).symbol;
+    const type = this.rawChecker.getTypeAtLocation(n);
+    const t = (type.flags & ts.TypeFlags.TypeParameter ? this.rawChecker.getBaseConstraintOfType(type) ?? type : type).symbol;
     return t !== undefined && (t.flags & ts.SymbolFlags.Class) !== 0 && this.foreignTypes.has(t);
   }
   /** A property read off an object type external data was cast to, or a variable holding one. */
@@ -6085,6 +6100,14 @@ class Exporter {
   }
 
   /** A pattern known only at run time: the method read from the receiver, whatever its static type. */
+  private protoElements: boolean | undefined;
+  /** Can a store to an element at `n` meet an accessor or a read-only element of a prototype? Such a program's own
+   *  stores go by key, which asks the chain (`array_store_inherited`); the library's lists are its own. */
+  private checksElementStores(n: ts.Node): boolean {
+    this.protoElements ??= this.modules.some((m) => !isLibraryModule(m) && (inCode(m, protoElementText) ||
+      (inCode(m, protoAliasText) && inCode(m, /\bdefinePropert(y|ies)\b|\b__define[GS]etter__\b/))));
+    return this.protoElements && !isLibraryModule(n.getSourceFile());
+  }
   private lowerStringMethodDynamically(ctx: FnCtx, node: ts.CallExpression, recvExpr: ts.Expression): number {
     this.dynamicReceivers.add(recvExpr);
     this.dynamicReceivers.add(node);
@@ -7491,7 +7514,7 @@ class Exporter {
       return dst;
     }
     if (ts.isIdentifier(node)) return this.lowerIdentifier(ctx, node);
-    if (node.kind === ts.SyntaxKind.ThisKeyword && ctx.thisBeforeSuper) this.checkThisBound(ctx);
+    if (node.kind === ts.SyntaxKind.ThisKeyword && (ctx.thisBeforeSuper || ctx.superBound !== undefined)) this.checkThisBound(ctx);
     if (node.kind === ts.SyntaxKind.ThisKeyword && ctx.dynCtor?.derived) {
       // no `this` before super() has returned
       const dst = this.newLocal(ctx, "reference");
@@ -7501,6 +7524,14 @@ class Exporter {
     if (node.kind === ts.SyntaxKind.ThisKeyword) {
       if (ctx.thisLocal !== undefined) return ctx.thisLocal;
       return this.lowerUnboundThis(ctx);
+    }
+    if (ts.isPropertyAccessExpression(node) && this.classExtractor.prototypeValues.has(node)) {
+      // typed as an instance of the class, and none: the class's methods test their `this` from here on
+      this.classExtractor.prototypeValues.delete(node);
+      const proto = this.lowerExpr(ctx, node);
+      this.classExtractor.prototypeValues.add(node);
+      ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "receivers.prototypeSeen", args: [] });
+      return proto;
     }
     if (ts.isPropertyAccessExpression(node)) {
       if (ts.isPrivateIdentifier(node.name) && node.expression.kind !== ts.SyntaxKind.SuperKeyword) {
@@ -8150,7 +8181,7 @@ class Exporter {
       // array.push builtin which returns the correct new length.
       if (ts.isPropertyAccessExpression(fnx) && fnx.name.text === "push" && node.arguments.length === 1 &&
           this.builtinReceiverKind(fnx.expression) === "array" &&
-          ts.isExpressionStatement(node.parent)) {
+          ts.isExpressionStatement(node.parent) && !this.checksElementStores(node)) {
         const arr = this.lowerExpr(ctx, fnx.expression);
         const v = this.lowerExpr(ctx, node.arguments[0]);
         ctx.body.push({ kind: "ArrayPush", arr, src: v });
@@ -8333,7 +8364,7 @@ class Exporter {
           if (cells !== null && cells.length > 0) {
             const argLs = this.lowerSequenced(ctx, node.arguments);
             ctx.body.push({ kind: "Call", args: [...cells, ctx.thisLocal!, ...argLs], callee: { kind: "Direct", func: cfunc } });
-            ctx.thisBeforeSuper = false;
+            this.superReturned(ctx);
             const u = this.newLocal(ctx, "reference");
             ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
             return u;
@@ -8358,7 +8389,7 @@ class Exporter {
           } else if (parent !== undefined && ctx.thisLocal !== undefined) {
             this.emitImplicitConstruction(ctx, parent, ctx.thisLocal, argLs);
           }
-          ctx.thisBeforeSuper = false;
+          this.superReturned(ctx);
           const u = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "Const", dst: u, value: { kind: "Undef" } });
           return u;
@@ -8758,6 +8789,7 @@ class Exporter {
                 this.unsupported(node, `String.prototype.${fn.name.text}(RegExp) not implemented`);
                 return this.newLocal(ctx, "reference");
               }
+              if (cls === "array" && ARRAY_STORING.has(fn.name.text) && this.checksElementStores(node)) return this.lowerStringMethodDynamically(ctx, node, fn.expression);
               const recvL = this.lowerExpr(ctx, fn.expression);
               const argLs = this.lowerSequenced(ctx, node.arguments);
               // a collection lookup or write key: the checker's kind of the key goes on
@@ -9105,7 +9137,7 @@ class Exporter {
       const inst: any = { kind: "Call", dst, callee, args };
       if (recv !== undefined) inst.recv = recv;
       ctx.body.push(inst);
-      if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.dynCtor === undefined) ctx.thisBeforeSuper = false;   // super() returned
+      if (fn.kind === ts.SyntaxKind.SuperKeyword && ctx.dynCtor === undefined) this.superReturned(ctx);
       return dst;
     }
     // instanceof: resolved at compile time from the LHS's static class and the
@@ -11838,7 +11870,7 @@ class Exporter {
         }
         if (!ts.isPropertyDeclaration(m)) continue;   // named methods/accessors -> vtable
         const added = foreignThis && ts.isPrivateIdentifier(m.name);
-        if (!m.initializer && !added) continue;       // declaration-only field: nothing to run
+        if (!m.initializer && !added && !this.resetsInheritedField(classId, m)) continue;       // declaration-only field: nothing to run
         const fname = memberKeyName(m.name);
         if (fname === undefined) continue;            // (unreachable: covered by isDynComputedMember)
 
@@ -11846,6 +11878,9 @@ class Exporter {
         if (m.initializer) v = this.lowerExpr(ctx, m.initializer);
         else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
         if (added) this.pushPrivateAdd(ctx, dst, fname, "");
+        // (what the Error constructor made is not enumerable: a field over it is a definition with its own attributes)
+        if (this.definesFields() && this.overErrorProperty(classId, fname))
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "object.defineData:1:1:1", args: [dst, this.constString(ctx, fname), v] });
         const storeInst = { kind: "StoreField" as const, obj: dst, field: this.internField(fname), src: v };
         ctx.body.push(!foreignThis && !ts.isPrivateIdentifier(m.name) ? this.withKnownClassHint(storeInst, classId) : storeInst);
       }
@@ -11858,6 +11893,65 @@ class Exporter {
         else ctx.thisCellOfBody.delete(ctx.body);
       }
     }
+  }
+
+  /** Are class fields defined, as ES2022 has them, or assigned (a project whose `target` or `useDefineForClassFields`
+   *  says so)? A program with no tsconfig is what its text is to a JavaScript engine. */
+  private definesFields(): boolean {
+    const o = this.program.getCompilerOptions();
+    return o.useDefineForClassFields ?? (o.configFilePath === undefined || (o.target ?? ts.ScriptTarget.ES5) >= ts.ScriptTarget.ES2022);
+  }
+  /** Is `name` a property the built-in Error constructor under this class makes on the instance? */
+  private overErrorProperty(classId: number, name: string): boolean {
+    if (name !== "message" && name !== "cause" && name !== "stack" && name !== "errors") return false;
+    let c = classId;
+    for (let p = this.parentIdOf(c); p !== undefined; p = this.parentIdOf(c)) c = p;
+    return this.extendsBuiltinError(c);
+  }
+  private resetsMemo = new Map<ts.PropertyDeclaration, boolean>();
+  /** `class T extends P { child!: Leaf }`, `child` a field of P: the field is defined again once super() returned, and
+   *  what P stored in it is gone. The fields nobody above declares are undefined already, and one the constructor
+   *  stores before anything can look takes no store of its own (it would be no integer field any more). */
+  private resetsInheritedField(classId: number, m: ts.PropertyDeclaration): boolean {
+    if (m.initializer !== undefined || !ts.isIdentifier(m.name) && !ts.isStringLiteral(m.name) || !this.definesFields()) return false;
+    if (ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword || mod.kind === ts.SyntaxKind.StaticKeyword)) return false;
+    let r = this.resetsMemo.get(m);
+    if (r !== undefined) return r;
+    const name = m.name.text;
+    r = false;
+    for (let p = this.parentIdOf(classId); p !== undefined && !r; p = this.parentIdOf(p)) {
+      r = this.classNodeOfId.get(p)?.members.some((x) => ts.isPropertyDeclaration(x)
+        ? !this.isStaticMember(x) && memberKeyName(x.name) === name && !ts.getModifiers(x)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)
+        : ts.isConstructorDeclaration(x) && x.parameters.some((q) => this.isParameterProperty(q) && ts.isIdentifier(q.name) && q.name.text === name)) ?? false;
+    }
+    r = r ? !this.storedUnseen(m, name) : this.overErrorProperty(classId, name);
+    this.resetsMemo.set(m, r);
+    return r;
+  }
+  /** Does the constructor store `this.name` right behind super(), with nothing between that could read it? */
+  private storedUnseen(m: ts.PropertyDeclaration, name: string): boolean {
+    const cls = m.parent as ts.ClassLikeDeclaration;
+    const inert = (n: ts.Node): boolean => {
+      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n) || ts.isAwaitExpression(n) ||
+          n.kind === ts.SyntaxKind.ThisKeyword || ts.isYieldExpression(n) || ts.isFunctionLike(n) || ts.isClassLike(n)) return false;
+      return ts.forEachChild(n, (c) => !inert(c) || undefined) === undefined;
+    };
+    for (const x of cls.members.slice(cls.members.indexOf(m) + 1))
+      if (ts.isPropertyDeclaration(x) && !this.isStaticMember(x) && x.initializer !== undefined && !inert(x.initializer)) return false;
+    const ctor = cls.members.find((x): x is ts.ConstructorDeclaration => ts.isConstructorDeclaration(x) && x.body !== undefined);
+    if (ctor === undefined) return false;
+    const stmts = ctor.body!.statements;
+    let i = stmts.findIndex((s) => ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && s.expression.expression.kind === ts.SyntaxKind.SuperKeyword);
+    if (i < 0) return false;
+    for (i++; i < stmts.length; i++) {
+      const s = stmts[i];
+      if (ts.isVariableStatement(s) && inert(s)) continue;
+      if (!ts.isExpressionStatement(s) || !ts.isBinaryExpression(s.expression) || s.expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+      const { left, right } = s.expression;
+      if (!ts.isPropertyAccessExpression(left) || left.expression.kind !== ts.SyntaxKind.ThisKeyword || !inert(right)) return false;
+      if (left.name.text === name) return true;
+    }
+    return false;
   }
 
   /** PrivateFieldAdd and PrivateMethodOrAccessorAdd: the second initialization of an object is a TypeError. */
@@ -16395,7 +16489,7 @@ class Exporter {
         return;
       }
       const base = pre?.obj ?? this.lowerExpr(ctx, lhs.expression);
-      if (this.indexAccessKind(lhs) === "string") {
+      if (this.indexAccessKind(lhs) === "string" || this.checksElementStores(lhs)) {
         const key = pre?.key ?? this.lowerExpr(ctx, lhs.argumentExpression);
         ctx.body.push({ kind: "StoreFieldDynamic", obj: base, key, src: rhs });
       } else {
@@ -16677,6 +16771,18 @@ class Exporter {
     return made;
   }
   /** The instance elements of a dynamic class on `this`: the brand, the parameter properties, the fields. */
+  private instanceFieldNamesMemo: Set<string> | undefined;
+  /** The fields the program's classes with a layout declare. */
+  private instanceFieldNames(): Set<string> {
+    if (this.instanceFieldNamesMemo === undefined) {
+      this.instanceFieldNamesMemo = new Set();
+      for (const c of this.classNodeOfId.values()) for (const m of c.members) {
+        if (ts.isPropertyDeclaration(m) && !this.isStaticMember(m)) this.instanceFieldNamesMemo.add(memberKeyName(m.name) ?? "");
+        else if (ts.isConstructorDeclaration(m)) for (const q of m.parameters) if (this.isParameterProperty(q) && ts.isIdentifier(q.name)) this.instanceFieldNamesMemo.add(q.name.text);
+      }
+    }
+    return this.instanceFieldNamesMemo;
+  }
   private emitDynamicInits(ctx: FnCtx, selfOverride?: number): void {
     const dc = ctx.dynCtor!;
     const self = selfOverride ?? ctx.thisLocal!;
@@ -16702,6 +16808,8 @@ class Exporter {
       for (const m of dc.classNode.members) {
         if (!ts.isPropertyDeclaration(m) || this.isStaticMember(m)) continue;
         if (ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
+        // (assigned fields: a declaration alone does nothing to what the parent stored)
+        if (derived && m.initializer === undefined && !ts.isPrivateIdentifier(m.name) && !this.definesFields()) continue;
         let key: number;
         let dynPrivKey: number | undefined;
         if (ts.isComputedPropertyName(m.name)) {
@@ -16722,6 +16830,9 @@ class Exporter {
           else this.pushPrivateAdd(ctx, self, this.memberKeyName(m.name) ?? "", "");
         }
         defineOn(key, v, ts.isPrivateIdentifier(m.name) ? 0 : 1);
+        // the parent may be a class with a layout: a store by name, which every fact about a field of that name hears of
+        const named = ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : undefined;
+        if (derived && named !== undefined && this.instanceFieldNames().has(named)) ctx.body.push({ kind: "StoreField", obj: self, field: this.internField(named), src: v });
       }
     });
     dc.derived = derived;
@@ -17128,17 +17239,42 @@ class Exporter {
   /** A derived constructor's `this`, a `super` reference among its uses, before super() has returned: the
    *  checker refuses `this`, a program it does not check throws. */
   private checkThisBound(ctx: FnCtx): void {
-    if (ctx.thisBeforeSuper) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
+    if (ctx.superBound !== undefined) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [ctx.superBound] });
+    else if (ctx.thisBeforeSuper) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
     else if (ctx.dynCtor?.derived) ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.dynCtorThis(ctx)] });
   }
   /** A derived constructor that completes before any super() call was lowered (its end, a `return;`): `this` is
    *  unbound, a ReferenceError. A super() made by an arrow of the constructor is no lowering of this one: unknown here. */
   private checkDerivedReturn(ctx: FnCtx, at: ts.Node): void {
+    if (ctx.superBound !== undefined) { this.checkThisBound(ctx); return; }
     if (!ctx.thisBeforeSuper) return;
     let ctor: ts.Node | undefined = at;
     while (ctor && !ts.isConstructorDeclaration(ctor)) ctor = ctor.parent;
     if (!ctor || this.superCallInArrow(ctor)) return;
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.thisCheck", args: [this.undefLocal(ctx)] });
+  }
+  /** super() has returned: `this` is bound, for the second time a ReferenceError. */
+  private superReturned(ctx: FnCtx): void {
+    ctx.thisBeforeSuper = false;
+    if (ctx.superBound === undefined) return;
+    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "dynclass.bindCheck", args: [ctx.superBound] });
+    ctx.body.push({ kind: "Copy", dst: ctx.superBound, src: ctx.thisLocal! });
+  }
+  /** Is there a super() call that is no statement of the constructor's own body (nor inside a function of it)? */
+  private superCallNested(ctor: ts.ConstructorDeclaration): boolean {
+    const isSuper = (n: ts.Node): boolean => ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.SuperKeyword;
+    let found = false;
+    const visit = (n: ts.Node): void => {
+      if (found || ts.isFunctionLike(n) || ts.isClassLike(n)) return;
+      if (isSuper(n)) { found = true; return; }
+      ts.forEachChild(n, visit);
+    };
+    let calls = 0;
+    for (const s of ctor.body?.statements ?? []) {
+      if (ts.isExpressionStatement(s) && isSuper(s.expression)) { calls++; continue; }
+      visit(s);
+    }
+    return (found || calls > 1) && !this.superCallInArrow(ctor);
   }
   /** Does an arrow function of this constructor (or an arrow inside one) call super()? */
   private superCallInArrow(ctor: ts.Node): boolean {
@@ -17540,7 +17676,7 @@ class Exporter {
     if (cnode === undefined) return false;
     if (privateBrand(cnode) !== undefined) return true;
     return cnode.members.some((m) => !this.isStaticMember(m) &&
-      ts.isPropertyDeclaration(m) && (m.initializer !== undefined || this.isDynComputedMember(m)));
+      ts.isPropertyDeclaration(m) && (m.initializer !== undefined || this.isDynComputedMember(m) || this.resetsInheritedField(classId, m)));
   }
   isParameterProperty(p: ts.ParameterDeclaration): boolean {
     return p.modifiers?.some((mod) =>
@@ -17641,7 +17777,7 @@ class Exporter {
         this.emitDynamicReturn(ctx, v);
       }
     } else if (ts.isReturnStatement(stmt)) {
-      if (ctx.thisBeforeSuper && !stmt.expression) this.checkDerivedReturn(ctx, stmt);
+      if ((ctx.thisBeforeSuper || ctx.superBound !== undefined) && !stmt.expression) this.checkDerivedReturn(ctx, stmt);
       if (stmt.expression) {
         let src=this.lowerExpr(ctx, stmt.expression);
         if (ctx.isAsync && ctx.isGenerator) {
@@ -19042,6 +19178,10 @@ class Exporter {
     } else if (ts.isConstructorDeclaration(node as ts.Node) && ctx.thisLocal !== undefined) {
       const ctor = node as unknown as ts.ConstructorDeclaration;
       ctx.thisBeforeSuper = ctx.currentClass !== undefined && this.classIsDerived(ctx.currentClass);
+      if (ctx.thisBeforeSuper && this.superCallNested(ctor)) {
+        ctx.superBound = this.newLocal(ctx, "reference");
+        ctx.body.push({ kind: "Const", dst: ctx.superBound, value: { kind: "Undef" } });
+      }
       if (ctx.currentClass !== undefined && this.classIsDerived(ctx.currentClass) && this.ctorHasInits(ctx.currentClass, ctor)) {
         ctx.deferredCtorInits = { classId: ctx.currentClass, thisLocal: ctx.thisLocal, ctor, emitted: false };
       } else {

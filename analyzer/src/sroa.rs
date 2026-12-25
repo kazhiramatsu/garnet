@@ -1720,6 +1720,8 @@ fn rewrite_body(
     }
 
     let mut out: Vec<Inst> = Vec::new();
+    // where each scalar-replaced allocation stood in `out`, with the scalars of its fields
+    let mut made: Vec<(usize, Vec<u32>)> = Vec::new();
     // map copy aliases so a `const v = newobj` recv resolves to the original
     // (seeded with the enclosing bodies' aliases — see parent_alias)
     let mut alias: BTreeMap<u32, u32> = parent_alias.clone();
@@ -1759,6 +1761,7 @@ fn rewrite_body(
             Inst::AllocArray { dst, .. } if array_scalars.contains_key(&dst.0) => {
                 invalidate_array_tracking_def(*dst, &mut array_alias, &mut const_indices);
                 array_lengths.insert(dst.0, 0);
+                made.push((out.len(), array_scalars[&dst.0].values().copied().collect()));
             }
 
             // drop the allocation of an SROA'd object entirely. Static `new C()`
@@ -1771,6 +1774,7 @@ fn rewrite_body(
                 if let Some(p) = proto {
                     trim_trailing_alloc_proto_load(&mut out, p.0);
                 }
+                made.push((out.len(), sroad[&dst.0].values().copied().collect()));
             }
 
             Inst::Const { dst, value } => {
@@ -2268,7 +2272,103 @@ fn rewrite_body(
             }
         }
     }
-    out
+    reset_scalars_read_early(out, &made, new_locals, numeric_scalars)
+}
+
+/// An object is made with every field undefined. A scalar that something can read before the first store to it says
+/// so where the object was made: without a definition there it kept the last round's value in a loop, and the emitter
+/// took the class of its one store for what it always holds (`c!: C`, stored in one branch only: the read of a field
+/// of undefined was undefined behavior, not a TypeError). The scalars the constructor stores first, nearly all of
+/// them, get no second definition, which would cost a number its unboxed form.
+fn reset_scalars_read_early(
+    out: Vec<Inst>,
+    made: &[(usize, Vec<u32>)],
+    new_locals: &mut [Local],
+    numeric_scalars: &mut BTreeSet<u32>,
+) -> Vec<Inst> {
+    let mut resets: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (at, scalars) in made {
+        for &sc in scalars {
+            if first_use(&out[*at..], sc) == FirstUse::Read {
+                resets.entry(*at).or_default().push(sc);
+                numeric_scalars.remove(&sc);
+                if let Some(l) = new_locals.iter_mut().find(|l| l.id.0 == sc) {
+                    l.ref_kind = RefKind::Reference;
+                }
+            }
+        }
+    }
+    if resets.is_empty() {
+        return out;
+    }
+    let mut v = Vec::with_capacity(out.len() + resets.len());
+    for (i, inst) in out.into_iter().enumerate() {
+        for &sc in resets.get(&i).into_iter().flatten() {
+            v.push(Inst::Const { dst: LocalId(sc), value: ConstVal::Undef });
+        }
+        v.push(inst);
+    }
+    v
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum FirstUse {
+    /// Some path may read the local before it stores it.
+    Read,
+    /// Every path that goes on has stored it, and none read it before.
+    Stored,
+    /// Not read; some path goes on without a store.
+    Open,
+}
+
+fn leaves_early(body: &[Inst]) -> bool {
+    body.iter().any(|inst| match inst {
+        Inst::Break { .. } | Inst::Continue { .. } => true,
+        Inst::If { then_body, else_body, .. } => leaves_early(then_body) || leaves_early(else_body),
+        Inst::Loop { cond_body, body, .. } => leaves_early(cond_body) || leaves_early(body),
+        Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+            leaves_early(try_body) || leaves_early(catch_body) || leaves_early(finally_body)
+        }
+        _ => false,
+    })
+}
+
+/// What `body` does first with `id`, a local only `Copy` names.
+fn first_use(body: &[Inst], id: u32) -> FirstUse {
+    use FirstUse::*;
+    for inst in body {
+        let r = match inst {
+            Inst::Copy { src, .. } if src.0 == id => Read,
+            Inst::Copy { dst, .. } | Inst::Const { dst, .. } if dst.0 == id => Stored,
+            Inst::If { then_body, else_body, .. } => match (first_use(then_body, id), first_use(else_body, id)) {
+                (Read, _) | (_, Read) => Read,
+                (Stored, Stored) => Stored,
+                _ => Open,
+            },
+            Inst::Loop { cond_body, body, .. } => match first_use(cond_body, id) {
+                // the body may not run, and may leave early
+                Open if first_use(body, id) == Read => Read,
+                Stored if leaves_early(cond_body) => Open,
+                r => r,
+            },
+            // the handler can run after any prefix of the block
+            Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                let (t, c, f) = (first_use(try_body, id), first_use(catch_body, id), first_use(finally_body, id));
+                if t == Read || c == Read || f == Read {
+                    Read
+                } else if f == Stored || (t == Stored && c == Stored) {
+                    Stored
+                } else {
+                    Open
+                }
+            }
+            _ => Open,
+        };
+        if r != Open {
+            return r;
+        }
+    }
+    Open
 }
 
 fn trim_trailing_alloc_proto_load(out: &mut Vec<Inst>, proto_local: u32) {

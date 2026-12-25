@@ -17,7 +17,7 @@ export function relativeIndex(v: any, len: number): number {
   const n = toIntegerOrInfinity(v);
   return n < 0 ? Math.max(len + n, 0) : Math.min(n, len);
 }
-function createData(A: any, k: number, value: any): void {
+export function createData(A: any, k: number, value: any): void {
   Object.defineProperty(A, k, { value, writable: true, enumerable: true, configurable: true });
 }
 function arraySpeciesCreate(O: any, length: number): any {

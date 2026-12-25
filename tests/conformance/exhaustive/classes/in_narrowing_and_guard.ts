@@ -1,3 +1,4 @@
+// @oracle esnext
 // T6: narrowing puts a plain object behind a class type without a cast and without a flow into the class:
 // (a) `"items" in x` narrows A | Plain to A, and a Plain value may have an `items` of its own;
 // (b) the false branch of a type guard `x is Plain` narrows A | Plain to A, whatever the guard answered.

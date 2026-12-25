@@ -1,3 +1,4 @@
+// @oracle esnext
 // T13: more values from outside a hierarchy behind its class type, which the structural flows do not see.
 class A {
   items: number[] = [1, 2];

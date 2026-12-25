@@ -244,7 +244,9 @@ Rust in §315; selfhost is kept as a performance metric).
 - A declared class field without an initializer is laid out (and enumerated) at its declaration
   position, the ES2022 `useDefineForClassFields` semantics; under the legacy semantics (the
   conformance oracle transpiles at ES2020, a project with a lower target) V8 creates it at its first
-  assignment, so its key order differs there (Session 354). A static written through `this` on a
+  assignment, so its key order differs there (Session 354). A declaration without a value over a parent's field resets it
+  (Session 377) unless the project's options say fields are assigned (`useDefineForClassFields`, a target below ES2022);
+  with no tsconfig fields are defined. The library's own classes write `declare` where they only narrow a type. A static written through `this` on a
   subclass that has no static container of its own lands on the ancestor's container.
 - A `number` class field whose every static store is an integer is an integer slot (Session 353,
   `docs/int32_fields_design.md` "Store-proven fields"); a dynamic store of a fraction into it

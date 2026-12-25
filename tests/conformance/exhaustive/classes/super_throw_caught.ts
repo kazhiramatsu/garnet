@@ -1,3 +1,4 @@
+// @oracle esnext
 // T7: ways to see an instance before its array field is stored. V8 throws a TypeError at each read.
 const registry: unknown[] = [];
 let hookFn: (() => number) | undefined = undefined;
