@@ -7500,12 +7500,6 @@ void ts_define_data(tsv obj, ts_key key, tsv value, int e, int w, int c){
   ts_gc_root(&obj); ts_gc_root(&value);
   if (ts_is_func(obj)) fn_realize_virtual(obj, key);
   ts_object* o = (ts_object*)ts_ptr(obj);
-  if (TS_RT_UNLIKELY(g_has_class_regs && o->h.kind == TS_KIND_OBJECT && class_has_field(o, key))){
-    /* a dynamic subclass's field over one of its parent's layout: the slot is the property */
-    ts_gc_unroot(2);
-    (void)define_own_property(obj, key, DEF_VALUE | DEF_WRITABLE | DEF_ENUMERABLE | DEF_CONFIGURABLE, value, TS_UNDEFINED, TS_UNDEFINED, e, w, c, 1);
-    return;
-  }
   uint8_t flags = (uint8_t)((e?TS_PROP_ENUMERABLE:0) | (w?TS_PROP_WRITABLE:0) | (c?TS_PROP_CONFIGURABLE:0));
   /* A read-only data property rejects inherited writes on every object that
      has this one as a prototype: the addition caches must start over (they
@@ -7526,6 +7520,12 @@ void ts_define_data_dyn(tsv obj, tsv keyv, tsv value, int e, int w, int c){
   int ok = ts_key_from_value(keyv, &key);
   ts_gc_unroot(2);
   if (!ok) return;
+  if (TS_RT_UNLIKELY(g_has_class_regs && ts_is_obj(obj) && ((ts_object*)ts_ptr(obj))->h.kind == TS_KIND_OBJECT &&
+                     class_has_field((ts_object*)ts_ptr(obj), key))){
+    /* a dynamic subclass's field over one of its parent's layout: the slot is the property */
+    (void)define_own_property(obj, key, DEF_VALUE | DEF_WRITABLE | DEF_ENUMERABLE | DEF_CONFIGURABLE, value, TS_UNDEFINED, TS_UNDEFINED, e, w, c, 1);
+    return;
+  }
   ts_define_data(obj, key, value, e, w, c);
 }
 

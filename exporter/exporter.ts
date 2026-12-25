@@ -11877,6 +11877,7 @@ class Exporter {
         let v: number;
         if (m.initializer) v = this.lowerExpr(ctx, m.initializer);
         else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
+        if (!m.initializer && !added) this.missingStores.add(fname);   // (undefined, whatever the type says)
         if (added) this.pushPrivateAdd(ctx, dst, fname, "");
         // (what the Error constructor made is not enumerable: a field over it is a definition with its own attributes)
         if (this.definesFields() && this.overErrorProperty(classId, fname))
@@ -16832,7 +16833,10 @@ class Exporter {
         defineOn(key, v, ts.isPrivateIdentifier(m.name) ? 0 : 1);
         // the parent may be a class with a layout: a store by name, which every fact about a field of that name hears of
         const named = ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : undefined;
-        if (derived && named !== undefined && this.instanceFieldNames().has(named)) ctx.body.push({ kind: "StoreField", obj: self, field: this.internField(named), src: v });
+        if (derived && named !== undefined && this.instanceFieldNames().has(named)) {
+          if (m.initializer === undefined) this.missingStores.add(named);
+          ctx.body.push({ kind: "StoreField", obj: self, field: this.internField(named), src: v });
+        }
       }
     });
     dc.derived = derived;

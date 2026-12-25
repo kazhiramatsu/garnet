@@ -17167,7 +17167,7 @@ The five differences listed at the end of Session 376, the five programs of `tes
 1. **A value out of JSON typed with a type parameter** (`const n: T = JSON.parse(s)`, `T extends N`): the types such data reaches are found
    through the parameter's constraint (`markForeign`). `json/parse_as_constrained_parameter.ts`.
 2. **A field declared again without a value** (`class T extends P { child!: Leaf }`) is undefined after `super()`, in dynamic subclasses too;
-   one declared again with a value in a dynamic subclass kept the parent's in the layout's slot (`ts_define_data` added a second property).
+   one declared again with a value in a dynamic subclass kept the parent's in the layout's slot (`ts_define_data_dyn` added a second property).
    Only where fields are defined (`definesFields`: no tsconfig, or its target or `useDefineForClassFields` says so). No store is emitted
    where the constructor stores the field before anything can read it. A field over what the Error constructor made (`message!: string`) is
    defined too, and enumerable. `classes/redeclared_field_reset.ts`, `error_field_redeclared.ts`, `dynamic_subclass_redeclared_field.ts`.
