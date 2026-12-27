@@ -550,7 +550,37 @@ static void ins_format_typed_array(ins_ctx* c, tsv v, ins_list* out){
   ts_gc_unroot(1);
   if (length > max) ins_push(out, ins_remaining(length - max));
 }
+/* What Node prints of a collection with an iterator of its own: what that yields, up to `size` as the object answers it. */
+static void ins_format_iterated(ins_ctx* c, tsv v, int rt, ins_list* out, int is_map){
+  ts_gc_root(&v);
+  tsv sizev = ts_get(v, ts_intern_field("size", 4));
+  double length = ts_is_num(sizev) ? ts_to_num(sizev) : 0;
+  double max = length < c->max_array ? length : c->max_array;
+  c->indentation += 2;
+  tsv it = ts_forof_open(v); ts_gc_root(&it);
+  tsv next = ts_forof_method(it, ts_intern_field("next", 4)); ts_gc_root(&next);
+  for (double i = 0;; i += 1){
+    tsv e = ts_forof_next(it, i, next);
+    if (e == TS_ITER_DONE) break;
+    if (i >= max){ ts_iter_close(it, ts_intern_field("return", 6)); break; }
+    ts_gc_root(&e);
+    if (is_map){
+      tsv key = ts_get_dyn(e, ts_num(0)); ts_gc_root(&key);
+      tsv val = ts_get_dyn(e, ts_num(1)); ts_gc_root(&val);
+      ins_s ks = ins_value(c, key, rt, 0);
+      ins_s vs = ins_value(c, val, rt, 0);
+      ts_gc_unroot(2);
+      ins_push(out, ins_fmt("%s => %s", ks.p, vs.p));
+      ins_free(ks); ins_free(vs);
+    } else ins_push(out, ins_value(c, e, rt, 0));
+    ts_gc_unroot(1);
+  }
+  c->indentation -= 2;
+  ts_gc_unroot(3);
+  if (length > max) ins_push(out, ins_remaining((uint32_t)(length - max)));
+}
 static void ins_format_set(ins_ctx* c, tsv v, int rt, ins_list* out){
+  if (collection_own_iterator(v)){ ins_format_iterated(c, v, rt, out, 0); return; }
   ts_gc_root(&v);
   ts_set_t* st = (ts_set_t*)ts_ptr(v);
   uint32_t live = st->len - st->tombs, max = live < (uint32_t)c->max_array ? live : (uint32_t)c->max_array, printed = 0;
@@ -568,6 +598,7 @@ static void ins_format_set(ins_ctx* c, tsv v, int rt, ins_list* out){
   if (live > max) ins_push(out, ins_remaining(live - max));
 }
 static void ins_format_map(ins_ctx* c, tsv v, int rt, ins_list* out){
+  if (collection_own_iterator(v)){ ins_format_iterated(c, v, rt, out, 1); return; }
   ts_gc_root(&v);
   ts_map* m = (ts_map*)ts_ptr(v);
   uint32_t live = m->len - m->tombs, max = live < (uint32_t)c->max_array ? live : (uint32_t)c->max_array, printed = 0;

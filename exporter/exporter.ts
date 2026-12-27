@@ -1716,6 +1716,28 @@ class Exporter {
     if (ts.isClassLike(node)) return this.overriddenBuiltinMembers().get("array")?.has("@@iterator") ?? false;
     return false;
   }
+  /** A Map or a Set may get an iterator of its own here: the same assignment or `defineProperty` on a value typed as
+   *  one, or a `setPrototypeOf` of one. (On an `any` it is the array's case, which turns the cursor off as well.) */
+  private givesACollectionItsOwnIterator(node: ts.Node): boolean {
+    const isSymbolIterator = (e: ts.Expression | undefined): boolean => e !== undefined && ts.isPropertyAccessExpression(e) &&
+      ts.isIdentifier(e.expression) && e.expression.text === "Symbol" && e.name.text === "iterator";
+    const isCollection = (e: ts.Expression): boolean => { const k = this.builtinReceiverKind(e) ?? this.derivedCollectionKind(e); return k === "map" || k === "set"; };
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isElementAccessExpression(node.left) && isSymbolIterator(node.left.argumentExpression)) return isCollection(node.left.expression);
+    if (ts.isCallExpression(node) && node.arguments.length >= 2 && ts.isPropertyAccessExpression(node.expression)) {
+      const name = node.expression.name.text;
+      if (name === "setPrototypeOf" || (name === "defineProperty" && isSymbolIterator(node.arguments[1]))) return isCollection(node.arguments[0]);
+    }
+    return false;
+  }
+  private collectionIteratorNamed = false;
+  /** Iterating a value of this kind may run a method of the program's: `member` is redefined by a class derived from
+   *  Map or Set ("@@iterator", "keys", "values", "entries"), or one collection was given an iterator of its own. A loop,
+   *  a pattern or a `yield*` over such a value asks it, and the walks over the cell's own entries are not taken. */
+  private collectionIterates(kind: "map" | "set", member = "@@iterator"): boolean {
+    return (member === "@@iterator" && (this.collectionIteratorNamed || this.arrayIteratorNamed)) ||
+      (this.overriddenBuiltinMembers().get(kind)?.has(member) ?? false);
+  }
   /** Reject legal syntax whose runtime semantics would otherwise be silently
    *  erased because it is stored as declaration metadata or node flags. */
   preflightRuntimeSyntax(sf: ts.SourceFile): void {
@@ -1730,6 +1752,7 @@ class Exporter {
         this.arrayIterForOfEnabled = false;
         this.forOfCursorEnabled = false;
       }
+      if (!this.collectionIteratorNamed && this.givesACollectionItsOwnIterator(node)) this.collectionIteratorNamed = true;
       const decorators = ts.canHaveDecorators(node) ? ts.getDecorators(node) : undefined;
       if (decorators?.length) {
         this.unsupported(node, "decorators (standard and experimental evaluation is not implemented)");
@@ -9592,7 +9615,8 @@ class Exporter {
         // return value, which for these built-ins is undefined. Must run BEFORE
         // resolveIterator (Map/Set are otherwise mis-detected as iterable and crash).
         const rk = this.builtinReceiverKind(innerExpr);
-        if (rk === "array" || rk === "string" || rk === "map" || rk === "set") {
+        // (a Map or Set whose class may have an iterator of its own is asked for it, below)
+        if (rk === "array" || rk === "string" || ((rk === "map" || rk === "set") && !this.collectionIterates(rk))) {
           let arr: number;
           if (rk === "map" || rk === "set") {
             const recv = this.lowerExpr(ctx, innerExpr);
@@ -9614,7 +9638,7 @@ class Exporter {
         // sent values back in. The driver is shared via resolveIterator so the
         // iterator-kind handling is identical to for-of / for-await.
         const innerType = this.checker.getTypeAtLocation(innerExpr);
-        const drv = (innerType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? undefined : this.resolveIterator(ctx, innerExpr, { forceAsync: !!ctx.isAsync }))
+        const drv = (innerType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || rk === "map" || rk === "set" ? undefined : this.resolveIterator(ctx, innerExpr, { forceAsync: !!ctx.isAsync }))
           ?? this.runtimeIterDriver(ctx, this.lowerExpr(ctx, innerExpr), !!ctx.isAsync);
         return this.lowerYieldDelegate(ctx, drv);
       }
@@ -14269,6 +14293,7 @@ class Exporter {
       if (!this.forOfDynamicEnabled) return undefined;
       return { drv: this.valueIterDriver(ctx, this.lowerExpr(ctx, init), count) };
     }
+    if ((rk === "map" || rk === "set") && this.collectionIterates(rk)) return { drv: this.valueIterDriver(ctx, this.lowerExpr(ctx, init), count) };
     if (rk === "map" || rk === "set") {
       const recv = this.lowerExpr(ctx, init);
       const it = this.newLocal(ctx, "reference");
@@ -15400,12 +15425,14 @@ class Exporter {
     let e: ts.Expression = expr;
     while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
     const rk = this.builtinReceiverKind(e) ?? this.derivedCollectionKind(e);
+    if ((rk === "map" || rk === "set") && this.collectionIterates(rk)) return undefined;
     if (rk === "map") return { coll: e, mode: "entries" };
     if (rk === "set") return { coll: e, mode: "values" };
     if (ts.isCallExpression(e) && e.arguments.length === 0 && ts.isPropertyAccessExpression(e.expression)) {
       const m = e.expression.name.text;
       if (m !== "keys" && m !== "values" && m !== "entries") return undefined;
       const rrk = this.builtinReceiverKind(e.expression.expression) ?? this.derivedCollectionKind(e.expression.expression);
+      if ((rrk === "map" || rrk === "set") && this.collectionIterates(rrk, m)) return undefined;
       if (rrk === "map") return { coll: e.expression.expression, mode: m };
       if (rrk === "set") return { coll: e.expression.expression, mode: m === "entries" ? "entries" : "values" };
     }
@@ -18210,6 +18237,7 @@ class Exporter {
       const cursorTarget = this.forOfCursorTarget(stmt.expression);
       if (cursorTarget) { this.lowerCursorForLoop(ctx, stmt.initializer, stmt.statement, cursorTarget); return; }
       const rkForOf = this.builtinReceiverKind(stmt.expression);
+      if ((rkForOf === "map" || rkForOf === "set") && this.collectionIterates(rkForOf)) { this.lowerDynamicForOf(ctx, stmt.initializer, stmt.statement, stmt.expression); return; }
       if (rkForOf === "map" || rkForOf === "set") {
         const recv = this.lowerExpr(ctx, stmt.expression);
         const iterator = this.newLocal(ctx, "reference");

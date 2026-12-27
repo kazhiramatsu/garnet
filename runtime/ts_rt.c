@@ -17102,7 +17102,19 @@ tsv ts_regexp_ctor_value(ts_code adapter){
   }
   return value;
 }
-/* The function values of Map, Set, WeakMap and WeakSet: `new` constructs, a plain call is a TypeError. */
+/* The function values of Map, Set, WeakMap and WeakSet: `new` constructs, a plain call is a TypeError. A subclass's
+   instance gets its prototype before its entries: they are put in by the `set` or `add` read from the instance, which
+   a class below may have redefined. */
+#if !TS_ISO_MODE
+static tsv g_native_new_target;
+#endif
+static void construct_relink(tsv inst, tsv target);
+/* a Map, Set, WeakMap or WeakSet cell */
+static inline int ts_is_collection(tsv v){
+  if (!ts_is_obj(v)) return 0;
+  uint32_t k = ((ts_gc_header*)ts_obj_ptr(v))->kind;
+  return k == TS_KIND_MAP || k == TS_KIND_SET;
+}
 tsv ts_ctor_collection(int kind, tsv* a, int n){
   static const char* const names[] = { "Map", "Set", "WeakMap", "WeakSet" };
   if (!g_native_new){
@@ -17111,16 +17123,16 @@ tsv ts_ctor_collection(int kind, tsv* a, int n){
     ts_throw_type_error_msg(buf);
   }
   g_native_new = 0;
-  tsv src = n > 0 ? a[0] : TS_UNDEFINED;
-  ts_gc_root(&src);
+  tsv src = n > 0 ? a[0] : TS_UNDEFINED, target = g_native_new_target;
+  ts_gc_root(&src); ts_gc_root(&target);
   tsv c = kind == 0 ? ts_new_map() : kind == 1 ? ts_new_set() : kind == 2 ? ts_new_weakmap() : ts_new_weakset();
+  ts_gc_root(&c);
+  if (!ts_is_undef(target)) construct_relink(c, target);
   if (!ts_is_undef(src) && !ts_is_null(src)){
-    ts_gc_root(&c);
     if (kind == 0) ts_map_seed(c, src); else if (kind == 1) ts_set_seed(c, src);
     else if (kind == 2) ts_weakmap_seed(c, src); else ts_weakset_seed(c, src);
-    ts_gc_unroot(1);
   }
-  ts_gc_unroot(1);
+  ts_gc_unroot(3);
   return c;
 }
 /* The Error constructors' steps after the instance exists, for `new E(...)`, a constructor value's
@@ -18388,6 +18400,7 @@ tsv ts_object_assign(tsv* args, int n){
 /* Object.fromEntries(entries): build an object from an array of [key, value]
    pairs (each pair is a 2-element array). Non-string keys are coerced. */
 static int array_own_iterator(tsv v);
+static int collection_own_iterator(tsv v);
 /* AddEntriesFromIterable and its Set form: the adder read from the new collection, one Get of each entry's parts, the
    iterator closed by what goes wrong. kind: 0 Map, 1 Set, 2 WeakMap, 3 WeakSet. A plain source and the built-in adder
    keep the direct path. */
@@ -18506,7 +18519,8 @@ static tsv collection_seed(int kind, tsv target, tsv iterable){
       ts_gc_unroot(3);
       return target;
     }
-  } else if (!custom && ((ts_is_plain_array(iterable) && !array_own_iterator(iterable) && !g_array_iter_patched) || ts_is_set(iterable) || ts_is_map(iterable) || ts_is_str(iterable))){
+  } else if (!custom && ((ts_is_plain_array(iterable) && !array_own_iterator(iterable) && !g_array_iter_patched) ||
+                         ((ts_is_set(iterable) || ts_is_map(iterable)) && !collection_own_iterator(iterable)) || ts_is_str(iterable))){
     tsv tmp = iterable;
     if (!ts_is_plain_array(iterable)){ tmp = ts_new_array(0); ts_gc_root(&tmp); ts_array_push_all(tmp, iterable); }
     else ts_gc_root(&tmp);
@@ -19758,7 +19772,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
       if (TS_RT_UNLIKELY(r == TS_DYN_BAD_RETURN)) ts_throw_type_error_msg("Derived constructors may only return object or undefined");
       if ((!ts_is_obj(r) || ts_is_prim_cell(r)) && !ts_is_func(r)) ts_throw_type_error("constructor returned a non-object");
       /* a built-in under another new.target: its instance, behind that target's prototype */
-      if (!dyn && !ts_is_undef(target)) construct_relink(r, target);
+      if (!dyn && !ts_is_undef(target) && !ts_is_collection(r)) construct_relink(r, target);   /* (a collection was at once: ts_ctor_collection) */
       ts_gc_unroot(1);
       return r;
     }
@@ -21330,6 +21344,24 @@ static int array_own_iterator(tsv v){
   if (TS_RT_UNLIKELY(g_array_iter_patched)) return 1;
   return TS_RT_UNLIKELY(obj_map(o)->len != 0) && pref_ok(prop_find(o, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)));
 }
+/* Iterating this Map or Set runs a method of the program's: one its class has under Symbol.iterator, an object put
+   between it and the built-in prototype, or the cell itself. What walks the cell's own entries must not be taken
+   then. A plain collection has neither a prototype nor a property of its own, which its header says.
+   (A replaced Map.prototype[Symbol.iterator] is outside the model.) */
+static __attribute__((noinline)) int collection_own_iterator_slow(ts_object* o){
+  tsv builtin = o->h.kind == TS_KIND_SET ? g_set_proto_v : g_map_proto_v;
+  if (!ts_proto_ref(builtin)) return 0;
+  for (ts_object* p = o; p; p = ts_next_proto(p)){
+    if (ts_obj(p) == builtin) return 0;
+    if (chain_link_exotic(p) || pref_ok(prop_find(p, TS_KEY_WKSYM(TS_WKSYM_ITERATOR)))) return 1;
+  }
+  return 1;   /* no longer behind Map.prototype: whatever GetIterator finds there */
+}
+static int collection_own_iterator(tsv v){
+  ts_object* o = (ts_object*)ts_ptr(v);
+  if (TS_RT_LIKELY(ts_shape_compact(o) && !ts_shape_ext(o))) return 0;
+  return collection_own_iterator_slow(o);
+}
 /* A string's code points, at most `max` of them, as strings of one or two units. `dst` and `src` are
    the caller's rooted values. */
 static void array_push_code_points(tsv dst, tsv src, uint32_t max){
@@ -21412,7 +21444,7 @@ void ts_array_push_all(tsv dst, tsv src){
   }
   /* spread of a non-array iterable: Set (elements), Map ([k,v] pairs), or a
      generator (driven via .next() until done). Strings spread to chars. */
-  if (ts_is_set(src)){
+  if (ts_is_set(src) && !collection_own_iterator(src)){
     ts_set_t* st=ts_obj_ptr(src);
     uint32_t len = st->len;
     for(uint32_t i=0;i<len;i++){
@@ -21424,7 +21456,7 @@ void ts_array_push_all(tsv dst, tsv src){
     ts_gc_unroot(2);
     return;
   }
-  if (ts_is_map(src)){
+  if (ts_is_map(src) && !collection_own_iterator(src)){
     ts_map* m=ts_obj_ptr(src);
     uint32_t len = m->len;
     for(uint32_t i=0;i<len;i++){
@@ -25697,10 +25729,21 @@ static tsv set_this(tsv* a, int n, const char* name){
   }
   return v;
 }
+/* The elements a Set holds ([[SetData]]), whatever iterator its class has. */
+static tsv set_items(tsv src){
+  ts_gc_root(&src);
+  tsv out = ts_new_array(0); ts_gc_root(&out);
+  for (uint32_t i = 0; i < ((ts_set_t*)ts_obj_ptr(src))->len; i++){
+    tsv e = ((ts_set_t*)ts_obj_ptr(src))->elems[i];
+    if (e != TS_MAPSET_HOLE) ts_array_push(out, e);
+  }
+  ts_gc_unroot(2);
+  return out;
+}
 static tsv set_copy(tsv src){
   ts_gc_root(&src);
   tsv out = ts_new_set(); ts_gc_root(&out);
-  tsv items = ts_array_from(src); ts_gc_root(&items);
+  tsv items = set_items(src); ts_gc_root(&items);
   uint32_t n = ts_array_len(items);
   for (uint32_t i = 0; i < n; i++) ts_set_add(out, ts_array_get(items, i));
   ts_gc_unroot(3);
@@ -25723,7 +25766,7 @@ static tsv set_method(tsv* a, int n, int op, const char* name){
   int walk_this = (op == SET_INTERSECTION || op == SET_DIFFERENCE || op == SET_DISJOINT) ? size <= r.size : op == SET_SUBSET;
   if ((op == SET_SUBSET && size > r.size) || (op == SET_SUPERSET && size < r.size)) answer = ts_bool(0);
   else if (walk_this){
-    tsv items = ts_array_from(self); ts_gc_root(&items);
+    tsv items = set_items(self); ts_gc_root(&items);
     uint32_t len = ts_array_len(items);
     for (uint32_t i = 0; i < len && ts_is_undef(answer); i++){
       tsv e = ts_array_get(items, i);

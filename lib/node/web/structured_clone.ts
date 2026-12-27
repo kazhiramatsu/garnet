@@ -56,13 +56,14 @@ function clone(v: any, memory: Map<any, any>): any {
   if (v instanceof Map) {
     const out = new Map();
     memory.set(v, out);
-    for (const [k, x] of [...v]) out.set(clone(k, memory), clone(x, memory));
+    // (the entries it holds, whatever iterator its class has)
+    for (const [k, x] of [...Map.prototype.entries.call(v)]) out.set(clone(k, memory), clone(x, memory));
     return out;
   }
   if (v instanceof Set) {
     const out = new Set();
     memory.set(v, out);
-    for (const x of [...v]) out.add(clone(x, memory));
+    for (const x of [...Set.prototype.values.call(v)]) out.add(clone(x, memory));
     return out;
   }
   if (v instanceof WeakMap || v instanceof WeakSet || v instanceof Promise) refuse(objectText(v));

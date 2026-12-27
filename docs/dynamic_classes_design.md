@@ -61,6 +61,24 @@ Field initializers are lowered in the constructor, whose free variables include 
 `WeakMap`, `WeakSet`, `Date`, `Array`, `Promise` and the rest construct when `ts_construct` calls them, and throw
 when called plainly where the specification says so.
 
+## Collections with methods of their own
+
+A subclass of Map, Set, WeakMap or WeakSet shares the cell of the built-in, and three things followed from that which V8
+does otherwise, silently:
+
+- The constructor filled the collection first and linked the instance to `new.target.prototype` afterwards, so the entries
+  went in by the built-in `set` or `add`. `ts_ctor_collection` links it first, as the specification orders it.
+- What walks the cell's own entries (a spread, `Array.from`, a copy, `Promise.all`, `console.log`) did not ask a
+  `[Symbol.iterator]` of the subclass or of the cell. `collection_own_iterator` says whether there is one. A plain
+  collection has no prototype and no properties of its own, which is one test of its header word.
+- A loop, a pattern or a `yield*` over a receiver typed as a Map or Set took the cursor or `map.entries` / `set.values`.
+  They are lowered through the protocol in a program whose classes redefine the member that is asked
+  (`collectionIterates` in the exporter), or that gives a collection an iterator.
+
+`Set.prototype.union` and its relatives, and `structuredClone`, read the entries themselves and never an iterator.
+
+Not covered: `Map.prototype[Symbol.iterator]` or `Set.prototype[Symbol.iterator]` replaced for the whole program.
+
 ## Private names
 
 They work as in `docs/private_names_design.md`, without the typed shortcuts: a member's check is always made, a
