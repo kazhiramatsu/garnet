@@ -1738,6 +1738,23 @@ class Exporter {
     return (member === "@@iterator" && (this.collectionIteratorNamed || this.arrayIteratorNamed)) ||
       (this.overriddenBuiltinMembers().get(kind)?.has(member) ?? false);
   }
+  /** Something of the program may have a `hasOwnProperty` of its own: a class's or a literal's member, a store, or the
+   *  name in a text (`defineProperty`, a proxy's `get`). A call of that name is then one like any other; it always
+   *  answered as Object.prototype's does (silently). */
+  private hasOwnRedefined = false;
+  private hasOwnOfItsOwn(recv: ts.Expression): boolean {
+    if (!this.hasOwnRedefined) return false;
+    const kind = this.builtinReceiverKind(recv);
+    return kind === undefined || (this.overriddenBuiltinMembers().get(kind)?.has("hasOwnProperty") ?? false);
+  }
+  private definesHasOwn(node: ts.Node): boolean {
+    if (ts.isStringLiteralLike(node)) return node.text === "hasOwnProperty";
+    if (!ts.isIdentifier(node) || node.text !== "hasOwnProperty") return false;
+    const p = node.parent;
+    return ((ts.isClassElement(p) || ts.isObjectLiteralElementLike(p)) && p.name === node) ||
+      (ts.isPropertyAccessExpression(p) && p.name === node && ts.isBinaryExpression(p.parent) && p.parent.left === p &&
+        p.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment);
+  }
   /** Reject legal syntax whose runtime semantics would otherwise be silently
    *  erased because it is stored as declaration metadata or node flags. */
   preflightRuntimeSyntax(sf: ts.SourceFile): void {
@@ -1753,6 +1770,7 @@ class Exporter {
         this.forOfCursorEnabled = false;
       }
       if (!this.collectionIteratorNamed && this.givesACollectionItsOwnIterator(node)) this.collectionIteratorNamed = true;
+      if (!this.hasOwnRedefined && this.definesHasOwn(node)) this.hasOwnRedefined = true;
       const decorators = ts.canHaveDecorators(node) ? ts.getDecorators(node) : undefined;
       if (decorators?.length) {
         this.unsupported(node, "decorators (standard and experimental evaluation is not implemented)");
@@ -8775,7 +8793,7 @@ class Exporter {
         // obj.hasOwnProperty(key): own-property check (no prototype walk). Works
         // on any object; the key is interned at runtime by ts_has_own_dyn.
         if (fn.expression.kind !== ts.SyntaxKind.SuperKeyword &&
-            fn.name.text === "hasOwnProperty" && node.arguments.length === 1) {
+            fn.name.text === "hasOwnProperty" && node.arguments.length === 1 && !this.hasOwnOfItsOwn(fn.expression)) {
           const recv = this.lowerExpr(ctx, fn.expression);
           const key = this.lowerExpr(ctx, node.arguments[0]);
           const dst = this.newLocal(ctx, "reference");
