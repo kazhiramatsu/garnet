@@ -63,7 +63,7 @@ function isQualifiedName(e: ts.Expression): boolean {
 
 export type MKind = "method" | "getter" | "setter";
 
-export interface MethodInfo { name: string; kind: MKind; isGenerator?: boolean; }
+export interface MethodInfo { name: string; kind: MKind; isGenerator?: boolean; /** (not serialized) */ isAbstract?: boolean; }
 /** A class that is a value made at run time (docs/dynamic_classes_design.md): what the structs and the vtables
  *  cannot hold. Not registered with the extractor: its instances are read and written by key. */
 export const dynamicClasses = new WeakSet<ts.Node>();
@@ -410,7 +410,8 @@ export class ClassExtractor {
         if (mn === undefined) { info.reasons.push("computed-method-name(dynamic)"); info.stable = false; continue; }
         const kind: MKind = ts.isGetAccessor(m) ? "getter" : ts.isSetAccessor(m) ? "setter" : "method";
         const isGenerator = ts.isMethodDeclaration(m) && !!m.asteriskToken;
-        info.ownMethods.push({ name: mn, kind, isGenerator });
+        const isAbstract = !!mods?.some((mod) => mod.kind === ts.SyntaxKind.AbstractKeyword);
+        info.ownMethods.push({ name: mn, kind, isGenerator, ...(isAbstract && { isAbstract }) });
       } else if (ts.isPropertyDeclaration(m)) {
         // `declare x: T` is an ambient declaration: the instance has no such
         // own property at run time (no struct slot, no key), exactly as V8
@@ -470,6 +471,17 @@ export class ClassExtractor {
       n.forEachChild(visit);
     };
     if (ctor.body) ctor.body.forEachChild(visit);
+  }
+
+  /** `abstract get x(): T` with a class below that has a field `x` (declared, or a parameter property) says what
+   *  `abstract x: T` says: a read of it is by name. As an accessor of the class it was a call of a getter, which the
+   *  instance does not have: that of another class below ran on it, silently, or none was found. Where accessors alone
+   *  implement it, it stays one. */
+  private dropAbstractAccessors(): void {
+    const fieldsBelow = this.classes.map(() => new Set<string>());
+    for (const c of this.classes)
+      for (let p = c.parentId; p !== undefined && c.ownFields.length > 0; p = this.classes[p].parentId) for (const f of c.ownFields) fieldsBelow[p].add(f);
+    for (const c of this.classes) c.ownMethods = c.ownMethods.filter((m) => !(m.isAbstract && m.kind !== "method" && fieldsBelow[c.id].has(m.name)));
   }
 
   /** `this.w = v` in a constructor with an accessor `w` on the class or an ancestor runs the setter: no
@@ -1734,6 +1746,7 @@ export class ClassExtractor {
       }
     }
     this.breakParentCycles();
+    this.dropAbstractAccessors();
     this.dropAccessorStores();
     for (const sf of sfs) this.scanStability(sf);
     for (const sf of sfs) this.scanStructuralFlows(sf);
