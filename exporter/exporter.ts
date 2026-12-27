@@ -3589,9 +3589,11 @@ class Exporter {
     // recorded in moduleScopeSyms, which is the authority; `enc === undefined`
     // confirms there is no enclosing real function.
     // So is the name of a named function expression written there: its body and the closures inside it
-    // reached a local nobody set (`const f = function g() { return [1].map(() => g); }` read undefined).
+    // reached a local nobody set (`const f = function g() { return [1].map(() => g); }` read undefined). And that of a
+    // class expression made at run time (a static one has a global, `classExprNameGlobal`).
     if (enc === undefined && this.moduleInitNode && (this.moduleScopeSyms.has(s) ||
-        (d !== undefined && ts.isFunctionExpression(d) && d.name !== undefined && this.symbolOf(d.name) === s))) {
+        (d !== undefined && (ts.isFunctionExpression(d) || (ts.isClassExpression(d) && dynamicClasses.has(d))) && d.name !== undefined &&
+          this.symbolOf(d.name) === s))) {
       return this.moduleInitNode;
     }
     return enc;
