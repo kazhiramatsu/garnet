@@ -12082,7 +12082,32 @@ class Exporter {
     const isym = this.symbolOf(init);
     return isym ? this.classSymToId.get(isym) : undefined;
   }
-  classValueIsMonomorphic(expr: ts.Expression): boolean {
+  /** Does the call give the class `classId` and no other: a function of the program's, called by its name, every
+   *  `return` of which names that class or makes it? The type does not say so: `reg.get("b")!` typed `new () => A`, or
+   *  `n > 0 ? B : A` with an A and a B alike, gives a B where the result type names A (it made an A, silently). */
+  private callGivesOneClass(call: ts.CallExpression, classId: number): boolean {
+    if (!ts.isIdentifier(call.expression)) return false;
+    const decls = this.symbolOf(call.expression)?.getDeclarations?.() ?? [];
+    const d = decls.length === 1 ? decls[0] : undefined;
+    if (!d || !ts.isFunctionDeclaration(d) || !d.body || d.asteriskToken || d.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+    // (one that ends without a `return` gives undefined there)
+    const last = d.body.statements[d.body.statements.length - 1];
+    if (!last || !ts.isReturnStatement(last)) return false;
+    let other = false;
+    const visit = (n: ts.Node): void => {
+      if (ts.isReturnStatement(n)) {
+        let e = n.expression;
+        while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
+        const sym = e && ts.isIdentifier(e) ? this.symbolOf(e) : undefined;
+        const id = e && ts.isClassExpression(e) ? this.classIdByNode.get(e) : sym && this.classSymToId.get(sym);
+        if (id !== classId) other = true;
+      }
+      if (!ts.isFunctionLike(n) && !ts.isClassLike(n)) ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(d.body, visit);
+    return !other;
+  }
+  classValueIsMonomorphic(expr: ts.Expression, classId: number): boolean {
     if (!ts.isIdentifier(expr)) return false;
     const sym = this.symbolOf(expr);
     const decls = sym?.getDeclarations?.() ?? [];
@@ -12094,13 +12119,11 @@ class Exporter {
     if (!(list && ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const))) return false;
     let init: ts.Expression = d.initializer;
     while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isNonNullExpression(init)) init = init.expression;
-    // A bare class identifier (`const K = C`) or a factory CALL (`const K = mk(z)`,
-    // assumed to return a single class — a call returning a UNION is caught by the
-    // union/polyClassValue check on the new-expression's result type). A
-    // conditional or any other shape can yield different classes at runtime, where
+    // A bare class identifier (`const K = C`) or a factory CALL (`const K = mk(z)`) whose function gives
+    // that class alone. A conditional or any other shape can yield different classes at runtime, where
     // TS collapses the static type to one member that may disagree with the value.
     if (ts.isIdentifier(init)) { const isym = this.symbolOf(init); return !!(isym && this.classSymToId.has(isym)); }
-    if (ts.isCallExpression(init)) return true;
+    if (ts.isCallExpression(init)) return this.callGivesOneClass(init, classId);
     // `const C = class { ... }`: a class expression binds exactly one class, so the
     // static result-type classId equals the runtime class (monomorphic). A
     // dynamic-base (mixin) class expression is rejected at the value site, not here.
@@ -12763,7 +12786,7 @@ class Exporter {
       // must equal the runtime class (so construction AND downstream method/field
       // devirtualization agree). TS collapses a polymorphic `cond ? B : A` to one
       // member, so reject non-monomorphic class values rather than miscompiling.
-      if (!this.classValueIsMonomorphic(node.expression)) {
+      if (!this.classValueIsMonomorphic(node.expression, classId)) {
         return { kind: "reject", reason: `new K() where K is a non-monomorphic class value (polymorphic / reassigned); only const K = C or a single-class factory is supported` };
       }
       // Explicit ctor: construct DYNAMICALLY through K (which carries any captured
