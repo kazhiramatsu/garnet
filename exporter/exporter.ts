@@ -11955,7 +11955,8 @@ class Exporter {
   }
   private resetsMemo = new Map<ts.PropertyDeclaration, boolean>();
   /** `class T extends P { child!: Leaf }`, `child` a field of P: the field is defined again once super() returned, and
-   *  what P stored in it is gone. The fields nobody above declares are undefined already, and one the constructor
+   *  what P stored in it is gone. So is what a method of T stored that P's constructor called (`init() { this.child =
+   *  leaf; }`). Any other field nobody above declares is undefined already, and one the constructor
    *  stores before anything can look takes no store of its own (it would be no integer field any more). */
   private resetsInheritedField(classId: number, m: ts.PropertyDeclaration): boolean {
     if (m.initializer !== undefined || !ts.isIdentifier(m.name) && !ts.isStringLiteral(m.name) || !this.definesFields()) return false;
@@ -11969,10 +11970,53 @@ class Exporter {
         ? !this.isStaticMember(x) && memberKeyName(x.name) === name && !ts.getModifiers(x)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)
         : ts.isConstructorDeclaration(x) && x.parameters.some((q) => this.isParameterProperty(q) && ts.isIdentifier(q.name) && q.name.text === name)) ?? false;
     }
-    r = r ? !this.storedUnseen(m, name) : this.overErrorProperty(classId, name);
+    r = r || (this.namesStoredByOthers().has(name) && this.superLetsThisOut(classId)) ? !this.storedUnseen(m, name) : this.overErrorProperty(classId, name);
     this.resetsMemo.set(m, r);
     return r;
   }
+  /** Can something get hold of the instance while `super()` runs: a constructor or a field initializer above calls a
+   *  method on `this`, or hands `this` over. */
+  private superLetsThisOut(classId: number): boolean {
+    for (let p = this.parentIdOf(classId); p !== undefined; p = this.parentIdOf(p)) {
+      let r = this.letsThisOut.get(p);
+      if (r === undefined) {
+        const lets = (n: ts.Node): boolean => {
+          if (n.kind === ts.SyntaxKind.ThisKeyword) {
+            const at = n.parent;
+            return !(ts.isPropertyAccessExpression(at) && at.expression === n) || (ts.isCallExpression(at.parent) && at.parent.expression === at);
+          }
+          return ts.isTypeNode(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isClassLike(n) ? false : ts.forEachChild(n, (c) => lets(c) || undefined) === true;
+        };
+        r = this.classNodeOfId.get(p)?.members.some((x) => ts.isConstructorDeclaration(x) ? x.body !== undefined && lets(x.body)
+          : ts.isPropertyDeclaration(x) && !this.isStaticMember(x) && x.initializer !== undefined && lets(x.initializer)) ?? false;
+        this.letsThisOut.set(p, r);
+      }
+      if (r) return true;
+    }
+    return false;
+  }
+  private letsThisOut = new Map<number, boolean>();
+  /** The names of properties that the program stores anywhere but by `this.name = ...` in a constructor's own statements. */
+  private namesStoredByOthers(): Set<string> {
+    if (this.storedByOthers !== undefined) return this.storedByOthers;
+    const names = this.storedByOthers = new Set<string>();
+    const stored = (n: ts.Node): boolean => {
+      const p = n.parent;
+      if (ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isNonNullExpression(p) || ts.isSpreadElement(p) || ts.isArrayLiteralExpression(p) ||
+          ts.isObjectLiteralExpression(p) || (ts.isPropertyAssignment(p) && p.initializer === n) || ts.isSpreadAssignment(p)) return stored(p);
+      return (ts.isBinaryExpression(p) && p.left === n && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+        ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) ||
+        ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.initializer === n);
+    };
+    const visit = (n: ts.Node, ctor: boolean): void => {
+      if (ts.isPropertyAccessExpression(n) && !(ctor && n.expression.kind === ts.SyntaxKind.ThisKeyword) && stored(n)) names.add(n.name.text);
+      const own = ts.isConstructorDeclaration(n) || (ctor && !ts.isFunctionLike(n) && !ts.isClassLike(n));
+      ts.forEachChild(n, (c) => visit(c, own));
+    };
+    for (const m of this.modules) visit(m, false);
+    return names;
+  }
+  private storedByOthers: Set<string> | undefined;
   /** Does the constructor store `this.name` right behind super(), with nothing between that could read it? */
   private storedUnseen(m: ts.PropertyDeclaration, name: string): boolean {
     const cls = m.parent as ts.ClassLikeDeclaration;
