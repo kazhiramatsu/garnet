@@ -6038,7 +6038,9 @@ tsv ts_import_select(tsv spec, tsv options, tsv specs, tsv records);
 tsv ts_import_source(tsv spec, tsv known, tsv dir);
 tsv ts_class_static_key(tsv key);
 tsv ts_mark_module_namespace(tsv obj);
-tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps);
+tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps, tsv tla, tsv root);
+tsv ts_import_start(tsv record);
+tsv ts_import_evaluation(tsv record);
 tsv ts_import_failed(tsv record, tsv message);
 tsv ts_proxy_revoke_thunk(tsv* args, int n);
 /* Promise + coroutine frame (async/await) */

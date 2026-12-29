@@ -1337,14 +1337,17 @@ class Exporter {
    *  top-level statements as a function of its own. */
   private lazyModules = new Set<ts.SourceFile>();
   private lazyInitNodes = new Map<ts.SourceFile, ts.FunctionDeclaration>();
-  /** Static non-entry modules that have (or transitively depend on) top-level await:
-   *  each runs in its own async helper so an awaiting module never blocks independent siblings (A4). */
-  private tlaModNodes = new Map<ts.SourceFile, ts.FunctionDeclaration>();
-  private tlaModDeps = new Map<ts.SourceFile, ts.SourceFile[]>();
-  private tlaModDepsByFn = new Map<ts.Node, number>();
-  private tlaModStaticOrder: ts.SourceFile[] = [];
-  private tlaModStmtsByMod = new Map<ts.SourceFile, ts.Statement[]>();
-  private tlaModFirstInit: ts.Statement[] = [];
+  /** The first module evaluated of each module's import cycle ([[CycleRoot]]; its own, in none): the cycle's
+   *  evaluation is over when that module's is (docs/async_modules_design.md). */
+  private cycleRoots = new Map<ts.SourceFile, ts.SourceFile>();
+  /** The modules run statically that await at their top level or depend on one that does. */
+  private asyncModules = new Set<ts.SourceFile>();
+  /** Of those and the lazy modules, the ones whose own code awaits. */
+  private awaitingModules = new Set<ts.SourceFile>();
+  /** Set when a module other than the entry is asynchronous: the asynchronous modules' statements are functions of
+   *  their own (`lazyInitNodes`), which the runtime calls when what they wait for is done, and `__module_init` runs
+   *  the others in place: what no module holds back (`first`), then the static modules in order. */
+  private asyncGraph: { first: ts.Statement[]; order: ts.SourceFile[]; statements: Map<ts.SourceFile, ts.Statement[]> } | undefined;
   /** The module graph's linking (module_link.ts), and the lazy modules that cannot be linked: an import of one rejects
    *  with a SyntaxError (its own error, or that of a module it imports), and none of it is compiled */
   private linker: ModuleLinker | undefined;
@@ -3731,8 +3734,6 @@ class Exporter {
       decl = new Set(own);
       for (const fn of this.lazyInitNodes.values())
         for (const s of this.declaredInBody(fn as unknown as FnLike)) if (this.moduleScopeSyms.has(s)) decl.add(s);
-      for (const fn of this.tlaModNodes.values())
-        for (const s of this.declaredInBody(fn as unknown as FnLike)) if (this.moduleScopeSyms.has(s)) decl.add(s);
     }
     this.declaredCache.set(F, decl);
     return decl;
@@ -4367,6 +4368,12 @@ class Exporter {
       }
     }
     if (eagerStmts.length > 0) this.tdzScope(eagerStmts, true);
+    // a synchronous module waits for none of the asynchronous ones, wherever the order has it: through an import cycle it
+    // can read what one of them has not declared yet
+    if (this.asyncGraph) {
+      const waits = (st: ts.Statement): boolean => this.asyncModules.has(st.getSourceFile());
+      this.tdzScope([...eagerStmts.filter((st) => !waits(st)), ...eagerStmts.filter(waits)], true);
+    }
     // Cyclic or self-imported module bindings (A1/A2): namespace imports (`import * as ns`)
     // and lazy-module cycles cannot be narrowed to named-identifier reachability alone, so
     // any binding declared in module `declIdx >= importerIdx` reached through them keeps a
@@ -5732,8 +5739,22 @@ class Exporter {
       }
     }
   }
+  /** The asynchronous modules and the lazy ones `m` depends on. A module of another cycle is evaluated when the cycle's
+   *  root is, so the root stands for it; inside a cycle the module waits for the member itself (InnerModuleEvaluation).
+   *  A lazy module's root is known when it runs. */
+  private evaluationDeps(m: ts.SourceFile): ts.SourceFile[] {
+    const out = new Set<ts.SourceFile>();
+    const root = this.cycleRoots.get(m);
+    for (const d of this.moduleDeps(m, true)) {
+      if (this.lazyModules.has(d)) { out.add(d); continue; }
+      const r = this.cycleRoots.get(d) ?? d;
+      const waited = r === root ? d : r;
+      if (this.asyncModules.has(waited)) out.add(waited);
+    }
+    return [...out];
+  }
   /** At the start of __module_init: the runtime's record of each module `import()` can reach, with the namespace of a
-   *  target, the function of a lazy module and the lazy modules it imports. */
+   *  target, the function of a lazy module and the modules it depends on, and of each module a top-level await holds up. */
   private emitImportRecords(ctx: FnCtx): void {
     for (const [m, k] of this.importRecords) {
       const failure = this.failedModules.get(m);
@@ -5750,9 +5771,11 @@ class Exporter {
       let init: number;
       if (initNode) init = this.lowerClosure(ctx, initNode as unknown as FnLike, "lazyInit");
       else { init = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: init, value: { kind: "Undef" } }); }
-      const deps = this.moduleDeps(m, true).filter((d) => this.lazyModules.has(d)).map((d) => this.importRecords.get(d)!).join(",");
+      const deps = initNode ? this.evaluationDeps(m).map((d) => this.importRecords.get(d)!).join(",") : "";
+      const root = this.cycleRoots.get(m) ?? m;
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "import.register",
-        args: [this.constNumber(ctx, k), ns, init, this.constString(ctx, deps)] });
+        args: [this.constNumber(ctx, k), ns, init, this.constString(ctx, deps), this.constNumber(ctx, this.awaitingModules.has(m) ? 1 : 0),
+          this.constNumber(ctx, this.lazyModules.has(m) ? -1 : this.asyncModules.has(root) ? this.importRecords.get(root)! : k)] });
     }
   }
 
@@ -19216,13 +19239,6 @@ class Exporter {
         }
       }
     }
-    const depParamLocals: number[] = [];
-    const tlaDepCount = this.tlaModDepsByFn.get(node as unknown as ts.Node) ?? 0;
-    for (let di = 0; di < tlaDepCount; di++) {
-      const lid = this.newLocal(ctx, "reference", `__tlaDep${di}`);
-      ctx.params.push(lid);
-      depParamLocals.push(lid);
-    }
     // 3. prologue: the scope record for the record-resident bindings this
     // function owns (one allocation; fields start as undefined), then a cell
     // for every other captured binding it owns (declared here & captured).
@@ -19351,46 +19367,17 @@ class Exporter {
       // yield* (generator delegation) is now supported via lowering to an explicit
       // driving loop in lowerExpr; no rejection here.
       if (ts.isBlock(node.body)) {
-        if (depParamLocals.length === 1) {
-          ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: depParamLocals[0] });
-        } else if (depParamLocals.length > 1) {
-          const site = this.site++;
-          this.recordSite(site, "array", "once", false, node);
-          const arr = this.newLocal(ctx, "reference");
-          ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
-          for (const dp of depParamLocals) ctx.body.push({ kind: "ArrayPush", arr, src: dp });
-          const allP = this.newLocal(ctx, "reference");
-          ctx.body.push({ kind: "CallBuiltinStatic", dst: allP, builtin: "promise.all", args: [arr] });
-          ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: allP });
-        }
-        if ((node as unknown) === this.moduleInitNode && this.tlaModNodes.size > 0) {
-          for (const st of this.tlaModFirstInit) this.lowerStmt(ctx, st);
-          const modPromises = new Map<ts.SourceFile, number>();
-          for (const m of this.tlaModStaticOrder) {
-            const tlaFn = this.tlaModNodes.get(m);
-            const deps = (this.tlaModDeps.get(m) ?? []).map((d) => modPromises.get(d)).filter((p): p is number => p !== undefined);
-            if (tlaFn) {
-              const fnVal = this.lowerClosure(ctx, tlaFn as unknown as FnLike, tlaFn.name?.text ?? "__tla_mod");
-              const p = this.newLocal(ctx, "reference", "__tlaPromise");
-              ctx.body.push({ kind: "Call", dst: p, callee: { kind: "Value", local: fnVal }, args: deps });
-              modPromises.set(m, p);
-            } else {
-              if (deps.length === 1) {
-                ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: deps[0] });
-              } else if (deps.length > 1) {
-                const site = this.site++;
-                this.recordSite(site, "array", "once", false, m);
-                const arr = this.newLocal(ctx, "reference");
-                ctx.body.push({ kind: "AllocArray", dst: arr, elemType: 0, site });
-                for (const dp of deps) ctx.body.push({ kind: "ArrayPush", arr, src: dp });
-                const allP = this.newLocal(ctx, "reference");
-                ctx.body.push({ kind: "CallBuiltinStatic", dst: allP, builtin: "promise.all", args: [arr] });
-                ctx.body.push({ kind: "Await", dst: this.newLocal(ctx, "reference"), operand: allP });
-              }
-              for (const st of this.tlaModStmtsByMod.get(m) ?? []) this.lowerStmt(ctx, st);
-            }
+        if ((node as unknown) === this.moduleInitNode && this.asyncGraph) {
+          const { first, order, statements } = this.asyncGraph;
+          for (const st of first) this.lowerStmt(ctx, st);
+          for (const m of order) {
+            if (this.asyncModules.has(m)) {
+              ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "import.start", args: [this.constNumber(ctx, this.importRecords.get(m)!)] });
+            } else for (const st of statements.get(m) ?? []) this.lowerStmt(ctx, st);
           }
-          ctx.body.push({ kind: "Return" });
+          const evaluation = this.newLocal(ctx, "reference", "__evaluation");
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: evaluation, builtin: "import.evaluation", args: [this.constNumber(ctx, this.importRecords.get(order[order.length - 1])!)] });
+          ctx.body.push({ kind: "Return", src: evaluation });
         } else if (ctx.dynCtor && !ctx.dynCtor.isArrow) {
           const retVal = this.newLocal(ctx, "reference", "__ctorRet");
           ctx.body.push({ kind: "Const", dst: retVal, value: { kind: "Undef" } });
@@ -20443,6 +20430,11 @@ class Exporter {
     const done = new Set<ts.SourceFile>();
     const onStack = new Set<ts.SourceFile>();
     const stack: ts.SourceFile[] = [];
+    // InnerModuleEvaluation's own stack: the visited modules whose cycle is not complete, and of each the lowest
+    // position it reaches there ([[DFSAncestorIndex]]). A module that reaches none below its own is its cycle's root.
+    const open: ts.SourceFile[] = [];
+    const ancestor = new Map<ts.SourceFile, number>();
+    this.cycleRoots.clear();
     const visit = (sf: ts.SourceFile) => {
       if (done.has(sf)) return;
       if (onStack.has(sf)) {
@@ -20454,7 +20446,14 @@ class Exporter {
       }
       onStack.add(sf);
       stack.push(sf);
-      for (const d of this.moduleDeps(sf, true)) visit(d);
+      const at = open.length;
+      open.push(sf);
+      ancestor.set(sf, at);
+      for (const d of this.moduleDeps(sf, true)) {
+        visit(d);
+        if (!this.cycleRoots.has(d)) ancestor.set(sf, Math.min(ancestor.get(sf)!, ancestor.get(d)!));
+      }
+      if (ancestor.get(sf) === at) for (const m of open.splice(at)) this.cycleRoots.set(m, sf);
       stack.pop();
       onStack.delete(sf);
       done.add(sf);
@@ -20823,8 +20822,7 @@ class Exporter {
       // what stays of a lazy module (a function's value, a namespace object) is there before any module runs
       const firstInit = moduleStmts.filter((s) => lazyStmts.has(s.getSourceFile()));
       const restInit = moduleStmts.filter((s) => !lazyStmts.has(s.getSourceFile()));
-      // A4: If any non-entry static module has top-level await, lift each async non-entry module
-      // into its own async function so it suspends without blocking independent sibling modules.
+      // A top-level await holds up the modules that depend on the awaiting one, and no other (docs/async_modules_design.md)
       const staticMods = this.modules.filter((m) => !lazyStmts.has(m));
       const stmtsByMod = new Map<ts.SourceFile, ts.Statement[]>();
       for (const s of restInit) {
@@ -20833,27 +20831,21 @@ class Exporter {
         if (!arr) { arr = []; stmtsByMod.set(msf, arr); }
         arr.push(s);
       }
-      const asyncMods = new Set<ts.SourceFile>();
-      for (const m of staticMods) {
-        const direct = this.hasTopLevelAwait(stmtsByMod.get(m) ?? []);
-        const adeps = this.moduleDeps(m, true).filter((d) => asyncMods.has(d));
-        if (direct || adeps.length > 0) {
-          asyncMods.add(m);
-          if (adeps.length > 0) this.tlaModDeps.set(m, adeps);
-        }
-      }
+      for (const [m, stmts] of [...stmtsByMod, ...lazyStmts]) if (this.hasTopLevelAwait(stmts)) this.awaitingModules.add(m);
+      // (in the order of evaluation: what a module waits for has been reached, an import back into its cycle has not)
+      for (const m of staticMods) if (this.awaitingModules.has(m) || this.evaluationDeps(m).some((d) => !this.lazyModules.has(d))) this.asyncModules.add(m);
       const entryMod = staticMods[staticMods.length - 1];
-      const hasAsyncDep = staticMods.some((m) => m !== entryMod && asyncMods.has(m));
       let initStmts: ts.Statement[] = [...firstInit, ...restInit];
-      if (hasAsyncDep) {
-        this.tlaModStaticOrder = staticMods;
-        this.tlaModStmtsByMod = stmtsByMod;
-        this.tlaModFirstInit = firstInit;
-        initStmts = [...firstInit, ...restInit.filter((s) => !asyncMods.has(s.getSourceFile()) || s.getSourceFile() === entryMod)];
+      if (staticMods.some((m) => m !== entryMod && this.asyncModules.has(m))) {
+        this.asyncGraph = { first: firstInit, order: staticMods, statements: stmtsByMod };
+        initStmts = initStmts.filter((s) => !this.asyncModules.has(s.getSourceFile()));
       }
+      // the runtime follows the evaluation of every asynchronous module: of the entry alone when an import() can ask for it
+      if (this.asyncGraph || this.importRecords.size > 0)
+        for (const m of this.asyncModules) if (!this.importRecords.has(m)) this.importRecords.set(m, this.importRecords.size);
       const initBlock = ts.factory.createBlock(initStmts, true);
       // Top-level await → lower __module_init as an async coroutine.
-      this.moduleInitIsAsync = this.hasTopLevelAwait(moduleStmts) || hasAsyncDep;
+      this.moduleInitIsAsync = this.asyncModules.size > 0;
       const initMods = this.moduleInitIsAsync
         ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)]
         : undefined;
@@ -20866,29 +20858,11 @@ class Exporter {
       this.moduleInitId = this.fnId.size;
       this.fnId.set(initFn, this.moduleInitId);
       this._fnNodeById = undefined; // invalidate reverse-map cache (now includes init)
-      if (hasAsyncDep) {
-        let tlaIdx = 0;
-        for (const m of staticMods) {
-          if (m === entryMod || !asyncMods.has(m)) continue;
-          const stmts = stmtsByMod.get(m) ?? [];
-          const block = ts.factory.createBlock(stmts, true);
-          const fn = ts.factory.createFunctionDeclaration(
-            [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)],
-            undefined, `__tla_mod_${tlaIdx++}`, undefined, [], undefined, block,
-          );
-          (fn as any).parent = m;
-          (block as any).parent = fn;
-          ts.setTextRange(fn, m);
-          this.fnId.set(fn, this.fnId.size);
-          this.tlaModNodes.set(m, fn);
-          this.lazyInitFns.add(fn);
-          const depCount = (this.tlaModDeps.get(m) ?? []).length;
-          if (depCount > 0) this.tlaModDepsByFn.set(fn, depCount);
-        }
-      }
-      for (const [m, stmts] of lazyStmts) {
+      const ownFunction = new Map(lazyStmts);
+      if (this.asyncGraph) for (const m of staticMods) if (this.asyncModules.has(m)) ownFunction.set(m, stmtsByMod.get(m) ?? []);
+      for (const [m, stmts] of ownFunction) {
         const block = ts.factory.createBlock(stmts, true);
-        const fn = ts.factory.createFunctionDeclaration(this.hasTopLevelAwait(stmts) ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)] : undefined,
+        const fn = ts.factory.createFunctionDeclaration(this.awaitingModules.has(m) ? [ts.factory.createModifier(ts.SyntaxKind.AsyncKeyword)] : undefined,
           undefined, `__lazy_init_${this.importRecords.get(m)}`, undefined, [], undefined, block);
         (fn as any).parent = m;
         (block as any).parent = fn;
@@ -20928,7 +20902,6 @@ class Exporter {
     if (this.functionValuesInitNode) allFns.push(this.functionValuesInitNode as unknown as FnLike);
     if (this.moduleInitNode) allFns.push(this.moduleInitNode as unknown as FnLike);
     for (const fn of this.lazyInitNodes.values()) allFns.push(fn as unknown as FnLike);
-    for (const fn of this.tlaModNodes.values()) allFns.push(fn as unknown as FnLike);
     this.computeAssignedBindings();
     if (!this.untyped) this.computeForeignTypes();
     // can the program make a BigInt? It takes a literal or the name, in the program's own text

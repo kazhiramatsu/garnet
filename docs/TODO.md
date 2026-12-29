@@ -17197,3 +17197,26 @@ The five differences listed at the end of Session 376, the five programs of `tes
 
 **Left**: siblings behind a class type (`tests/open_cases/typed_receivers/`, the soundness checker's work); a `number` field that was never made
 reads NaN where V8 has undefined (known items).
+
+## Session 378 (2026-12-29): modules behind a top-level await (branch `fix/tla-cycle-root`)
+
+Reported with two small programs: a module that imports a member of an import cycle ran before the
+cycle had finished (`cycle ends` after `observed`). Silent, typed and untyped, static imports and `import()`.
+
+**Fixed by evaluating modules as ECMA-262 does** (`docs/async_modules_design.md`): a record per asynchronous module in the runtime, the
+static graph's walk and its cycles' roots from the compiler, the walk of what `import()` reaches at run time. The chain of promises
+between modules is gone. The same change fixes four more differences from V8, all silent:
+
+1. `import()` of a static module that is still evaluating resolved at once: its exports were undefined.
+2. A lazy module importing a static one that still awaits ran before it.
+3. Modules behind one await ran ticks apart, and in another order (`after` when `waits` had ended).
+4. A synchronous module reading, through a cycle, what an awaiting module had not declared: a value, no ReferenceError.
+
+Fixtures: `tests/bundler/tla_cycle_root`, `tla_cycle_import`, `tla_evaluation_order`, `tla_import_pending`, `tla_unset_read`. Compared with Node beside
+them: 24 random static graphs (all equal), one program of 60 random graphs under `import()` (equal but for the tick at which the
+import of a module that throws at once rejects), 23 evaluation cases of test262's `top-level-await` (all pass). The IR of a program without
+`import()` and without an asynchronous dependency is unchanged (69 of 69 compared).
+
+**Seen, not done**: a top-level await that never settles exits with 0 (Node: a warning, 13). Node 25.2.1 aborts in V8
+(`Check failed: module->status()`) when another member of a cycle that failed after its await is imported again; garnet rejects with the
+cycle's error, as the specification says.

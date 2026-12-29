@@ -20,16 +20,17 @@ Whole-program compilation keeps the module in the binary. Only when it runs chan
   and the lazy function reaches them as any function reaches a module's binding: it captures them (`freeVars`). The bindings of its
   nested blocks are its own. So nothing about ownership, cells, the module record or the analyses changes.
 - A **record** in the runtime for each lazy module and each target of an `import()` (`emitImportRecords`, at the start of
-  `__module_init`): the namespace object, the lazy function, the lazy modules it imports. A target's exports are cells
+  `__module_init`): the namespace object, the lazy function, the modules it waits for. A target's exports are cells
   (getters read them), so the namespace can be built before the module has run.
 
 ## At run time
 
 `import("./m")` is `ts_import_bundled(record, options)`: the options are read now (a failure rejects), the promise is returned, and a
-microtask evaluates the module, as Node loads a module after the code that asked has run. `import_evaluate` runs the lazy imports first,
-then the function, once: a cycle sees a module that is running and goes on, a module that threw throws the same value at
-every later import, a top-level await leaves a promise as the module's result. The import's promise then resolves with the
-namespace, through the ordinary resolution, so a module exporting `then` is a thenable.
+microtask evaluates the module, as Node loads a module after the code that asked has run. `import_evaluate` is the specification's
+Evaluate over the records (Session 378, `docs/async_modules_design.md`): it runs the imports first, then the function, once; a cycle sees a module that
+is running and goes on, and is evaluated when its root is; a module that threw throws the same value at every later import; a module behind a
+top-level await, a static one included, is waited for. The import's promise then resolves with the namespace, through the ordinary
+resolution, so a module exporting `then` is a thenable.
 
 A specifier the program cannot know (`import(x)`) has its ToString run and rejects, naming the module; a literal that names no module of
 the program rejects at run time as before.

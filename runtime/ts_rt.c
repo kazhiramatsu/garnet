@@ -29873,10 +29873,11 @@ static void unhandled_remove(tsv pv){
 #if !TS_ISO_MODE
 static tsv g_entry_promise = TS_UNDEFINED;
 #endif
+static tsv import_entry_awaits(tsv body);
 void ts_entry_result(tsv r){
   static int rooted;
   if (!ts_is_promise(r)) return;
-  g_entry_promise = r;
+  g_entry_promise = import_entry_awaits(r);
   ts_root_static_once(&g_entry_promise, &rooted);
 }
 static void unhandled_report(void){
@@ -30618,98 +30619,284 @@ static tsv qm_job_resume(tsv cv){
   return TS_UNDEFINED;
 }
 static void ts_queue_microtask(tsv cb);
-/* ---- import() of a bundled module (docs/dynamic_import_design.md) ----
-   A record per module: its namespace, the function of its statements (a lazy module's), its lazy imports, and
-   how its evaluation went. A module with a top-level await leaves a promise as its result. */
-enum { IR_NS, IR_INIT, IR_DEPS, IR_STATE, IR_RESULT, IR_ERROR, IR_SIZE };
-enum { IS_NEW, IS_RUNNING, IS_DONE, IS_FAILED };
+/* ---- module evaluation: import() of a bundled module and the modules a top-level await holds up
+   (docs/dynamic_import_design.md, docs/async_modules_design.md) ----
+   A record per module `import()` can reach and per module that waits for a top-level await: ECMA-262's cyclic module
+   record, with the names of its algorithms (InnerModuleEvaluation, AsyncModuleExecutionFulfilled, ...). The static
+   graph's walk is the compiler's (its order, each module's dependencies and the root of its cycle are constants);
+   what only `import()` reaches is walked here. */
+enum {
+  IR_NS,          /* the namespace object of a module import() names */
+  IR_INIT,        /* the function of its statements; undefined: they are __module_init's */
+  IR_DEPS,        /* the records it depends on, comma-separated */
+  IR_TLA,         /* its own code awaits */
+  IR_ROOT,        /* the record of its cycle's root ([[CycleRoot]]), -1 before the walk has found it */
+  IR_STATUS,
+  IR_ERROR,       /* what it threw (IS_FAILED) */
+  IR_ANCESTOR,    /* [[DFSAncestorIndex]], as a position on the walk's stack */
+  IR_ORDER,       /* [[AsyncEvaluationOrder]]: 0 unset, -1 done */
+  IR_PENDING,     /* [[PendingAsyncDependencies]] */
+  IR_PARENTS,     /* [[AsyncParentModules]], undefined while there are none */
+  IR_PROMISE,     /* [[TopLevelCapability]], undefined until something asks for its evaluation */
+  IR_SIZE
+};
+enum { IS_NEW, IS_RUNNING /* evaluating */, IS_WAITING /* evaluating-async */, IS_DONE, IS_FAILED };
 #if !TS_ISO_MODE
 static tsv g_import_records = TS_UNDEFINED;
+static int g_import_order = 0;
+static int g_import_entry = 0;   /* the entry's record, counted from 1; 0: the runtime does not follow its evaluation */
 #endif
-tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps){
+static tsv import_field(uint32_t id, int f){ return ts_array_get(ts_array_get(g_import_records, id), (uint32_t)f); }
+static void import_field_set(uint32_t id, int f, tsv v){ ts_array_set(ts_array_get(g_import_records, id), (uint32_t)f, v); }
+static int import_int(uint32_t id, int f){ return (int)ts_to_num(import_field(id, f)); }
+static void import_int_set(uint32_t id, int f, int v){ import_field_set(id, f, ts_num((double)v)); }
+static void import_record_new(uint32_t id, int status){
   static int rooted = 0;
   ts_root_static_once(&g_import_records, &rooted);
-  ts_gc_root(&ns); ts_gc_root(&init); ts_gc_root(&deps);
   if (ts_is_undef(g_import_records)) g_import_records = ts_new_array(0);
   tsv r = ts_new_array(0); ts_gc_root(&r);
-  ts_array_push(r, ns); ts_array_push(r, init); ts_array_push(r, deps);
-  ts_array_push(r, ts_num(ts_is_undef(init) ? IS_DONE : IS_NEW));
-  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, TS_UNDEFINED);
-  ts_array_set(g_import_records, (uint32_t)ts_to_num(record), r);
-  ts_gc_unroot(4);
+  for (int f = 0; f < IR_SIZE; f++) ts_array_push(r, f >= IR_TLA && f <= IR_PENDING && f != IR_ERROR ? ts_num(0.0) : TS_UNDEFINED);
+  ts_array_set(g_import_records, id, r);
+  ts_gc_unroot(1);
+  import_int_set(id, IR_ROOT, -1);
+  import_int_set(id, IR_STATUS, status);
+}
+/* `root`: the record of the cycle's root, for a module of the static graph; -1 for a lazy one. A module without a
+   function has run when anything can ask (the static graph's synchronous modules), or is the entry, whose evaluation
+   __module_init is: ts_entry_result says how that goes */
+tsv ts_import_register(tsv record, tsv ns, tsv init, tsv deps, tsv tla, tsv root){
+  uint32_t id = (uint32_t)ts_to_num(record);
+  ts_gc_root(&ns); ts_gc_root(&init); ts_gc_root(&deps);
+  import_record_new(id, !ts_is_undef(init) ? IS_NEW : ts_to_num(tla) != 0 ? IS_RUNNING : IS_DONE);
+  import_field_set(id, IR_NS, ns);
+  import_field_set(id, IR_INIT, init);
+  import_field_set(id, IR_DEPS, deps);
+  import_field_set(id, IR_TLA, tla);
+  import_field_set(id, IR_ROOT, root);
+  ts_gc_unroot(3);
   return TS_UNDEFINED;
 }
 /* A module that cannot be linked (an early error of its own or of a module it imports, an import that resolves to no
    binding): every import of it rejects with the SyntaxError, and none of it runs */
 tsv ts_import_failed(tsv record, tsv message){
-  static int rooted = 0;
-  ts_root_static_once(&g_import_records, &rooted);
-  ts_gc_root(&message);
-  if (ts_is_undef(g_import_records)) g_import_records = ts_new_array(0);
+  uint32_t id = (uint32_t)ts_to_num(record);
   tsv e = ts_new_error(TS_ERR_SYNTAX, message); ts_gc_root(&e);
-  tsv r = ts_new_array(0); ts_gc_root(&r);
-  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, TS_UNDEFINED); ts_array_push(r, ts_new_string("", 0));
-  ts_array_push(r, ts_num(IS_FAILED));
-  ts_array_push(r, TS_UNDEFINED); ts_array_push(r, e);
-  ts_array_set(g_import_records, (uint32_t)ts_to_num(record), r);
-  ts_gc_unroot(3);
+  import_record_new(id, IS_FAILED);
+  import_field_set(id, IR_ERROR, e);
+  ts_gc_unroot(1);
   return TS_UNDEFINED;
 }
-static tsv import_next_dep(tsv* a, int n){ (void)n; return a[0]; }
-/* a dependency that was still waiting for its top-level await, then the module */
-static tsv import_after_deps(tsv* a, int n){
-  (void)n;
-  return ts_call_value(a[0], NULL, 0);
-}
-/* The module evaluated, deps first: undefined, or the promise of its top-level await; a module that threw
-   throws the same value at every later import */
-static tsv import_evaluate(uint32_t id){
-  tsv rec = ts_array_get(g_import_records, id);
-  ts_gc_root(&rec);
-  int state = (int)ts_to_num(ts_array_get(rec, IR_STATE));
-  if (state == IS_FAILED){ tsv e = ts_array_get(rec, IR_ERROR); ts_gc_unroot(1); ts_throw(e); }
-  if (state != IS_NEW){ tsv r = ts_array_get(rec, IR_RESULT); ts_gc_unroot(1); return r; }
-  ts_array_set(rec, IR_STATE, ts_num(IS_RUNNING));
-  tsv pending = TS_UNDEFINED; ts_gc_root(&pending);
-  ts_handler* h = ts_eh_push();
-  if (ts_setjmp(h->buf) != 0){
-    ts_gc_set_root_depth(h->gc_root_len);
-    ts_frame_restore(h->frame_top);
-    ts_eh_pop();
-    tsv e = ts_current_exception();
-    ts_array_set(rec, IR_STATE, ts_num(IS_FAILED));
-    ts_array_set(rec, IR_ERROR, e);
-    ts_gc_unroot(2);
-    ts_throw(e);
+
+typedef struct { uint32_t* v; int n, cap; } import_ids;
+static void import_ids_push(import_ids* l, uint32_t id){
+  if (l->n == l->cap){
+    l->cap = l->cap ? l->cap * 2 : 8;
+    l->v = (uint32_t*)realloc(l->v, sizeof(uint32_t) * (size_t)l->cap);
+    if (!l->v) ts_abort_msg("out of memory evaluating modules");
   }
-  tsv deps = ts_array_get(rec, IR_DEPS);
-  uint32_t dn = 0; char* text = ts_string_cstr_copy(deps, &dn);
+  l->v[l->n++] = id;
+}
+static import_ids import_deps_of(uint32_t id){
+  import_ids out = { NULL, 0, 0 };
+  tsv deps = import_field(id, IR_DEPS);
+  if (!ts_is_str(deps)) return out;
+  uint32_t n = 0; char* text = ts_string_cstr_copy(deps, &n);
   for (char* p = text; p && *p; ){
     char* end;
-    long d = strtol(p, &end, 10);
-    tsv r = import_evaluate((uint32_t)d);
-    if (ts_is_promise(r)){
-      /* (one dependency at a time: their completions are in order) */
-      if (ts_is_undef(pending)) pending = r;
-      else { tsv env[1] = { r }; pending = ts_promise_then(pending, ts_make_fn_t(import_next_dep, env, 1, 0), TS_UNDEFINED); }
-    }
+    import_ids_push(&out, (uint32_t)strtol(p, &end, 10));
     p = *end == ',' ? end + 1 : end;
   }
   free(text);
-  tsv init = ts_array_get(rec, IR_INIT);
-  tsv result;
-  if (ts_is_undef(pending)) result = ts_call_value(init, NULL, 0);
-  else { tsv env[1] = { init }; result = ts_promise_then(pending, ts_make_fn_t(import_after_deps, env, 1, 0), TS_UNDEFINED); }
-  ts_eh_pop();
-  ts_array_set(rec, IR_STATE, ts_num(IS_DONE));
-  ts_array_set(rec, IR_RESULT, result);
+  return out;
+}
+/* `id` waits for `dep` when that is still evaluating behind an await (InnerModuleEvaluation, step 11.d) */
+static void import_wait_for(uint32_t id, uint32_t dep){
+  if (import_int(dep, IR_ORDER) <= 0) return;
+  import_int_set(id, IR_PENDING, import_int(id, IR_PENDING) + 1);
+  if (ts_is_undef(import_field(dep, IR_PARENTS))) import_field_set(dep, IR_PARENTS, ts_new_array(0));
+  ts_array_push(import_field(dep, IR_PARENTS), ts_num((double)id));
+}
+
+static void import_fulfilled(uint32_t id);
+static void import_rejected(uint32_t id, tsv error);
+static tsv import_on_fulfilled(tsv* a, int n){ (void)n; import_fulfilled((uint32_t)ts_to_num(a[0])); return TS_UNDEFINED; }
+static tsv import_on_rejected(tsv* a, int n){ import_rejected((uint32_t)ts_to_num(a[0]), n > 1 ? a[1] : TS_UNDEFINED); return TS_UNDEFINED; }
+/* the module's own code runs behind `body`, the promise of its function */
+static void import_follow(uint32_t id, tsv body){
+  ts_gc_root(&body);
+  tsv env[1] = { ts_num((double)id) };
+  tsv ok = ts_make_fn_t(import_on_fulfilled, env, 1, 0); ts_gc_root(&ok);
+  tsv no = ts_make_fn_t(import_on_rejected, env, 1, 0);
+  (void)ts_promise_then(body, ok, no);
   ts_gc_unroot(2);
-  return result;
+}
+/* ExecuteAsyncModule */
+static void import_execute_async(uint32_t id){
+  int threw; tsv body = ts_call_catching(import_field(id, IR_INIT), NULL, 0, &threw);
+  import_follow(id, threw ? ts_promise_rejected(body) : body);
+}
+/* The tail of InnerModuleEvaluation for a module that awaits or waits for one that does */
+static void import_begin_async(uint32_t id){
+  import_int_set(id, IR_ORDER, ++g_import_order);
+  if (import_int(id, IR_PENDING) == 0) import_execute_async(id);
+}
+static void import_done(uint32_t id){
+  import_int_set(id, IR_ORDER, -1);
+  import_int_set(id, IR_STATUS, IS_DONE);
+  tsv p = import_field(id, IR_PROMISE);
+  if (!ts_is_undef(p)) ts_promise_resolve_v(p, TS_UNDEFINED);
+}
+/* GatherAvailableAncestors: the modules `id` was the last dependency of, and through each that does not await itself
+   its own ancestors: they all run in this job */
+static void import_gather(uint32_t id, import_ids* ready){
+  tsv parents = import_field(id, IR_PARENTS);
+  if (ts_is_undef(parents)) return;
+  ts_gc_root(&parents);
+  uint32_t n = (uint32_t)ts_array_len(parents);
+  for (uint32_t i = 0; i < n; i++){
+    uint32_t m = (uint32_t)ts_to_num(ts_array_get(parents, i));
+    int seen = 0;
+    for (int k = 0; k < ready->n; k++) if (ready->v[k] == m) seen = 1;
+    int root = import_int(m, IR_ROOT);
+    if (seen || import_int(m, IR_STATUS) == IS_FAILED || (root >= 0 && import_int((uint32_t)root, IR_STATUS) == IS_FAILED)) continue;
+    int pending = import_int(m, IR_PENDING) - 1;
+    import_int_set(m, IR_PENDING, pending);
+    if (pending > 0) continue;
+    import_ids_push(ready, m);
+    if (import_int(m, IR_TLA) == 0) import_gather(m, ready);
+  }
+  ts_gc_unroot(1);
+}
+static void import_fulfilled(uint32_t id){   /* AsyncModuleExecutionFulfilled */
+  if (import_int(id, IR_STATUS) == IS_FAILED) return;
+  import_done(id);
+  import_ids ready = { NULL, 0, 0 };
+  import_gather(id, &ready);
+  for (int i = 1; i < ready.n; i++){   /* in the order the walk reached them */
+    uint32_t m = ready.v[i]; int order = import_int(m, IR_ORDER), k = i;
+    for (; k > 0 && import_int(ready.v[k - 1], IR_ORDER) > order; k--) ready.v[k] = ready.v[k - 1];
+    ready.v[k] = m;
+  }
+  for (int i = 0; i < ready.n; i++){
+    uint32_t m = ready.v[i];
+    if (import_int(m, IR_STATUS) == IS_FAILED) continue;
+    if (import_int(m, IR_TLA) != 0){ import_execute_async(m); continue; }
+    int threw; tsv r = ts_call_catching(import_field(m, IR_INIT), NULL, 0, &threw);
+    if (threw) import_rejected(m, r);
+    else import_done(m);
+  }
+  free(ready.v);
+}
+static void import_rejected(uint32_t id, tsv error){   /* AsyncModuleExecutionRejected */
+  if (import_int(id, IR_STATUS) == IS_FAILED) return;
+  ts_gc_root(&error);
+  import_field_set(id, IR_ERROR, error);
+  import_int_set(id, IR_STATUS, IS_FAILED);
+  import_int_set(id, IR_ORDER, -1);
+  tsv parents = import_field(id, IR_PARENTS); ts_gc_root(&parents);
+  uint32_t n = ts_is_undef(parents) ? 0 : (uint32_t)ts_array_len(parents);
+  for (uint32_t i = 0; i < n; i++) import_rejected((uint32_t)ts_to_num(ts_array_get(parents, i)), error);
+  tsv p = import_field(id, IR_PROMISE);
+  if (!ts_is_undef(p)) ts_promise_reject_v(p, error);
+  ts_gc_unroot(2);
+}
+/* InnerModuleEvaluation over what only import() reaches. A module of the static graph has been walked: it is waiting,
+   done or failed here. 0 with *error what a module threw; the modules still on the stack fail with it */
+static int import_inner(uint32_t id, import_ids* stack, tsv* error){
+  int status = import_int(id, IR_STATUS);
+  if (status == IS_FAILED){ *error = import_field(id, IR_ERROR); return 0; }
+  if (status != IS_NEW) return 1;
+  int at = stack->n, ancestor = at;
+  import_int_set(id, IR_STATUS, IS_RUNNING);
+  import_int_set(id, IR_ANCESTOR, at);
+  import_ids_push(stack, id);
+  import_ids deps = import_deps_of(id);
+  for (int i = 0; i < deps.n; i++){
+    uint32_t d = deps.v[i];
+    if (!import_inner(d, stack, error)){ free(deps.v); return 0; }
+    if (import_int(d, IR_STATUS) == IS_RUNNING){   /* of a cycle that is not complete: the module itself */
+      int a = import_int(d, IR_ANCESTOR);
+      if (a < ancestor) import_int_set(id, IR_ANCESTOR, ancestor = a);
+    } else {                                       /* of a complete one: it is evaluated when its root is */
+      int root = import_int(d, IR_ROOT);
+      if (root >= 0) d = (uint32_t)root;
+      if (import_int(d, IR_STATUS) == IS_FAILED){ *error = import_field(d, IR_ERROR); free(deps.v); return 0; }
+    }
+    import_wait_for(id, d);
+  }
+  free(deps.v);
+  if (import_int(id, IR_PENDING) > 0 || import_int(id, IR_TLA) != 0) import_begin_async(id);
+  else {
+    int threw; tsv r = ts_call_catching(import_field(id, IR_INIT), NULL, 0, &threw);
+    if (threw){ *error = r; return 0; }
+  }
+  if (ancestor == at) while (stack->n > at){
+    uint32_t m = stack->v[--stack->n];
+    import_int_set(m, IR_STATUS, import_int(m, IR_ORDER) == 0 ? IS_DONE : IS_WAITING);
+    import_int_set(m, IR_ROOT, (int)id);
+  }
+  return 1;
+}
+/* Evaluate: the promise of the module's evaluation, one for a cycle */
+static tsv import_evaluate(uint32_t id){
+  int status = import_int(id, IR_STATUS), root = import_int(id, IR_ROOT);
+  if (status != IS_NEW && root >= 0) id = (uint32_t)root;
+  tsv p = import_field(id, IR_PROMISE);
+  if (!ts_is_undef(p)) return p;
+  p = ts_promise_new_v(); ts_gc_root(&p);
+  import_field_set(id, IR_PROMISE, p);
+  import_ids stack = { NULL, 0, 0 };
+  tsv error = TS_UNDEFINED; ts_gc_root(&error);
+  if (!import_inner(id, &stack, &error)){
+    for (int i = 0; i < stack.n; i++){
+      import_field_set(stack.v[i], IR_ERROR, error);
+      import_int_set(stack.v[i], IR_STATUS, IS_FAILED);
+    }
+    ts_promise_reject_v(p, error);
+  } else if (import_int(id, IR_STATUS) == IS_DONE) ts_promise_resolve_v(p, TS_UNDEFINED);
+  free(stack.v);
+  ts_gc_unroot(2);
+  return p;
+}
+/* A module of the static graph that awaits, or waits for one that does, where __module_init's order reaches it: its
+   dependencies have been reached (the compiler names the root of another cycle in the place of its member) */
+tsv ts_import_start(tsv record){
+  uint32_t id = (uint32_t)ts_to_num(record);
+  import_int_set(id, IR_STATUS, IS_WAITING);
+  import_ids deps = import_deps_of(id);
+  for (int i = 0; i < deps.n; i++) import_wait_for(id, deps.v[i]);
+  free(deps.v);
+  import_begin_async(id);
+  return TS_UNDEFINED;
+}
+/* The evaluation of the entry, whose modules __module_init has started */
+tsv ts_import_evaluation(tsv record){
+  uint32_t id = (uint32_t)ts_to_num(record);
+  g_import_entry = (int)id + 1;
+  return import_evaluate(id);
+}
+/* The entry's own top-level await, in a program where import() can ask for the entry: `body` is __module_init's
+   promise; the entry's evaluation is over when that is. The promise that fails with it, which nothing handles: an
+   import() of the entry waits on the evaluation's own */
+static tsv import_entry_awaits(tsv body){
+  if (ts_is_undef(g_import_records)) return body;
+  uint32_t n = (uint32_t)ts_array_len(g_import_records);
+  for (uint32_t id = 0; id < n; id++){
+    if (import_int(id, IR_STATUS) != IS_RUNNING) continue;
+    ts_gc_root(&body);
+    g_import_entry = (int)id + 1;
+    import_int_set(id, IR_STATUS, IS_WAITING);
+    import_int_set(id, IR_ORDER, ++g_import_order);
+    import_field_set(id, IR_PROMISE, ts_promise_new_v());
+    import_follow(id, body);
+    ts_gc_unroot(1);
+    return ts_promise_then(import_field(id, IR_PROMISE), TS_UNDEFINED, TS_UNDEFINED);
+  }
+  return body;
 }
 static tsv import_settled(tsv* a, int n){
   (void)n;
-  tsv rec = ts_array_get(g_import_records, (uint32_t)ts_to_num(a[0]));
-  ts_promise_resolve_v(a[1], ts_array_get(rec, IR_NS));
+  ts_promise_resolve_v(a[1], import_field((uint32_t)ts_to_num(a[0]), IR_NS));
   return TS_UNDEFINED;
 }
 static tsv import_refused(tsv* a, int n){
@@ -30719,31 +30906,16 @@ static tsv import_refused(tsv* a, int n){
 /* the job import() queues: Node loads a module after the code that asked has run */
 static tsv import_job(tsv* a, int n){
   (void)n;
-  tsv k = a[0], p = a[1];
-  ts_gc_root(&p);
-  ts_handler* h = ts_eh_push();
-  if (ts_setjmp(h->buf) != 0){
-    ts_gc_set_root_depth(h->gc_root_len);
-    ts_frame_restore(h->frame_top);
-    ts_eh_pop();
-    ts_promise_reject_v(p, ts_current_exception());
-    ts_gc_unroot(1);
-    return TS_UNDEFINED;
-  }
-  tsv r = import_evaluate((uint32_t)ts_to_num(k));
-  ts_eh_pop();
-  ts_gc_root(&r);
-  tsv env[2] = { k, p };
-  if (ts_is_promise(r)){
-    tsv ok = ts_make_fn_t(import_settled, env, 2, 0); ts_gc_root(&ok);
-    tsv no = ts_make_fn_t(import_refused, env + 1, 1, 0);
-    (void)ts_promise_then(r, ok, no);
-    ts_gc_unroot(1);
-  } else {
-    tsv av[2] = { k, p };
-    import_settled(av, 2);
-  }
-  ts_gc_unroot(2);
+  tsv env[2] = { a[0], a[1] };
+  ts_gc_root(&env[1]);
+  uint32_t id = (uint32_t)ts_to_num(env[0]);
+  tsv r = import_evaluate(id); ts_gc_root(&r);
+  tsv ok = ts_make_fn_t(import_settled, env, 2, 0); ts_gc_root(&ok);
+  /* (the entry's failure ends the program, a catch of its import() included) */
+  int entry = g_import_entry != 0 && ((int)id + 1 == g_import_entry || import_int(id, IR_ROOT) + 1 == g_import_entry);
+  tsv no = entry ? TS_UNDEFINED : ts_make_fn_t(import_refused, env + 1, 1, 0);
+  (void)ts_promise_then(r, ok, no);
+  ts_gc_unroot(3);
   return TS_UNDEFINED;
 }
 tsv ts_import_bundled(tsv record, tsv options){

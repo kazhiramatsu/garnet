@@ -302,6 +302,7 @@ typedef struct ts_iso_full {
   tsv* ctx_saves;
   int ctx_saves_len, ctx_saves_cap;
   tsv import_records;
+  int import_order, import_entry;
   tsv inspect_custom_symbol;
   tsv bigint_proto_v;
   tsv iterator_proto, iterator_ctor, iter_helper_proto, wrap_iter_proto;
@@ -586,6 +587,8 @@ typedef struct ts_iso_full {
 #define g_ctx_saves_len (ISO()->ctx_saves_len)
 #define g_ctx_saves_cap (ISO()->ctx_saves_cap)
 #define g_import_records (ISO()->import_records)
+#define g_import_order (ISO()->import_order)
+#define g_import_entry (ISO()->import_entry)
 #define g_inspect_custom_symbol (ISO()->inspect_custom_symbol)
 #define g_bigint_proto_v (ISO()->bigint_proto_v)
 #define g_iterator_proto (ISO()->iterator_proto)
