@@ -34,11 +34,13 @@ Rejected, GatherAvailableAncestors, Evaluate.
   nothing handles (`import_entry_awaits`).
 - **Dead zones**: a synchronous module waits for no asynchronous one, wherever the order has it, so `computeTdzBindings` looks at the
   synchronous modules' statements ahead of the asynchronous ones' too.
+- **An await that never settles.** When the loop has nothing left, 'beforeExit' included, and the entry's promise is still pending, the runtime
+  warns and the status is 13, unless `process.exitCode` holds one (`nh_run_exit_hook`): the 'exit' listeners get 13 and may set another.
 
 ## Gaps
 
 - Two asynchronous modules of one cycle that do not wait for each other can read each other's bindings too early through a third; the
   dead-zone analysis takes their statements in the order of the walk.
-- An entry whose top-level await never settles ends the program with status 0 (Node: a warning and status 13).
+- The warning for an await that never settles does not say where it is (Node: the file, the line and its text).
 - Node's loader puts a few ticks of its own between the end of an evaluation and the settling of `import()`: work that races it by ticks
   sees another order (`docs/dynamic_import_design.md`).

@@ -181,8 +181,10 @@ export class Process extends EventEmitter {
   _beforeExit(): void {
     if (!this._exiting) this.emit("beforeExit", this.exitCode === undefined ? 0 : this.exitCode);
   }
-  /** The program's natural end (the runtime calls it after the event loop): 'exit' once, the status. */
-  _atExit(): number {
+  /** The program's natural end (the runtime calls it after the event loop): 'exit' once, the status.
+   *  `status` is the runtime's own (a top-level await that never settled), given when the program set none. */
+  _atExit(status: number): number {
+    if (status !== 0) this.exitCode = status;
     const c = this.exitCode === undefined ? 0 : this.exitCode;
     if (!this._exiting) {
       this._exiting = true;
@@ -255,7 +257,10 @@ export const SIGNALS: { [name: string]: number } = {
 };
 
 const process = new Process();
-host.atExit((phase: number): number | undefined => { if (phase === 0) { process._beforeExit(); return undefined; } return process._atExit(); });
+host.atExit((phase: number, status: number): number | undefined => {
+  if (phase === 0) { process._beforeExit(); return undefined; }
+  return phase === 1 ? process._atExit(status) : process.exitCode;
+});
 export default process;
 // The named exports of `node:process` (`import { env, emitWarning } from "node:process"`): the instance's
 // fields and its methods bound to it. The stdio streams stay behind the instance (they are created on first use).

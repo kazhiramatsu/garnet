@@ -55,9 +55,14 @@ perl -e 'alarm shift; exec @ARGV' "$SECS" "$W/unhandled" > /dev/null 2> "$W/un.e
 if [ $rc -ne 1 ] || ! grep -q "Unhandled promise rejection: TypeError: the reason" "$W/un.err"; then
   echo "[microq] FAIL: the unhandled-rejection report (rc=$rc, stderr=[$(head -2 "$W/un.err")])"; exit 1
 fi
+build_one unsettled 'console.log("before"); await new Promise(() => {}); console.log("after"); export {};'
+perl -e 'alarm shift; exec @ARGV' "$SECS" "$W/unsettled" > "$W/us.out" 2> "$W/us.err"; rc=$?
+if [ $rc -ne 13 ] || [ "$(cat "$W/us.out")" != "before" ] || ! grep -q "Detected unsettled top-level await" "$W/us.err"; then
+  echo "[microq] FAIL: a top-level await that never settles (rc=$rc, expected 13 as Node; stdout=[$(cat "$W/us.out")], stderr=[$(head -2 "$W/us.err")])"; exit 1
+fi
 build_one rejections 'const ps: Promise<number>[] = [];
 for (let i = 0; i < 300000; i++) ps.push(Promise.reject(i));
 Promise.allSettled(ps).then((r) => console.log(r.length));'
 out=$(perl -e 'alarm 10; exec @ARGV' "$W/rejections" 2>&1); rc=$?
 if [ $rc -ne 0 ] || [ "$out" != "300000" ]; then echo "[microq] FAIL: 300,000 rejections handled together (rc=$rc, output=[$out]; rc 142 is the 10 s watchdog: the list is quadratic)"; exit 1; fi
-echo "[microq] PASS: a queueMicrotask throw ends the program, the rejection report names the error, 300,000 rejections in linear time"
+echo "[microq] PASS: a queueMicrotask throw ends the program, the rejection report names the error, an unsettled top-level await ends with 13, 300,000 rejections in linear time"

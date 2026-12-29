@@ -1757,13 +1757,13 @@ static tsv nh_at_exit(tsv* a, int n){
   return TS_UNDEFINED;
 }
 /* phase 0: 'beforeExit' (the hook may schedule more work; the loop then goes on);
-   phase 1: 'exit' (the hook's number is the status; the hook runs once) */
-static int nh_run_exit_hook_phase(int phase){
+   phase 1: 'exit' (`status` is the runtime's, 0 or 13; the hook's number is the program's; the hook runs once) */
+static int nh_run_exit_hook_phase(int phase, int status){
   if (!ts_is_func(nh_exit_hook)) return 0;
   tsv hook = nh_exit_hook;
   if (phase == 1) nh_exit_hook = TS_UNDEFINED;
-  tsv arg = ts_num((double)phase);
-  tsv r = ts_call_value(hook, &arg, 1);
+  tsv args[2] = { ts_num((double)phase), ts_num((double)status) };
+  tsv r = ts_call_value(hook, args, 2);
   nh_drain_ticks_and_microtasks();
   if (phase == 1 && ts_is_num(r) && (int)ts_to_num(r) != 0){
     fflush(stdout); fflush(stderr);
@@ -1774,7 +1774,22 @@ static int nh_run_exit_hook_phase(int phase){
   }
   return 1;
 }
-static void nh_run_exit_hook(void){ nh_run_exit_hook_phase(1); }
+/* The program's natural end. An entry that still waits at a top-level await has nothing left that could settle it: Node
+   warns and ends with 13, unless the program has set a status (phase 2: the hook answers it) */
+static void nh_run_exit_hook(int unsettled){
+  int status = 0;
+  if (unsettled){
+    tsv phase = ts_num(2.0);
+    tsv set = ts_is_func(nh_exit_hook) ? ts_call_value(nh_exit_hook, &phase, 1) : TS_UNDEFINED;
+    if (!ts_is_num(set) || (int)ts_to_num(set) == 0){
+      status = 13;
+      fflush(stdout);
+      fputs("Warning: Detected unsettled top-level await\n", stderr);
+      fflush(stderr);
+    }
+  }
+  if (!nh_run_exit_hook_phase(1, status) && status != 0) exit(status);
+}
 /* ---- the event loop's queues (docs/node_compat_design.md): timers, immediates,
    nextTick. A timer is a malloc'd record in a list sorted by due time then by
    id; its callback and arguments are roots (nh_mark_loop_roots). A referenced

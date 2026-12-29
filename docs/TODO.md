@@ -17217,6 +17217,9 @@ them: 24 random static graphs (all equal), one program of 60 random graphs under
 import of a module that throws at once rejects), 23 evaluation cases of test262's `top-level-await` (all pass). The IR of a program without
 `import()` and without an asynchronous dependency is unchanged (69 of 69 compared).
 
-**Seen, not done**: a top-level await that never settles exits with 0 (Node: a warning, 13). Node 25.2.1 aborts in V8
-(`Check failed: module->status()`) when another member of a cycle that failed after its await is imported again; garnet rejects with the
+**A top-level await that never settles** ended the program with status 0 and said nothing. It warns and ends with 13 now, as Node does: after
+'beforeExit', not over a `process.exitCode` the program has set, and the 'exit' listeners get the 13. `node/unsettled_top_level_await.ts`,
+and a program without `process` in `tests/microtask_queue_gate.sh`. (A module run as a worker cannot await at its top level: a compile-time reject.)
+
+**Seen, not garnet's**: Node 25.2.1 aborts in V8 (`Check failed: module->status()`) when another member of a cycle that failed after its await is imported again; garnet rejects with the
 cycle's error, as the specification says.

@@ -1493,11 +1493,7 @@ fn emit_program_with_string_plans(
             }
         }
         if let Some(mf) = entry_fn {
-            s.push_str("  if (!is_worker){\n");
             emit_entry_call_noting(&mut s, mf);
-            s.push_str("  } else {\n");
-            emit_entry_call(&mut s, mf);
-            s.push_str("  }\n");
         }
         s.push_str("}\n");
         s.push_str("int main(void){\n");

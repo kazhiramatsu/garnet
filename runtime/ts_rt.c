@@ -6882,8 +6882,8 @@ static void ts_garnet_global_init(tsv global);
 static void ts_garnet_json_global_init(tsv global);
 static void ts_garnet_node_global_init(tsv global);
 static void ts_garnet_metal_global_init(tsv global);
-static void nh_run_exit_hook(void);
-static int nh_run_exit_hook_phase(int phase);
+static void nh_run_exit_hook(int unsettled);
+static int nh_run_exit_hook_phase(int phase, int status);
 static void nh_drain_ticks_and_microtasks(void);
 static void nh_timers_run_due(void);
 static void nh_immediates_run(void);
@@ -34540,8 +34540,8 @@ void ts_run_event_loop(void){
     }
     /* nothing keeps the loop alive: 'beforeExit' may schedule more */
     if (g_is_worker) break;   /* a worker's end runs no process exit hooks: the listeners are the parent's copies */
-    if (nh_run_exit_hook_phase(0) && (nh_loop_alive() || g_io_head || microq_pending() || nh_immediates_pending() || ts_watches_refd())) continue;
-    nh_run_exit_hook_phase(1);
+    if (nh_run_exit_hook_phase(0, 0) && (nh_loop_alive() || g_io_head || microq_pending() || nh_immediates_pending() || ts_watches_refd())) continue;
+    nh_run_exit_hook(ts_is_promise(g_entry_promise) && ts_promise_ptr(g_entry_promise)->state == 0);
     break;
   }
 }
