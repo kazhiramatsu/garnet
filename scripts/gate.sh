@@ -12,7 +12,7 @@
 #   syntax              TypeScript構文網羅（合法性/AST/V8差分/明示reject）
 #   selfconf [filter]   analyzer_conformance.sh（凍結TS の V8 差分）+ PASS/FAIL 判定
 #   bundler             run_bundler_tests.sh（40 fixture）
-#   unit                run_runtime_tests.sh + run_unit_tests.sh + tests/closed_receivers.sh + tests/proof_check_gate.sh + tests/array_fields_gate.sh + tests/frozen_classes_gate.sh + tests/compact_refs_gate.sh + tests/typed_json_schema_gate.sh + tests/pgo_build_gate.sh
+#   unit                run_runtime_tests.sh + run_unit_tests.sh + tests/closed_receivers.sh + tests/proof_check_gate.sh + tests/type_proofs_gate.sh + tests/array_fields_gate.sh + tests/frozen_classes_gate.sh + tests/compact_refs_gate.sh + tests/typed_json_schema_gate.sh + tests/pgo_build_gate.sh
 #   gc                  run_gc_stress.sh (hosted only: refused on a development machine without TSAOT_GC_STRESS_LOCAL=1)
 #   threads             tests/threads_gate.sh: the worker fixtures under the OS-thread workers (TSAOT_THREADS=1)
 #   bench [filter]      run_benchmarks.sh（correctness + time budget）
@@ -211,6 +211,7 @@ case "$cmd" in
                 bash "$S/run_unit_tests.sh" || rc=1
                 bash "$S/../tests/closed_receivers.sh" || rc=1
                 bash "$S/../tests/proof_check_gate.sh" || rc=1
+                bash "$S/../tests/type_proofs_gate.sh" || rc=1
                 bash "$S/../tests/array_fields_gate.sh" || rc=1
                 bash "$S/../tests/frozen_classes_gate.sh" || rc=1
                 bash "$S/../tests/compact_refs_gate.sh" || rc=1

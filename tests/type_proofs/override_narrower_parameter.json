@@ -1,0 +1,23 @@
+[{"format":"touchstone check 1","file":"override_narrower_parameter.ts","status":"open","gaps":[],"causes":1,"library":false,"tested":false,"classes":false,"files":[{"file":"override_narrower_parameter.ts","bytes":563,"sha256":"b71dd67c1925a5808f9767e445718ac06938a2dd981353aff455b6da015c7029"}],"goals":[
+{"at":"2:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"3:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"4:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"5:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"5:14","kind":"this","name":"this","verdict":"proved"},
+{"at":"5:16","kind":"parameter","name":"x","verdict":"proved"},
+{"at":"5:48","kind":"receiver","name":".id","verdict":"proved"},
+{"at":"6:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"6:26","kind":"this","name":"this","verdict":"proved"},
+{"at":"6:28","kind":"parameter","name":"x","verdict":"open"},
+{"at":"6:51","kind":"receiver","name":".items","verdict":"open"},
+{"at":"6:51","kind":"receiver","name":".length","verdict":"proved"},
+{"at":"6:81","kind":"receiver","name":".name","verdict":"open"},
+{"at":"7:7","kind":"variable","name":"subs","verdict":"proved"},
+{"at":"8:5","kind":"variable","name":"out","verdict":"proved"},
+{"at":"9:12","kind":"variable","name":"s","verdict":"proved"},
+{"at":"9:17","kind":"receiver","name":"[Symbol.iterator]()","verdict":"proved"},
+{"at":"9:17","kind":"receiver","name":".next()","verdict":"unreached"},
+{"at":"9:17","kind":"receiver","name":".value","verdict":"unreached"},
+{"at":"9:30","kind":"receiver","name":".m()","verdict":"proved"},
+{"at":"9:51","kind":"receiver","name":".m()","verdict":"proved"}
+]}]

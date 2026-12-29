@@ -1,0 +1,15 @@
+[{"format":"touchstone check 1","file":"wrong_downcast_to_parameter.ts","status":"open","gaps":[],"causes":1,"library":false,"tested":false,"classes":false,"files":[{"file":"wrong_downcast_to_parameter.ts","bytes":463,"sha256":"0d156695d929be51c7cfe0c79c6a8211c3549ec399b99374ce3d8d1f9092d161"}],"goals":[
+{"at":"2:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"3:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"4:1","kind":"this","name":"this","verdict":"proved"},
+{"at":"5:15","kind":"parameter","name":"a","verdict":"open"},
+{"at":"6:10","kind":"receiver","name":".items","verdict":"open"},
+{"at":"6:10","kind":"receiver","name":".length","verdict":"proved"},
+{"at":"6:40","kind":"receiver","name":".name","verdict":"open"},
+{"at":"8:7","kind":"variable","name":"ps","verdict":"proved"},
+{"at":"9:5","kind":"variable","name":"out","verdict":"proved"},
+{"at":"10:12","kind":"variable","name":"p","verdict":"proved"},
+{"at":"10:17","kind":"receiver","name":"[Symbol.iterator]()","verdict":"proved"},
+{"at":"10:17","kind":"receiver","name":".next()","verdict":"unreached"},
+{"at":"10:17","kind":"receiver","name":".value","verdict":"unreached"}
+]}]

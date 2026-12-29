@@ -26,6 +26,7 @@ import { rewriteUsing } from "./using_rewrite";
 import { rewriteDefaultExportedBindings, rewriteReboundFunctions } from "./fn_rebind_rewrite";
 import { rewriteEscapedKeywordMembers } from "./escaped_keyword_rewrite";
 import { uniquePrivateNames, privateDisplayName, privateBrand, PRIVATE_MARK } from "./private_names";
+import { TypeProofs } from "./type_proofs";
 import { JSX_ENTITIES } from "./jsx_entities";
 /** A regexp literal's text split into its source and flags (`/src/flags`). */
 function splitRegExpLiteral(raw: string): { source: string; flags: string } | undefined {
@@ -1303,6 +1304,8 @@ class Exporter {
   // type errors, so we simply stop trusting them rather than running dangerous
   // unboxing on false types.
   untyped = process.env.TSAOT_UNTYPED === "1";
+  /** Where a class type is proved, for a program that comes with proofs (type_proofs.ts): everywhere else it is tested. */
+  private readonly typeProofs = TypeProofs.fromEnv();
   funcSymbols = new Map<ts.Symbol, number>();
   /// fn ids whose declaration has an explicit `this` parameter (so the callee
   /// reads args[0] as this). Direct calls to these must prepend an undefined this.
@@ -4838,7 +4841,7 @@ class Exporter {
       ctx.params.push(lid);
       try {
         const pcid = nameNode ? this.classOfExpr(nameNode) : undefined;
-        if (pcid !== undefined) (ctx.paramClasses ||= {})[String(lid)] = pcid;
+        if (pcid !== undefined && (!this.typeProofs || this.typeProofs.binding(d))) (ctx.paramClasses ||= {})[String(lid)] = pcid;
       } catch { /* ignore */ }
       return;
     }
@@ -7866,13 +7869,13 @@ class Exporter {
       // name has no getter (a setter alone, a method), which an instance behind the type may have: a read by name
       const gClass = this.classOfExpr(node.expression);
       if (gClass !== undefined && this.hasGetter(gClass, node.name.text) && !this.getterShadowedBelow(gClass, node.name.text) &&
-          !this.ownPropertyDefinedBelow(gClass)) {
+          !this.ownPropertyDefinedBelow(gClass) && this.accessorProven(node)) {
         const recv = this.lowerExpr(ctx, node.expression);
         const dst = this.newLocal(ctx, this.refKindOf(node));
         ctx.body.push({
           kind: "Call", dst, recv, args: [],
           callee: { kind: "Method", recvClass: gClass, method: this.internName(`get ${node.name.text}`),
-                    recvStable: this.classExtractor.recvStableAt(node.expression) },
+                    recvStable: this.recvStable(node.expression, `.${node.name.text}`) },
         });
         return dst;
       }
@@ -9083,7 +9086,7 @@ class Exporter {
               kind: "Method",
               recvClass,
               method: this.internName(fn.name.text),
-              recvStable: this.classExtractor.recvStableAt(fn.expression),
+              recvStable: this.recvStable(fn.expression, `.${fn.name.text}()`),
               methodField: this.internField(fn.name.text),
             };
           } else {
@@ -16381,10 +16384,10 @@ class Exporter {
     const dst = this.newLocal(ctx, this.refKindOf(lhs));
     if (ts.isPropertyAccessExpression(lhs)) {
       const getter = this.classOfExpr(lhs.expression);
-      if (getter !== undefined && this.hasGetter(getter, lhs.name.text)) {
+      if (getter !== undefined && this.hasGetter(getter, lhs.name.text) && this.accessorProven(lhs)) {
         ctx.body.push({ kind: "Call", dst, recv: pre.obj!, args: [],
           callee: { kind: "Method", recvClass: getter, method: this.internName(`get ${lhs.name.text}`),
-                    recvStable: this.classExtractor.recvStableAt(lhs.expression) } });
+                    recvStable: this.recvStable(lhs.expression, `.${lhs.name.text}`) } });
         return dst;
       }
       ctx.body.push(this.withClassHint(this.withSlots({ kind: "LoadField", dst, obj: pre.obj!, field: this.internField(lhs.name.text) }, this.staticSlotHint(lhs.expression, lhs.name.text)), lhs.expression));
@@ -16600,12 +16603,12 @@ class Exporter {
       }
       // setter: obj.x = v where x is an accessor -> a method call passing v
       const sClass = this.classOfExpr(lhs.expression);
-      if (sClass !== undefined && this.hasSetter(sClass, lhs.name.text)) {
+      if (sClass !== undefined && this.hasSetter(sClass, lhs.name.text) && this.accessorProven(lhs, " =")) {
         const recv = pre?.obj ?? this.lowerExpr(ctx, lhs.expression);
         ctx.body.push({
           kind: "Call", recv, args: [rhs],
           callee: { kind: "Method", recvClass: sClass, method: this.internName(`set ${lhs.name.text}`),
-                    recvStable: this.classExtractor.recvStableAt(lhs.expression) },
+                    recvStable: this.recvStable(lhs.expression, `.${lhs.name.text} =`) },
         });
         return;
       }
@@ -17037,10 +17040,19 @@ class Exporter {
     }
     return found;
   }
+  /** May a call of a method or an accessor be resolved by the class of its receiver's type? (`member`: as touchstone names what is asked of an object: `.m()`, `.x`, `.x =`.) */
+  private recvStable(recv: ts.Expression, member: string): boolean {
+    return this.classExtractor.recvStableAt(recv) && (!this.typeProofs || this.typeProofs.receiver(recv, member));
+  }
+  /** In a program that comes with proofs: does the object have the accessor that its type tells of? If that is open it may have
+   *  something else by that name, or nothing, and the property is read or stored by name. */
+  private accessorProven(e: ts.PropertyAccessExpression, how = ""): boolean {
+    return !this.typeProofs || this.typeProofs.receiver(e.expression, `.${e.name.text}${how}`);
+  }
   /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as the class is
    *  trusted as every typed access is; `this` in the class's own code too, unless the program has foreign
    *  receivers at all (closedReceivers). */
-  private privateReceiverProven(recv: ts.Expression, m: PrivateMember): boolean {
+  private privateReceiverProven(recv: ts.Expression, m: PrivateMember, name: string): boolean {
     if (m.isStatic) return false;
     // A derived class installs its private method/accessor brand only when super() returns; a method
     // called from the base constructor or base field initializer sees `this` before the brand is set.
@@ -17052,11 +17064,12 @@ class Exporter {
     let r = recv;
     while (ts.isParenthesizedExpression(r)) r = r.expression;
     if (ts.isNonNullExpression(r)) return false;
-    return r.kind === ts.SyntaxKind.ThisKeyword ? this.closedReceivers.closed : !this.untyped && this.classExtractor.recvStableAt(recv);
+    return r.kind === ts.SyntaxKind.ThisKeyword ? this.closedReceivers.closed : !this.untyped &&
+      ["", "()", " ="].some((how) => this.recvStable(recv, `.${name}${how}`));
   }
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
   private checkPrivate(ctx: FnCtx, recvExpr: ts.Expression, recv: number, m: PrivateMember, text: string): void {
-    if (this.privateReceiverProven(recvExpr, m)) return;
+    if (this.privateReceiverProven(recvExpr, m, text)) return;
     const dynKey = this.privateKeyExpr(ctx, m.classNode, m.brand ?? text);
     if (dynKey !== undefined) {
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "private.checkDyn", args: [recv, dynKey] });
@@ -19208,7 +19221,7 @@ class Exporter {
       // record its class id so the callee uses the typed struct layout for it.
       try {
         const pcid = this.classOfExpr(p.name);
-        if (pcid !== undefined) (ctx.paramClasses ||= {})[String(lid)] = pcid;
+        if (pcid !== undefined && (!this.typeProofs || this.typeProofs.binding(p))) (ctx.paramClasses ||= {})[String(lid)] = pcid;
       } catch { /* ignore */ }
     }
     // The arguments object: made here, once. A coroutine's body runs after its entry returns, so its
