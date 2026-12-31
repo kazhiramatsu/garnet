@@ -20,9 +20,9 @@ command -v perf > /dev/null || { echo "[kpi] perf is not here: the instruction c
 perf stat -x, -e instructions:u -o /dev/null true || { echo "[kpi] perf counts no instructions on this machine" >&2; exit 2; }
 W="${TSAOT_KPI_WORK:-$ROOT/build/kpi}"; mkdir -p "$W"
 put() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$OUT"; }
-# the smallest count of three runs, and the resident size of one more (KB): insn rss
+# the smallest count of three runs, and the smallest resident size of three more (KB; one run in some was 5% larger): insn rss
 count() { # <stdout> <command...>
-  local o="$1" r n best="" m; shift
+  local o="$1" r n best="" m=""; shift
   for r in 1 2 3; do
     perf stat -x, -e instructions:u -o "$o.p" "$@" > "$o" 2> "$o.err" || true
     n="$(awk -F, '/instructions/{print $1}' "$o.p")"
@@ -30,8 +30,11 @@ count() { # <stdout> <command...>
     [[ -z "$best" || "$n" -lt "$best" ]] && best="$n"
   done
   # (apart from perf, whose own size is larger than a small program's)
-  /usr/bin/time -f '%M' -o "$o.t" "$@" > /dev/null 2>&1 || true
-  m="$(tail -1 "$o.t")"
+  for r in 1 2 3; do
+    /usr/bin/time -f '%M' -o "$o.t" "$@" > /dev/null 2>&1 || true
+    n="$(tail -1 "$o.t")"
+    [[ -z "$m" || "$n" -lt "$m" ]] && m="$n"
+  done
   echo "$best $m"
 }
 kpi_base() {
