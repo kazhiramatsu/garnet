@@ -6369,7 +6369,42 @@ static inline int ts_arr_sealed(tsv v){ return (ts_obj_integrity((ts_object*)ts_
 static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out);
 static int sized_absent_cached(ts_object* o, ts_key key);     /* the absent-read cache of sized receivers (defined with the addition cache) */
 static void sized_absent_fill(ts_object* o, ts_key key);
+static tsv prop_ic_read(tsv receiver, ts_pref p);
+/* Where a hidden class keeps a key, for the reads no site's cache answers (a map read by computed keys, a site of many
+   layouts): one table for the program, direct-mapped by shape and key. A shape's slot of a key never changes, so an
+   entry is true for the run; it is made for plain data alone (no accessor, no integer slot). A shape's id is not 0,
+   so the zeroed table matches nothing. The isolates of one process have none: an entry's three words are not written
+   at once. */
+#if !TS_ISO_MODE
+typedef struct { uint32_t shape; ts_key key; uint32_t slot; } ts_shape_slot_entry;
+#define TS_SHAPE_SLOT_CACHE_SIZE 2048u
+static ts_shape_slot_entry g_shape_slot_cache[TS_SHAPE_SLOT_CACHE_SIZE];
+static inline ts_shape_slot_entry* shape_slot_entry(uint32_t sid, ts_key key){
+  return &g_shape_slot_cache[((sid * 0x9E3779B1u ^ key * 0x85EBCA6Bu) >> 16) & (TS_SHAPE_SLOT_CACHE_SIZE - 1u)];
+}
+static inline void shape_slot_fill(const ts_object* o, ts_key key, ts_pref own){
+  uint32_t sid = ts_obj_shape_id(o);
+  if (sid == TS_SHAPE_NONE || !ts_hdr_is_plain_object(&o->h) || (g_ts_shape_flags[sid][own.i] & (TS_PROP_ACCESSOR | TS_PROP_INT32))) return;
+  *shape_slot_entry(sid, key) = (ts_shape_slot_entry){ sid, key, own.i };
+}
+#else
+static inline void shape_slot_fill(const ts_object* o, ts_key key, ts_pref own){ (void)o; (void)key; (void)own; }
+#endif
+static __attribute__((noinline)) tsv ts_get_full(tsv obj, ts_key key);
 tsv ts_get(tsv obj, ts_key key){
+#if !TS_ISO_MODE
+  if (TS_TOP16(obj) == TS_SEL_OBJECT){
+    ts_object* o = (ts_object*)ts_obj_ptr(obj);
+    if (ts_hdr_is_plain_object(&o->h)){
+      uint32_t sid = ts_shape_id_plain(o);
+      const ts_shape_slot_entry* e = shape_slot_entry(sid, key);
+      if (e->shape == sid && e->key == key && sid != TS_SHAPE_NONE) return *ts_obj_slot_ptr_plain(o, e->slot);
+    }
+  }
+#endif
+  return ts_get_full(obj, key);
+}
+static __attribute__((noinline)) tsv ts_get_full(tsv obj, ts_key key){
   if (g_has_proxies && ts_is_proxy(obj)) return key_is_private(key) ? proxy_priv_get(obj, key) : ts_proxy_get_v(obj, ts_key_to_value(key), obj);
   /* JSON and object-literal traffic overwhelmingly lands here. Bypass the
      primitive/function/promise ladder for an ordinary object while preserving
@@ -6377,22 +6412,26 @@ tsv ts_get(tsv obj, ts_key key){
   if (TS_TOP16(obj) == TS_SEL_OBJECT){
     ts_object* fast = (ts_object*)ts_obj_ptr(obj);
     if (fast->h.kind == TS_KIND_OBJECT){
+      tsv found;
+      /* a plain object has no fields but its own properties: they come first (a map read by computed keys), and the
+         walk begins at its prototype */
+      if (!ts_obj_is_sized(fast)){
+        ts_pref own = prop_find(fast, key);
+        if (pref_ok(own)){ shape_slot_fill(fast, key, own); return prop_ic_read(obj, own); }
+        if (lookup_prop_chain(obj, ts_next_proto(fast), key, &found)) return found;
+        return TS_RT_UNLIKELY(g_has_wrappers) ? string_object_char(obj, key) : TS_UNDEFINED;
+      }
       size_t off; int numeric;
       if (g_has_class_regs && class_field_lookup(fast, key, &off, &numeric))
         return struct_field_get(fast, off, numeric);
-      tsv found;
       /* a class instance's inherited property through the (class word, key) cache, not a walk of
          the chain on every read; an instance with own dynamic properties (rxjs's OperatorSubscriber
          assigns `this._next = ...`) first shows its map lacks the key */
-      if (ts_obj_is_sized(fast)){
-        if ((!ts_obj_has_ext(fast) || !pref_ok(prop_find(fast, key))) && sized_inherited_get(fast, key, obj, &found)) return found;
-        if (sized_absent_cached(fast, key)) return TS_UNDEFINED;
-        if (lookup_prop_chain(obj, fast, key, &found)) return found;
-        sized_absent_fill(fast, key);
-        return TS_UNDEFINED;
-      }
+      if ((!ts_obj_has_ext(fast) || !pref_ok(prop_find(fast, key))) && sized_inherited_get(fast, key, obj, &found)) return found;
+      if (sized_absent_cached(fast, key)) return TS_UNDEFINED;
       if (lookup_prop_chain(obj, fast, key, &found)) return found;
-      return TS_RT_UNLIKELY(g_has_wrappers) ? string_object_char(obj, key) : TS_UNDEFINED;
+      sized_absent_fill(fast, key);
+      return TS_UNDEFINED;
     }
     if (TS_RT_UNLIKELY(ts_kind_is_buffer_or_view(fast->h.kind)))
       return fast->h.kind == TS_KIND_TYPEDARRAY ? ta_get_key(obj, key) : ab_get_key(obj, key);

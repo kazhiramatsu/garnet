@@ -107,6 +107,15 @@ tested once, for an accessor and an integer slot together.
 `total += o.x + o.y` on untyped values boxed the sum and read the number out of the box: `ts_add_number` adds two
 numbers in line and hands the number on.
 
+## The read no site answers
+
+A site whose keys vary (a map read by computed keys) or whose layouts are many reads through `ts_get`, which looked for
+a class field, then walked the chain from the object itself. A plain object's own properties come first there now, and
+before that a table for the whole program (`g_shape_slot_cache`, 2,048 entries, direct-mapped by layout and key) says
+where the layout keeps the key. A layout's slot of a key never changes and an entry is made for plain data alone, so
+nothing invalidates it. `object_methods/property_slot_table.ts` holds the semantics. The OS-thread isolates go without
+it: an entry's three words are not written at once.
+
 ## The module's top-level code
 
 The module initialization runs once, so its property sites have no caches: each would be text and data that nothing
