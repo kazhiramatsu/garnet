@@ -1,4 +1,8 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1   /* pthread_getattr_np, dladdr */
+#endif
 #include <limits.h>
+#include <stdarg.h>
 #include <unistd.h>   /* isatty: gate console.log colorization on a TTY (Node parity) */
 #define TS_PROGRAM_BIGINT 1
 #define TS_RT_IMPL 1
@@ -214,6 +218,26 @@ static int publish_protect_on(void);
 static int fork_trace_on(void);
 static double fork_trace_now_ms(void);
 static void fork_trace_self_counts(unsigned long long* insn, unsigned long long* cycles);
+#include <dlfcn.h>
+#include <pthread.h>
+/* The highest address of the calling thread's stack, where the conservative scan ends. */
+#ifdef __APPLE__
+static inline uint64_t ts_thread_stack_hi(void){ return (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self()); }
+#else
+/* glibc answers for the process's own thread by reading /proc/self/maps: a thread asks once, not at every collection. */
+static uint64_t ts_thread_stack_hi(void){
+  static __thread uint64_t hi;
+  if (!hi){
+    pthread_attr_t a; void* lo = NULL; size_t n = 0;
+    if (pthread_getattr_np(pthread_self(), &a) != 0 || pthread_attr_getstack(&a, &lo, &n) != 0){
+      fprintf(stderr, "garnet: the thread's stack is not known\n"); abort();
+    }
+    pthread_attr_destroy(&a);
+    hi = (uint64_t)(uintptr_t)lo + n;
+  }
+  return hi;
+}
+#endif
 /* A program-counter sampling profiler (TSAOT_PROF_PC=path): a sampler
    thread suspends the main thread every TSAOT_PROF_PC_US microseconds
    (default 100), reads its PC, link register and frame pointer, and resumes
@@ -225,11 +249,11 @@ static void fork_trace_self_counts(unsigned long long* insn, unsigned long long*
    kernel exits, so it lands on code that takes page faults and system calls
    (first touches of fresh heap pages took 70% of such a profile of tsc-ts);
    `sample` truncates the deep recursion of a checker at a few frames. Off
-   unless the variable is set: no cost. */
+   unless the variable is set: no cost. It is macOS's own (Mach suspends a thread and reads its registers): elsewhere the
+   variable is refused with a message, and `perf record` is the profiler. */
+#ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
-#include <dlfcn.h>
-#include <pthread.h>
 typedef struct { uint64_t pc, lr, lr2; uint64_t t_us; } prof_sample;   /* t_us: microseconds since the sampler started */
 static prof_sample* g_prof_pcs;
 static volatile size_t g_prof_n;
@@ -354,6 +378,14 @@ static void prof_pc_dump_child(void){
   setenv("TSAOT_PROF_PC", path, 1); unsetenv("TSAOT_PROF_PC_RAW");   /* this process's copy of the environment */
   prof_pc_dump();
 }
+#else
+static void prof_pc_init(void){
+  const char* path = getenv("TSAOT_PROF_PC");
+  if (path && path[0]) fprintf(stderr, "TSAOT_PROF_PC is macOS's own; use perf record here\n");
+}
+static void prof_pc_fork_child(void){}
+static void prof_pc_dump_child(void){}
+#endif
    /* a SharedArrayBuffer's pages (typed arrays) */
 #if defined(TS_ASAN_ENABLED)
 extern void __asan_poison_memory_region(const void *addr, size_t size);
@@ -1934,7 +1966,7 @@ static void ts_mem_stats_dump(void){
     enum { OWN_CAP = 256 };
     uint32_t own_id[OWN_CAP]; uint64_t own_res[OWN_CAP]; uint32_t own_n = 0;
 #endif
-    if (vec && mincore(g_cage_base, span, (char*)vec) == 0){
+    if (vec && mincore(g_cage_base, span, (void*)vec) == 0){
       for (uint32_t bi = 0; bi < front; bi++){
         uint64_t r = 0;
         for (size_t j = 0; j < per_blk && (size_t)bi * per_blk + j < npg; j++) if (vec[(size_t)bi * per_blk + j] & 1) r += pg;
@@ -10466,7 +10498,7 @@ static void gc_scan_stack_roots(gc_mark_mode mode){
      on its own thread (ts_rt.c main) and an exit-time collection runs on the
      process's, so a base cached from one would send the other's scan across
      the gap between the two stacks */
-  g_stack_hi = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self());
+  g_stack_hi = ts_thread_stack_hi();
   jmp_buf regs;   /* the callee-saved registers, spilled where the scan sees them */
   if (setjmp(regs) == 0) gc_scan_stack_from_here(mode);
   gc_scan_stack_words((const uint64_t*)&regs, (const uint64_t*)(&regs + 1), mode);
@@ -11225,7 +11257,7 @@ void ts_gc_collect_young(void){
 #endif
   gc_mark_mode mode = g_gc_mark_fast ? GC_MARK_YOUNG : GC_MARK_GENERIC_YOUNG;
 #if TS_ISO_MODE
-  g_stack_hi = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self());
+  g_stack_hi = ts_thread_stack_hi();
 #endif
   gc_weak_begin();
   gc_mark_async_roots(mode);
@@ -11369,7 +11401,7 @@ void ts_gc_collect(void){
   prop_add_epoch_bump();
   gc_mark_mode mode = g_gc_mark_fast ? GC_MARK_FULL : GC_MARK_GENERIC_FULL;
 #if TS_ISO_MODE
-  g_stack_hi = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self());
+  g_stack_hi = ts_thread_stack_hi();
 #endif
   gc_weak_begin();
   gc_mark_async_roots(mode);
@@ -36498,7 +36530,7 @@ __attribute__((constructor(101))) static void ts_iso_key_init(void){
 /* The entry: the generated program's main (renamed ts_user_main by the header)
    runs on a thread whose stack is TSAOT_MAIN_STACK_MB megabytes (256 unless set;
    0 runs it on the process's own thread as before). The collector finds the
-   stack's base through the thread (pthread_get_stackaddr_np), so the scan is
+   stack's base through the thread (ts_thread_stack_hi), so the scan is
    the same on either. */
 #include <pthread.h>
 #undef main

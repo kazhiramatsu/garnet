@@ -18,7 +18,7 @@ const srcs = ["rx_set.c", "rx_unicode.c", "rx_parse.c", "rx_compile.c", "rx_vm.c
 function build() {
   const newest = Math.max(...readdirSync(dir).map((f) => statSync(path.join(dir, f)).mtimeMs));
   if (existsSync(cli) && statSync(cli).mtimeMs > newest) return;
-  const r = spawnSync("cc", ["-std=c11", "-O2", "-Wall", "-Wno-unused-function", "-o", cli, ...srcs], { encoding: "utf8" });
+  const r = spawnSync("cc", ["-std=gnu11", "-O2", "-Wall", "-Wno-unused-function", "-o", cli, ...srcs], { encoding: "utf8" });
   if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
 }
 // the native driver: the matchers of the cases' patterns as C, compiled in with the table
@@ -29,7 +29,7 @@ function buildNative(lines) {
   writeFileSync(csrc, em.stdout);
   const ncli = path.join(root, "build/rx_cli_native");
   const t0 = Date.now();
-  const r = spawnSync("cc", ["-std=c11", "-O1", "-Wall", "-Wno-unused-function", "-DRX_NATIVE_TABLE", "-I", dir, "-o", ncli, ...srcs, csrc], { encoding: "utf8", maxBuffer: 1 << 28 });
+  const r = spawnSync("cc", ["-std=gnu11", "-O1", "-Wall", "-Wno-unused-function", "-DRX_NATIVE_TABLE", "-I", dir, "-o", ncli, ...srcs, csrc], { encoding: "utf8", maxBuffer: 1 << 28 });
   if (r.status !== 0) { console.error(r.stderr.slice(0, 4000)); process.exit(1); }
   if (r.stderr.trim()) console.error(r.stderr.slice(0, 2000));
   console.log(`native driver: ${(em.stdout.length / 1e6).toFixed(1)} MB of C, built in ${((Date.now() - t0) / 1000).toFixed(1)} s`);

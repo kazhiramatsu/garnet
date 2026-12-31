@@ -121,6 +121,11 @@
 #define calloc  mi_calloc
 #define realloc mi_realloc
 #define free    mi_free
+/* what the C library allocates is not mimalloc's to free (a fault on Linux): these copy with its allocator */
+#undef strdup
+#undef strndup
+#define strdup  mi_strdup
+#define strndup mi_strndup
 #endif
 
 typedef uint64_t tsv; /* a tagged Value */
@@ -1186,8 +1191,12 @@ static inline ts_propmap* obj_map(const ts_object* o){
   if (TS_RT_UNLIKELY(o->h.flags & TS_HDR_SIDECAR)) return ts_obj_sidecar_map_slow(o);
   return (ts_propmap*)&o->map;
 }
-#if (defined(__has_feature) && __has_feature(address_sanitizer)) || defined(__SANITIZE_ADDRESS__) || defined(TSAOT_RT_STATS)
+#if defined(__SANITIZE_ADDRESS__) || defined(TSAOT_RT_STATS)
 #define TS_RT_CHECK_PLAIN_MAP 1
+#elif defined(__has_feature)   /* (clang's: GCC's preprocessor refuses the call even behind a defined()) */
+#if __has_feature(address_sanitizer)
+#define TS_RT_CHECK_PLAIN_MAP 1
+#endif
 #endif
 static inline ts_propmap* obj_map_plain(const ts_object* o){
 #if defined(TS_RT_CHECK_PLAIN_MAP)
