@@ -17223,3 +17223,65 @@ and a program without `process` in `tests/microtask_queue_gate.sh`. (A module ru
 
 **Seen, not garnet's**: Node 25.2.1 aborts in V8 (`Check failed: module->status()`) when another member of a cycle that failed after its await is imported again; garnet rejects with the
 cycle's error, as the specification says.
+
+## Session 379 (2026-12-28 to 12-30): six more differences from V8, found with touchstone (on `main` with b9b6244)
+
+Found by running touchstone's example programs under garnet and Node. Each was a silent wrong value or a wrong error:
+
+1. **A Map or Set subclass's own methods** (`add`, `set`, `[Symbol.iterator]`, `keys`, ...) are asked where V8 asks them: by the
+   constructor that fills it, a spread, `Array.from`, a copy, the typed loops (58ff0c0). `Map.prototype[Symbol.iterator]` replaced for the
+   whole program stays outside the model.
+2. **`abstract get name()` implemented by a field** read another subclass's getter on that instance (1f9c5f1).
+3. **`new K()` with K out of a call** made the class its type names, not the one K holds (1b3e138).
+4. **A program's own `hasOwnProperty`** was answered by Object.prototype's (c419452). Open: an own property that holds no function does
+   not hide the method behind it (`tests/open_cases/shadowed_methods`).
+5. **A class expression's own name** at the top of a module was undefined in its methods (d232abd).
+6. **`late?: string` over a parent whose constructor calls an overridden method** kept what the method had stored (727af1b).
+
+**`TSAOT_TYPE_PROOFS=FILE`** (b9b6244): with the answer of `touchstone check --json` the exporter believes a class type only where the goal is
+proved, and tests elsewhere: the siblings behind a class type (Session 373) are right then. Without the variable nothing changes.
+`tests/type_proofs_gate.sh`. Always testing, without any proof, costs tsc-ts +0.27% instructions for numbers, +0.37% for classes, +0.66% for
+both (measured 2026-12-31): a proof is not needed for speed.
+
+## Session 380 (2026-12-31 to 2027-01-01): Linux, KPIs on every push, reads of untyped objects, the number facts (branch `linux-ci`)
+
+**Linux** (9669b57, 167c96c): the runtime included macOS's Mach headers everywhere, and copies made by `strndup` were freed by mimalloc (any
+program that read `process.env` died at its start). The hosted run has the Linux suites beside the macOS ones: 29 jobs.
+
+**KPIs** (143aa61, `docs/kpi.md`): the arm64 Linux runners count instructions and the count repeats, so `linux-kpi` and `linux-kpi-tsc` judge
+each push against `benchmarks/kpi/linux-arm64.tsv`: the 102 benchmarks, tsc-ts, an empty program, and the programs whose types lie
+that get a wrong value silently (10 of 22, may not rise). Time is reported as a ratio to Node's, never judged. A gain is put into the
+baseline, or it can be lost again unseen.
+
+**Reads of untyped objects** (`docs/property_pic_design.md`), from Kaz's "property_pic_kernel is serious": 5.65 times Node's time on Linux. The module's
+initialization had no property caches, its loops included; then the read in line, a table of layouts and keys behind the sites, a
+site's entry found by the layout, several reads at one look, and `delete` of the last property, which gives the object its former layout back.
+
+**The number facts** (`docs/param_facts_design.md`, last section), from looking at `int_kernel` and `obj_kernel`. Two silent wrong values, both from
+this repository's first commit:
+
+1. **A parameter written in its function lost its first value**: `if (x < 0) x = 0; return x + 1` was an integer's sum, f(0.75) = 1. What a
+   `catch` binds too. A local that no instruction defines first starts as unknown now.
+2. **`n - i` in a loop that runs while `i < n`** was taken for not negative after the body had moved `i`: `(n - i) % 10` was -47 for -7.
+
+And a remainder by a constant is taken by the largest value of its left side: nothing, one subtraction, or a division of 32 bits.
+
+`scripts/fuzz/run.sh writes` is new: none of the other kinds wrote a parameter, which is why 1. lived so long. 2,880 of its programs and 1,280 of
+`numbers` equal V8 (on GitHub); of the first 16 of `writes` the compiler of before gets one wrong.
+
+| time over Node's, Linux arm64 runner | before | after |
+|---|---|---|
+| `property_pic_kernel` | 5.65 | 1.07 |
+| `property_dictionary_kernel` | 2.20 | 0.65 |
+| `interface_property_kernel` | 1.81 | 0.37 |
+| `int_kernel` | 1.34 | 0.45 |
+| `obj_kernel` | 1.32 | 0.57 |
+| `generic_kernel`, `generic_fn_kernel`, `typed_field_kernel` | 1.05 to 1.09 | 0.36 to 0.39 |
+
+Of the 45 kernels compared only `property_pic_kernel` is behind Node there. tsc-ts: the instructions the same (-0.16%), the binary 3.9% smaller.
+
+**Fixtures**: `object_methods/property_pic_module_loops`, `property_pic_module_await`, `property_slot_table`, `property_pic_layouts`,
+`property_read_groups`, `delete_last_property`; `numbers/reassigned_parameters`, `loop_difference_sign`, `remainder_bounds`.
+
+**Left**: whether garnet tests the types it is told by default (the +0.66% above; Kaz's decision); the ten silent programs of
+`lies.silent`; what is left of `property_pic_kernel` is spread thinly, with no defect in sight.
