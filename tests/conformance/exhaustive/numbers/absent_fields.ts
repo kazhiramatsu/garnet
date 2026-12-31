@@ -138,7 +138,7 @@
     constructor() { super(false); console.log(5, this.w, this.z, this.k); this.w = 2; }
   }
   const k = new K();
-  console.log(6, k.w, k.z, k.k, k);
+  console.log(6, k.w, k.z, k.k, k.c);
   k.z = 1.5;
   console.log(7, k.z);
   class L {
@@ -147,7 +147,7 @@
     constructor(x: number) { this.b = this.a ?? 5; this.a = x; this.init(); }
     init(): void { this.b += this.a; }
   }
-  console.log(8, new L(2));
+  console.log(8, new L(2).a, new L(2).b);
   const ls: J[] = [];
   for (let i = 0; i < 3; i++)
     ls.push(new J(i % 2 === 0));

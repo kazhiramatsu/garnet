@@ -95,7 +95,7 @@ function ofNarrow(q: Narrow): string { return show(q.x); }
 function ofPartial(q: Partial2): string { return show(q.x); }
 const wider = new Wider(1.5), narrow = new Narrow(1.5), plain = { x: 1.5, y: "plain" };
 for (const p of [wider, narrow, plain]) put(p, "none");
-console.log(11, show(wider.x), show(narrow.x), show(plain.x), wider, narrow, plain);
+console.log(11, show(wider.x), show(narrow.x), show(plain.x), wider.y, narrow, plain);
 console.log(12, ofWider(wider), ofWider(plain), ofNarrow(narrow), ofPartial(wider), ofPartial(plain), ofPartial(new Partial2(2.5)));
 // A class made at run time stores through its `this` what the class it extends reads, and hands it what it is given.
 class Ground {

@@ -55,7 +55,7 @@ class D {
 const ds: D[] = [];
 for (let i = 0; i < 3; i++)
   ds.push(new D(i === 1));
-console.log(10, ds.map((d) => d.a), ds);
+console.log(10, ds.map((d) => d.a), ds.map((d) => d.b));
 class E {
   n: number;
   k: number;
