@@ -2514,6 +2514,8 @@ struct Ctx<'a> {
     /// Property sites have a cache here: every site of a function, a loop's alone in the module
     /// initialization, whose other code runs once (pic_everywhere, emit_with_loop_pics).
     use_pic: std::cell::Cell<bool>,
+    /// The last field read emitted is one through a site's cache and nothing else (emit_read_run).
+    cached_read: std::cell::Cell<bool>,
     bool_params: BTreeSet<u32>,
     unboxed: BTreeSet<u32>,
     int_local: BTreeSet<u32>, // unboxed locals proven safe to store as int64_t
@@ -13210,8 +13212,99 @@ fn emit_seq(s: &mut String, body: &[Inst], ctx: &Ctx, edge: PathEdge) {
                 continue;
             }
         }
+        let run = read_run(&body[index..], ctx);
+        if run > 1 {
+            emit_read_run(s, &body[index..index + run], ctx, edge, index);
+            index += run;
+            continue;
+        }
         emit_inst_at(s, &body[index], ctx, edge, index, false);
         index += 1;
+    }
+}
+
+/// The most reads one look at a receiver answers (ts_rt.h ts_prop_group_find: a byte a slot).
+const READ_GROUP_MAX: usize = 4;
+
+/// How many of the first instructions are reads of one object's fields, with nothing between them.
+fn read_run(body: &[Inst], ctx: &Ctx) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !ctx.use_pic.get() || !*ON.get_or_init(|| std::env::var("TSAOT_READ_GROUPS").as_deref() != Ok("0")) {
+        return 0;
+    }
+    let mut receiver = None;
+    let mut len = 0;
+    for inst in body {
+        let Inst::LoadField { dst, obj, .. } = inst else { break };
+        if *receiver.get_or_insert(obj.0) != obj.0 {
+            break;
+        }
+        len += 1;
+        if dst.0 == obj.0 {
+            break;
+        }
+    }
+    len
+}
+
+/// Reads of several fields of one object (`o.x + o.y`, `const { a, b, c } = o`): one look at the receiver's layout
+/// answers them all when each is plain data of its own, which nothing can tell from reading them in turn. Otherwise the
+/// reads as they are, each with its site's cache (docs/property_pic_design.md, "Several reads of one object").
+fn emit_read_run(s: &mut String, run: &[Inst], ctx: &Ctx, edge: PathEdge, first: usize) {
+    let mut group: Vec<(&Inst, String)> = Vec::new();
+    for (i, inst) in run.iter().enumerate() {
+        let mut text = String::new();
+        ctx.cached_read.set(false);
+        emit_inst_at(&mut text, inst, ctx, edge, first + i, false);
+        let mut cached = ctx.cached_read.replace(false);
+        // (what emit_inst_at checks behind a read under a fact goes with the read)
+        if let Inst::LoadField { dst, .. } = inst {
+            cached &= !ctx.fact_arrays.contains_key(&dst.0) && !ctx.fact_tas.contains_key(&dst.0);
+        }
+        if !cached || group.len() == READ_GROUP_MAX {
+            emit_read_group(s, &group, ctx);
+            group.clear();
+        }
+        if cached {
+            group.push((inst, text));
+        } else {
+            s.push_str(&text);
+        }
+    }
+    emit_read_group(s, &group, ctx);
+}
+
+fn emit_read_group(s: &mut String, group: &[(&Inst, String)], ctx: &Ctx) {
+    if group.len() > 1 {
+        let reads: Vec<(u32, u32, u32)> = group
+            .iter()
+            .map(|(inst, _)| match inst {
+                Inst::LoadField { dst, obj, field, .. } => (dst.0, obj.0, field.0),
+                _ => unreachable!("a group of reads"),
+            })
+            .collect();
+        let obj = ctx.val(reads[0].1);
+        let keys: Vec<String> = reads.iter().map(|r| format!("{}u", r.2)).collect();
+        let n = ctx.fresh_label();
+        let _ = writeln!(
+            s,
+            "  {{ static ts_prop_ic _ts_pic_{n} = TS_PROP_IC_INIT; static const ts_key _gk[] = {{ {} }}; uint32_t _gs;",
+            keys.join(", ")
+        );
+        let _ = writeln!(s, "  if (ts_prop_group_find({obj}, _gk, {}u, &_ts_pic_{n}, &_gs)) {{", reads.len());
+        for i in 0..reads.len() {
+            let _ = writeln!(s, "  tsv _g{i} = ts_prop_group_read({obj}, _gs, {i}u);");
+        }
+        for (i, r) in reads.iter().enumerate() {
+            s.push_str(&ctx.set_val(r.0, &format!("_g{i}")));
+        }
+        s.push_str("  } else {\n");
+    }
+    for (_, text) in group {
+        s.push_str(text);
+    }
+    if group.len() > 1 {
+        s.push_str("  } }\n");
     }
 }
 
@@ -25641,6 +25734,7 @@ fn emit_i64_function(
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
+        cached_read: std::cell::Cell::new(false),
         bool_params: BTreeSet::new(),
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
@@ -25913,6 +26007,7 @@ fn emit_f64_function(
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
+        cached_read: std::cell::Cell::new(false),
         bool_params: BTreeSet::new(),
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
@@ -26126,6 +26221,7 @@ fn emit_function(
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
+            cached_read: std::cell::Cell::new(false),
             bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
@@ -26227,6 +26323,7 @@ fn emit_function(
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
+            cached_read: std::cell::Cell::new(false),
             bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
@@ -26328,6 +26425,7 @@ fn emit_function(
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
+            cached_read: std::cell::Cell::new(false),
             bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
@@ -26713,6 +26811,7 @@ fn emit_function(
 
     let mut ctx = Ctx {
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
+        cached_read: std::cell::Cell::new(false),
         bool_params,
 
         switch_plan,
@@ -40306,6 +40405,7 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
             let _ = writeln!(s, "  {{");
             0
         };
+        ctx.cached_read.set(needs_pic && !is_ta_len && !*sized);
         // a site whose receiver's static type admits a class instance (`sized`): the
         // inline read that probes the sized-receiver entries after the plain-object one
         let sz = if *sized { "_sized" } else { "" };

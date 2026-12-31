@@ -27321,39 +27321,115 @@ static void prop_ic_note_miss(ts_prop_ic* ic){
   if (misses == 16u) ic->megamorphic = 1;
   else ic->misses = (uint8_t)((ic->misses & 240u) | misses);
 }
+static inline int prop_ic_free(const ts_prop_ic* ic, uint32_t i){ return ic->entries[i].shape == TS_SHAPE_NONE && ic->keys[i] == 0; }
+/* a plain receiver's shape word, not a class instance's (the tag has the compact bit) nor a dictionary's */
+static inline int prop_ic_shape_plain(uint32_t shape){ return (shape & TS_SHAPE_MAX) != TS_SHAPE_NONE && (shape & TS_PIC_SIZED_TAG) != TS_PIC_SIZED_TAG; }
+/* where an entry that may stand anywhere goes: a free one, then each in turn */
+static uint32_t prop_ic_victim(const ts_prop_ic* ic){
+  for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++) if (prop_ic_free(ic, i)) return i;
+  return ic->next % TS_PROP_IC_SIZE;
+}
+static inline void prop_ic_count_fill(ts_prop_ic* ic){ ic->next = ic->next == 7u ? 4u : ic->next + 1u; }
+static inline void prop_ic_put(ts_prop_ic* ic, uint32_t i, ts_prop_ic_entry e, ts_key key){ ic->entries[i] = e; ic->keys[i] = key; }
+/* Give `n`, a plain receiver's entry at a site of one key, the place where the read in line looks for it. The site's
+   other layouts must keep theirs, so the bits of the shape word that choose are chosen here: the first two neighbours
+   that tell all of them apart. Where there are none, or no room, `n` takes the place of the layout in its way. */
+static void prop_ic_seat(ts_prop_ic* ic, ts_prop_ic_entry n, ts_key key){
+  ts_prop_ic_entry all[TS_PROP_IC_SIZE + 1];
+  uint32_t count = 0;
+  all[count++] = n;
+  for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++) if (!prop_ic_free(ic, i)) all[count++] = ic->entries[i];
+  for (uint32_t t = 0; count <= TS_PROP_IC_SIZE && t <= 32u; t++){
+    uint32_t turn = t == 0 ? ic->turn : (t + 28u) & 31u, taken = 0, k;   /* as it is, then from the lowest bits up */
+    for (k = 0; k < count; k++){
+      if (!prop_ic_shape_plain(all[k].shape)) continue;
+      uint32_t bit = 1u << ts_prop_ic_at(all[k].shape, turn);
+      if (taken & bit) break;
+      taken |= bit;
+    }
+    if (k < count) continue;
+    ic->turn = (uint8_t)turn;
+    for (k = 0; k < TS_PROP_IC_SIZE; k++) prop_ic_put(ic, k, (ts_prop_ic_entry){TS_SHAPE_NONE, n.slot & TS_PIC_SLOT_MASK}, 0);
+    for (k = 0; k < count; k++) if (prop_ic_shape_plain(all[k].shape)) prop_ic_put(ic, ts_prop_ic_at(all[k].shape, turn) / 8u, all[k], key);
+    for (k = 0; k < count; k++) if (!prop_ic_shape_plain(all[k].shape)) prop_ic_put(ic, prop_ic_victim(ic), all[k], key);
+    return;
+  }
+  prop_ic_put(ic, ts_prop_ic_at(n.shape, ic->turn) / 8u, n, key);
+}
 static void prop_ic_fill_shape(ts_prop_ic* ic, ts_object* o, ts_key key, uint32_t slot){
   if (!ic || ic->megamorphic || ts_obj_is_sized(o)) return;
   /* The entry's slot word carries the attribute flags of that slot. Dictionary
      receivers never hit inline (shape 0); their entries only seed the
      out-of-line slot/key validation, which reads flags from the entry vector. */
   slot &= TS_PIC_SLOT_MASK;
-  if (obj_shaped(o)) slot |= (uint32_t)obj_flags_at(o, slot) << TS_PIC_FLAGS_SHIFT;
-  for (uint32_t i=0;i<TS_PROP_IC_SIZE;i++){
-    ts_prop_ic_entry* e = &ic->entries[i];
-    if (e->key == key && e->shape == ts_shape_word(o) && e->slot == slot) return;
+  if (obj_shaped(o)){
+    shape_slot_fill(o, key, (ts_pref){ o, slot });
+    slot = ts_prop_ic_slot_word(slot, obj_flags_at(o, slot));
   }
-  uint32_t target = (uint32_t)(ic->next % TS_PROP_IC_SIZE);
-  if (ic->next >= TS_PROP_IC_SIZE && ic->entries[target].key != key){
+  int one_key = 1;
+  for (uint32_t i=0;i<TS_PROP_IC_SIZE;i++){
+    if (prop_ic_free(ic, i)) continue;
+    if (ic->keys[i] == key && ic->entries[i].shape == ts_shape_word(o) && ic->entries[i].slot == slot) return;
+    if (ic->keys[i] != key) one_key = 0;
+  }
+  ts_prop_ic_entry n = {ts_shape_word(o), slot};
+  if (one_key && prop_ic_shape_plain(n.shape)){ prop_ic_count_fill(ic); prop_ic_seat(ic, n, key); return; }
+  uint32_t target = prop_ic_victim(ic);
+  if (!prop_ic_free(ic, target) && ic->keys[target] != key){
     prop_ic_note_miss(ic);
     if (ic->megamorphic) return;
   }
-  if (++ic->next == 0) ic->next = TS_PROP_IC_SIZE;
-  ic->entries[target] = (ts_prop_ic_entry){key, ts_shape_word(o), slot};
+  prop_ic_count_fill(ic);
+  prop_ic_put(ic, target, n, key);
 }
-/* The last step of the inline read and store (ts_rt.h ts_prop_ic_read_inline): the slots the site knows against the
-   layout's key vector, past the probe table's row too. The slot with the property's flags above it, as an entry has
-   them, or TS_PIC_NO_SLOT. */
-uint32_t ts_prop_ic_slot_of_key(const ts_prop_ic* ic, uint32_t sid, ts_key key){
+/* a layout found out of line takes its place at the site: every one while the site warms up, then one in sixteen (a
+   site of many layouts) */
+static TS_RT_SLOW_CALL uint32_t prop_ic_learn(ts_prop_ic* ic, ts_object* o, ts_key key, uint32_t slot){
+  prop_ic_fill_shape(ic, o, key, slot);
+  return ts_prop_ic_slot_word(slot, g_ts_shape_flags[ts_obj_shape_id(o)][slot]);
+}
+/* The last step of the inline read and store (ts_rt.h ts_prop_ic_read_inline): the program's table by shape and key,
+   then the slots the site knows against the layout's key vector, past the probe table's row too. The slot with the
+   property's flags above it, as an entry has them, or TS_PIC_NO_SLOT. */
+uint32_t ts_prop_ic_slot_of_key(ts_prop_ic* ic, ts_object* o, ts_key key){
+  uint32_t sid = ts_shape_id_plain(o), slot;
+  if (ic->megamorphic || sid == TS_SHAPE_NONE) return TS_PIC_NO_SLOT;
+#if !TS_ISO_MODE
+  const ts_shape_slot_entry* known = shape_slot_entry(sid, key);
+  if (known->shape == sid && known->key == key){ slot = known->slot; goto found; }
+#endif
   const ts_key* keys = g_ts_shape_keys[sid];
   uint32_t len = g_shapes[sid].depth;
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
-    uint32_t slot = ic->entries[i].slot & TS_PIC_SLOT_MASK;
-    if (ic->entries[i].shape != TS_SHAPE_NONE && slot < len && keys[slot] == key){
-      TS_RT_STAT_PIC_KEYVAL();
-      return slot | (uint32_t)g_ts_shape_flags[sid][slot] << TS_PIC_FLAGS_SHIFT;
-    }
+    slot = ic->entries[i].slot & TS_PIC_SLOT_MASK;
+    if (slot < len && keys[slot] == key) goto found;
   }
   return TS_PIC_NO_SLOT;
+found:
+  TS_RT_STAT_PIC_KEYVAL();
+  if (ic->next < TS_PROP_IC_SIZE) return prop_ic_learn(ic, o, key, slot);
+  ic->misses = (uint8_t)(ic->misses + 16u);
+  if (!(ic->misses & 240u)) return prop_ic_learn(ic, o, key, slot);
+  return ts_prop_ic_slot_word(slot, g_ts_shape_flags[sid][slot]);
+}
+/* A layout a group of reads has no entry for (ts_rt.h ts_prop_group_find): its slots, which then stand in the group's
+   cache, or 0 when a key is no plain data of the layout's own. A group that has asked 64 times gives up: its receivers
+   have too many layouts, or one of its keys is seldom such a property. */
+uint32_t ts_prop_group_learn(ts_prop_ic* ic, const ts_object* o, const ts_key* keys, uint32_t n){
+  uint32_t sid = ts_shape_id_plain(o), slots = TS_PROP_GROUP_BIT;
+  if (++ic->misses >= 64u) ic->megamorphic = 1;
+  if (sid == TS_SHAPE_NONE) return 0;
+  const ts_key* ks = g_ts_shape_keys[sid];
+  uint32_t len = g_shapes[sid].depth;
+  if (len > 128u) len = 128u;
+  for (uint32_t k = 0; k < n; k++){
+    uint32_t i = 0;
+    while (i < len && ks[i] != keys[k]) i++;
+    if (i == len || !(ts_prop_ic_slot_word(i, g_ts_shape_flags[sid][i]) & TS_PIC_READ_BIT)) return 0;
+    slots |= i << 8u * k;
+  }
+  prop_ic_seat(ic, (ts_prop_ic_entry){ ts_shape_word_plain(o), slots }, 1u);
+  return slots;
 }
 /* Unsized objects cannot contain registered struct storage. Their own slots
    need only a live key/bounds check, even after deletion or prototype changes.
@@ -27364,7 +27440,7 @@ static ts_pref prop_ic_probe_own(ts_prop_ic* ic, ts_object* o, ts_key key){
   for (uint32_t i=0;i<TS_PROP_IC_SIZE;i++){
     ts_prop_ic_entry* e = &ic->entries[i];
     uint32_t slot = e->slot & TS_PIC_SLOT_MASK;
-    if (e->key == key && slot < len && obj_key_at(o, slot) == key){
+    if (ic->keys[i] == key && slot < len && obj_key_at(o, slot) == key){
       /* Keep distinct shapes even when they share a slot. Overwriting the
          matching hint would make a four-shape site miss forever. After warmup,
          sample replacement to retain locality on sites with many shapes. The
@@ -27448,12 +27524,11 @@ static void prop_ic_fill_sized_site(ts_prop_ic* ic, ts_object* o, ts_key key, si
   uint32_t slot = (uint32_t)offset | ((uint32_t)numeric << TS_PIC_FLAGS_SHIFT);
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
     ts_prop_ic_entry* e = &ic->entries[i];
-    if (e->shape == w && e->key == key){ e->slot = slot; ic->absent_depth |= TS_PIC_SIZED_FLAG; return; }
+    if (e->shape == w && ic->keys[i] == key){ e->slot = slot; ic->absent_depth |= TS_PIC_SIZED_FLAG; return; }
   }
-  uint32_t target = (uint32_t)(ic->next % TS_PROP_IC_SIZE);
-  if (++ic->next == 0) ic->next = TS_PROP_IC_SIZE;
-  ts_prop_ic_entry* e = &ic->entries[target];
-  e->key = key; e->shape = w; e->slot = slot;
+  uint32_t target = prop_ic_victim(ic);
+  prop_ic_count_fill(ic);
+  prop_ic_put(ic, target, (ts_prop_ic_entry){w, slot}, key);
   ic->absent_depth |= TS_PIC_SIZED_FLAG;
 }
 static void prop_ic_fill_struct(ts_prop_ic* ic, ts_object* o, ts_key key, size_t offset, int numeric){

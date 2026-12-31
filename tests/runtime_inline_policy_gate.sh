@@ -48,6 +48,8 @@ while IFS= read -r name; do
   case "$name" in
     ts_prop_ic_probe_fixed_inline | \
     ts_prop_ic_read_inline | \
+    ts_prop_group_find | \
+    ts_prop_group_read | \
     ts_add_number | \
     ts_cref_load | \
     ts_cref_load_object | \

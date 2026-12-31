@@ -941,6 +941,16 @@ extern ts_key* g_ts_probe_wkeys;
    without consulting the shape. */
 #define TS_PIC_SLOT_MASK 0x00FFFFFFu
 #define TS_PIC_FLAGS_SHIFT 24u
+/* What the read and the store in line ask of a plain receiver's entry, one bit each: plain data (no accessor, no integer
+   slot), and plain data that is writable. No other entry has them: not a class instance's, nor an empty one, whose shape
+   is that of an object without a hidden class. */
+#define TS_PIC_READ_BIT 0x80000000u
+#define TS_PIC_STORE_BIT 0x40000000u
+static inline uint32_t ts_prop_ic_slot_word(uint32_t slot, uint32_t flags){
+  uint32_t w = slot | (flags & 0x3Fu) << TS_PIC_FLAGS_SHIFT;
+  if (flags & (uint32_t)(TS_PROP_ACCESSOR | TS_PROP_INT32)) return w;
+  return w | TS_PIC_READ_BIT | ((flags & (uint32_t)TS_PROP_WRITABLE) ? TS_PIC_STORE_BIT : 0u);
+}
 /* A sized class instance's entry (docs/pic_sized_inline_design.md): `shape`
    holds the instance's class word tagged with these bits, `slot` the struct
    offset under TS_PIC_SLOT_MASK and the slot's kind above it (the TS_FIELD_*
@@ -958,7 +968,6 @@ extern ts_key* g_ts_probe_wkeys;
 #define TS_PIC_INHERITED_FLAG 0x40u
 #define TS_PIC_ABSENT_DEPTH_MASK 0x3fu
 typedef struct {
-  ts_key key;
   uint32_t shape;
   uint32_t slot;
 } ts_prop_ic_entry;
@@ -968,10 +977,15 @@ typedef struct {
    below the bit (it saturates instead of wrapping). */
 #define TS_ABSENT_EPOCH_TAG 0x80000000u
 typedef struct {
+  /* A plain receiver's entry stands where its shape word says (ts_prop_ic_at): the read and the store in line look at
+     that one. The entries of class instances, of dictionaries (shape 0) and of a site whose keys vary stand anywhere:
+     their readers compare all four, with their keys. An empty entry's slot is one the site knows from another layout. */
   ts_prop_ic_entry entries[TS_PROP_IC_SIZE];
-  uint8_t next;
+  ts_key keys[TS_PROP_IC_SIZE];
+  uint8_t turn;      /* how far the shape word is turned: which bits tell the site's layouts apart (ts_rt.c prop_ic_seat) */
   uint8_t misses;
-  uint8_t megamorphic;
+  uint8_t megamorphic : 1;
+  uint8_t next : 3;  /* the entries filled, up to four; then 4 + the next to give up */
   /* the low bits: the absent record's chain depth (at most 3); the top bit
      (TS_PIC_SIZED_FLAG): the site holds an entry for a sized class instance
      (prop_ic_fill_sized_site), so the inline probe for such receivers runs
@@ -1002,6 +1016,15 @@ typedef struct {
   };
 } ts_prop_ic;
 #define TS_PROP_IC_INIT {0}
+/* the offset of the entry of a shape word: two of its bits, those that the turn brings to the place of an entry's size */
+_Static_assert(offsetof(ts_prop_ic, entries) == 0 && sizeof(ts_prop_ic_entry) == 8 && TS_PROP_IC_SIZE == 4, "an entry's place");
+static inline uint32_t ts_prop_ic_at(uint32_t shape_word, uint32_t turn){ return (shape_word >> (turn & 31u) | shape_word << (-turn & 31u)) & 0x18u; }
+/* that entry in one load: the shape word below, the slot word above */
+static inline uint64_t ts_prop_ic_load(const ts_prop_ic* ic, uint32_t shape_word){
+  uint64_t x;
+  memcpy(&x, (const char*)ic + ts_prop_ic_at(shape_word, ic->turn), sizeof x);
+  return x;
+}
 #if TS_ISO_MODE
 /* a site's inline cache in the isolate's table */
 #define TS_ISO_IC(k) (&((ts_prop_ic*)TS_ISO()->ics)[k])
@@ -4051,39 +4074,32 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
 /* The read of a constant key at a site (docs/property_pic_design.md, "The read in line"): 1 and the value when
    the receiver is a plain shaped object and the site knows, or finds out from what it knows, where the key is.
    In this order:
-   - the first entry's shape: the site of one layout;
-   - the key at the first entry's slot in the receiver's own layout: layouts that agree on the slot, the most
+   - the entry where the receiver's shape word says (ts_prop_ic_index): one compare for a site of up to four layouts;
+   - the key at that entry's slot in the receiver's own layout: layouts that agree on the slot, the most
      of a compiler's reads. The probe table's row for the shape answers it in one load: the row holds a plain data
      property's key, an integer slot's tagged key and nothing for an accessor, so a match needs no flags, and none
      for the layouts without properties of their own (the dictionary's and the empty one's rows match no key). The
      slot is taken modulo the row: a match there is the key's place too;
-   - the other entries' shapes;
-   - the other entries' slots, or a slot beyond the row, against the layout's whole key vector.
-   A megamorphic site stops after the second: its entries are true still, and only more of them would be a waste. */
+   - out of line, the program's table by shape and key and the site's other slots; what is found takes its entry. */
 static inline tsv ts_int_slot_box(tsv w);
 #define TS_PIC_NO_SLOT 0xFFFFFFFFu
-TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) uint32_t ts_prop_ic_slot_of_key(const ts_prop_ic* ic, uint32_t sid, ts_key key);
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) uint32_t ts_prop_ic_slot_of_key(ts_prop_ic* ic, ts_object* o, ts_key key);
 TS_RT_ALWAYS_INLINE int ts_prop_ic_read_inline(tsv obj, ts_key key, ts_prop_ic* ic, tsv* out){
   if (TS_RT_COLD_BRANCH(!ic || TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   if (TS_RT_COLD_BRANCH(!ts_hdr_is_plain_object(&o->h))) return 0;
   uint32_t w = ts_shape_word_plain(o), sid = w & TS_SHAPE_MAX, sw, slot;
-  if (sid == TS_SHAPE_NONE) return 0;
-  const ts_prop_ic_entry* e = ic->entries;
-  if (e[0].shape == w){ TS_RT_STAT_PIC_ENTRY(0); sw = e[0].slot; goto entry; }
-  slot = e[0].slot & (TS_STATIC_SLOT_LIMIT - 1u);
+  uint64_t e = ts_prop_ic_load(ic, w);
+  sw = (uint32_t)(e >> 32);
+  if ((uint32_t)e == w){ TS_RT_STAT_PIC_ENTRY(ts_prop_ic_at(w, ic->turn) / 8u); goto entry; }
+  slot = sw & (TS_STATIC_SLOT_LIMIT - 1u);
   if (g_ts_probe_rkeys[(size_t)sid * TS_STATIC_SLOT_LIMIT + slot] == key){ TS_RT_STAT_PIC_KEYVAL(); goto plain; }
-  if (TS_RT_COLD_BRANCH(ic->megamorphic)) return 0;
-  if (e[1].shape == w){ TS_RT_STAT_PIC_ENTRY(1); sw = e[1].slot; goto entry; }
-  if (e[2].shape == w){ TS_RT_STAT_PIC_ENTRY(2); sw = e[2].slot; goto entry; }
-  if (e[3].shape == w){ TS_RT_STAT_PIC_ENTRY(3); sw = e[3].slot; goto entry; }
-  sw = ts_prop_ic_slot_of_key(ic, sid, key);
-  if (sw != TS_PIC_NO_SLOT) goto entry;
-  return 0;
+  sw = ts_prop_ic_slot_of_key(ic, o, key);
+  if (sw == TS_PIC_NO_SLOT) return 0;
 entry:
   slot = sw & TS_PIC_SLOT_MASK;
-  if (TS_RT_COLD_BRANCH(sw & ((uint32_t)(TS_PROP_ACCESSOR | TS_PROP_INT32) << TS_PIC_FLAGS_SHIFT))){
-    if (sw & ((uint32_t)TS_PROP_ACCESSOR << TS_PIC_FLAGS_SHIFT)) return 0;
+  if (TS_RT_COLD_BRANCH(!(sw & TS_PIC_READ_BIT))){
+    if (!(sw & ((uint32_t)TS_PROP_INT32 << TS_PIC_FLAGS_SHIFT))) return 0;   /* an accessor; an object without a hidden class */
     *out = ts_int_slot_box(*ts_obj_slot_ptr_plain(o, slot));
     goto hit;
   }
@@ -4093,6 +4109,27 @@ plain:
 hit:
   TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
   return 1;
+}
+/* Several constant keys of one receiver, read with nothing between them (docs/property_pic_design.md, "Several reads of
+   one object"). The group's cache is a site's (ts_prop_ic, its entries placed the same way), an entry's slot word the
+   slots of up to four keys, a byte each, for a layout that has all of them as plain data below slot 128; the top bit
+   says that it is one. 1 and the slots, or 0: the reads are made one by one. */
+#define TS_PROP_GROUP_BIT 0x80000000u
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) uint32_t ts_prop_group_learn(ts_prop_ic* ic, const ts_object* o, const ts_key* keys, uint32_t n);
+TS_RT_ALWAYS_INLINE int ts_prop_group_find(tsv obj, const ts_key* keys, uint32_t n, ts_prop_ic* ic, uint32_t* slots){
+  if (TS_RT_COLD_BRANCH(TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
+  const ts_object* o = (const ts_object*)ts_obj_ptr(obj);
+  if (TS_RT_COLD_BRANCH(!ts_hdr_is_plain_object(&o->h))) return 0;
+  uint32_t w = ts_shape_word_plain(o);
+  uint64_t e = ts_prop_ic_load(ic, w);
+  *slots = (uint32_t)(e >> 32);
+  if (TS_RT_HOT_BRANCH((uint32_t)e == w && (*slots & TS_PROP_GROUP_BIT))) return 1;
+  if (ic->megamorphic) return 0;   /* given up: the layouts it knows are answered above */
+  *slots = ts_prop_group_learn(ic, o, keys, n);
+  return *slots != 0;
+}
+TS_RT_ALWAYS_INLINE tsv ts_prop_group_read(tsv obj, uint32_t slots, uint32_t i){
+  return *ts_obj_slot_ptr_plain((ts_object*)ts_obj_ptr(obj), slots >> 8u * i & 0x7Fu);
 }
 /* The per-site entry of a sized class instance's struct field, when the
    receiver is a sized instance of the class the entry was filled from: the
@@ -4111,7 +4148,7 @@ TS_RT_ALWAYS_INLINE const ts_prop_ic_entry* ts_prop_ic_probe_sized_inline(
 #endif
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
     const ts_prop_ic_entry* e = &ic->entries[i];
-    if (e->shape == w && e->key == key) return e;
+    if (e->shape == w && ic->keys[i] == key) return e;
   }
   return NULL;
 }
@@ -4323,19 +4360,16 @@ TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_i
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   if (TS_RT_COLD_BRANCH(!ts_hdr_is_plain_object(&o->h))) return 0;
   uint32_t w = ts_shape_word_plain(o), sid = w & TS_SHAPE_MAX, sw, slot;
-  if (sid == TS_SHAPE_NONE || (w & TS_OBJ_FROZEN_BIT)) return 0;
-  const ts_prop_ic_entry* e = ic->entries;
-  if (e[0].shape == w){ TS_RT_STAT_PIC_ENTRY(0); sw = e[0].slot; goto entry; }
-  slot = e[0].slot & (TS_STATIC_SLOT_LIMIT - 1u);
+  if (w & TS_OBJ_FROZEN_BIT) return 0;
+  uint64_t e = ts_prop_ic_load(ic, w);
+  sw = (uint32_t)(e >> 32);
+  if ((uint32_t)e == w){ TS_RT_STAT_PIC_ENTRY(ts_prop_ic_at(w, ic->turn) / 8u); goto entry; }
+  slot = sw & (TS_STATIC_SLOT_LIMIT - 1u);
   if (g_ts_probe_wkeys[(size_t)sid * TS_STATIC_SLOT_LIMIT + slot] == key){ TS_RT_STAT_PIC_KEYVAL(); goto plain; }
-  if (TS_RT_COLD_BRANCH(ic->megamorphic)) return 0;
-  if (e[1].shape == w){ TS_RT_STAT_PIC_ENTRY(1); sw = e[1].slot; goto entry; }
-  if (e[2].shape == w){ TS_RT_STAT_PIC_ENTRY(2); sw = e[2].slot; goto entry; }
-  if (e[3].shape == w){ TS_RT_STAT_PIC_ENTRY(3); sw = e[3].slot; goto entry; }
-  sw = ts_prop_ic_slot_of_key(ic, sid, key);
+  sw = ts_prop_ic_slot_of_key(ic, o, key);
   if (sw == TS_PIC_NO_SLOT) return 0;
 entry:
-  if (TS_RT_COLD_BRANCH((sw & ((uint32_t)(TS_PROP_WRITABLE | TS_PROP_ACCESSOR | TS_PROP_INT32) << TS_PIC_FLAGS_SHIFT)) != (uint32_t)TS_PROP_WRITABLE << TS_PIC_FLAGS_SHIFT)) return 0;
+  if (TS_RT_COLD_BRANCH(!(sw & TS_PIC_STORE_BIT))) return 0;
   slot = sw & TS_PIC_SLOT_MASK;
 plain:;
   TS_RT_STAT_SLOT(o, slot);
@@ -6012,7 +6046,7 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_dyn_inline(tsv obj, ts_key key, ts_pro
   if (o->h.kind != TS_KIND_OBJECT || (o->h.flags & TS_HDR_SIDECAR) || ts_obj_shape_id(o) == TS_SHAPE_NONE) return NULL;
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
     const ts_prop_ic_entry* e = &ic->entries[i];
-    if (e->key == key && e->shape == ts_shape_word(o)){ *flags = (uint8_t)(e->slot >> TS_PIC_FLAGS_SHIFT); return ts_obj_slot_ptr_plain(o, e->slot & TS_PIC_SLOT_MASK); }
+    if (ic->keys[i] == key && e->shape == ts_shape_word(o)){ *flags = (uint8_t)(e->slot >> TS_PIC_FLAGS_SHIFT); return ts_obj_slot_ptr_plain(o, e->slot & TS_PIC_SLOT_MASK); }
   }
   return NULL;
 }

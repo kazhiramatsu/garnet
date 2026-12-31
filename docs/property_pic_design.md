@@ -93,19 +93,38 @@ hit took about 65 instructions in a site of four layouts, most of them not the s
 
 1. One word of the header says that the receiver is a plain object with its shape and its properties in its own cell
    (`ts_hdr_is_plain_object`); kind, state and flags were three loads.
-2. The first entry's shape.
-3. The key at the first entry's slot in the receiver's own layout. The static probes' table (`g_ts_probe_rkeys`,
-   `g_ts_probe_wkeys`: sixteen keys a layout, a plain data property's key or a value that matches no key) answers in
-   one load what took the layout's length, key vector and flag vector. The slot is taken modulo sixteen: a match there
-   is the key's place, whatever the entry meant.
-4. The other three shapes, compared one after the other without a loop.
-5. The other slots, and slots past the table's row, out of line (`ts_prop_ic_slot_of_key`).
+2. The entry that the receiver's shape word names: two of its bits, which the site chooses when an entry is made so that
+   the layouts it knows stand apart (`prop_ic_seat`; the first pair of neighbouring bits that does). One load brings the
+   entry's shape and its slot, and one bit of the slot says that it is plain data. An empty entry has shape 0, as an
+   object without a hidden class has, but not that bit.
+3. The key at that entry's slot in the receiver's own layout, for the sites of many layouts that agree on the slot. The
+   static probes' table (`g_ts_probe_rkeys`, `g_ts_probe_wkeys`: sixteen keys a layout, a plain data property's key or a
+   value that matches no key) answers in one load what took the layout's length, key vector and flag vector. The slot is
+   taken modulo sixteen: a match there is the key's place, whatever the entry meant.
+4. Out of line (`ts_prop_ic_slot_of_key`): the program's table by layout and key (next section), then the slots the site
+   knows, past the table's row too. What is found takes its entry.
 
-The first two entries' answers hold at a megamorphic site too, so its flag is read after step 3. An entry's flags are
-tested once, for an accessor and an integer slot together.
+Before, the four entries stood in the order of their making and were compared in turn, and a layout found by step 4
+wrongly took no entry: a site whose fourth layout had the slot of its second called the function at every read of it.
+The entries of class instances, of dictionaries and of a site whose keys vary stand anywhere; their readers compare all
+four, with their keys. `object_methods/property_pic_layouts.ts` runs many layouts, in changing company, through the same
+sites.
 
 `total += o.x + o.y` on untyped values boxed the sum and read the number out of the box: `ts_add_number` adds two
 numbers in line and hands the number on.
+
+## Several reads of one object
+
+`o.x + o.y`, `const { a, b, c } = o` and `f(o.a, o.b)` are reads of one object with nothing between them. `emit_read_run`
+puts up to four of them behind one look at the receiver (`ts_prop_group_find`): a cache of the site's own kind whose
+entry holds a layout's slots of all the keys, a byte each. It holds a layout that has every one of the keys as plain data
+of its own, so nothing can tell that the values were read at once: no getter runs, and nothing is looked up in a
+prototype. Any other receiver takes the reads as they are, each with its cache. A group that finds no entry 64 times
+gives up asking. `TSAOT_READ_GROUPS=0` leaves the groups out; `object_methods/property_read_groups.ts` holds the
+semantics.
+
+`property_pic_kernel`, two reads of four layouts in turn, on macOS arm64: 2,241 M instructions with the entries compared
+in turn, 1,322 M with the entry found by the layout, 1,041 M with the group.
 
 ## The read no site answers
 
