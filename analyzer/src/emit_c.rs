@@ -21122,15 +21122,19 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
         .filter(|l| matches!(l.ref_kind, RefKind::Primitive))
         .map(|l| l.id.0)
         .collect();
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    // (what an operator gives is a number, a string or a boolean, never undefined: a sum of values of which one is not known to
+    // be a number is boxed, and the variable that takes it is not)
+    let computed: BTreeSet<u32> = flat.iter().filter(|i| matches!(i, Inst::BinOp { .. } | Inst::UnOp { .. })).filter_map(|i| inst_def(i)).collect();
+    let given: BTreeSet<u32> = flat.iter().filter(|i| !matches!(i, Inst::BinOp { .. } | Inst::UnOp { .. })).filter_map(|i| inst_def(i)).collect();
     let reference: BTreeSet<u32> = f
         .locals
         .iter()
-        .filter(|l| !matches!(l.ref_kind, RefKind::Primitive))
+        .filter(|l| matches!(l.ref_kind, RefKind::Reference) || (!matches!(l.ref_kind, RefKind::Primitive) && (!computed.contains(&l.id.0) || given.contains(&l.id.0))))
         .map(|l| l.id.0)
         .collect();
     let converted = converted_locals(f);
-    let mut flat: Vec<&Inst> = Vec::new();
-    flatten_inst(&f.body, &mut flat);
     let mut set: BTreeSet<u32> = BTreeSet::new();
     // §261: a pure-nullable-number element read (`(number|undefined)[]`) is boxed
     // (Reference) by §254. Track it as maybe-undefined so the flow-sensitive pass
