@@ -9670,7 +9670,7 @@ fn infer_int_record_slots(program: &Program, param_facts_by_func: &BTreeMap<u32,
             let unboxed = unboxed_candidates(f, &local_class);
             let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty);
             let pf_eff = merge_to_int32_facts(f.id.0, pf);
-            let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
+            let analysis = infer_numeric_analysis(f, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
             for (addr, (key, src)) in &plan.store_src {
                 if friendly.contains(key) && analysis.int_local.contains(src) {
                     stores.insert(*addr);
@@ -10429,7 +10429,7 @@ fn direct_entry_sigs(
         let unboxed = unboxed_candidates(f, &local_class);
         let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty);
         let pf_eff = merge_to_int32_facts(f.id.0, pf);
-        let numeric = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
+        let numeric = infer_numeric_analysis(f, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
         let kinds = f
             .params
             .iter()
@@ -10529,7 +10529,7 @@ fn wide_entry_sigs(
         }
         let unboxed = unboxed_candidates(f, &local_class);
         let pf_eff = merge_to_int32_facts(f.id.0, &empty);
-        let numeric = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &empty, &int32_field_loads(&f.body, &local_class, &classes));
+        let numeric = infer_numeric_analysis(f, &unboxed, &pf_eff, &empty, &int32_field_loads(&f.body, &local_class, &classes));
         let kinds = f.params.iter().map(|p| param_kind(f.id.0, p.0, &empty, &numeric.int_local, &unboxed)).collect();
         let ret = direct_return_kind(f, &unboxed, &numeric.int_local);
         let narrow = &direct_sigs[&id];
@@ -22490,50 +22490,54 @@ fn validate_scalar_string_slices(
     walk(body, 0, &mut next_scope, candidates, invalid);
 }
 
-fn collect_loop_nonneg_subs(body: &[Inst], out: &mut BTreeSet<u32>) {
+/// The subtractions `larger - smaller` (their instructions' addresses) in the body of a loop that runs while
+/// `smaller < larger` (or `<=`), made while that still holds: a definition of either operand ends it, for what comes
+/// after it in the body. (After `i = i + 50` in a loop that runs while `i < n` the difference `n - i` is negative at
+/// the last round.)
+fn collect_loop_nonneg_subs(body: &[Inst], out: &mut BTreeSet<usize>) {
+    // the relation the condition states: its comparison is the last word on the condition (`a < b || c` defines the
+    // same local again), and neither operand is written after it
     fn relation(cond: LocalId, cond_body: &[Inst]) -> Option<(u32, u32)> {
-        for inst in cond_body {
-            if let Inst::BinOp { dst, op, lhs, rhs } = inst {
-                if dst.0 == cond.0 && matches!(op.as_str(), "<" | "<=") {
-                    return Some((lhs.0, rhs.0));
-                }
+        let at = cond_body.iter().rposition(|inst| defines(inst, &[cond.0]))?;
+        match &cond_body[at] {
+            Inst::BinOp { op, lhs, rhs, .. } if matches!(op.as_str(), "<" | "<=") => {
+                let after = &cond_body[at + 1..];
+                (!after.iter().any(|inst| defines(inst, &[lhs.0, rhs.0]))).then_some((lhs.0, rhs.0))
             }
+            _ => None,
         }
-        None
     }
-    fn mark_subs(body: &[Inst], smaller: u32, larger: u32, out: &mut BTreeSet<u32>) {
+    fn defines(inst: &Inst, ids: &[u32]) -> bool {
+        let mut flat = Vec::new();
+        flatten_inst(std::slice::from_ref(inst), &mut flat);
+        flat.iter().any(|i| inst_def_local(i).map_or(false, |d| ids.contains(&d)))
+    }
+    // the subtractions of `body` before the first instruction that writes an operand; the parts of a branch each start
+    // with the relation, and a loop or a `try` that writes one anywhere has none of its own (a later round, a handler)
+    fn mark_subs(body: &[Inst], smaller: u32, larger: u32, out: &mut BTreeSet<usize>) {
         for inst in body {
+            let writes = defines(inst, &[smaller, larger]);
             match inst {
-                Inst::BinOp { dst, op, lhs, rhs }
-                    if op == "-" && lhs.0 == larger && rhs.0 == smaller =>
-                {
-                    out.insert(dst.0);
+                Inst::BinOp { op, lhs, rhs, .. } if op == "-" && lhs.0 == larger && rhs.0 == smaller => {
+                    out.insert(inst as *const Inst as usize);
                 }
-                Inst::Loop {
-                    cond_body, body, ..
-                } => {
-                    mark_subs(cond_body, smaller, larger, out);
-                    mark_subs(body, smaller, larger, out);
-                }
-                Inst::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
+                Inst::If { then_body, else_body, .. } => {
                     mark_subs(then_body, smaller, larger, out);
                     mark_subs(else_body, smaller, larger, out);
                 }
-                Inst::TryCatch {
-                    try_body,
-                    catch_body,
-                    finally_body,
-                    ..
-                } => {
+                Inst::Loop { cond_body, body, .. } if !writes => {
+                    mark_subs(cond_body, smaller, larger, out);
+                    mark_subs(body, smaller, larger, out);
+                }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } if !writes => {
                     mark_subs(try_body, smaller, larger, out);
                     mark_subs(catch_body, smaller, larger, out);
                     mark_subs(finally_body, smaller, larger, out);
                 }
                 _ => {}
+            }
+            if writes {
+                return;
             }
         }
     }
@@ -23383,15 +23387,30 @@ fn signed_int32_definitions(f: &Function, int_local: &BTreeSet<u32>, mut candida
     candidates
 }
 
+/// The locals whose first value no instruction of the body gives: the parameters and what a `catch` binds. What is
+/// concluded of a local from its definitions leaves these out.
+fn defined_outside(f: &Function) -> BTreeSet<u32> {
+    let mut out: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    out.extend(flat.iter().filter_map(|i| match i {
+        Inst::TryCatch { catch_var: Some(v), .. } => Some(v.0),
+        _ => None,
+    }));
+    out
+}
+
 fn infer_numeric_analysis(
-    body: &[Inst],
+    f: &Function,
     unboxed: &BTreeSet<u32>,
     param_facts: &BTreeMap<u32, NumFact>,
     return_facts: &BTreeMap<u32, NumFact>,
     int32_loads: &BTreeMap<usize, u8>,
 ) -> NumericAnalysis {
+    let body = &f.body[..];
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(body, &mut flat);
+    let outside = defined_outside(f);
     // the functions that return an integer at every call (`INT_RETURNS`); in a wide body a call of a
     // function with a wide entry enters that one, whose returns are what any argument gives
     let proven_all = INT_RETURNS.read().unwrap();
@@ -23439,6 +23458,12 @@ fn infer_numeric_analysis(
         };
         *def_ok.entry(x).or_insert(true) &= ok;
     }
+    for x in &outside {
+        let int32 = param_facts.get(x).and_then(range_of).map_or(false, |(min, max)| min >= i32::MIN as i64 && max <= i32::MAX as i64);
+        if !int32 {
+            def_ok.insert(*x, false);
+        }
+    }
     let mut int32_by_definition: BTreeSet<u32> = def_ok.iter().filter(|(_, ok)| **ok).map(|(x, _)| *x).collect();
     retain_proven_copies(&mut int32_by_definition, &copy_users);
     // Whether every use of `x` absorbs a negative zero: a bitwise operand (ToInt32(-0) is 0), a
@@ -23483,7 +23508,12 @@ fn infer_numeric_analysis(
         }
     }
 
+    // a parameter without a fact, and what a `catch` binds, hold a value of which nothing is known: a definition in the
+    // body is one more value of theirs, not the only one (`if (x < 0) x = 0; return x + 1` was an integer's sum)
     let mut facts: BTreeMap<u32, NumFact> = param_facts.clone();
+    for x in &outside {
+        facts.entry(*x).or_insert_with(NumFact::unknown);
+    }
     let get = |facts: &BTreeMap<u32, NumFact>, id: u32| -> NumFact {
         facts.get(&id).cloned().unwrap_or_else(NumFact::unknown)
     };
@@ -23664,6 +23694,7 @@ fn infer_numeric_analysis(
                             }
                         }
                         "-" => {
+                            let holds = loop_nonneg_subs.contains(&(inst as *const Inst as usize));
                             if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
                                 checked_safe_i64(a as i128 - b as i128)
                                     .map(NumFact::int_const)
@@ -23672,14 +23703,15 @@ fn infer_numeric_analysis(
                                 if let (Some((lmin, lmax)), Some((rmin, rmax))) =
                                     (range_of(&l), range_of(&r))
                                 {
-                                    checked_range_or_bucket(
-                                        lmin as i128 - rmax as i128,
-                                        lmax as i128 - rmin as i128,
-                                    )
+                                    // the loop's condition cuts the range at 0 (two ranges know nothing of each
+                                    // other: `n - i` of [0, n] each is [-n, n])
+                                    let max = lmax as i128 - rmin as i128;
+                                    let min = lmin as i128 - rmax as i128;
+                                    checked_range_or_bucket(if holds && max >= 0 { min.max(0) } else { min }, max)
                                     .unwrap_or_else(|| {
                                         NumFact {
                                             i64_safe: true,
-                                            nonneg: loop_nonneg_subs.contains(&dst.0),
+                                            nonneg: holds,
                                             maybe_zero: true,
                                             const_i64: None,
                                             min_i64: None,
@@ -23689,7 +23721,7 @@ fn infer_numeric_analysis(
                                 } else {
                                     NumFact {
                                         i64_safe: true,
-                                        nonneg: loop_nonneg_subs.contains(&dst.0),
+                                        nonneg: holds,
                                         maybe_zero: true,
                                         const_i64: None,
                                         min_i64: None,
@@ -23969,7 +24001,7 @@ fn infer_numeric_analysis(
     // `x << k` with a constant k, the local defined once: the `>>` emission folds `(x << k) >> k`
     // into a sign extension
     let mut shl_const_def: BTreeMap<u32, (u32, u8)> = BTreeMap::new();
-    let mut shl_def_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut shl_def_counts: BTreeMap<u32, usize> = outside.iter().map(|x| (*x, 1)).collect();
     for i in flat.iter().filter_map(|i| inst_def_local(i)) {
         *shl_def_counts.entry(i).or_insert(0) += 1;
     }
@@ -24546,7 +24578,7 @@ fn infer_program_param_facts(
         let unboxed = unboxed_candidates(f, &local_class);
         let empty_return_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
         let pf_eff = merge_to_int32_facts(f.id.0, &param_facts);
-        let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &empty_return_facts, &loads);
+        let analysis = infer_numeric_analysis(f, &unboxed, &pf_eff, &empty_return_facts, &loads);
         let mut flat = Vec::new();
         flatten_inst(&f.body, &mut flat);
         // Boolean locals (ConstVal::Bool, comparisons, `!`, `nullish`, `isundef`) carry a [0, 1]
@@ -25349,7 +25381,7 @@ fn collect_i64_seed_param_facts(
         let empty = BTreeMap::new();
         let param_facts = base_param_facts.get(&caller.id.0).unwrap_or(&empty);
         let pf_eff = merge_to_int32_facts(caller.id.0, param_facts);
-        let analysis = infer_numeric_analysis(&caller.body, &unboxed, &pf_eff, return_facts, &int32_field_loads(&caller.body, &local_class, &classes));
+        let analysis = infer_numeric_analysis(caller, &unboxed, &pf_eff, return_facts, &int32_field_loads(&caller.body, &local_class, &classes));
         let caller_numeric_params: Vec<u32> = caller
             .params
             .iter()
@@ -25466,7 +25498,7 @@ fn infer_i64_fast_funcs(
                 if params.iter().any(|p| !unboxed.contains(p)) {
                     continue;
                 }
-                let analysis = infer_numeric_analysis(&f.body, &unboxed, seed, &ret_assumptions, &int32_field_loads(&f.body, &local_class, &classes));
+                let analysis = infer_numeric_analysis(f, &unboxed, seed, &ret_assumptions, &int32_field_loads(&f.body, &local_class, &classes));
                 if !validate_i64_direct_calls(&f.body, &analysis, &candidates) {
                     continue;
                 }
@@ -25588,7 +25620,7 @@ fn emit_i64_function(
     }
     let unboxed = unboxed_candidates(f, &local_class);
     let return_facts = i64_return_facts(i64_fast);
-    let numeric = infer_numeric_analysis(&f.body, &unboxed, &info.param_facts, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
+    let numeric = infer_numeric_analysis(f, &unboxed, &info.param_facts, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
     let mut int_local = numeric.int_local;
     // a parameter is an integer local while every definition of it is one: a body that stores a
     // fraction, a product past the int64 range or a NaN into it reads a double there (the entry still
@@ -25867,7 +25899,7 @@ fn emit_f64_function(
     let unboxed = unboxed_candidates(f, &local_class);
     let return_facts = i64_return_facts(i64_fast);
     let empty_param_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
-    let numeric = infer_numeric_analysis(&f.body, &unboxed, &empty_param_facts, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
+    let numeric = infer_numeric_analysis(f, &unboxed, &empty_param_facts, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
     let mut int_local = numeric.int_local;
     for p in &info.params {
         int_local.remove(p);
@@ -26195,7 +26227,7 @@ fn emit_function(
     let unboxed = unboxed_candidates(f, &local_class);
     let return_facts = i64_return_facts(i64_fast);
     let pf_eff = merge_to_int32_facts(f.id.0, param_facts);
-    let numeric = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
+    let numeric = infer_numeric_analysis(f, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, classes));
     let int_local = numeric.int_local;
     let nonzero_int_const = numeric.nonzero_int_const;
     let nonzero_int = numeric.nonzero_int;
@@ -29449,7 +29481,7 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
             let unboxed = unboxed_candidates(f, &local_class);
             let pf = param_facts_by_func.get(&f.id.0).unwrap_or(&empty);
             let pf_eff = merge_to_int32_facts(f.id.0, pf);
-            let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
+            let analysis = infer_numeric_analysis(f, &unboxed, &pf_eff, &return_facts, &int32_field_loads(&f.body, &local_class, &classes));
             if verbose {
                 let pfs: Vec<String> = f.params.iter().map(|p| format!("{}:{:?}", p.0, pf.get(&p.0).map(|nf| (nf.i64_safe, nf.const_i64)))).collect();
                 eprintln!("[int-store-fields]   {} params {}", cname(f), pfs.join(" "));
@@ -29627,7 +29659,7 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
                 }
                 let unboxed = unboxed_candidates(f, &local_class);
                 let pf_eff = merge_to_int32_facts(f.id.0, pf_now);
-                let analysis = infer_numeric_analysis(&f.body, &unboxed, &pf_eff, &i32_rf, &int32_field_loads(&f.body, &local_class, &classes));
+                let analysis = infer_numeric_analysis(f, &unboxed, &pf_eff, &i32_rf, &int32_field_loads(&f.body, &local_class, &classes));
                 let signed_defs = signed_int32_definitions(f, &analysis.int_local, analysis.int32_by_definition.clone());
                 let is_i32 = |v: u32| -> bool {
                     signed_defs.contains(&v)
