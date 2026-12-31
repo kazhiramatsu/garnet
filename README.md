@@ -29,14 +29,17 @@ the types already said. Garnet uses them before the program runs, across the who
   `worker_threads`, streams and `crypto`, and Web APIs such as `fetch`, `Request`/`Response`, streams and Web
   Crypto digests, written in TypeScript and compiled with your program.
 
-Garnet is experimental. It is developed and tested on macOS on Apple Silicon.
+Garnet is experimental. It is developed on macOS on Apple Silicon and tested there and on Linux (Ubuntu 24.04, arm64
+and x86-64).
 
 ## Quick start
 
 ### 1. Install
 
 You need Node.js with npm, Rust with Cargo, a C compiler (Clang or GCC, as `cc` and `gcc`; on macOS the Xcode
-Command Line Tools provide both) and Bash.
+Command Line Tools provide both) and Bash. On Linux take Clang: builds in units (`--units`) and with a profile need it and lld, and
+`bash scripts/ci_linux_setup.sh` installs what the tests use on Ubuntu (it makes `cc` and `gcc` Clang in `/usr/local/bin`; then
+set `TSAOT_CC="clang -O2"`).
 
 ```bash
 git clone https://github.com/kazhiramatsu/garnet.git
@@ -293,9 +296,10 @@ your .ts files → exporter/  TypeScript's checker, lowering to IR
 ```
 
 `lib/node/` and `lib/garnet/` are the Node.js and Garnet modules, written in TypeScript and compiled with each
-program. Every push runs the whole test set on GitHub's macOS runners: the unit tests, conformance against Node.js
-in four build profiles, the bundler and syntax suites, the real projects, the OS-thread workers and the garbage
-collector's stress run. Before a push, `bash scripts/gate.sh local` builds the tools and runs a smoke test and the
+program. Every push runs the whole test set on GitHub's macOS and Linux runners: the unit tests, conformance against Node.js
+in several build profiles, the bundler and syntax suites, the real projects, the OS-thread workers and the garbage
+collector's stress run. The same run judges the [KPIs](docs/kpi.md): instructions, memory, sizes and silent wrong values
+against those of `main`. Before a push, `bash scripts/gate.sh local` builds the tools and runs a smoke test and the
 benchmark budgets on your machine (about a minute). [`docs/agent_workflow.md`](docs/agent_workflow.md) is the
 contributor's handbook and [`docs/TODO.md`](docs/TODO.md) the progress log.
 

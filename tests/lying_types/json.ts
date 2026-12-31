@@ -1,0 +1,1 @@
+interface C { port: number } function main(){ const c = JSON.parse("{\"port\":\"80\"}") as C; const p: any = c.port; console.log(p, typeof p); try { let q: number = c.port; console.log(q + 1); } catch (e) { console.log(String(e)); } } main();

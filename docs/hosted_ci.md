@@ -12,11 +12,13 @@ of them, in parallel; the development machine keeps what only it can measure.
 | | where | when |
 |---|---|---|
 | the build, a conformance smoke, the fixtures the change is about, **the benchmark budgets** | local: `scripts/gate.sh local [filter]` | before a push, about a minute |
-| the tsc-ts instruction A/B, wall times, profiles | local | when the change is about speed |
+| the KPIs: instructions of the benchmarks and of tsc-ts, memory, sizes, silent wrong values (`docs/kpi.md`) | hosted, on Linux: `linux-kpi`, `linux-kpi-tsc` | every push |
+| cycles, wall times, profiles | local | when the change is about speed and the counts do not say enough |
 | unit, ci, conformance (default, strict, units, proof-check, four-byte references), syntax, bundler, the benchmarks' outputs, the real projects, the threads, the GC stress | hosted: `.github/workflows/ci.yml` | every push, about half an hour |
 
-A time is measured on the development machine and nowhere else: a runner is a three-core virtual machine with
-neighbours, its times say nothing. So the benchmark budgets (`gate.sh bench`) and every A/B stay local, and the
+A time is measured on the development machine and nowhere else: a runner is a virtual machine with
+neighbours, its times say nothing. A count of instructions is another matter: the Linux arm64 runners give the same one at every
+run, so what a push does to the speed of the generated code is judged there (`docs/kpi.md`, since 2026-12-31). So the benchmark budgets (`gate.sh bench`) and every A/B stay local, and the
 hosted run checks the benchmarks' outputs only (`TSAOT_NO_BUDGET=1`).
 
 ## The hosted run
@@ -26,10 +28,11 @@ hosted run checks the benchmarks' outputs only (`TSAOT_NO_BUDGET=1`).
 - **plan** (a few seconds) decides what runs. A commit that already has a green run runs nothing: main
   fast-forwarded to a branch's tested head, a second branch at the same commit. A run started by hand always
   runs, and never counts as a commit's green run (it may be a part of the suites).
-- **build** (about a minute) builds tsaot and the exporter once and hands them to the suites as an artifact.
+- **build** (about a minute, one job a platform) builds tsaot and the exporter once and hands them to the platform's suites as an artifact.
 - **one job per suite** of `scripts/ci_suites.tsv` (name, limit in minutes, command), in parallel, each on a
-  fresh `macos-26` runner: macOS on arm64 with the Apple clang of the development machine, the platform garnet
-  is developed on. `scripts/gate.sh hosted suites` prints the table.
+  fresh runner of the kind its row names. `macos-26` is macOS on arm64 with the Apple clang of the development machine, the platform
+  garnet is developed on; the `linux-*` suites are the same gates on Ubuntu 24.04 (arm64, and x86-64 where the row says so) with clang and
+  lld, which `scripts/ci_linux_setup.sh` installs. `scripts/gate.sh hosted suites` prints the table.
 
 A push to any branch starts a run, except a branch under `attic/` and a push that changes nothing but
 documentation (`docs/**`, `**/*.md`, `LICENSE`). A newer push of a branch cancels the branch's run in progress;
@@ -49,7 +52,7 @@ scripts/gate.sh hosted            # the run that covers HEAD and its jobs (statu
 scripts/gate.sh hosted wait       # the same when it has finished; exit status 0 = green; a red run's failed logs
 scripts/gate.sh hosted logs       # the failed steps' output again (HOSTED_LOG_LINES=N lines a job, default 120)
 scripts/gate.sh hosted rerun      # the failed jobs once more: a runner's failure, not the code's
-scripts/gate.sh hosted run gc     # a run by hand of some suites on the current branch as pushed (default: all)
+scripts/gate.sh hosted run gc     # a run by hand of some suites on the current branch as pushed (default: all; `linux`: the linux-* ones)
 ```
 
 Each takes a commit (default `HEAD`). The run that covers a commit is its own, or its nearest ancestor's when
@@ -89,9 +92,9 @@ own when it takes minutes, a word in `misc`'s `each` list when it takes seconds)
 outside the repository says how to fetch it at a pinned version, as `benchmarks/real/fetch.sh` does for the
 real projects (`benchmarks/real/pins.tsv`): the runner starts from a clone.
 
-What is not hosted, and why: the benchmark budgets and the A/Bs (times); the tsc-ts builds and their
-comparisons (corpora and a library tree that live on the development machine); test262 (hours, and its own
-schedule: `scripts/test262/`).
+What is not hosted, and why: the benchmark budgets and the A/Bs of times (`linux-kpi` judges the benchmarks by their instruction
+counts); tsc-ts's comparisons on five projects (one, the TypeScript compiler, is in `linux-kpi-tsc`, which fetches everything at
+pinned versions); test262 (hours, and its own schedule: `scripts/test262/`).
 
 ## What a run takes
 

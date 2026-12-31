@@ -27,6 +27,7 @@
 #                       filter names, default and strict), the benchmark budgets
 #   hosted [cmd]        the hosted run of a commit, where the heavy gates run (scripts/hosted_ci.sh):
 #                       status (default) | wait | logs | rerun | run [suite...] | suites
+#   kpi base|tsc|compare <tsv>  the KPIs of docs/kpi.md, on Linux/arm64 (scripts/kpi.sh; the suites linux-kpi*)
 #
 # ir-parity: exporter リファクタの回帰検出器。
 #   scripts/gate.sh ir-parity snap   … 現在の exporter 出力を build/ir_parity/snap に固定
@@ -40,7 +41,7 @@ cd "$ROOT"
 S="$ROOT/scripts"
 
 die() { echo "[gate] $*" >&2; exit 1; }
-usage() { sed -n '2,35p' "$S/gate.sh" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,36p' "$S/gate.sh" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # ---------------------------------------------------------------- ir-parity --
 IRP_DIR="$ROOT/build/ir_parity"
@@ -250,6 +251,7 @@ case "$cmd" in
                 ;;
   local)        run_local "${1:-}" ;;
   hosted)       exec bash "$S/hosted_ci.sh" "$@" ;;
+  kpi)          exec bash "$S/kpi.sh" "$@" ;;   # Linux on arm64 (docs/kpi.md)
   help|-h|--help) usage 0 ;;
   *)            echo "[gate] unknown command: $cmd"; usage 1 ;;
 esac
