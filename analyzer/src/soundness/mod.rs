@@ -87,6 +87,8 @@ mod tests {
     fn make_class(id: u32, name: &str, parent: Option<u32>, fields: &[u32]) -> ClassDef {
         ClassDef {
             unset_fields: Vec::new(),
+            closed_type: true,
+            required_members: None,
             id: ClassId(id),
             name: Some(name.into()),
             parent: parent.map(ClassId),

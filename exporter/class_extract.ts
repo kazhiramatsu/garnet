@@ -643,6 +643,11 @@ export class ClassExtractor {
   // between classes (an upcast or a downcast carries the value along) and to
   // the ancestors (an inherited method reads its `this` as the ancestor).
   private flowSeed = new Map<number, string>();
+  /** The classes a cast claims a value to be of that its own type does not say (`{} as C`, `JSON.parse(s) as C`), and from
+   *  there as the flows go: such a value can lack a member. */
+  readonly partial = new Set<number>();
+  /** Whether something other than the class's instances can stand behind its type. */
+  openType(c: number): boolean { return this.flowSeed.has(c); }
   private flowEdges = new Map<number, Set<number>>();
   private leafCache = new Map<ts.Type, Map<number, ts.Type>>();
 
@@ -779,7 +784,7 @@ export class ClassExtractor {
     const narrows = kind !== "flow" && kind !== "param";
     const claims = kind !== "flow";
     if (s.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
-      for (const c of this.classLeaves(t).keys()) this.seedFlow(c, `${kind}: any${this.flowSite(at)}`);
+      for (const c of this.classLeaves(t).keys()) { this.seedFlow(c, `${kind}: any${this.flowSite(at)}`); if (kind === "cast") this.partial.add(c); }
       // a function of no known type: what it returns is read as the target's result
       if (throughSignatures) {
         for (const m of t.isUnionOrIntersection() ? t.types : [t]) {
@@ -832,6 +837,7 @@ export class ClassExtractor {
     const c = this.classIdOfInstanceType(t);
     if (c !== undefined) {
       const d = this.classIdOfInstanceType(s);
+      if (kind === "cast" && d === undefined && !this.checker.isTypeAssignableTo(s, t)) this.partial.add(c);
       if (d !== undefined) {
         if (d === c) return;
         if (this.relatedClasses(d, c)) { this.flowEdge(d, c); return; }
@@ -1160,7 +1166,7 @@ export class ClassExtractor {
       grew = false;
       for (const { param, arg, at } of this.passedTypes) {
         if (!this.anyParameters.has(param)) continue;
-        for (const c of this.classLeaves(arg).keys()) this.seedFlow(c, `the type argument of a parameter an any value flows into${this.flowSite(at)}`);
+        for (const c of this.classLeaves(arg).keys()) { this.seedFlow(c, `the type argument of a parameter an any value flows into${this.flowSite(at)}`); this.partial.add(c); }
         for (const q of this.parametersIn(arg, new Set())) if (!this.anyParameters.has(q)) { this.anyParameters.add(q); grew = true; }
       }
     }
@@ -1169,6 +1175,8 @@ export class ClassExtractor {
     this.closeParameterFlows();
     const work = [...this.flowSeed.keys()];
     const done = new Set<number>();
+    const onward = (c: number): number[] => [...this.flowEdges.get(c) ?? [], ...(this.classes[c].parentId !== undefined ? [this.classes[c].parentId!] : [])];
+    for (const c of this.partial) for (const d of onward(c)) this.partial.add(d);   // (a Set is walked to its end as it grows)
     while (work.length > 0) {
       const c = work.pop()!;
       if (done.has(c)) continue;
@@ -1185,7 +1193,7 @@ export class ClassExtractor {
       }
     }
     if (process.env.TSAOT_STRUCTURAL_LOG === "1") {
-      for (const c of done) process.stderr.write(`[structural] ${this.classes[c].name}: ${this.flowSeed.get(c)}\n`);
+      for (const c of done) process.stderr.write(`[structural] ${this.classes[c].name}: ${this.flowSeed.get(c)}${this.partial.has(c) ? " (can lack a member)" : ""}\n`);
     }
   }
 

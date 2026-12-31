@@ -365,6 +365,26 @@ static inline tsv ts_num_nonnan(double d) {
 }
 static inline int ts_is_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_is_num of an integer slot's word"); return ts_has_number_selector(v); }
 static inline double ts_to_num(tsv v) { TS_VALUE_CHECK_NOT_INT32(v, "ts_to_num of an integer slot's word"); uint64_t b = v ^ TS_NUM_XOR; double d; memcpy(&d, &b, 8); return d; }
+/* A slot of a number that can be undefined (docs/absent_numbers_design.md) is a double: arithmetic reads the NaN that
+   undefined is there, and whoever looks at the value gets back the immediate whose word that NaN is (undefined,
+   null, a boolean, a short string). A reference does not come back: the collector sees none in such a slot. What
+   arithmetic made is settled before it is stored, its NaN can be the one that came in as undefined. */
+_Static_assert(TS_SEL_SHORTSTR >= 3 && TS_SEL_UNDEF >= 3 && TS_SEL_NULL >= 3 && TS_SEL_BOOL >= 3 && TS_SEL_INT32 == 7,
+               "the immediates are the selectors 3 to 6");
+static inline tsv ts_slot_value(double d) {
+  uint64_t b; memcpy(&b, &d, 8);
+  tsv w = (tsv)(b ^ TS_NUM_XOR);
+  if (TS_RT_LIKELY(TS_TOP16(w) > TS_SEL_INT32)) return w;
+  return TS_TOP16(w) - 3u <= 3u ? w : (tsv)(0x7FF8000000000000ULL ^ TS_NUM_XOR);
+}
+static inline double ts_settled(double d) { return TS_RT_LIKELY(d == d) ? d : ts_to_num((tsv)(0x7FF8000000000000ULL ^ TS_NUM_XOR)); }
+/* `a === b` of two such slots as they are: a NaN is equal to nothing, the one that is undefined to itself. */
+static inline int ts_slot_eq(double a, double b) {
+  if (a == b) return 1;
+  if (TS_RT_LIKELY(a == a)) return 0;
+  uint64_t x, y; memcpy(&x, &a, 8); memcpy(&y, &b, 8);
+  return x == y && TS_TOP16(x ^ TS_NUM_XOR) < TS_SEL_INT32;
+}
 /* the sign bit of a number's word: -0 told from +0 without a conversion */
 #define ts_num_sign(v) ((uint64_t)((v) ^ TS_NUM_XOR) >> 63)
 /* the word of -0 (no other number has it) */
@@ -3602,6 +3622,12 @@ TS_RT_ALWAYS_INLINE int ts_strict_eq(tsv a, tsv b){
   if (ts_is_str(a) && ts_is_str(b)) return ts_strict_eq_str(a, b);
   return 0;
 }
+/* `a === b` where both are typed as numbers and either can be undefined (docs/absent_numbers_design.md): two numbers first,
+   and what is left is undefined, equal to itself (or what a cast hid). */
+TS_RT_ALWAYS_INLINE int ts_number_eq(tsv a, tsv b){
+  if (TS_RT_LIKELY(ts_is_num(a) && ts_is_num(b))) return ts_to_num(a) == ts_to_num(b);
+  return a == b || (!ts_is_num(a) && !ts_is_num(b) && ts_strict_eq_slow(a, b));
+}
 /* `x === n` with n an unboxed number: only a number can be equal, and two
    numbers are strictly equal exactly when their doubles are (NaN differs from
    everything, -0 equals +0), so the boxed side's tag and payload answer in
@@ -3741,7 +3767,8 @@ tsv ts_instanceof_dyn(tsv obj, tsv ctorv);  /* x instanceof <runtime constructor
 enum {
   TS_FIELD_BOXED, TS_FIELD_DOUBLE, TS_FIELD_INT32, TS_FIELD_INTEGER,
   TS_FIELD_COMPACT,   /* a compact reference (ts_cref) */
-  TS_FIELD_WIDE_INT32
+  TS_FIELD_WIDE_INT32,
+  TS_FIELD_NUMBER     /* a double that can be undefined (ts_slot_value) */
 };
 /* `fact`: what the compiler proved of the field from the program's stores and now reads without a test
    (emit_c.rs `field_fact_level`): TS_FIELD_FACT_ARRAY_OR_NULLISH, an array, undefined or null;
@@ -3767,6 +3794,7 @@ TS_RT_ALWAYS_INLINE tsv ts_class_field_read(const void* at, int kind){
   if (kind == TS_FIELD_COMPACT){ ts_cref c; memcpy(&c, at, sizeof c); return ts_cref_load(c); }
   if (kind == TS_FIELD_INT32){ int32_t i; memcpy(&i, at, sizeof i); return ts_num_nonnan((double)i); }
   if (kind == TS_FIELD_DOUBLE){ double d; memcpy(&d, at, sizeof d); return ts_num(d); }
+  if (kind == TS_FIELD_NUMBER){ double d; memcpy(&d, at, sizeof d); return ts_slot_value(d); }
   long long n; memcpy(&n, at, sizeof n); return ts_num_nonnan((double)n);
 }
 TS_RT_PATH_ATTR(TS_RT_NORETURN) void ts_throw_int32_field(double d);

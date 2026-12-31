@@ -1108,6 +1108,9 @@ type IterDriver = {
  *  `pre`: evaluates a target's reference, which comes before the element's step. */
 type IterPatternElement = { node: ts.Node; omitted: boolean; rest: boolean; bind: (value: number) => void; risky?: boolean; pre?: () => void };
 
+/** The library's containers, which no static class of the program extends (docs/dynamic_classes_design.md). */
+const LIBRARY_CONTAINERS = new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "WeakMap", "WeakSet", "ArrayBuffer", "DataView",
+  "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"]);
 interface Local {
   id: number;
   typeId: number;
@@ -1117,6 +1120,11 @@ interface Local {
   nullableNumeric?: boolean;
   /** A copy into this local is ToNumber (`+x`, the old value of `x++`): a number even where x, typed one, is undefined. */
   converted?: boolean;
+  /** This reading of a value that need not be a number is one: TypeScript's flow analysis says so of a variable that is
+   *  never written again (`const n = m.get(k); if (n !== undefined) f(n)`), or it is what `??` and `||` keep. */
+  narrowed?: boolean;
+  /** An array, a Map, a string or another of the library's values: no instance of the program's classes. */
+  builtin?: boolean;
   /** The kind of key the checker types this local as where it is a Map/Set
    *  key: "string" (string types, nullable or not) or "reference" (object,
    *  array or function types, nullable or not). A hint for the emitter's
@@ -2014,6 +2022,65 @@ class Exporter {
   markNullableNumeric(ctx: FnCtx, localId: number, node: ts.Node): void {
     if (this.typeIsNullableNumeric(node)) ctx.locals[localId].nullableNumeric = true;
   }
+  private narrowedNumber(ctx: FnCtx, value: number): number {
+    const dst = this.newLocal(ctx, "reference");
+    ctx.locals[dst].nullableNumeric = ctx.locals[dst].narrowed = true;
+    ctx.body.push({ kind: "Copy", dst, src: value });
+    return dst;
+  }
+  private onlyNumbers(t: ts.Type, orNothing = false): boolean {
+    const parts = t.isUnion() ? t.types : [t];
+    const nothing = (m: ts.Type) => (m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !== 0;
+    return parts.some((m) => (m.flags & ts.TypeFlags.NumberLike) !== 0) && parts.every((m) => (m.flags & ts.TypeFlags.NumberLike) !== 0 || (orNothing && nothing(m)));
+  }
+  /** Whether a variable that can hold something else than a number holds one where `node` reads it: the flow analysis says
+   *  so and nothing writes the variable after its declaration, or its default is a number (`k = 0`). */
+  private isNarrowedNumber(ctx: FnCtx, read: number, node: ts.Identifier): boolean {
+    if (this.untyped || ctx.locals[read].refKind === "primitive") return false;
+    const sym = this.symbolOf(node);
+    const decl = sym?.valueDeclaration;
+    if (!sym || !decl || sym.declarations?.length !== 1 || !(ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl))) return false;
+    if (!this.onlyNumbers(this.checker.getTypeAtLocation(node))) return false;
+    const defaulted = !ts.isVariableDeclaration(decl) && decl.initializer !== undefined && this.isCertainNumber(decl.initializer);
+    if (!defaulted && this.onlyNumbers(this.checker.getTypeOfSymbol(sym))) return false;
+    return !this.writtenAgain(sym, decl.getSourceFile());
+  }
+  /** A literal, an enum's member, arithmetic: a number whatever the types say. */
+  private isCertainNumber(e: ts.Expression): boolean {
+    if (ts.isParenthesizedExpression(e)) return this.isCertainNumber(e.expression);
+    if (ts.isNumericLiteral(e)) return true;
+    if (ts.isPrefixUnaryExpression(e)) return e.operator !== ts.SyntaxKind.ExclamationToken && this.onlyNumbers(this.checker.getTypeAtLocation(e));
+    if (ts.isConditionalExpression(e)) return this.isCertainNumber(e.whenTrue) && this.isCertainNumber(e.whenFalse);
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) return typeof this.checker.getConstantValue(e) === "number";
+    return ts.isBinaryExpression(e) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken, ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken,
+      ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.BarToken, ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken].includes(e.operatorToken.kind) &&
+      this.onlyNumbers(this.checker.getTypeAtLocation(e));
+  }
+  /** Whether an assignment names the variable, its declaration apart. */
+  private writtenAgain(sym: ts.Symbol, sf: ts.SourceFile): boolean {
+    let written = this.writtenVariables.get(sf);
+    if (!written) {
+      this.writtenVariables.set(sf, (written = new Set()));
+      const names = written;
+      const target = (e: ts.Node): void => {
+        if (ts.isIdentifier(e)) { const s = ts.isShorthandPropertyAssignment(e.parent) ? this.checker.getShorthandAssignmentValueSymbol(e.parent) : this.symbolOf(e); if (s) names.add(s); }
+        else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) return;
+        else if (ts.isPropertyAssignment(e)) target(e.initializer);
+        else if (ts.isShorthandPropertyAssignment(e)) target(e.name);
+        else if (ts.isBinaryExpression(e)) target(e.left);   // (a default)
+        else ts.forEachChild(e, target);
+      };
+      const visit = (n: ts.Node): void => {
+        if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) target(n.left);
+        else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) target(n.operand);
+        else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) target(n.initializer);
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+    }
+    return written.has(sym);
+  }
+  private writtenVariables = new Map<ts.SourceFile, Set<ts.Symbol>>();
   /** `d.zz` with `d: Record<string, number>`: the type says number of every key, and an object has only some. The
    *  load is marked as one that may be undefined, as the keyed form `d["zz"]` is: a reader that observes the value
    *  has it boxed, arithmetic takes NaN for it as before. */
@@ -7085,8 +7152,36 @@ class Exporter {
         !ctx.locals[id].nonCallable && this.isNonCallableExpr(node)) {
       ctx.locals[id].nonCallable = true;
     }
+    if (!ctx.locals[id].builtin && this.isBuiltinReceiver(node) && !this.isMutableStorageLocal(ctx, id)) ctx.locals[id].builtin = true;
     return id;
   }
+  /** Whether a property of `node` is read, written or called, and its type is one of the library's containers or a primitive. (A
+   *  variable is asked for its declared type: another reading of it can be narrowed to a class.) */
+  private isBuiltinReceiver(node: ts.Expression): boolean {
+    if (this.untyped) return false;
+    let at: ts.Node = node;
+    while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+    if (!ts.isPropertyAccessExpression(at.parent) || at.parent.expression !== at) return false;
+    let type: ts.Type;
+    if (ts.isIdentifier(node)) {
+      const sym = this.symbolOf(node);
+      if (!sym) return false;
+      type = this.checker.getTypeOfSymbol(sym);
+    } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)) type = this.checker.getTypeAtLocation(node);
+    else return false;
+    let known = this.builtinTypes.get(type);
+    if (known === undefined) {
+      const primitive = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null;
+      known = (type.isUnion() ? type.types : [type]).every((t) => {
+        if ((t.flags & primitive) !== 0 || this.checker.isArrayType(t) || this.checker.isTupleType(t)) return true;
+        const s = t.getSymbol();
+        return s !== undefined && LIBRARY_CONTAINERS.has(s.name) && this.isDefaultLibSymbol(s);
+      });
+      this.builtinTypes.set(type, known);
+    }
+    return known;
+  }
+  private builtinTypes = new Map<ts.Type, boolean>();
   private lowerExprInner(ctx: FnCtx, node: ts.Expression, hint?: string): number {
     // Optional-chaining: a guard receiver whose value was already computed once
     // returns its memoized local (no re-evaluation, preserving side effects).
@@ -7594,7 +7689,10 @@ class Exporter {
       }
       return dst;
     }
-    if (ts.isIdentifier(node)) return this.lowerIdentifier(ctx, node);
+    if (ts.isIdentifier(node)) {
+      const read = this.lowerIdentifier(ctx, node);
+      return this.isNarrowedNumber(ctx, read, node) ? this.narrowedNumber(ctx, read) : read;
+    }
     if (node.kind === ts.SyntaxKind.ThisKeyword && (ctx.thisBeforeSuper || ctx.superBound !== undefined)) this.checkThisBound(ctx);
     if (node.kind === ts.SyntaxKind.ThisKeyword && ctx.dynCtor?.derived) {
       // no `this` before super() has returned
@@ -9535,7 +9633,10 @@ class Exporter {
       }
       const res = this.newLocal(ctx, this.refKindOf(node));
       const lhs = this.lowerTruthyOperand(ctx, node.left);
-      ctx.body.push({ kind: "Copy", dst: res, src: lhs });
+      // (what `??` and `||` keep of a number that need not be there is a number)
+      const kept = kind !== ts.SyntaxKind.AmpersandAmpersandToken && !this.untyped && (ctx.locals[lhs].refKind !== "primitive" || ctx.locals[lhs].nullableNumeric) &&
+        this.onlyNumbers(this.checker.getTypeAtLocation(node.left), true) ? this.narrowedNumber(ctx, lhs) : lhs;
+      ctx.body.push({ kind: "Copy", dst: res, src: kept });
       const rhsBody = this.captureBody(ctx, () => {
         const rhs = this.lowerExpr(ctx, node.right);
         ctx.body.push({ kind: "Copy", dst: res, src: rhs });
@@ -11085,13 +11186,21 @@ class Exporter {
     out.sort((a, b) => Number(calleeName.startsWith(b.name)) - Number(calleeName.startsWith(a.name)));
     return out.map((o) => o.sym);
   }
+  /** Whether `e` is the name of a class declaration that is a value made at run time (docs/dynamic_classes_design.md). */
+  private namesDynamicClass(e: ts.Expression): boolean {
+    if (!ts.isIdentifier(e)) return false;
+    let sym = this.symbolOf(e);
+    if (sym && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = this.checker.getAliasedSymbol(sym);
+    const decl = sym?.valueDeclaration;
+    return decl !== undefined && ts.isClassDeclaration(decl) && !decl.getSourceFile().isDeclarationFile && this.classSymToId.get(sym!) === undefined;
+  }
   /** `new <value>(args)`: the guard chain over the candidates, else the generic
    *  construction. Each hit allocates the instance, calls the constructor body
    *  directly with `this` = instance and applies the object-return rule. */
   emitNewMaybeGuarded(ctx: FnCtx, node: ts.NewExpression, ddst: number, callee: number, dargs: number[]): void {
     const cands = this.constructorCandidates(node);
     const emitChain = (i: number): void => {
-      if (i >= cands.length) { ctx.body.push({ kind: "NewDynamic", dst: ddst, callee, args: dargs }); return; }
+      if (i >= cands.length) { ctx.body.push({ kind: "NewDynamic", dst: ddst, callee, args: dargs, ...(this.namesDynamicClass(node.expression) ? { dynamicClass: true } : {}) }); return; }
       const sym = cands[i];
       const fnId = this.funcSymbols.get(sym)!;
       const gref = this.functionValueGlobal.get(sym)!;
@@ -13104,7 +13213,7 @@ class Exporter {
     const callee = this.lowerExpr(ctx, node.expression);
     const dargs = this.lowerSequenced(ctx, args);
     const ddst = this.newLocal(ctx, "reference", hint);
-    ctx.body.push({ kind: "NewDynamic", dst: ddst, callee, args: dargs, poly });
+    ctx.body.push({ kind: "NewDynamic", dst: ddst, callee, args: dargs, poly });   // (one of the program's classes)
     return ddst;
   }
 
@@ -13353,11 +13462,35 @@ class Exporter {
     } catch { return []; }
     return out;
   }
+  /** The names an object must have to be assignable to the class's type, where something else than its instances flows into
+   *  the type; "#" where the type has a private or protected member, which only an instance has. undefined: nothing else
+   *  does, or it may lack a member (a cast claimed it). */
+  requiredMembers(c: ClassInfo): string[] | undefined {
+    const symbol = (this.classNodeOfId.get(c.id) as unknown as { symbol?: ts.Symbol } | undefined)?.symbol;
+    if (!symbol || this.untyped || !this.classExtractor.openType(c.id) || this.classExtractor.partial.has(c.id)) return undefined;
+    const names: string[] = [];
+    for (const m of this.checker.getPropertiesOfType(this.checker.getDeclaredTypeOfSymbol(symbol))) {
+      if ((m.declarations ?? []).some((d) => (ts.getCombinedModifierFlags(d) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0)) return ["#"];
+      // (every object has the members of Object.prototype; a symbol's name is not known to the analyzer; a private name is
+      // one per class)
+      if ((m.flags & ts.SymbolFlags.Optional) !== 0 || m.name.startsWith("__@") || m.name in Object.prototype) continue;
+      names.push(ts.unescapeLeadingUnderscores(m.escapedName));
+    }
+    return names;
+  }
   /** The number fields an instance can be read without: declared with no value (`x!: number`, a project that does not
-   *  ask for one), and not assigned by the constructor on every way through it, or read there before they are. */
+   *  ask for one), and not assigned by the constructor on every way through it, or read there before they are. All of them
+   *  where a cast claims an instance (`{} as C`). */
   unsetNumberFields(c: ClassInfo): number[] {
     const decl = this.classNodeOfId.get(c.id);
     if (!decl || c.isInternalCtx) return [];
+    if (this.classExtractor.partial.has(c.id)) {
+      // (`{} as C`: the literal has what it has)
+      const params = decl.members.filter(ts.isConstructorDeclaration).flatMap((m) => m.parameters.filter((p) => ts.isParameterPropertyDeclaration(p, m)));
+      return [...decl.members.filter((m): m is ts.PropertyDeclaration => ts.isPropertyDeclaration(m) && !this.isStaticMember(m)), ...params]
+        .filter((m) => memberKeyName(m.name as ts.PropertyName) !== undefined && this.refKindOf(m.name) === "primitive")
+        .map((m) => this.internField(memberKeyName(m.name as ts.PropertyName)!));
+    }
     const open = new Map<string, ts.PropertyDeclaration>();
     for (const m of decl.members) {
       if (!ts.isPropertyDeclaration(m) || m.initializer || this.isStaticMember(m)) continue;
@@ -20462,6 +20595,8 @@ class Exporter {
         compactFields: isSpecializationClone || hasSpecializations ? [] : this.compactFieldIds(c, false),
         compactObjects: isSpecializationClone || hasSpecializations ? [] : this.compactFieldIds(c, true),
         unsetFields: this.unsetNumberFields(c),
+        closedType: c.isInternalCtx === true || (!this.untyped && !this.classExtractor.openType(c.id)),
+        requiredMembers: this.requiredMembers(c),
         errorProtoKind: errorProtoKind ?? null,
       };
     });

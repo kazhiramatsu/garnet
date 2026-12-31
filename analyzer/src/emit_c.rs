@@ -1719,7 +1719,7 @@ fn compute_class_dfs(classes: &[ClassDef]) -> ClassDfs {
     let by_name: BTreeMap<&str, u32> = classes.iter().filter(|c| !fast_internal_ctx(c)).filter_map(|c| c.name.as_deref().map(|n| (n, c.id.0))).collect();
     let any_origin = classes.iter().any(|c| c.specialization_of.is_some());
     for c in classes.iter().filter(|c| !fast_internal_ctx(c)) {
-        if !c.field_types.values().any(|t| t == "number") {
+        if !c.field_types.values().any(|t| t == "number" || t == UNSURE_NUMBER || t == STRAY_NUMBER) {
             continue;
         }
         let generic = match c.specialization_of {
@@ -2517,6 +2517,10 @@ struct Ctx<'a> {
     /// The last field read emitted is one through a site's cache and nothing else (emit_read_run).
     cached_read: std::cell::Cell<bool>,
     bool_params: BTreeSet<u32>,
+    /// Locals typed as a number that can hold something else (`maybe_undef_numeric_locals`), and those of them that a double
+    /// holds, undefined as the NaN that says so (`coded_numeric_locals`).
+    unsure_numbers: BTreeSet<u32>,
+    coded_numbers: BTreeSet<u32>,
     /// Locals a copy into which is ToNumber (`Local.converted`).
     converted: BTreeSet<u32>,
     unboxed: BTreeSet<u32>,
@@ -3506,20 +3510,28 @@ fn class_scalar_fields(cid: u32, classes: &BTreeMap<u32, &ClassDef>, out: &mut V
         }
         for f in &c.own_fields {
             // (a compact reference's undefined is 0 too)
-            if field_kind(cid, f.0, classes) != FieldKind::Boxed {
+            if undefined_of(field_kind(cid, f.0, classes)).is_none() {
                 out.push(f.0);
             }
         }
     }
 }
-/// Reference slots require a tagged undefined, including on fast allocations.
+/// What an allocation writes into a slot whose undefined is not zero.
+fn undefined_of(kind: FieldKind) -> Option<&'static str> {
+    match kind {
+        FieldKind::Boxed => Some("TS_UNDEFINED"),
+        FieldKind::Number => Some("ts_to_num(TS_UNDEFINED)"),
+        _ => None,
+    }
+}
+/// Slots that require a tagged undefined, including on fast allocations.
 fn class_boxed_fields(cid: u32, classes: &BTreeMap<u32, &ClassDef>, out: &mut Vec<u32>) {
     if let Some(c) = classes.get(&cid) {
         if let Some(p) = c.parent {
             class_boxed_fields(p.0, classes, out);
         }
         for f in &c.own_fields {
-            if field_kind(cid, f.0, classes) == FieldKind::Boxed {
+            if undefined_of(field_kind(cid, f.0, classes)).is_some() {
                 out.push(f.0);
             }
         }
@@ -21085,6 +21097,11 @@ fn drop_reassigned_classes(body: &[Inst], params: &BTreeSet<u32>, local_class: &
 // users `numc`-unbox it (NaN, still correct) and observers read the boxed value
 // (undefined preserved). Boxing is the conservative/correct direction.
 
+fn unsure_numbers(f: &Function) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let unsure = maybe_undef_numeric_locals(f);
+    let coded = coded_numeric_locals(f, &unsure, &needs_box_numeric_locals(f, &unsure));
+    (f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Primitive) && unsure.contains(&l.id.0)).map(|l| l.id.0).collect(), coded)
+}
 fn converted_locals(f: &Function) -> BTreeSet<u32> {
     f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect()
 }
@@ -21092,7 +21109,13 @@ fn converted_locals(f: &Function) -> BTreeSet<u32> {
 /// Locals that may hold `undefined` despite a numeric (Primitive) type: dsts of
 /// `LoadIndex`/`LoadFieldDynamic`, plus anything `Copy`d from such (the only
 /// value-preserving edge — BinOp/UnOp/Call produce a definite number/NaN).
+/// The locals that hold a number though what they were read from need not (`Local.narrowed`): a copy of one is no copy of
+/// undefined.
+fn narrowed_locals(f: &Function) -> BTreeSet<u32> {
+    f.locals.iter().filter(|l| l.narrowed).map(|l| l.id.0).collect()
+}
 fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
+    let narrowed = narrowed_locals(f);
     let prim: BTreeSet<u32> = f
         .locals
         .iter()
@@ -21102,7 +21125,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
     let reference: BTreeSet<u32> = f
         .locals
         .iter()
-        .filter(|l| matches!(l.ref_kind, RefKind::Reference))
+        .filter(|l| !matches!(l.ref_kind, RefKind::Primitive))
         .map(|l| l.id.0)
         .collect();
     let converted = converted_locals(f);
@@ -21129,7 +21152,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
             // out-of-bounds `a[5]` / short-destructure element with a Reference
             // undefined scalar; or `let n: number = anyVal`). Treat the Primitive
             // dst as maybe-undefined so an observing use boxes it.
-            Inst::Copy { dst, src } if prim.contains(&dst.0) && reference.contains(&src.0) && !converted.contains(&dst.0) => {
+            Inst::Copy { dst, src } if prim.contains(&dst.0) && reference.contains(&src.0) && !converted.contains(&dst.0) && !narrowed.contains(&src.0) => {
                 set.insert(dst.0);
             }
             _ => {}
@@ -21143,7 +21166,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
         changed = false;
         for inst in &flat {
             if let Inst::Copy { dst, src } = inst {
-                if set.contains(&src.0) && prim.contains(&dst.0) && !converted.contains(&dst.0) && set.insert(dst.0) {
+                if set.contains(&src.0) && prim.contains(&dst.0) && !converted.contains(&dst.0) && !narrowed.contains(&src.0) && set.insert(dst.0) {
                     changed = true;
                 }
             }
@@ -21156,6 +21179,12 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
 /// observing use, or the `src` of a `Copy` into a needs-box local (a boxed dest
 /// can only hold undefined if its source is boxed too).
 fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeSet<u32> {
+    observed_numeric_locals(f, maybe_undef, &|_| None)
+}
+
+/// As `needs_box_numeric_locals`; `calls` answers for a call or a `return` which of the locals it reads are observed on
+/// its other side, None where nothing is known of that (all of them are).
+fn observed_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>, calls: &dyn Fn(&Inst) -> Option<Vec<u32>>) -> BTreeSet<u32> {
     if maybe_undef.is_empty() {
         return BTreeSet::new();
     }
@@ -21165,6 +21194,7 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
         .filter(|l| matches!(l.ref_kind, RefKind::Primitive))
         .map(|l| l.id.0)
         .collect();
+    let narrowed = narrowed_locals(f);
     let converted = converted_locals(f);
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
@@ -21234,13 +21264,17 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
             // so the source must stay boxed. Copies into a tracked dst are handled
             // by forward seeding (prim dst) + the backward propagation below.
             Inst::Copy { dst, src } => {
-                if maybe_undef.contains(&src.0) && !maybe_undef.contains(&dst.0) && !converted.contains(&dst.0) {
+                if maybe_undef.contains(&src.0) && !maybe_undef.contains(&dst.0) && !converted.contains(&dst.0) && !narrowed.contains(&src.0) {
                     obs(src.0, &mut nb);
                 }
             }
             // every other consumer reads operands as values (boxed via `val`),
             // observing undefined. inst_uses_any does NOT recurse for leaf insts.
             other => {
+                if let Some(observed) = calls(other) {
+                    observed.iter().for_each(|&id| obs(id, &mut nb));
+                    continue;
+                }
                 for &id in maybe_undef.iter() {
                     let one: BTreeSet<u32> = std::iter::once(id).collect();
                     if inst_uses_any(other, &one) {
@@ -21265,6 +21299,63 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
     nb
 }
 
+/// Among the locals that must be boxed, those that a double can hold as well: read from fields (whose slot keeps undefined as a
+/// NaN that says so, `ts_slot_value`) and looked at by nothing but a comparison with another of them. They stay raw, and the
+/// comparison reads that NaN (`ts_slot_eq`).
+fn coded_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>, needs_box: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let prim: BTreeSet<u32> = f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect();
+    let outside: BTreeSet<u32> = f.params.iter().map(|p| p.0).chain(collect_catch_vars(&f.body)).collect();
+    let mut coded: BTreeSet<u32> = needs_box.iter().copied().filter(|id| prim.contains(id) && !outside.contains(id)).collect();
+    if coded.is_empty() {
+        return coded;
+    }
+    let converted = converted_locals(f);
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut non_numeric: BTreeSet<u32> = BTreeSet::new();
+    collect_non_numeric_consts(&f.body, &converted, &mut non_numeric);
+    let number = |id: u32| prim.contains(&id) && !maybe_undef.contains(&id) && !non_numeric.contains(&id);
+    let drop = |id: u32, coded: &mut BTreeSet<u32>| coded.remove(&id);
+    loop {
+        let before = coded.len();
+        for inst in &flat {
+            if let Some(d) = inst_def(inst) {
+                if !matches!(inst, Inst::LoadField { .. } | Inst::Copy { .. }) {
+                    drop(d, &mut coded);
+                }
+            }
+            match inst {
+                Inst::BinOp { op, lhs, rhs, .. } => match op.as_str() {
+                    "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>" | "<" | ">" | "<=" | ">=" => {}
+                    "===" | "!==" if [lhs, rhs].iter().all(|x| coded.contains(&x.0) || number(x.0)) => {}
+                    _ => {
+                        drop(lhs.0, &mut coded);
+                        drop(rhs.0, &mut coded);
+                    }
+                },
+                Inst::UnOp { op, operand, .. } => {
+                    if !matches!(op.as_str(), "-" | "+" | "~" | "!") {
+                        drop(operand.0, &mut coded);
+                    }
+                }
+                Inst::If { .. } | Inst::Loop { .. } | Inst::TryCatch { .. } => {}
+                Inst::Copy { dst, src } => {
+                    if !coded.contains(&dst.0) && !converted.contains(&dst.0) && (needs_box.contains(&dst.0) || !prim.contains(&dst.0)) {
+                        drop(src.0, &mut coded);
+                    }
+                }
+                other => {
+                    let used: Vec<u32> = coded.iter().copied().filter(|&id| inst_uses_any(other, &BTreeSet::from([id]))).collect();
+                    used.iter().for_each(|&id| { drop(id, &mut coded); });
+                }
+            }
+        }
+        if coded.len() == before {
+            return coded;
+        }
+    }
+}
+
 /// Marks every number of the program that can be something else where its type says number: `undefined` out of an
 /// element or a key that is not there, or a value held boxed (`m.get(k)!`, a type parameter's). What observes a marked
 /// local has it boxed; arithmetic takes NaN for it as it did. The mark goes with the value: out of a function by its
@@ -21274,27 +21365,49 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
 /// a call by the method's name or a `new` of a class value gives them an unsure argument, or the method is read as a
 /// value: a constructor that stores its numbers is hot. (`o[k]()` with a computed key and fewer arguments than the
 /// method has parameters is not seen.)
-/// It runs before the scalar replacement, which gives a field's local the field's representation, and after it.
-/// TSAOT_UNSURE_NUMBERS=0: takes the types' word, for a measurement.
+/// It runs before the scalar replacement, which gives a field's local the field's representation.
+/// TSAOT_UNSURE_NUMBERS=0: takes the types' word, for a measurement (docs/absent_numbers_design.md).
+#[allow(unused_assignments)] // (`told!`, where the loop begins anew)
 pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     if std::env::var("TSAOT_UNSURE_NUMBERS").as_deref() == Ok("0") {
         return;
     }
+    let log = std::env::var("TSAOT_UNSURE_NUMBERS_LOG").is_ok();
+    // (2: where the mark of each boxed local came from)
+    let trace = std::env::var("TSAOT_UNSURE_NUMBERS_LOG").as_deref() == Ok("2");
+    let unset = std::env::var("TSAOT_UNSET_FIELDS").as_deref() != Ok("0");
+    let unset: BTreeSet<(u32, u32)> = {
+        let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+        program.classes.iter().filter(|_| unset).flat_map(|c| c.unset_fields.iter().map(|&f| (declaring_class(c.id.0, f, &classes).unwrap_or(c.id.0), f))).collect()
+    };
+    for c in &mut program.classes {
+        for (field, kind) in &mut c.field_types {
+            if kind == "number" && field.parse().is_ok_and(|f| unset.contains(&(c.id.0, f))) {
+                *kind = UNSURE_NUMBER.to_string();
+            }
+        }
+    }
+    // (for the log: what was boxed before anything is marked)
+    let boxed_before: Vec<BTreeSet<u32>> = program.functions.iter().filter(|_| trace).map(|f| needs_box_numeric_locals(f, &maybe_undef_numeric_locals(f))).collect();
+    // (a slot's class: a receiver of no known class; an object literal or a value of the library's, which only a type that is
+    // open has behind it)
+    const ANY: u32 = u32::MAX;
+    const LITERAL: u32 = u32::MAX - 1;
     let index: BTreeMap<u32, usize> = program.functions.iter().enumerate().map(|(i, f)| (f.id.0, i)).collect();
     let params: Vec<Vec<u32>> = program.functions.iter().map(|f| f.params.iter().map(|p| p.0).collect()).collect();
     let every = |g: usize| params[g].iter().map(move |&p| (g, p));
     // the methods by the id of their name, and by the name a property is read or written by
     let mut methods: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut properties: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    // the names that a getter answers for: what it hands back is read as a field
-    let mut getters: BTreeSet<String> = BTreeSet::new();
-    for m in program.classes.iter().flat_map(|c| &c.own_methods) {
+    // what a getter hands back is read as a field of the object that has it: by function, the slot's class and the name
+    let mut getters: BTreeMap<u32, BTreeSet<(u32, String)>> = BTreeMap::new();
+    for (c, m) in program.classes.iter().flat_map(|c| c.own_methods.iter().map(move |m| (c.id.0, m))) {
         let Some(&g) = index.get(&m.func.0) else { continue };
         methods.entry(m.name.0).or_default().push(g);
         if let Some(name) = &m.prop_name {
             properties.entry(name.clone()).or_default().push(g);
             if m.kind == MethodKind::Getter {
-                getters.insert(name.clone());
+                getters.entry(m.func.0).or_default().insert((c, name.clone()));
             }
         }
     }
@@ -21304,34 +21417,98 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
         .filter_map(|f| Some((f.id.0, properties.get(f.name.as_deref()?)?.clone())))
         .collect();
     let mut callers: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
-    let mut loads: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    // The loads of a field by the class that declares it, where the receiver has one (`ANY`: where it has none, the
+    // store and the load of every class's)
+    let mut loads: BTreeMap<(u32, u32), Vec<(usize, u32)>> = BTreeMap::new();
+    let mut declarers: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
+    let fclass = func_class(program);
+    let receivers: Vec<BTreeMap<u32, u32>> = program
+        .functions
+        .iter()
+        .map(|f| {
+            let mut known = local_class_map(f);
+            if let (Some(&c), Some(p0)) = (fclass.get(&f.id.0), this_param(f)) {
+                known.insert(p0.0, c);
+            }
+            known
+        })
+        .collect();
+    let builtin: Vec<BTreeSet<u32>> = program.functions.iter().map(|f| f.locals.iter().filter(|l| l.builtin).map(|l| l.id.0).collect()).collect();
+    let slots = |i: usize, obj: u32, cls: u32, field: u32| -> BTreeSet<(u32, u32)> {
+        let known = receivers[i].get(&obj).copied();
+        let of: BTreeSet<(u32, u32)> = known.into_iter().chain(cls.checked_sub(1)).filter_map(|c| declaring_class(c, field, &classes)).map(|d| (d, field)).collect();
+        if of.is_empty() { BTreeSet::from([(if builtin[i].contains(&obj) { LITERAL } else { ANY }, field)]) } else { of }
+    };
+    let mut globals: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    // (the names a property is stored by, or could be: the program spells them)
+    let mut stored_names: BTreeSet<&str> = BTreeSet::new();
+    let field_names: BTreeMap<u32, &str> = program.fields.iter().filter_map(|f| Some((f.id.0, f.name.as_deref()?))).collect();
+    let method_names: BTreeMap<u32, &str> = program.classes.iter().flat_map(|c| &c.own_methods).filter_map(|m| Some((m.name.0, m.prop_name.as_deref()?))).collect();
+    // by function: the locals that hold an object literal made there, or the prototype of a class made at run time that
+    // extends nothing (none of the program's classes has such an object behind it)
+    let mut literals: Vec<BTreeSet<u32>> = Vec::new();
+    let mut set_globals: BTreeSet<u32> = BTreeSet::new();
+    let mut by_method: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
     let mut constructors: BTreeSet<usize> = BTreeSet::new();
+    // (accessors whose function is not known)
+    let mut accessors: Vec<(u32, String)> = Vec::new();
     let mut mark: Vec<(usize, u32)> = Vec::new();
     for (i, f) in program.functions.iter().enumerate() {
         let mut flat: Vec<&Inst> = Vec::new();
         flatten_inst(&f.body, &mut flat);
         let mut text: BTreeMap<u32, &str> = BTreeMap::new();
+        let mut defs: BTreeMap<u32, u32> = BTreeMap::new();
+        flat.iter().filter_map(|inst| inst_def(inst)).for_each(|d| *defs.entry(d).or_default() += 1);
+        let mut made: BTreeSet<u32> = BTreeSet::new();
+        let mut closures: BTreeMap<u32, u32> = BTreeMap::new();
+        for inst in &flat {
+            match inst {
+                Inst::AllocObject { dst, class_id: None, .. } if defs.get(&dst.0) == Some(&1) => { made.insert(dst.0); }
+                Inst::CallBuiltinStatic { dst: Some(dst), builtin, .. } if builtin == "dynclass.define:0" && defs.get(&dst.0) == Some(&1) => { made.insert(dst.0); }
+                Inst::Copy { dst, src } if defs.get(&dst.0) == Some(&1) && made.contains(&src.0) => { made.insert(dst.0); }
+                Inst::StoreField { field, .. } => stored_names.extend(field_names.get(&field.0).copied()),
+                Inst::AllocClosure { dst, func, .. } if defs.get(&dst.0) == Some(&1) => { closures.insert(dst.0, func.0); }
+                _ => {}
+            }
+        }
         for inst in flat {
             match inst {
+                Inst::Call { dst: Some(dst), callee: CalleeRef::Method { method, .. }, .. } | Inst::CallSpread { dst: Some(dst), callee: CalleeRef::Method { method, .. }, .. } => {
+                    by_method.entry(method.0).or_default().push((i, dst.0));
+                }
                 Inst::Call { dst: Some(dst), callee, .. } | Inst::CallSpread { dst: Some(dst), callee, .. } => match callee {
                     CalleeRef::Direct { func } => callers.entry(func.0).or_default().push((i, dst.0)),
                     CalleeRef::Set { funcs } => funcs.iter().for_each(|g| callers.entry(g.0).or_default().push((i, dst.0))),
                     _ => mark.push((i, dst.0)),
                 },
-                Inst::Await { dst: Some(dst), .. } | Inst::Yield { dst: Some(dst), .. } | Inst::LoadGlobal { dst, .. } => mark.push((i, dst.0)),
-                Inst::LoadField { dst, field, .. } => {
-                    loads.entry(field.0).or_default().push((i, dst.0));
-                    mark.extend(named.get(&field.0).into_iter().flatten().flat_map(|&g| every(g)));
+                Inst::Await { dst: Some(dst), .. } | Inst::Yield { dst: Some(dst), .. } => mark.push((i, dst.0)),
+                Inst::LoadGlobal { dst, gref } => globals.entry(gref.0).or_default().push((i, dst.0)),
+                Inst::StoreGlobal { gref, .. } => { set_globals.insert(gref.0); }
+                Inst::StoreField { obj, field, cls, .. } => slots(i, obj.0, *cls, field.0).iter().for_each(|slot| { declarers.entry(field.0).or_default().insert(slot.0); }),
+                Inst::LoadField { dst, obj, field, cls, .. } => {
+                    for slot in slots(i, obj.0, *cls, field.0) {
+                        loads.entry(slot).or_default().push((i, dst.0));
+                        declarers.entry(field.0).or_default().insert(slot.0);
+                    }
+                    mark.extend(named.get(&field.0).into_iter().flatten().filter(|_| !builtin[i].contains(&obj.0)).flat_map(|&g| every(g)));
                 }
                 Inst::Const { dst, value: ConstVal::Str { value } } => {
                     text.insert(dst.0, value.as_str());
+                    stored_names.insert(value.as_str());
                 }
                 Inst::LoadFieldDynamic { key, .. } => {
                     let of = text.get(&key.0).and_then(|name| properties.get(*name));
                     mark.extend(of.into_iter().flatten().flat_map(|&g| every(g)));
                 }
                 Inst::CallBuiltinStatic { builtin, args, .. } if builtin.starts_with("object.defineAccessor") => {
-                    getters.extend(args.get(1).and_then(|key| text.get(&key.0)).map(|name| name.to_string()));
+                    if let (Some(obj), Some(name)) = (args.first(), args.get(1).and_then(|key| text.get(&key.0))) {
+                        let of = if made.contains(&obj.0) { LITERAL } else { receivers[i].get(&obj.0).copied().unwrap_or(ANY) };
+                        match args.get(2).and_then(|g| closures.get(&g.0)) {
+                            Some(&func) => { getters.entry(func).or_default().insert((of, name.to_string())); }
+                            None => accessors.push((of, name.to_string())),
+                        }
+                    }
                 }
                 Inst::LoadMethodValue { method, .. } => mark.extend(methods.get(method).into_iter().flatten().flat_map(|&g| every(g))),
                 Inst::AllocClosure { func, .. } => mark.extend(index.get(&func.0).into_iter().flat_map(|&g| every(g))),
@@ -21344,22 +21521,126 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                 _ => {}
             }
         }
+        literals.push(made);
     }
-    for f in program.fields.iter().filter(|f| f.name.as_ref().is_some_and(|n| getters.contains(n))) {
-        mark.extend(loads.get(&f.id.0).into_iter().flatten().copied());
+    // What stands behind a class type: the class's instances and its subclasses', and, where the exporter saw something else
+    // flow into the type (`ClassDef.closed_type`), an object literal and the instances of every class that has what the type
+    // asks for (`required_members`). A specialization of a generic class stands behind the class and the class behind it.
+    let mut members: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
+    for c in &program.classes {
+        let of = members.entry(c.id.0).or_default();
+        let mut at = Some(c);
+        while let Some(k) = at {
+            of.extend(k.own_fields.iter().filter_map(|f| field_names.get(&f.0)));
+            of.extend(k.own_methods.iter().filter_map(|m| m.prop_name.as_deref()));
+            at = k.parent.and_then(|p| classes.get(&p.0).copied());
+        }
     }
+    let by_class = std::env::var("TSAOT_UNSURE_NUMBERS_LOADS").as_deref() == Ok("class");
+    let open: BTreeSet<u32> = program.classes.iter().filter(|c| !by_class && !c.is_internal_ctx && !c.closed_type).map(|c| c.id.0).collect();
+    let family = |c: u32| classes.get(&c).and_then(|k| k.specialization_of).map_or(c, |o| o.0);
+    let behind_class = |c: u32| -> BTreeSet<u32> {
+        let below = |mut q: u32| loop {
+            if q == c {
+                return true;
+            }
+            match classes.get(&q).and_then(|k| k.parent) {
+                Some(p) => q = p.0,
+                None => return false,
+            }
+        };
+        let fits = |q: &ClassDef| {
+            let required = classes.get(&c).and_then(|k| k.required_members.as_ref());
+            open.contains(&c) && !q.is_internal_ctx && (q.error_proto_kind.is_some() || required.map_or(true, |names| names.iter().all(|n| members[&q.id.0].contains(n.as_str()))))
+        };
+        program.classes.iter().filter(|q| below(q.id.0) || family(q.id.0) == family(c) || fits(q)).map(|q| q.id.0).collect()
+    };
+    let behind: BTreeMap<u32, BTreeSet<u32>> = declarers.values().flatten().copied().chain(getters.values().flatten().map(|g| g.0)).filter(|c| classes.contains_key(c)).map(|c| (c, behind_class(c))).collect();
+    let of = |c: u32, f: u32| loads.get(&(c, f)).into_iter().flatten().copied();
+    let declared = |f: u32| declarers.get(&f).into_iter().flatten().copied();
+    // The loads that a value of the field in `slot` can be read by: the class's own, one through a type that says no class, and
+    // those of a class whose type an object behind the slot's class can stand behind too.
+    let read = |slot: (u32, u32)| -> Vec<(usize, u32)> {
+        let (d, f) = slot;
+        let shared = |c: u32| (open.contains(&c) && (d == LITERAL || open.contains(&d))) || behind.get(&c).zip(behind.get(&d)).is_some_and(|(a, b)| !a.is_disjoint(b));
+        declared(f).filter(|&c| d == ANY || c == ANY || c == d || shared(c)).flat_map(|c| of(c, f)).collect()
+    };
+    let field_ids: BTreeMap<&str, u32> = field_names.iter().map(|(&f, &n)| (n, f)).collect();
+    let mut origins: BTreeMap<(usize, u32), String> = BTreeMap::new();
+    let mut told = 0;
+    macro_rules! told {
+        ($($why:tt)*) => {
+            if trace {
+                let why = format!($($why)*);
+                mark[told..].iter().for_each(|m| { origins.entry(*m).or_insert_with(|| why.clone()); });
+                told = mark.len();
+            }
+        };
+    }
+    told!("a call of a value, an await, a method or a function that is a value");
+    let read_name = |c: u32, name: &str| field_ids.get(name).map_or(Vec::new(), |&f| read((c, f)));
+    mark.extend(accessors.iter().flat_map(|(c, name)| read_name(*c, name)));
+    told!("an accessor");
+    // A method's call has the results of the program's methods of that name, unless an object can carry a function of
+    // that name itself, or a built-in object has a method of it.
+    let mut results: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (method, calls) in &by_method {
+        let name = method_names.get(method).copied();
+        let own = methods.get(method).filter(|_| name.is_some_and(|n| !stored_names.contains(n) && !matches!(n, "at" | "find" | "findLast" | "get" | "pop" | "reduce" | "reduceRight" | "shift")));
+        match own {
+            Some(of) => of.iter().for_each(|&g| results.entry(program.functions[g].id.0).or_default().push(*method)),
+            _ => mark.extend(calls),
+        }
+        told!("a method's call by a name that is stored: {}", name.unwrap_or("?"));
+    }
+    mark.extend(globals.iter().filter(|(g, _)| !set_globals.contains(g)).flat_map(|(_, l)| l));
+    told!("a variable that is never stored");
     let constructors: Vec<usize> = constructors.into_iter().collect();
     let mut unsure_result: BTreeSet<u32> = BTreeSet::new();
-    let mut unsure_field: BTreeSet<u32> = program.classes.iter().flat_map(|c| c.unset_fields.iter().copied()).collect();
-    mark.extend(unsure_field.iter().filter_map(|f| loads.get(f)).flatten().copied());
-    let mut check: BTreeSet<usize> = (0..program.functions.len()).collect();
-    loop {
-        for (i, id) in std::mem::take(&mut mark) {
-            for l in &mut program.functions[i].locals {
-                if l.id.0 == id && matches!(l.ref_kind, RefKind::Primitive) && !l.nullable_numeric {
-                    l.nullable_numeric = true;
-                    check.insert(i);
+    let mut unsure_global: BTreeSet<u32> = BTreeSet::new();
+    let mut unsure_field: BTreeSet<(u32, u32)> = unset;
+    // (a field typed as an enum has an integer's slot: a store of undefined into it is a TypeError)
+    let enums: BTreeSet<(u32, u32)> = program
+        .classes
+        .iter()
+        .filter(|_| int_fields_enabled())
+        .flat_map(|c| c.field_types.iter().filter(|(_, k)| *k == "int32").filter_map(|(f, _)| Some((c.id.0, f.parse().ok()?))))
+        .collect();
+    // (for the log: the slot, the function that stores into it first and the local)
+    let mut why: BTreeMap<(u32, u32), String> = unsure_field.iter().map(|&slot| (slot, "no value given".to_string())).collect();
+    mark.extend(unsure_field.iter().flat_map(|&f| read(f)));
+    told!("a field without a value");
+    // The methods that a call by name can enter: where the receiver has a class, what an object behind the class has or inherits
+    // by the name.
+    let mut reach: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    let mut reached = |c: u32, method: u32| -> Vec<usize> {
+        reach.entry((c, method)).or_insert_with(|| {
+            if !classes.contains_key(&c) {
+                return methods.get(&method).cloned().unwrap_or_default();
+            }
+            let mut found: BTreeSet<usize> = BTreeSet::new();
+            for q in behind_class(c) {
+                let mut at = classes.get(&q).copied();
+                while let Some(k) = at {
+                    let of: Vec<usize> = k.own_methods.iter().filter(|m| m.name.0 == method).filter_map(|m| index.get(&m.func.0).copied()).collect();
+                    found.extend(&of);
+                    at = if of.is_empty() { k.parent.and_then(|p| classes.get(&p.0).copied()) } else { None };
                 }
+            }
+            found.into_iter().collect()
+        }).clone()
+    };
+    let mut check: BTreeSet<usize> = (0..program.functions.len()).collect();
+    let mut marked: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); program.functions.len()];
+    loop {
+        told = 0;
+        for (i, id) in std::mem::take(&mut mark) {
+            if !marked[i].insert(id) {
+                continue;
+            }
+            check.insert(i);
+            for l in &mut program.functions[i].locals {
+                l.nullable_numeric |= l.id.0 == id && matches!(l.ref_kind, RefKind::Primitive);
             }
         }
         if check.is_empty() {
@@ -21367,24 +21648,41 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
         }
         for i in std::mem::take(&mut check) {
             let f = &program.functions[i];
+            let mut flat: Vec<&Inst> = Vec::new();
+            flatten_inst(&f.body, &mut flat);
             let mut unsure = maybe_undef_numeric_locals(f);
-            unsure.extend(f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Reference)).map(|l| l.id.0));
+            unsure.extend(f.locals.iter().filter(|l| !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0));
+            narrowed_locals(f).iter().for_each(|l| { unsure.remove(l); });
             let (returned, valueless) = return_sources(&f.body);
             if (valueless || returned.iter().any(|s| unsure.contains(s))) && unsure_result.insert(f.id.0) {
                 mark.extend(callers.get(&f.id.0).into_iter().flatten().copied());
+                mark.extend(results.get(&f.id.0).into_iter().flatten().filter_map(|m| by_method.get(m)).flatten().copied());
+                mark.extend(getters.get(&f.id.0).into_iter().flatten().flat_map(|(c, name)| read_name(*c, name)));
+                told!("the result of {} ({}) from {:?}", f.name.as_deref().unwrap_or("?"), f.id.0, returned.iter().filter(|s| unsure.contains(s)).collect::<Vec<_>>());
             }
             // the parameters of `g` that these arguments, the receiver's first, leave unsure
             let given = |g: usize, args: &[u32]| -> Vec<(usize, u32)> {
                 every(g).enumerate().filter(|(k, _)| args.get(*k).map_or(true, |a| unsure.contains(a))).map(|(_, p)| p).collect()
             };
-            let mut flat: Vec<&Inst> = Vec::new();
-            flatten_inst(&f.body, &mut flat);
             for inst in flat {
                 match inst {
-                    Inst::StoreField { field, src, .. } if unsure.contains(&src.0) && unsure_field.insert(field.0) => {
-                        mark.extend(loads.get(&field.0).into_iter().flatten().copied());
-                        // (a setter behind a receiver that is not resolved)
-                        mark.extend(named.get(&field.0).into_iter().flatten().flat_map(|&g| every(g)));
+                    Inst::StoreGlobal { gref, src } if unsure.contains(&src.0) && unsure_global.insert(gref.0) => {
+                        mark.extend(globals.get(&gref.0).into_iter().flatten().copied());
+                    }
+                    Inst::StoreField { obj, field, src, cls, .. } if unsure.contains(&src.0) => {
+                        for slot in slots(i, obj.0, *cls, field.0) {
+                            let slot = if slot.0 == ANY && literals[i].contains(&obj.0) { (LITERAL, slot.1) } else { slot };
+                            if enums.contains(&slot) || !unsure_field.insert(slot) {
+                                continue;
+                            }
+                            if log {
+                                why.insert(slot, format!("{} local {}", f.name.as_deref().unwrap_or("?"), src.0));
+                            }
+                            mark.extend(read(slot));
+                            // (a setter behind a receiver that is not resolved)
+                            mark.extend(named.get(&field.0).into_iter().flatten().filter(|_| !builtin[i].contains(&obj.0)).flat_map(|&g| every(g)));
+                            told!("{} of class {} in {} ({}) from {}", field_names.get(&field.0).unwrap_or(&"?"), slot.0 as i32, f.name.as_deref().unwrap_or("?"), f.id.0, src.0);
+                        }
                     }
                     Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } => {
                         // (a spread hands over what the array holds, and may hold less than there are parameters)
@@ -21395,15 +21693,21 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                         match callee {
                             CalleeRef::Direct { func } => mark.extend(index.get(&func.0).into_iter().flat_map(|&g| given(g, &args))),
                             CalleeRef::Set { funcs } => mark.extend(funcs.iter().filter_map(|g| index.get(&g.0)).flat_map(|&g| given(g, &args))),
-                            CalleeRef::Method { method, .. } => mark.extend(methods.get(&method.0).into_iter().flatten().flat_map(|&g| given(g, &args))),
+                            // (`bytes.set(...)`, `list.push(...)`)
+                            CalleeRef::Method { .. } if args.first().is_some_and(|a| builtin[i].contains(a)) => {}
+                            CalleeRef::Method { recv_class, method, .. } => mark.extend(reached(recv_class.0, method.0).iter().flat_map(|&g| given(g, &args))),
                             _ => {}
                         }
+                        let by_name = match callee { CalleeRef::Method { recv_class, .. } => format!(" by name of class {}", recv_class.0 as i32), _ => String::new() };
+                        told!("an argument{by_name} in {} ({}) of {:?}", f.name.as_deref().unwrap_or("?"), f.id.0, args.iter().filter(|a| unsure.contains(a)).collect::<Vec<_>>());
                     }
-                    Inst::NewDynamic { callee, args, .. } => {
+                    Inst::NewDynamic { callee, args, dynamic_class: false, .. } => {
                         let args: Vec<u32> = std::iter::once(callee).chain(args).map(|a| a.0).collect();
                         mark.extend(constructors.iter().flat_map(|&g| given(g, &args)));
+                        told!("a new of a value in {} ({})", f.name.as_deref().unwrap_or("?"), f.id.0);
                     }
-                    Inst::CallBuiltinStatic { builtin, .. } if builtin == "reflect.construct" => {
+                    // (`super(...)` of a class made at run time hands an array to whatever class it extends)
+                    Inst::CallBuiltinStatic { builtin, .. } if builtin == "reflect.construct" || builtin == "dynclass.super" => {
                         mark.extend(constructors.iter().flat_map(|&g| every(g)));
                     }
                     _ => {}
@@ -21411,15 +21715,230 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
             }
         }
     }
-    if std::env::var("TSAOT_UNSURE_NUMBERS_LOG").is_ok() {
+    settle_unobserved_numbers(&program.classes, &mut program.functions);
+    let unsure_slots: BTreeSet<(u32, u32)> = program
+        .classes
+        .iter()
+        .flat_map(|c| c.field_types.iter().filter(|(_, k)| *k == "number" || *k == STRAY_NUMBER).filter_map(|(f, _)| Some((c.id.0, f.parse::<u32>().ok()?))))
+        .filter(|&(c, f)| unsure_field.contains(&(declaring_class(c, f, &classes).unwrap_or(c), f)) || unsure_field.contains(&(ANY, f)))
+        .collect();
+    if log {
         let marked: usize = program.functions.iter().map(|f| f.locals.iter().filter(|l| l.nullable_numeric).count()).sum();
-        let raw = |c: &ClassDef, kept: bool| c.field_types.iter().filter(|(f, k)| *k == "number" && f.parse().is_ok_and(|f: u32| unsure_field.contains(&f) != kept)).count();
-        let (lost, kept) = program.classes.iter().fold((0, 0), |(l, k), c| (l + raw(c, false), k + raw(c, true)));
-        eprintln!("[unsure-numbers] {marked} locals marked, {lost} number fields boxed, {kept} raw");
+        let numbers: usize = program.classes.iter().map(|c| c.field_types.values().filter(|k| *k == "number" || *k == STRAY_NUMBER).count()).sum();
+        let (mut boxed, mut parameters) = (0, 0);
+        for f in &program.functions {
+            let boxes = needs_box_numeric_locals(f, &maybe_undef_numeric_locals(f));
+            boxed += boxes.len();
+            parameters += f.params.iter().filter(|p| boxes.contains(&p.0)).count();
+        }
+        eprintln!("[unsure-numbers] {marked} locals marked, {boxed} boxed ({parameters} parameters), {} results, {} of {numbers} number fields", unsure_result.len(), unsure_slots.len());
+        for (&(c, f), first) in &why {
+            let of: Vec<&str> = unsure_slots
+                .iter()
+                .filter(|&&(k, g)| g == f && (c == ANY || declaring_class(k, g, &classes) == Some(c)))
+                .filter_map(|(k, _)| classes[k].name.as_deref())
+                .collect();
+            let of = match c {
+                ANY => format!("(by name) {}", of.join("|")),
+                _ if of.is_empty() => continue,
+                _ => of.join("|"),
+            };
+            eprintln!("[unsure-numbers]   {of}.{}: {first}", field_names.get(&f).unwrap_or(&"?"));
+        }
     }
-    // what can be undefined is no raw double in the object either
+    if trace {
+        for (i, f) in program.functions.iter().enumerate() {
+            for l in needs_box_numeric_locals(f, &maybe_undef_numeric_locals(f)).difference(&boxed_before[i]).copied() {
+                let name = f.locals.iter().find(|x| x.id.0 == l).and_then(|x| x.name.as_deref()).unwrap_or("-");
+                eprintln!("[unsure-origin] {} {} {l} {name}: {}", cname(f), if f.params.iter().any(|p| p.0 == l) { "param" } else { "local" }, origins.get(&(i, l)).map_or("-", |w| w.as_str()));
+            }
+        }
+    }
+    let mut declared_slots: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    unsure_field.iter().for_each(|&(c, f)| { declared_slots.entry(f).or_default().insert(c); });
+    // the slot of a field that can hold undefined says so (`FieldKind::Number`)
+    let strays: BTreeSet<(u32, u32)> = program
+        .classes
+        .iter()
+        .flat_map(|q| q.own_fields.iter().map(move |f| (q.id.0, f.0)))
+        .filter(|&(q, f)| declared_slots.get(&f).into_iter().flatten().any(|&c| c == ANY || (c != q && behind.get(&c).is_some_and(|b| b.contains(&q)))))
+        .collect();
     for c in &mut program.classes {
-        c.field_types.retain(|field, kind| kind != "number" || !field.parse().is_ok_and(|f: u32| unsure_field.contains(&f)));
+        for (field, kind) in &mut c.field_types {
+            let Ok(f) = field.parse::<u32>() else { continue };
+            if kind != "number" && kind != STRAY_NUMBER {
+                continue;
+            }
+            if unsure_slots.contains(&(c.id.0, f)) {
+                *kind = UNSURE_NUMBER.to_string();
+            } else if strays.contains(&(c.id.0, f)) {
+                *kind = STRAY_NUMBER.to_string();
+            }
+        }
+    }
+}
+
+/// Takes the mark's cost off what nobody looks at (docs/absent_numbers_design.md, "Who looks"). `mark_unsure_numbers` follows an
+/// unsure number forward, into the functions it is handed to and out of those that hand it back; this goes the other way, from the
+/// uses that tell undefined from NaN. An argument whose parameter is only counted with, and a result that every caller only
+/// counts with, is copied into a local of its own that is a number (`Local.converted`), so that neither side boxes it. A
+/// parameter is followed through a call of a known function, a result where nothing but such calls enters the function.
+fn settle_unobserved_numbers(classes: &[ClassDef], functions: &mut [Function]) {
+    if std::env::var("TSAOT_UNSURE_NUMBERS_DEMAND").as_deref() == Ok("0") {
+        return;
+    }
+    let index: BTreeMap<u32, usize> = functions.iter().enumerate().map(|(i, f)| (f.id.0, i)).collect();
+    let unsure: Vec<BTreeSet<u32>> = functions.iter().map(maybe_undef_numeric_locals).collect();
+    let bodies: Vec<Vec<&Inst>> = functions.iter().map(|f| { let mut flat = Vec::new(); flatten_inst(&f.body, &mut flat); flat }).collect();
+    let known = |callee: &CalleeRef| -> Vec<usize> {
+        match callee {
+            CalleeRef::Direct { func } => index.get(&func.0).copied().into_iter().collect(),
+            CalleeRef::Set { funcs } => funcs.iter().filter_map(|g| index.get(&g.0).copied()).collect(),
+            _ => Vec::new(),
+        }
+    };
+    // A function whose parameters are read as a list, and one whose result goes elsewhere than to the calls that are seen:
+    // a value, a method (by its name, by the runtime), a coroutine, one that can end without a result.
+    let mut listed: BTreeSet<usize> = BTreeSet::new();
+    let mut elsewhere: BTreeSet<usize> = classes.iter().flat_map(|c| &c.own_methods).filter_map(|m| index.get(&m.func.0).copied()).collect();
+    // who calls it, and into which locals (None: into none, or a list is handed over)
+    let mut callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); functions.len()];
+    let mut taken: Vec<Vec<(usize, u32)>> = vec![Vec::new(); functions.len()];
+    for (i, f) in functions.iter().enumerate() {
+        let numbers: BTreeSet<u32> = f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Primitive) || l.nullable_numeric).map(|l| l.id.0).collect();
+        let (returned, valueless) = return_sources(&f.body);
+        if valueless || returned.is_empty() || f.is_async || f.is_generator || f.is_exported || !returned.iter().all(|l| numbers.contains(l)) {
+            elsewhere.insert(i);
+        }
+        if f.rest_param.is_some() {
+            listed.insert(i);
+        }
+        for inst in &bodies[i] {
+            match inst {
+                Inst::Call { dst, callee, .. } | Inst::CallSpread { dst, callee, .. } => {
+                    for g in known(callee) {
+                        callers[g].insert(i);
+                        taken[g].extend(dst.iter().map(|d| (i, d.0)));
+                    }
+                }
+                Inst::AllocClosure { func, .. } | Inst::AllocClassValue { ctor: func, .. } => elsewhere.extend(index.get(&func.0)),
+                Inst::CallBuiltinStatic { builtin, .. } if builtin.starts_with("arguments.") => { listed.insert(i); }
+                _ => {}
+            }
+        }
+    }
+    // the parameters and results that are looked at, to the fixed point (a function starts with what its own code looks at)
+    let mut observed: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); functions.len()];
+    let mut results = elsewhere;
+    let argument = |g: usize, k: usize, observed: &[BTreeSet<u32>]| -> bool {
+        let f = &functions[g];
+        f.params.get(k).map_or(true, |p| listed.contains(&g) || !unsure[g].contains(&p.0) || observed[g].contains(&p.0) || !f.locals.iter().any(|l| l.id.0 == p.0 && matches!(l.ref_kind, RefKind::Primitive)))
+    };
+    let seen = |i: usize, inst: &Inst, observed: &[BTreeSet<u32>], results: &BTreeSet<usize>| -> Option<Vec<u32>> {
+        match inst {
+            Inst::Call { callee, recv, args, .. } => {
+                let of = known(callee);
+                (!of.is_empty()).then(|| recv.iter().chain(args).enumerate().filter(|(k, _)| of.iter().any(|&g| argument(g, *k, observed))).map(|(_, a)| a.0).collect())
+            }
+            Inst::Return { .. } if !results.contains(&i) => Some(Vec::new()),
+            _ => None,
+        }
+    };
+    let mut check: BTreeSet<usize> = (0..functions.len()).collect();
+    while let Some(i) = check.pop_first() {
+        let now = observed_numeric_locals(&functions[i], &unsure[i], &|inst| seen(i, inst, &observed, &results));
+        if now.len() != observed[i].len() {
+            observed[i] = now;
+            check.extend(&callers[i]);
+        }
+        let numbers = |l: u32| functions[i].locals.iter().any(|x| x.id.0 == l && matches!(x.ref_kind, RefKind::Primitive));
+        for inst in &bodies[i] {
+            let (Inst::Call { dst: Some(dst), callee, .. } | Inst::CallSpread { dst: Some(dst), callee, .. }) = inst else { continue };
+            if observed[i].contains(&dst.0) || !unsure[i].contains(&dst.0) || !numbers(dst.0) {
+                check.extend(known(callee).into_iter().filter(|&g| results.insert(g)));
+            }
+        }
+    }
+    let settled: Vec<BTreeSet<u32>> = (0..functions.len()).map(|i| unsure[i].difference(&observed[i]).copied().collect()).collect();
+    let quiet: BTreeSet<usize> = (0..functions.len()).filter(|&i| !results.contains(&i) && !taken[i].is_empty()).collect();
+    let kept: Vec<BTreeSet<(u32, usize)>> = functions
+        .iter()
+        .enumerate()
+        .map(|(g, f)| (0..f.params.len()).filter(|&k| !argument(g, k, &observed)).map(|k| (f.id.0, k)).collect())
+        .collect();
+    let kept: BTreeSet<(u32, usize)> = kept.into_iter().flatten().collect();
+    drop(bodies);
+    struct Copies<'a> {
+        settled: &'a BTreeSet<u32>,
+        kept: &'a BTreeSet<(u32, usize)>,
+        quiet: bool,
+        next: u32,
+        made: Vec<u32>,
+    }
+    impl Copies<'_> {
+        fn copy(&mut self, of: &mut LocalId, out: &mut Vec<Inst>) {
+            let dst = LocalId(self.next);
+            self.next += 1;
+            self.made.push(dst.0);
+            out.push(Inst::Copy { dst, src: *of });
+            *of = dst;
+        }
+        fn enter(&mut self, body: &mut Vec<Inst>) {
+            let mut out: Vec<Inst> = Vec::with_capacity(body.len());
+            for mut inst in std::mem::take(body) {
+                match &mut inst {
+                    Inst::Call { callee, recv, args, .. } => {
+                        let funcs: Vec<u32> = match callee {
+                            CalleeRef::Direct { func } => vec![func.0],
+                            CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                            _ => Vec::new(),
+                        };
+                        let first = usize::from(recv.is_some());
+                        for (k, a) in args.iter_mut().enumerate() {
+                            if self.settled.contains(&a.0) && !funcs.is_empty() && funcs.iter().all(|&g| self.kept.contains(&(g, k + first))) {
+                                self.copy(a, &mut out);
+                            }
+                        }
+                    }
+                    Inst::Return { src: Some(src) } if self.quiet => self.copy(src, &mut out),
+                    Inst::Loop { cond_body, body, .. } => { self.enter(cond_body); self.enter(body); }
+                    Inst::If { then_body, else_body, .. } => { self.enter(then_body); self.enter(else_body); }
+                    Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                        self.enter(try_body);
+                        self.enter(catch_body);
+                        self.enter(finally_body);
+                    }
+                    _ => {}
+                }
+                out.push(inst);
+            }
+            *body = out;
+        }
+    }
+    let mut made = 0;
+    for (i, f) in functions.iter_mut().enumerate() {
+        let next = f.locals.iter().map(|l| l.id.0 + 1).max().unwrap_or(0);
+        let quiet = quiet.contains(&i) && return_sources(&f.body).0.iter().any(|l| unsure[i].contains(l));
+        let mut copies = Copies { settled: &settled[i], kept: &kept, quiet, next, made: Vec::new() };
+        copies.enter(&mut f.body);
+        made += copies.made.len();
+        f.locals.extend(copies.made.iter().map(|&id| Local {
+            id: LocalId(id),
+            type_id: TypeId(0),
+            ref_kind: RefKind::Primitive,
+            binding: None,
+            name: None,
+            nullable_numeric: false,
+            converted: true,
+            narrowed: false,
+            builtin: false,
+            key_kind: None,
+            ty_kind: None,
+            non_callable: false,
+        }));
+    }
+    if std::env::var("TSAOT_UNSURE_NUMBERS_LOG").is_ok() {
+        eprintln!("[unsure-numbers] {made} copies of numbers that nobody looks at, {} results of functions", quiet.len());
     }
 }
 
@@ -21515,6 +22034,12 @@ pub(crate) fn split_value_entries(program: &mut Program) {
     }
 }
 
+/// The tag (`ClassDef.field_types`) of a number field that can hold undefined.
+const UNSURE_NUMBER: &str = "number?";
+/// The tag of one whose class stores numbers only, while a field of its name can hold undefined elsewhere: an instance can
+/// stand behind the other class's type and be stored into there. An integer slot refuses undefined with a TypeError.
+pub(crate) const STRAY_NUMBER: &str = "number~";
+
 fn unboxed_candidates(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSet<u32> {
     let mut non_numeric: BTreeSet<u32> = BTreeSet::new();
     collect_non_numeric_consts(&f.body, &converted_locals(f), &mut non_numeric);
@@ -21537,7 +22062,8 @@ fn unboxed_candidates(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSe
     // `undefined` is preserved instead of unboxing to NaN. int_local ⊆ unboxed, so
     // this single exclusion also drops it from every fast/int path.
     let maybe_undef = maybe_undef_numeric_locals(f);
-    let needs_box = needs_box_numeric_locals(f, &maybe_undef);
+    let mut needs_box = needs_box_numeric_locals(f, &maybe_undef);
+    coded_numeric_locals(f, &maybe_undef, &needs_box).iter().for_each(|id| { needs_box.remove(id); });
     for id in &needs_box {
         unboxed.remove(id);
     }
@@ -26099,6 +26625,8 @@ fn emit_i64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
+        unsure_numbers: unsure_numbers(f).0,
+        coded_numbers: unsure_numbers(f).1,
         converted: converted_locals(f),
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
         cached_read: std::cell::Cell::new(false),
@@ -26375,6 +26903,8 @@ fn emit_f64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
+        unsure_numbers: unsure_numbers(f).0,
+        coded_numbers: unsure_numbers(f).1,
         converted: converted_locals(f),
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
         cached_read: std::cell::Cell::new(false),
@@ -26592,6 +27122,8 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            unsure_numbers: unsure_numbers(f).0,
+            coded_numbers: unsure_numbers(f).1,
             converted: converted_locals(f),
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
             cached_read: std::cell::Cell::new(false),
@@ -26696,6 +27228,8 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            unsure_numbers: unsure_numbers(f).0,
+            coded_numbers: unsure_numbers(f).1,
             converted: converted_locals(f),
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
             cached_read: std::cell::Cell::new(false),
@@ -26800,6 +27334,8 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            unsure_numbers: unsure_numbers(f).0,
+            coded_numbers: unsure_numbers(f).1,
             converted: converted_locals(f),
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
             cached_read: std::cell::Cell::new(false),
@@ -27188,6 +27724,8 @@ fn emit_function(
     }
 
     let mut ctx = Ctx {
+        unsure_numbers: unsure_numbers(f).0,
+        coded_numbers: unsure_numbers(f).1,
         converted: converted_locals(f),
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
         cached_read: std::cell::Cell::new(false),
@@ -29530,13 +30068,13 @@ fn field_struct(c: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> Strin
 // Values recorded in ts_class_field.numeric. A descriptor tells the runtime the
 // width even when generated units use the unpacked layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldKind { Boxed = 0, Double = 1, Int32 = 2, Integer = 3, Compact = 4, WideInt32 = 5, CompactObject = 6 }
+enum FieldKind { Boxed = 0, Double = 1, Int32 = 2, Integer = 3, Compact = 4, WideInt32 = 5, Number = 6, CompactObject = 7 }
 
 impl FieldKind {
     fn c_type(self) -> &'static str {
         match self {
             Self::Boxed => "tsv",
-            Self::Double => "double",
+            Self::Double | Self::Number => "double",
             Self::Int32 => "int32_t",
             Self::Integer | Self::WideInt32 => "long long",
             Self::Compact | Self::CompactObject => "ts_cref",
@@ -29548,7 +30086,8 @@ impl FieldKind {
     fn integer(self) -> bool {
         matches!(self, Self::Int32 | Self::Integer | Self::WideInt32)
     }
-    /// The slot holds a value, whole or as a compact reference; the others hold a number.
+    /// The slot holds a value, whole or as a compact reference; the others hold a number (`Number`: or undefined, as a
+    /// NaN that says so: ts_rt.h `ts_slot_value`).
     fn holds_value(self) -> bool {
         matches!(self, Self::Boxed | Self::Compact | Self::CompactObject)
     }
@@ -29595,11 +30134,12 @@ fn declared_field_kind(c: &ClassDef, field: u32) -> FieldKind {
         Some("int32") if int_fields_enabled() => {
             if pack_structs_enabled() { FieldKind::Int32 } else { FieldKind::WideInt32 }
         }
-        Some("number") if int_fields_enabled() && int32_store_field(c.id.0, field) => {
+        Some("number" | STRAY_NUMBER) if int_fields_enabled() && int32_store_field(c.id.0, field) => {
             if pack_structs_enabled() { FieldKind::Int32 } else { FieldKind::WideInt32 }
         }
-        Some("number") if int_fields_enabled() && int_store_field(c.id.0, field) => FieldKind::Integer,
+        Some("number" | STRAY_NUMBER) if int_fields_enabled() && int_store_field(c.id.0, field) => FieldKind::Integer,
         Some("number" | "int32") => FieldKind::Double,
+        Some(UNSURE_NUMBER | STRAY_NUMBER) => FieldKind::Number,
         _ if c.compact_fields.contains(&field) => {
             if COMPACT_OBJECTS.read().unwrap().contains(&(c.id.0, field)) { FieldKind::CompactObject } else { FieldKind::Compact }
         }
@@ -29651,7 +30191,7 @@ fn infer_int_store_fields(program: &Program, indirect: &BTreeSet<u32>) -> BTreeS
             continue;
         }
         for f in &c.own_fields {
-            if c.field_types.get(&f.0.to_string()).map(|t| t == "number").unwrap_or(false)
+            if c.field_types.get(&f.0.to_string()).map(|t| t == "number" || t == STRAY_NUMBER).unwrap_or(false)
                 && declaring_class(c.id.0, f.0, &classes) == Some(c.id.0)
             {
                 cands.insert((c.id.0, f.0));
@@ -40582,8 +41122,12 @@ fn emit_cand_load_open(s: &mut String, ctx: &Ctx, dst: u32, obj: u32, field: u32
             } else {
                 s.push_str(&ctx.set_num_nonnan(dst, &format!("(double){}", st)));
             }
-        } else if kind == FieldKind::Double {
+        } else if kind == FieldKind::Double && ctx.coded_numbers.contains(&dst) {
+            s.push_str(&ctx.set_num(dst, &format!("ts_settled({st})")));
+        } else if kind == FieldKind::Double || (kind == FieldKind::Number && ctx.unboxed.contains(&dst)) {
             s.push_str(&ctx.set_num(dst, &st));
+        } else if kind == FieldKind::Number {
+            s.push_str(&ctx.set_val(dst, &format!("ts_slot_value({st})")));
         } else {
             s.push_str(&ctx.set_val(dst, &kind.value_of(st)));
         }
@@ -40598,6 +41142,9 @@ fn field_store_value(ctx: &Ctx, kind: FieldKind, field: u32, src: u32) -> String
         FieldKind::Compact => format!("ts_cref_of_k({}, {field}u)", ctx.val(src)),
         FieldKind::CompactObject => format!("ts_cref_of_object_k({}, {field}u)", ctx.val(src)),
         FieldKind::Double => ctx.num(src),
+        // (what is raw was computed: a NaN of arithmetic on undefined is not undefined)
+        FieldKind::Number if ctx.unboxed.contains(&src) && !ctx.int_local.contains(&src) => format!("ts_settled({})", ctx.num(src)),
+        FieldKind::Number => ctx.num(src),
         FieldKind::Integer if ctx.int_local.contains(&src) => format!("d{src}"),
         FieldKind::Integer => format!("ts_int_field_value_k({}, {field}u)", ctx.num(src)),
         FieldKind::Int32 | FieldKind::WideInt32 if ctx.narrow.contains(&src) || ctx.signed_int32_defs.contains(&src)
@@ -40645,7 +41192,7 @@ fn emit_cand_store_open(s: &mut String, ctx: &Ctx, obj: u32, field: u32, src: u3
         let tctx = TmplCtx::new()
             .bool("is_else", open)
             .str("cond", &cond)
-            .bool("check_num", !kind.holds_value() && src_boxed)
+            .bool("check_num", !kind.holds_value() && kind != FieldKind::Number && src_boxed)
             .str("src", &src_name)
             .bool("check_frozen", frozen_tests_on() && !elided_nf)
             .bool("proof_unfrozen", elided_nf && proof_check_enabled())
@@ -41069,7 +41616,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         if !boxed.is_empty() {
                             let inits: Vec<String> = boxed
                                 .iter()
-                                .map(|f| format!("(({}*)&sobj{})->f{} = TS_UNDEFINED;", field_struct(c.0, *f, ctx.classes), dst.0, f))
+                                .map(|f| format!("(({}*)&sobj{})->f{} = {};", field_struct(c.0, *f, ctx.classes), dst.0, f,
+                                    undefined_of(field_kind(c.0, *f, ctx.classes)).unwrap_or("TS_UNDEFINED")))
                                 .collect();
                             let _ = writeln!(s, "  {}", inits.join(" "));
                         }
@@ -41131,7 +41679,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         if !boxed.is_empty() {
                             let inits: Vec<String> = boxed
                                 .iter()
-                                .map(|f| format!("(({}*)hobj{})->f{} = TS_UNDEFINED;", field_struct(c.0, *f, ctx.classes), dst.0, f))
+                                .map(|f| format!("(({}*)hobj{})->f{} = {};", field_struct(c.0, *f, ctx.classes), dst.0, f,
+                                    undefined_of(field_kind(c.0, *f, ctx.classes)).unwrap_or("TS_UNDEFINED")))
                                 .collect();
                             let _ = writeln!(s, "  {}", inits.join(" "));
                         }
@@ -43981,8 +44530,10 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
             if ctx.int32_use.contains(&dst.0) && ctx.int32_use.contains(&src.0) {
                 let _ = writeln!(s, "  d{} = d{};", dst.0, src.0);
             } else if ctx.unboxed.contains(&dst.0) {
-                let number = boxed_sum_as_number(s, src.0, ctx).unwrap_or_else(|| ctx.num(src.0));
-                s.push_str(&ctx.set_num(dst.0, &number));
+                let computed = boxed_sum_as_number(s, src.0, ctx);
+                let settle = ctx.coded_numbers.contains(&dst.0) && (computed.is_some() || (ctx.unboxed.contains(&src.0) && !ctx.coded_numbers.contains(&src.0)));
+                let number = computed.unwrap_or_else(|| ctx.num(src.0));
+                s.push_str(&ctx.set_num(dst.0, &if settle { format!("ts_settled({number})") } else { number }));
             } else if ctx.converted.contains(&dst.0) {
                 s.push_str(&ctx.set_val(dst.0, &format!("ts_num({})", ctx.numc(src.0))));
             } else {
@@ -44091,14 +44642,24 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         format!("(({test}) ? {value} : {direct})")
                     };
                     let kind = field_kind(c, field.0, ctx.classes);
-                    if kind.integer() {
+                    let raw = ctx.unboxed.contains(&dst.0) || ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0);
+                    // (into a boxed local the failing side's value goes as it is: an object literal's undefined)
+                    if !raw && kind.integer() {
+                        s.push_str(&ctx.set_val(dst.0, &guarded(format!("{}((double){st})", nonnan_boxer()), "")));
+                    } else if !raw && kind == FieldKind::Double {
+                        s.push_str(&ctx.set_val(dst.0, &guarded(format!("ts_num({st})"), "")));
+                    } else if kind.integer() {
                         if ctx.int_local.contains(&dst.0) {
                             s.push_str(&ctx.set_int_or_num(dst.0, &guarded(st, "(long long)ts_to_num")));
                         } else {
                             s.push_str(&ctx.set_num(dst.0, &guarded(format!("(double){st}"), "ts_to_num")));
                         }
-                    } else if kind == FieldKind::Double {
+                    } else if kind == FieldKind::Double && ctx.coded_numbers.contains(&dst.0) {
+                        s.push_str(&ctx.set_num(dst.0, &guarded(format!("ts_settled({st})"), "ts_to_num")));
+                    } else if kind == FieldKind::Double || (kind == FieldKind::Number && ctx.unboxed.contains(&dst.0)) {
                         s.push_str(&ctx.set_num(dst.0, &guarded(st, "ts_to_num")));
+                    } else if kind == FieldKind::Number {
+                        s.push_str(&ctx.set_val(dst.0, &guarded(format!("ts_slot_value({st})"), "")));
                     } else {
                         s.push_str(&ctx.set_val(dst.0, &guarded(kind.value_of(st), "")));
                     }
@@ -45948,6 +46509,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 "===" => {
                     if let Some((x, lit, _)) = ctx.typeof_fusion.fused.get(&(dst.0, lhs.0, rhs.0)) {
                         typeof_test_expr(lit, &ctx.val(*x))
+                    } else if both_unboxed && ctx.coded_numbers.contains(&lhs.0) && ctx.coded_numbers.contains(&rhs.0) {
+                        format!("ts_slot_eq({}, {})", ctx.num(lhs.0), ctx.num(rhs.0))
                     } else if both_unboxed {
                         format!("({} == {})", l, r)
                     } else if let Some((x, t)) = ctx.tag_eq_operands(lhs.0, rhs.0) {
@@ -45978,7 +46541,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         }
                         format!("ts_eq_str({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else {
-                        format!("ts_strict_eq({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
+                        let eq = if ctx.unsure_numbers.contains(&lhs.0) && ctx.unsure_numbers.contains(&rhs.0) { "ts_number_eq" } else { "ts_strict_eq" };
+                        format!("{eq}({}, {})", ctx.val(lhs.0), ctx.val(rhs.0))
                     }
                 }
                 "==" => {
@@ -45997,6 +46561,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 "!==" => {
                     if let Some((x, lit, _)) = ctx.typeof_fusion.fused.get(&(dst.0, lhs.0, rhs.0)) {
                         format!("(!{})", typeof_test_expr(lit, &ctx.val(*x)))
+                    } else if both_unboxed && ctx.coded_numbers.contains(&lhs.0) && ctx.coded_numbers.contains(&rhs.0) {
+                        format!("(!ts_slot_eq({}, {}))", ctx.num(lhs.0), ctx.num(rhs.0))
                     } else if both_unboxed {
                         format!("({} != {})", l, r)
                     } else if let Some((x, t)) = ctx.tag_eq_operands(lhs.0, rhs.0) {
@@ -46024,7 +46590,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         }
                         format!("(!ts_eq_str({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))
                     } else {
-                        format!("(!ts_strict_eq({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))
+                        let eq = if ctx.unsure_numbers.contains(&lhs.0) && ctx.unsure_numbers.contains(&rhs.0) { "ts_number_eq" } else { "ts_strict_eq" };
+                        format!("(!{eq}({}, {}))", ctx.val(lhs.0), ctx.val(rhs.0))
                     }
                 }
                 "!=" => {

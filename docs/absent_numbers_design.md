@@ -23,23 +23,95 @@ observes it. Session 381 makes that hold for the whole program.
 
 `mark_unsure_numbers` (emit_c.rs) sets `Local.nullable_numeric` on every local that such a value can reach:
 
-- the result of a call whose function can hand one back, over the call graph; the result of a call that is not resolved,
-  of an `await` and of a `yield` (they come boxed as it is);
+- the result of a call whose function can hand one back, over the call graph; the result of a call of a value, of an
+  `await` and of a `yield` (they come boxed as it is). A method found by its name has the results of the program's methods
+  of that name, unless an object can carry a function of the name itself (the program stores or spells it) or a built-in
+  object has a method of it;
+- the loads of a module's variable that one is stored in, or that nothing is stored in;
 - the parameter that a resolved call gives one to;
-- the loads of a field, or of a captured variable, that one is stored in. Such a field is no raw double in the object
-  either: its `number` tag is taken off the class (`field_types`), so its slot holds a value;
+- the loads of a field, or of a captured variable, that one is stored in: the loads through the class that holds it, those
+  through a type that names no class, and those of every class whose type the object can stand behind ("What stands behind a
+  class type" below). What the object holds is below too;
 - the parameters of a closure: a value is called with anything;
 - the parameters of a method or a constructor, where a call by the method's name or a `new` of a class value gives it an
   unsure argument or too few, or where the method is read as a value. Not always, as for a closure: a constructor that
-  stores its numbers is hot, and a boxed parameter costs it a write barrier per field.
+  stores its numbers is hot, and a boxed parameter costs it a write barrier per field;
+- the loads of the property that a getter answers, where the object that has the getter can stand.
 
-It runs twice, before the scalar replacement (which takes a field's representation for the local that replaces it) and
-after it (whose inlining makes locals). An unused closure is pruned first: every function declaration makes one.
+A method's call by its name enters the methods of what can stand behind the receiver's class, where the receiver has one.
+`new Timeout(...)` of a class made at run time (docs/dynamic_classes_design.md) enters that class (`NewDynamic.dynamic_class`),
+where a `new` of a value can enter every class that is a value; what such a class extends is given an array by its `super(...)`.
+A prototype of a class made at run time that extends nothing is an object literal's equal: none of the program's classes has it
+behind it. So is an array, a Map or another container of the library (`Local.builtin`): `list.length = n` and `bytes.set(a, i)`
+say nothing of a class of the program that has a `length` or a `set`.
+
+It runs before the scalar replacement, which takes a field's representation for the local that replaces it and copies the
+marks into what it inlines. An unused closure is pruned first: every function declaration makes one.
+
+## What stands behind a class type
+
+TypeScript's types are structural: `const p: P = { x: d.zz }` is a P where P declares `x` alone, and so is an instance of an
+unrelated class that has an `x`. The first versions took a store of undefined into one `id` for every `id` of the program,
+which was right and boxed the hot fields of tsc-ts for a literal that no function of theirs ever sees.
+
+The exporter already follows what flows into a class type (`scanStructuralFlows`, docs/closed_receivers_design.md): an object
+literal, another class's instance, an interface's value, an `any`. Where nothing does, `ClassDef.closed_type`, the class's
+instances and its subclasses' are all there is behind it. Where something does, another class's instance can be it if it has
+every member the type asks for (`ClassDef.required_members`: those that are not optional, and "#" where one is private or
+protected). A store through one class type marks the loads through every type that an object behind the first can stand
+behind: `put(p: P)` stores undefined into a Q, and `q.x` reads it.
+
+What a cast claims to be an instance and its own type does not say (`{} as C`, `JSON.parse(s) as C`, `load<C>(s)`) can lack a
+member, so every number field of such a class is one without a value.
+
+A field typed as an enum has a four-byte slot that refuses undefined with a TypeError, so a store into one marks nothing.
 
 A function that is called directly and is a value too (`fib(38)`, `[10, 20].map(fib)`) would lose its raw parameters. Where they
 would be boxed it gets a clone for the value (`split_value_entries`), and its direct calls stay as they are.
 
+## What ends it
+
 `+x`, and the old value of `x++`, are ToNumber: a copy into a `Local.converted` ends the mark.
+
+A value that the program asked is what the answer says: `const hit = m.get(k); if (hit !== undefined) f(hit)` hands f a number.
+The exporter copies such a read into a local of its own (`Local.narrowed`), which is no source, where TypeScript's flow analysis has
+a number for the identifier, its declaration has more, and nothing in the file writes the variable again. A variable that is
+written again stays unsure, since the analysis does not follow a write by a closure that is called between the question and the
+read; so does a property. A parameter with a default (`k = 0`) is a number where the default is one whatever the types say
+(`isCertainNumber`; `n = d.missing` is not). What `a ?? b` and `a || b` keep of `a` is a number too.
+
+## Who looks
+
+A mark costs where something looks at the value, and the first versions took every call for a look: `f(d.zz)` boxed the argument
+though f only counts with it. `settle_unobserved_numbers` goes the way back. It starts at the uses that tell undefined from
+NaN (`observed_numeric_locals`: a comparison with a number that can be undefined too, a store, a string, a call that is not
+resolved) and follows a parameter to the arguments of the calls that enter the function, and a result to the callers' locals. An
+argument that the other side only counts with is copied into a local that is a number (`Local.converted`), and so is a result
+that every caller only counts with, where nothing but resolved calls enters the function; both stay raw. A field is always
+looked at: something can read an object by its keys.
+
+`a === b` of two such numbers asks for two numbers first and compares their doubles (`ts_number_eq`); a string's content is out of
+line. Where both were read from fields and nothing else looks at them they are not boxed at all: they stay the slots' doubles
+(`coded_numeric_locals`), and the comparison is the doubles', with a look at the bits only where one is a NaN (`ts_slot_eq`).
+
+## The field that can hold one
+
+The first version made such a field a boxed one. tsc-ts has 298 of them among its 823 number fields (`pos`, `end`, `flags`,
+`id`: their values come out of maps and of parameters that are not always given), and it took 19% more instructions and
+10% more memory: every store ran the write barrier, and every one of the slots was traced.
+
+The slot stays eight bytes that hold a double, of a kind of its own (`FieldKind::Number`, `TS_FIELD_NUMBER`). A number's
+word is its double's bits xor a constant, so the double whose word is undefined's is a NaN: undefined is stored as that NaN, and
+no other than it has those bits as long as every NaN that arithmetic makes is stored as the canonical one (`ts_settled`). So
+
+- a store of a boxed value puts its double in as it is (`ts_to_num`), a store of a computed one settles it;
+- a load that nothing observes reads the double, NaN where the value is undefined, as ToNumber says;
+- an observed load is `ts_slot_value`: a number, or the immediate (undefined, null, a boolean, a short string) whose word it is.
+  A reference's word is never handed back from it, so the slot needs no barrier and the collector passes it over.
+
+A field of a class whose own stores are all numbers, but whose name another class's instance or a literal holds undefined
+by, has the same slot (`STRAY_NUMBER`), except where every store of it is an integer: that slot stays an integer's
+(`docs/int32_fields_design.md`), and a store of undefined into it through the other type is a TypeError there, as before.
 
 ## What an observer costs
 
@@ -51,8 +123,12 @@ changes; 16 of the 102 programs in `benchmarks/` do, by a dozen lines.
 
 - A value of another kind behind the type (`"5" as any` in a number) is kept where it is observed, but arithmetic that is
   compiled raw reads NaN for a string and for null: `n + 1` is NaN or 6 where V8 says "51".
-- A method called by a computed key with too few arguments (`o[k]()`), a field stored by a computed key: not seen.
-- A field that a method reads in the constructor before the constructor assigns it is 0 where it is a raw double.
+- A method called by a computed key with too few arguments (`o[k]()`), a field stored by a computed key, `Object.assign` or
+  `Reflect.set` through `any`: not seen, the number is NaN there.
+- A field that a method reads in the constructor before the constructor assigns it is 0 where nothing gives the field, or
+  another of its name, a value that is not there.
 
-`TSAOT_UNSURE_NUMBERS=0` takes the types' word, `TSAOT_VALUE_ENTRIES=0` makes no clones, `TSAOT_UNSURE_NUMBERS_LOG=1` prints the
-counts. Fixtures: `tests/conformance/exhaustive/numbers/absent_*.ts`; random programs: `scripts/fuzz/run.sh absent`.
+`TSAOT_UNSURE_NUMBERS=0` takes the types' word, `TSAOT_UNSURE_NUMBERS_LOADS=class` marks the loads of the class alone,
+`TSAOT_UNSURE_NUMBERS_DEMAND=0` takes every call for a look,
+`TSAOT_VALUE_ENTRIES=0` makes no clones: for measurements. `TSAOT_UNSURE_NUMBERS_LOG=1` prints the counts and, for each
+field, the first store that can give it such a value. Fixtures: `tests/conformance/exhaustive/numbers/absent_*.ts`; random programs: `scripts/fuzz/run.sh absent`.

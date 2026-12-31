@@ -242,6 +242,12 @@ pub struct ClassDef {
     /// the constructor (undefined until then).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unset_fields: Vec<u32>,
+    /// Nothing but the class's instances stands behind its type: the exporter saw no other value flow into it. Where one does, the
+    /// names that an object must have to be assignable to the type (None: not known), "#" where only an instance has them.
+    #[serde(default)]
+    pub closed_type: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_members: Option<Vec<String>>,
     /// Diagnostic: why the class was demoted to unstable (empty if stable).
     #[serde(default)]
     pub reasons: Vec<String>,
@@ -581,6 +587,13 @@ pub struct Local {
     /// holds a number even where x is undefined after all.
     #[serde(default, skip_serializing_if = "is_false")]
     pub converted: bool,
+    /// What was read here of a value that need not be a number is one: the frontend's flow analysis says so of a variable that
+    /// is never written again, or it is what `??` and `||` keep.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub narrowed: bool,
+    /// An array, a Map, a string or another of the library's values, by the frontend's types: no instance of `Program.classes`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub builtin: bool,
     /// The kind of key the frontend's checker types this local as where it is
     /// a collection key: "string" (a string type, nullable or not) or
     /// "reference" (object, array or function types, nullable or not). A hint
@@ -736,6 +749,9 @@ pub enum Inst {
         args: Vec<LocalId>,
         #[serde(default)]
         poly: bool,
+        /// The callee is a class made at run time (docs/dynamic_classes_design.md), none of `Program.classes`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        dynamic_class: bool,
     },
     /// Index-insensitive: all elements collapse to one element node.
     LoadElem {

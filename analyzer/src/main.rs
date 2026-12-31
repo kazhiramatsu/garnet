@@ -92,7 +92,6 @@ fn main() {
         emit_c::mark_unsure_numbers(&mut prog);
         sroa::run_sroa(&mut prog, &res);
         emit_c::prune_unused_closures(&mut prog);
-        emit_c::mark_unsure_numbers(&mut prog);
         report_phase(timings, &mut phase_started, "sroa");
     }
     match mode {

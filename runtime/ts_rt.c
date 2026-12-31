@@ -19968,6 +19968,7 @@ tsv ts_construct(tsv ctorv, tsv* args, int n){
     char* base = (char*)ts_obj_ptr(inst);
     for (int i = 0; i < g_class_nfields[cid]; i++){
       if (!cf[i].numeric) *(tsv*)(base + cf[i].offset) = TS_UNDEFINED;
+      else if (cf[i].numeric == TS_FIELD_NUMBER){ double d = ts_to_num(TS_UNDEFINED); memcpy(base + cf[i].offset, &d, sizeof d); }
       else memset(base + cf[i].offset, 0, ts_class_field_width(cf[i].numeric));
     }
   }
@@ -20335,7 +20336,7 @@ static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_ke
     case TS_FIELD_INT32: { int32_t i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_INTEGER: { long long i = ts_int_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_WIDE_INT32: { long long i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
-    case TS_FIELD_DOUBLE: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
+    case TS_FIELD_DOUBLE: case TS_FIELD_NUMBER: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
     case TS_FIELD_COMPACT: {
       if (TS_RT_UNLIKELY(g_fact_fields)){
         int level = fact_level_of(o, key);

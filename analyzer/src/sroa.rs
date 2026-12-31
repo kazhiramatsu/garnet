@@ -36,7 +36,7 @@ pub fn run_sroa(program: &mut Program, result: &EscapeResult) {
         .flat_map(|c| {
             c.field_types
                 .iter()
-                .filter(|(_, t)| t.as_str() == "number" || t.as_str() == "int32")
+                .filter(|(_, t)| t.as_str() == "number" || t.as_str() == "int32" || t.as_str() == crate::emit_c::STRAY_NUMBER)
                 .filter_map(|(k, _)| k.parse::<u32>().ok().map(|fid| (c.id.0, fid)))
         })
         .collect();
@@ -270,6 +270,8 @@ fn fresh(next: &mut u32, new_locals: &mut Vec<Local>, reference: bool) -> u32 {
         name: None,
         nullable_numeric: false,
         converted: false,
+        narrowed: false,
+        builtin: false,
         key_kind: None,
         ty_kind: None,
         non_callable: false,
@@ -3130,7 +3132,7 @@ fn inline_free_fn(
         let nl = fresh(next, new_locals, !matches!(l.ref_kind, RefKind::Primitive));
         // (a number that may be undefined is one in the caller's body too)
         let made = new_locals.last_mut().unwrap();
-        (made.nullable_numeric, made.converted) = (l.nullable_numeric, l.converted);
+        (made.nullable_numeric, made.converted, made.narrowed) = (l.nullable_numeric, l.converted, l.narrowed);
         subst.insert(l.id.0, nl);
     }
     let m = |id: LocalId| -> LocalId { LocalId(*subst.get(&id.0).unwrap_or(&id.0)) };
@@ -3307,7 +3309,7 @@ fn inline_callee(
         let nl = fresh(next, new_locals, !matches!(l.ref_kind, RefKind::Primitive));
         // (a number that may be undefined is one in the caller's body too)
         let made = new_locals.last_mut().unwrap();
-        (made.nullable_numeric, made.converted) = (l.nullable_numeric, l.converted);
+        (made.nullable_numeric, made.converted, made.narrowed) = (l.nullable_numeric, l.converted, l.narrowed);
         subst.insert(l.id.0, nl);
     }
     let cx = InlineCx {
@@ -3659,11 +3661,13 @@ pub(crate) fn remap_inst_operands(inst: &Inst, m: &dyn Fn(LocalId) -> LocalId) -
             callee,
             args,
             poly,
+            dynamic_class,
         } => Inst::NewDynamic {
             dst: m(*dst),
             callee: m(*callee),
             args: args.iter().map(|a| m(*a)).collect(),
             poly: *poly,
+            dynamic_class: *dynamic_class,
         },
         // allocations
         Inst::AllocObject {
