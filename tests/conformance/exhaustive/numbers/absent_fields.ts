@@ -3,8 +3,8 @@
   const d: Record<string, number> = { a: 1, b: 2 };
   class P {
     x: number;
-    y = 0;
-    constructor(x: number) { this.x = x; }
+    y: number;
+    constructor(x: number) { this.x = x; this.y = 0; }
     add(o: P): P { return new P(this.x + o.x); }
     get gx(): number { return this.x; }
     set sx(v: number) { this.x = v; }

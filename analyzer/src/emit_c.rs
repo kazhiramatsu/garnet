@@ -2517,6 +2517,8 @@ struct Ctx<'a> {
     /// The last field read emitted is one through a site's cache and nothing else (emit_read_run).
     cached_read: std::cell::Cell<bool>,
     bool_params: BTreeSet<u32>,
+    /// Locals a copy into which is ToNumber (`Local.converted`).
+    converted: BTreeSet<u32>,
     unboxed: BTreeSet<u32>,
     int_local: BTreeSet<u32>, // unboxed locals proven safe to store as int64_t
     /// Unboxed doubles whose every use is a bitwise operand (or a copy into
@@ -21083,6 +21085,10 @@ fn drop_reassigned_classes(body: &[Inst], params: &BTreeSet<u32>, local_class: &
 // users `numc`-unbox it (NaN, still correct) and observers read the boxed value
 // (undefined preserved). Boxing is the conservative/correct direction.
 
+fn converted_locals(f: &Function) -> BTreeSet<u32> {
+    f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect()
+}
+
 /// Locals that may hold `undefined` despite a numeric (Primitive) type: dsts of
 /// `LoadIndex`/`LoadFieldDynamic`, plus anything `Copy`d from such (the only
 /// value-preserving edge — BinOp/UnOp/Call produce a definite number/NaN).
@@ -21099,7 +21105,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
         .filter(|l| matches!(l.ref_kind, RefKind::Reference))
         .map(|l| l.id.0)
         .collect();
-    let converted: BTreeSet<u32> = f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect();
+    let converted = converted_locals(f);
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
     let mut set: BTreeSet<u32> = BTreeSet::new();
@@ -21159,13 +21165,13 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
         .filter(|l| matches!(l.ref_kind, RefKind::Primitive))
         .map(|l| l.id.0)
         .collect();
-    let converted: BTreeSet<u32> = f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect();
+    let converted = converted_locals(f);
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
     // a local that holds a number whatever happens: typed as one, never a constant of another kind,
     // and not one of the values that may be `undefined`
     let mut non_numeric: BTreeSet<u32> = BTreeSet::new();
-    collect_non_numeric_consts(&f.body, &mut non_numeric);
+    collect_non_numeric_consts(&f.body, &converted_locals(f), &mut non_numeric);
     let definite_number = |id: u32| prim.contains(&id) && !maybe_undef.contains(&id) && !non_numeric.contains(&id);
     let mut nb: BTreeSet<u32> = BTreeSet::new();
     let obs = |id: u32, nb: &mut BTreeSet<u32>| {
@@ -21476,6 +21482,14 @@ pub(crate) fn split_value_entries(program: &mut Program) {
                         *func = FunctionId(g);
                     }
                 }
+                // (`new.target` is left for the code of the value: the clone's, and the function's that a site which knows
+                //  the value calls directly)
+                Inst::CallBuiltinStatic { builtin, .. } => {
+                    let id = builtin.strip_prefix("newtarget.take:").and_then(|id| id.parse::<u32>().ok());
+                    if let Some(g) = id.and_then(|id| clone_of.get(&id)) {
+                        *builtin = format!("newtarget.take:{g}");
+                    }
+                }
                 Inst::Loop { cond_body, body, .. } => { enter(cond_body, clone_of); enter(body, clone_of); }
                 Inst::If { then_body, else_body, .. } => { enter(then_body, clone_of); enter(else_body, clone_of); }
                 Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
@@ -21503,7 +21517,7 @@ pub(crate) fn split_value_entries(program: &mut Program) {
 
 fn unboxed_candidates(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSet<u32> {
     let mut non_numeric: BTreeSet<u32> = BTreeSet::new();
-    collect_non_numeric_consts(&f.body, &mut non_numeric);
+    collect_non_numeric_consts(&f.body, &converted_locals(f), &mut non_numeric);
     let mut unboxed: BTreeSet<u32> = f
         .locals
         .iter()
@@ -26085,6 +26099,7 @@ fn emit_i64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
+        converted: converted_locals(f),
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
         cached_read: std::cell::Cell::new(false),
         bool_params: BTreeSet::new(),
@@ -26360,6 +26375,7 @@ fn emit_f64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
+        converted: converted_locals(f),
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
         cached_read: std::cell::Cell::new(false),
         bool_params: BTreeSet::new(),
@@ -26576,6 +26592,7 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            converted: converted_locals(f),
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
             cached_read: std::cell::Cell::new(false),
             bool_params: BTreeSet::new(),
@@ -26679,6 +26696,7 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            converted: converted_locals(f),
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
             cached_read: std::cell::Cell::new(false),
             bool_params: BTreeSet::new(),
@@ -26782,6 +26800,7 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
+            converted: converted_locals(f),
             use_pic: std::cell::Cell::new(pic_everywhere(f)),
             cached_read: std::cell::Cell::new(false),
             bool_params: BTreeSet::new(),
@@ -27169,6 +27188,7 @@ fn emit_function(
     }
 
     let mut ctx = Ctx {
+        converted: converted_locals(f),
         use_pic: std::cell::Cell::new(pic_everywhere(f)),
         cached_read: std::cell::Cell::new(false),
         bool_params,
@@ -29305,10 +29325,10 @@ fn dead_undef_consts(body: &[Inst]) -> BTreeSet<usize> {
 
 /// Locals that ever hold a non-numeric value (undef/null/bool/string const, or a
 /// typeof result) cannot use the unboxed `double` representation; keep them boxed
-/// `tsv`. Propagates through copies.
-fn collect_non_numeric_consts(body: &[Inst], out: &mut BTreeSet<u32>) {
+/// `tsv`. Propagates through copies, but for one that is ToNumber.
+fn collect_non_numeric_consts(body: &[Inst], converted: &BTreeSet<u32>, out: &mut BTreeSet<u32>) {
     let dead_undef = dead_undef_consts(body);
-    fn walk(body: &[Inst], dead_undef: &BTreeSet<usize>, out: &mut BTreeSet<u32>) {
+    fn walk(body: &[Inst], dead_undef: &BTreeSet<usize>, converted: &BTreeSet<u32>, out: &mut BTreeSet<u32>) {
         for inst in body {
             match inst {
                 Inst::Const { dst, value } => {
@@ -29339,23 +29359,23 @@ fn collect_non_numeric_consts(body: &[Inst], out: &mut BTreeSet<u32>) {
                     out.insert(operand.0);
                 }
                 Inst::Copy { dst, src } => {
-                    if out.contains(&src.0) {
+                    if out.contains(&src.0) && !converted.contains(&dst.0) {
                         out.insert(dst.0);
                     }
                 }
                 Inst::Loop {
                     cond_body, body, ..
                 } => {
-                    walk(cond_body, dead_undef, out);
-                    walk(body, dead_undef, out);
+                    walk(cond_body, dead_undef, converted, out);
+                    walk(body, dead_undef, converted, out);
                 }
                 Inst::If {
                     then_body,
                     else_body,
                     ..
                 } => {
-                    walk(then_body, dead_undef, out);
-                    walk(else_body, dead_undef, out);
+                    walk(then_body, dead_undef, converted, out);
+                    walk(else_body, dead_undef, converted, out);
                 }
                 Inst::TryCatch {
                     try_body,
@@ -29363,15 +29383,15 @@ fn collect_non_numeric_consts(body: &[Inst], out: &mut BTreeSet<u32>) {
                     finally_body,
                     ..
                 } => {
-                    walk(try_body, dead_undef, out);
-                    walk(catch_body, dead_undef, out);
-                    walk(finally_body, dead_undef, out);
+                    walk(try_body, dead_undef, converted, out);
+                    walk(catch_body, dead_undef, converted, out);
+                    walk(finally_body, dead_undef, converted, out);
                 }
                 _ => {}
             }
         }
     }
-    walk(body, &dead_undef, out);
+    walk(body, &dead_undef, converted, out);
 }
 
 /// Is (class `c`, field `field`) a monomorphized numeric (unboxed double) field?
@@ -43963,6 +43983,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
             } else if ctx.unboxed.contains(&dst.0) {
                 let number = boxed_sum_as_number(s, src.0, ctx).unwrap_or_else(|| ctx.num(src.0));
                 s.push_str(&ctx.set_num(dst.0, &number));
+            } else if ctx.converted.contains(&dst.0) {
+                s.push_str(&ctx.set_val(dst.0, &format!("ts_num({})", ctx.numc(src.0))));
             } else {
                 s.push_str(&ctx.set_val(dst.0, &ctx.val(src.0)));
             }
