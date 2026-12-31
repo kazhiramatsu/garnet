@@ -2511,7 +2511,9 @@ struct ScalarStringSlice {
 }
 
 struct Ctx<'a> {
-    use_pic: bool,
+    /// Property sites have a cache here: every site of a function, a loop's alone in the module
+    /// initialization, whose other code runs once (pic_everywhere, emit_with_loop_pics).
+    use_pic: std::cell::Cell<bool>,
     bool_params: BTreeSet<u32>,
     unboxed: BTreeSet<u32>,
     int_local: BTreeSet<u32>, // unboxed locals proven safe to store as int64_t
@@ -3083,6 +3085,29 @@ impl<'a> Ctx<'a> {
     fn current_loop_path(&self) -> LoopPath {
         LoopPath(self.emit_path.borrow().clone())
     }
+}
+
+/// Whether every property site of a function has a cache. The module initialization runs once: a cache at each of its
+/// sites is text and data without a second read to pay for them. Its loops are another matter (emit_with_loop_pics);
+/// an async one's are cut into the states of its machine, so there it is every site when the function has a loop.
+fn pic_everywhere(f: &Function) -> bool {
+    prop_pic_enabled() && (f.name.as_deref() != Some("__module_init") || (f.is_async && body_has_loop(&f.body)))
+}
+fn body_has_loop(body: &[Inst]) -> bool {
+    body.iter().any(|i| match i {
+        Inst::Loop { .. } => true,
+        Inst::If { then_body, else_body, .. } => body_has_loop(then_body) || body_has_loop(else_body),
+        Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+            body_has_loop(try_body) || body_has_loop(catch_body) || body_has_loop(finally_body)
+        }
+        _ => false,
+    })
+}
+/// Emits a loop: its sites have caches in the module initialization too.
+fn emit_with_loop_pics(ctx: &Ctx, emit: impl FnOnce()) {
+    let outside = ctx.use_pic.replace(prop_pic_enabled());
+    emit();
+    ctx.use_pic.set(outside);
 }
 
 /// Conservative roots (docs/conservative_roots_design.md): no GC frame, no
@@ -25602,7 +25627,7 @@ fn emit_i64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
-        use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+        use_pic: std::cell::Cell::new(pic_everywhere(f)),
         bool_params: BTreeSet::new(),
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
@@ -25874,7 +25899,7 @@ fn emit_f64_function(
     let json_locals: BTreeSet<u32> = BTreeSet::new();
     let json_roots: BTreeSet<u32> = BTreeSet::new();
     let mut ctx = Ctx {
-        use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+        use_pic: std::cell::Cell::new(pic_everywhere(f)),
         bool_params: BTreeSet::new(),
         switch_plan: switch_plan_for(f, &unboxed, &int_local, static_strings),
         layouts: layout_plan_for(f),
@@ -26087,7 +26112,7 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
-            use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+            use_pic: std::cell::Cell::new(pic_everywhere(f)),
             bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
@@ -26188,7 +26213,7 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
-            use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+            use_pic: std::cell::Cell::new(pic_everywhere(f)),
             bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
@@ -26289,7 +26314,7 @@ fn emit_function(
         let json_locals: BTreeSet<u32> = BTreeSet::new();
         let json_roots: BTreeSet<u32> = BTreeSet::new();
         let mut ctx = Ctx {
-            use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+            use_pic: std::cell::Cell::new(pic_everywhere(f)),
             bool_params: BTreeSet::new(),
             switch_plan: SwitchPlan::default(),
             layouts: LayoutPlan::default(),
@@ -26674,7 +26699,7 @@ fn emit_function(
     }
 
     let mut ctx = Ctx {
-        use_pic: prop_pic_enabled() && f.name.as_deref() != Some("__module_init"),
+        use_pic: std::cell::Cell::new(pic_everywhere(f)),
         bool_params,
 
         switch_plan,
@@ -31683,9 +31708,11 @@ fn emit_guarded(s: &mut String, body: &[Inst], ctx: &Ctx, fc: &FinCtx, loop_dept
                     .push((top, end, ctx.eh_depth.get(), ctx.switch_depth.get()));
                 let _ = writeln!(s, "  L{}: ;", top);
                 s.push_str("  for (;;) {\n");
-                emit_guarded(s, cond_body, ctx, fc, loop_depth + 1);
-                let _ = writeln!(s, "    if (!{}) break;", ctx.truthy(cond.0));
-                emit_guarded(s, lbody, ctx, fc, loop_depth + 1);
+                emit_with_loop_pics(ctx, || {
+                    emit_guarded(s, cond_body, ctx, fc, loop_depth + 1);
+                    let _ = writeln!(s, "    if (!{}) break;", ctx.truthy(cond.0));
+                    emit_guarded(s, lbody, ctx, fc, loop_depth + 1);
+                });
                 s.push_str("  }\n");
                 let _ = writeln!(s, "  L{}: ;", end);
                 ctx.loop_labels.borrow_mut().pop();
@@ -39952,7 +39979,7 @@ fn length_store_enabled() -> bool {
 /// The same with the key as a C expression (a constant key interned at the site, `emit_const_key_open`);
 /// `sized` selects the inline write that probes the sized-receiver entries too (LoadField's `sized`).
 fn emit_store_field_generic_key(s: &mut String, obj: u32, field: &str, src: u32, ctx: &Ctx, sized: bool) {
-    if ctx.use_pic {
+    if ctx.use_pic.get() {
         let pic = ctx.fresh_label();
         let sz = if sized { "_sized" } else { "" };
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
@@ -40174,7 +40201,7 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
     // Static-slot hint (docs/static_slots_design.md): the probe checks the
     // predicted in-object slot against the receiver's shape and falls to
     // the out-of-line cached read otherwise.
-    if *slots != 0 && ctx.use_pic && static_slots_enabled() {
+    if *slots != 0 && ctx.use_pic.get() && static_slots_enabled() {
         let pic = ctx.fresh_label();
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
         let s1 = (slots & 0xFF) - 1;
@@ -40228,7 +40255,7 @@ fn emit_load_field_cached(s: &mut String, ctx: &Ctx, dst: &LocalId, obj: &LocalI
     // Dynamic/`any` receiver: ts_get_checked throws a catchable TypeError
     // when the receiver is null/undefined (typed struct reads took the
     // direct-offset path above; optional chaining guards the read out).
-    if ctx.use_pic {
+    if ctx.use_pic.get() {
         let is_ta_len = *elem != 0 && is_length_field(field.0);
         if is_ta_len && !ctx.json_locals.contains(&dst.0) {
             if let Some(leave) = ctx.entry_leave.as_deref() {
@@ -40406,7 +40433,7 @@ fn emit_store_field_cached(s: &mut String, ctx: &Ctx, obj: &LocalId, field: &Fie
     // Static-slot hint (docs/static_slots_design.md): the probe checks the
     // predicted in-object slot (plain writable data, the object not
     // frozen) and falls to the out-of-line cached store otherwise.
-    if *slots != 0 && ctx.use_pic && static_slots_enabled() {
+    if *slots != 0 && ctx.use_pic.get() && static_slots_enabled() {
         let pic = ctx.fresh_label();
         let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
         let s1 = (slots & 0xFF) - 1;
@@ -40453,6 +40480,14 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
 }
 
 fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven: bool) {
+    if matches!(inst, Inst::Loop { .. }) {
+        emit_with_loop_pics(ctx, || emit_inst_dispatch(s, inst, ctx, field_guard_proven));
+    } else {
+        emit_inst_dispatch(s, inst, ctx, field_guard_proven);
+    }
+}
+
+fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven: bool) {
     ctx.cur_inst.set(inst as *const Inst as usize);
     // an array literal's element store, done by the allocation (array_lits_for)
     if !ctx.array_lits.skip.is_empty() && ctx.array_lits.skip.contains(&(inst as *const Inst as usize)) {
@@ -43569,7 +43604,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 // a class the program dispatches dynamically: the receiver is a
                 // sized instance, never a shaped object, so its site probes the
                 // sized entry in line (docs/pic_sized_inline_design.md)
-                if sized_pic_inline_enabled() && ctx.use_pic && !ctx.lazy_homes {
+                if sized_pic_inline_enabled() && ctx.use_pic.get() && !ctx.lazy_homes {
                     let pic = ctx.fresh_label();
                     let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
                     let e = if ctx.lazy_frame {
@@ -43819,7 +43854,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     return;
                 }
                 // a class the program dispatches dynamically: the sized entry in line
-                if sized_pic_inline_enabled() && ctx.use_pic && !ctx.lazy_homes {
+                if sized_pic_inline_enabled() && ctx.use_pic.get() && !ctx.lazy_homes {
                     let pic = ctx.fresh_label();
                     let _ = writeln!(s, "  {{ static ts_prop_ic _ts_pic_{} = TS_PROP_IC_INIT;", pic);
                     if ctx.lazy_frame {
@@ -44183,7 +44218,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                 }
                 return;
             }
-            if ctx.use_pic {
+            if ctx.use_pic.get() {
                 if let Some(units) = ctx.const_keys.get(&key.0) {
                     // a constant key: the named cache, as `obj.name` on an untyped receiver takes it
                     let k = emit_const_key_open(s, units, ctx);
@@ -44228,7 +44263,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
             }
         }
         Inst::StoreFieldDynamic { obj, key, src } => {
-            if ctx.use_pic {
+            if ctx.use_pic.get() {
                 if let Some(units) = ctx.const_keys.get(&key.0) {
                     let k = emit_const_key_open(s, units, ctx);
                     emit_store_field_generic_key(s, obj.0, &k, src.0, ctx, false);
@@ -44480,7 +44515,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         method.0,
                         method_field.map(|f| f.0),
                         ctx.wksym,
-                        ctx.use_pic,
+                        ctx.use_pic.get(),
                     );
                     format!("ts_call_method(_mv, _a, _argc)")
                 }
@@ -44795,7 +44830,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                     // "The method of a dynamic call"); other receivers take the two
                     // cached reads inside it.
                     let sized_cache = method_sized_cache_enabled()
-                        && ctx.use_pic
+                        && ctx.use_pic.get()
                         && recv.is_some()
                         && recv_class.0 != u32::MAX
                         && ctx.classes.contains_key(&recv_class.0);
@@ -44827,7 +44862,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                         (false, Some(mf))
                             if method_site_ic_enabled()
                                 && method_sized_cache_enabled()
-                                && ctx.use_pic
+                                && ctx.use_pic.get()
                                 && recv.is_some() =>
                         {
                             // a receiver the program does not type as a class (an interface,
@@ -44852,7 +44887,7 @@ fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guar
                             method.0,
                             method_field.map(|f| f.0),
                             ctx.wksym,
-                            ctx.use_pic,
+                            ctx.use_pic.get(),
                         ),
                     }
                     // the site's known callees: the guards and the direct entries, the

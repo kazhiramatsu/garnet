@@ -86,6 +86,16 @@ compiler despite reducing property searches. The final design preserves the
 existing ordinary-object layout and guard sequence. Hit rates alone do not
 establish profitability; whole-project comparisons remain the deciding measure.
 
+## The module's top-level code
+
+The module initialization runs once, so its property sites have no caches: each would be text and data that nothing
+reads a second time. Its loops do have them (`pic_everywhere`, `emit_with_loop_pics` in `emit_c.rs`), at any depth and
+behind a `try`; in a module with a top-level await, whose loops are cut into the states of a machine, every site has
+one when the module has a loop. Until this was so, a function inlined into a top-level loop lost the caches of its own
+body, and `property_pic_kernel`, which is such a loop, wrongly took the uncached lookup 40 million times and measured
+nothing of what its name says: 5.6 times Node's time on the Linux runners. `object_methods/property_pic_module_loops.ts`
+and `property_pic_module_await.ts` hold the semantics.
+
 ## Indexed fallback
 
 Objects with fewer than eight named properties retain the cache-friendly linear
