@@ -3527,6 +3527,17 @@ char* ts_string_utf8_copy(tsv s, uint32_t* out_len);
 uint32_t* ts_string_codepoints_copy(tsv v, uint32_t* out_len);
 tsv  ts_string_from_codepoints(const uint32_t* cps, uint32_t len);
 tsv  ts_add(tsv a, tsv b);            /* JS '+' (number add or string concat) */
+/* `a + b` where the number is what the program goes on with (`total += o.x + o.y`): two numbers are added in line,
+   without the box between the sum and its use. *sum is the value itself, for a use of it after this one. */
+TS_RT_ALWAYS_INLINE double ts_add_number(tsv a, tsv b, tsv* sum){
+  if (TS_RT_LIKELY(ts_is_num(a) && ts_is_num(b))){
+    double d = ts_to_num(a) + ts_to_num(b);
+    *sum = ts_num(d);
+    return d;
+  }
+  *sum = ts_add(a, b);
+  return ts_to_num(*sum);
+}
 tsv ts_str_add_i64(tsv a, int64_t b);
 tsv ts_i64_add_str(int64_t a, tsv b);
 tsv  ts_str_concat_many(tsv* args, int n);

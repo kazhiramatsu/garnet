@@ -104,6 +104,9 @@ hit took about 65 instructions in a site of four layouts, most of them not the s
 The first two entries' answers hold at a megamorphic site too, so its flag is read after step 3. An entry's flags are
 tested once, for an accessor and an integer slot together.
 
+`total += o.x + o.y` on untyped values boxed the sum and read the number out of the box: `ts_add_number` adds two
+numbers in line and hands the number on.
+
 ## The module's top-level code
 
 The module initialization runs once, so its property sites have no caches: each would be text and data that nothing

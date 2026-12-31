@@ -10774,6 +10774,19 @@ fn numeric_add_inputs(ctx: &Ctx, lhs: u32, rhs: u32) -> bool {
             && !ctx.json_locals.contains(&lhs) && !ctx.json_locals.contains(&rhs))
 }
 
+/// The sum of two boxed values whose next use is a number's (`total += o.x + o.y`): when the line emitted last is
+/// `v = ts_add(a, b);`, that line goes and the expression that adds, sets `v` and gives the number comes back.
+fn boxed_sum_as_number(s: &mut String, sum: u32, ctx: &Ctx) -> Option<String> {
+    if ctx.num(sum) != format!("ts_to_num(v{sum})") {
+        return None;
+    }
+    let start = s.strip_suffix('\n')?.rfind('\n').map_or(0, |i| i + 1);
+    let args = s[start..].strip_prefix(&format!("  v{sum} = ts_add("))?.strip_suffix(");\n")?;
+    let number = format!("ts_add_number({args}, &v{sum})");
+    s.truncate(start);
+    Some(number)
+}
+
 /// Each listed builtin returns an immediate value on every successful path.
 fn non_heap_builtin(name: &str) -> bool {
     matches!(name,
@@ -43481,7 +43494,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
             if ctx.int32_use.contains(&dst.0) && ctx.int32_use.contains(&src.0) {
                 let _ = writeln!(s, "  d{} = d{};", dst.0, src.0);
             } else if ctx.unboxed.contains(&dst.0) {
-                s.push_str(&ctx.set_num(dst.0, &ctx.num(src.0)));
+                let number = boxed_sum_as_number(s, src.0, ctx).unwrap_or_else(|| ctx.num(src.0));
+                s.push_str(&ctx.set_num(dst.0, &number));
             } else {
                 s.push_str(&ctx.set_val(dst.0, &ctx.val(src.0)));
             }
