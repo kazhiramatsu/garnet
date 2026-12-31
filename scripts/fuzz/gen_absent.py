@@ -37,13 +37,13 @@ class Gen:
     def pair(self, scope, depth):      # an instance, another class's of the same members, or a literal
         r, a, b = self.r, self.value(scope, max(depth, 0)), self.value(scope, 0)
         return r.choice([f"new Pair({a}, {b})", f"new Pair({a}, {b})", f"new Twin({a}, {b})", f"asPair({{ a: {a}, b: {b}, sum() {{ return this.a + this.b; }}, swap() {{ return new Pair(this.b, this.a); }} }})"])
-    def cond(self, scope, depth):
+    def cond(self, scope, depth):      # (compared with `undefined` as it is, x is `never` behind the test, and `1 + x` a string)
         r = self.r
         x = r.choice(scope) if scope else self.source()
         if r.random() < 0.2:      # two fields beside one another
             i, j, a, b, op = r.randint(0, 2), r.randint(0, 2), r.choice("ab"), r.choice("ab"), r.choice(["===", "!=="])
             return r.choice([f"pairs[{i}].{a} {op} pairs[{j}].{b}", f"alike(pairs[{i}], {self.pair(scope, 0)})", f"holder.p {op} pairs[{i}].{a}"])
-        return r.choice([f"({x} as number) {r.choice(CMP)} {r.choice(INTS)}", f"{x} === undefined", f"{x} == null", x, f"!{x}", f"{x} !== {self.value(scope, depth)}"])
+        return r.choice([f"({x} as number) {r.choice(CMP)} {r.choice(INTS)}", f"{x} === (undefined as unknown)", f"{x} == (null as unknown)", x, f"!{x}", f"{x} !== {self.value(scope, depth)}"])
     def call(self, scope, depth):
         r = self.r
         if not self.fns: return self.source()
