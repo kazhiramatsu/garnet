@@ -5217,7 +5217,8 @@ static uint32_t prop_key_hash(ts_key key){ return ts_prop_key_hash(key); }
 
 /* Hidden-class transition table. A shape identifies the ordered sequence of own
    property keys, so equal shapes have equal dense prop slots. Deletion switches
-   an object to shape 0 instead of trying to model dictionary transitions. */
+   an object to shape 0 instead of trying to model dictionary transitions,
+   except that of the property it got last (obj_drop_last). */
 typedef struct {
   uint32_t parent;
   ts_key key;
@@ -5287,6 +5288,8 @@ typedef struct {
   uint32_t parent;
   ts_key key;
   uint8_t flags;
+  uint8_t dropped;     /* an object has gone back from this shape to its parent (obj_drop_last) */
+  uint8_t drops;       /* how many of this shape's children objects have gone back from */
   uint32_t depth;
   ts_shape_vec* vec;   /* the chain's vectors; entries [0, depth) are this shape's */
 } ts_shape_desc;
@@ -22172,6 +22175,31 @@ static int obj_abandon_layout(tsv obj){
   typed_slow_raise("a class field deleted");
   return 1;
 }
+/* The deletion of the property an object got last: the object is again what it was before it got it, of the parent shape
+   (V8 does the same), and stays with the caches. An object that takes other names in turn, each deleted again (a set
+   of ids), would leave a shape for every name: past TS_SHAPE_DROPS names a shape's objects become dictionaries, as any
+   other deletion makes them. Not a prototype: what the caches know of a chain rests on such an object leaving its
+   shape for good. 1 when it is done. */
+#define TS_SHAPE_DROPS 64u
+static int obj_drop_last(ts_object* o, uint32_t i){
+  if (!ts_hdr_is_plain_object(&o->h) || !obj_shaped(o) || ts_obj_cls(o) != 0u || (o->h.flags & TS_HDR_IS_PROTO)) return 0;
+  ts_propmap* m = obj_map(o);
+  ts_shape_desc* d = &g_shapes[ts_obj_shape_id(o)];
+  if (i + 1u != m->len || d->parent == TS_SHAPE_NONE || g_shapes[d->parent].depth != i) return 0;
+  /* (counts of the isolates' common table: a lost update lets a few names more go back) */
+  if (!__atomic_load_n(&d->dropped, __ATOMIC_RELAXED)){
+    uint8_t* drops = &g_shapes[d->parent].drops;
+    uint8_t n = __atomic_load_n(drops, __ATOMIC_RELAXED);
+    if (n >= TS_SHAPE_DROPS) return 0;
+    __atomic_store_n(drops, (uint8_t)(n + 1u), __ATOMIC_RELAXED);
+    __atomic_store_n(&d->dropped, (uint8_t)1, __ATOMIC_RELAXED);
+  }
+  *ts_obj_slot_ptr(o, i) = TS_UNDEFINED;
+  m->len = i;
+  ts_obj_set_shape(o, d->parent);
+  SHAPE_CHECK(o);
+  return 1;
+}
 static int props_delete_own(ts_object* o, ts_key key){
   if (ts_hdr_gen(&o->h) == TS_GEN_OLD) gc_cards_all(&o->h);
   ts_pref found = prop_find(o, key);
@@ -22180,7 +22208,8 @@ static int props_delete_own(ts_object* o, ts_key key){
   /* non-configurable: delete is ignored (returns false in sloppy mode). */
   if (!pref_is_configurable(found)) return 0;
   uint32_t i = found.i;
-  /* Deletion leaves the hidden-class regime. A dictionary with an index keeps the position as a hole
+  if (obj_drop_last(o, i)) return 1;
+  /* Any other deletion leaves the hidden-class regime. A dictionary with an index keeps the position as a hole
      (prop_index_put); a small one shifts the remaining entries, which preserves insertion order. */
   obj_to_dictionary(o);
   ts_propmap* m = obj_map(o);

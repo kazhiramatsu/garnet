@@ -135,6 +135,16 @@ where the layout keeps the key. A layout's slot of a key never changes and an en
 nothing invalidates it. `object_methods/property_slot_table.ts` holds the semantics. The OS-thread isolates go without
 it: an entry's three words are not written at once.
 
+## The last property deleted
+
+A deletion made a dictionary of the object, whose reads are lookups. The property that an object got last is the common
+one to go (`o.tmp = x; ...; delete o.tmp`), and without it the object is what it was before: `obj_drop_last` gives it the
+parent shape back, as V8 does, and its reads stay with the caches. A set of ids, which takes another name each time,
+would leave a shape for every name; past 64 names of one shape its objects become dictionaries as before. An object that
+is or was a prototype is left to the dictionary, because what the caches know of a chain rests on a deletion there
+changing the shape for good. `object_methods/delete_last_property.ts` holds the semantics. `interface_property_kernel`,
+half of whose objects lost their last property: 1,623 M instructions to 379 M.
+
 ## The module's top-level code
 
 The module initialization runs once, so its property sites have no caches: each would be text and data that nothing
