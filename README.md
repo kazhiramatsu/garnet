@@ -266,12 +266,11 @@ More than a thousand programs, and workloads over the sources of Hono, Vue, Zod,
 
 ### Known differences from Node.js
 
-garnet goes by the types it is given. Where a value is not what its type says, which TypeScript lets through an `any`, a cast or an
-index signature, the program can read another value than under Node.js, without a word:
+garnet goes by the types it is given. Where a value is not what its type says, which TypeScript lets through an `any` or a cast, the
+program can read another value than under Node.js, without a word:
 
 - an `any` that is no number, given to a `number` variable, prints as it is, but `n + 1` with `n: number` that holds `"5"` is 6 and not
   `"51"`;
-- a method that a constructor calls before it assigns a `number` field reads 0 there, not `undefined`;
 - an object of a sibling class behind a wrong cast is read by the layout of the class that the type names.
 
 `--untyped` takes these away and costs speed. Besides, a FinalizationRegistry never calls back, and `Function.prototype.toString` gives

@@ -227,11 +227,10 @@ Rust in §315; selfhost is kept as a performance metric).
   arrow function inside the method (its `this` is a capture). An own method assigned through an `any` value
   (`const d: any = new D(); d.y = f`) is not seen by `this.y()` in D's methods: writes through `any` are trusted,
   where a write through a value typed as D makes the class dynamic.
-- A value typed `number` that is undefined (an absent key, an element past the end, a field without a value, an argument that
-  is not given) is undefined where something looks at it, through calls, fields and captures (Session 381,
-  `docs/absent_numbers_design.md`). What is left: a method that the constructor calls before it assigns a `number` field reads
-  0 there (V8: undefined); a method called by a computed key with too few arguments, and a field stored by a computed
-  key through `any`, are not seen (NaN).
+- A value typed `number` that is undefined (an absent key, an element past the end, a field that has no value yet, an argument
+  that is not given) is undefined where something looks at it, through calls, fields and captures (Session 381,
+  `docs/absent_numbers_design.md`). What is left: a method called by a computed key with too few arguments, and a field stored
+  by a computed key, `Object.assign` or `Reflect.set` through `any`, are not seen (NaN).
 - An `any` value that holds a non-number, assigned to a `number`-typed local, keeps its value where it is observed, and
   arithmetic reads NaN or the number of a string where V8 joins strings (`n + 1` with `n: number = "5" as any`: 6, V8
   "51"). An explicit `x as number` with nothing behind it, and a number field out of JSON, are `any`

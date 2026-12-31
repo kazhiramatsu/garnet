@@ -13479,8 +13479,9 @@ class Exporter {
     return names;
   }
   /** The number fields an instance can be read without: declared with no value (`x!: number`, a project that does not
-   *  ask for one), and not assigned by the constructor on every way through it, or read there before they are. All of them
-   *  where a cast claims an instance (`{} as C`). */
+   *  ask for one), and not assigned by the constructor on every way through it; or read before they are assigned, by the
+   *  constructor, by what it calls, or by a parent's constructor through a method of this class. All of them where a cast
+   *  claims an instance (`{} as C`). */
   unsetNumberFields(c: ClassInfo): number[] {
     const decl = this.classNodeOfId.get(c.id);
     if (!decl || c.isInternalCtx) return [];
@@ -13491,20 +13492,45 @@ class Exporter {
         .filter((m) => memberKeyName(m.name as ts.PropertyName) !== undefined && this.refKindOf(m.name) === "primitive")
         .map((m) => this.internField(memberKeyName(m.name as ts.PropertyName)!));
     }
-    const open = new Map<string, ts.PropertyDeclaration>();
+    const ctor = decl.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
+    const open = new Set<string>();   // (without a value where it is declared)
+    const given = new Set<string>(ctor?.parameters.filter((p) => ts.isParameterPropertyDeclaration(p, ctor) && this.refKindOf(p.name) === "primitive").map((p) => p.name.getText()));
+    const initialized: [string | undefined, ts.Expression][] = [];
     for (const m of decl.members) {
-      if (!ts.isPropertyDeclaration(m) || m.initializer || this.isStaticMember(m)) continue;
+      if (!ts.isPropertyDeclaration(m) || this.isStaticMember(m)) continue;
       const name = memberKeyName(m.name);
-      if (name !== undefined && this.refKindOf(m.name) === "primitive") open.set(name, m);
+      const number = name !== undefined && this.refKindOf(m.name) === "primitive";
+      if (m.initializer) initialized.push([number ? name : undefined, m.initializer]);
+      else if (number) open.add(name!);
     }
-    if (open.size === 0) return [];
+    if (open.size === 0 && given.size === 0 && !initialized.some(([name]) => name !== undefined)) return [];
     const unset = new Set<string>();
+    const family = this.classFamily(c.id);
+    const early = (from: readonly ts.Node[], names: Iterable<string>, before: Set<string>): void => {
+      let reads: ((name: string) => boolean) | undefined;
+      for (const name of names) if (!before.has(name) && !unset.has(name) && (reads ??= this.readsOfThis(from, family))(name)) unset.add(name);
+    };
+    // the parents' constructors run first, and call this class's methods
+    const later = [...initialized.flatMap(([name]) => name ?? []), ...open];
+    const above = family.slice(0, family.indexOf(decl));
+    early(above.flatMap((p) => p.members.flatMap((m) => ts.isConstructorDeclaration(m) ? m.body ?? [] : ts.isPropertyDeclaration(m) && !this.isStaticMember(m) ? m.initializer ?? [] : [])),
+      [...given, ...later], new Set());
+    const set = new Set<string>(given);
+    for (const [name, value] of initialized) {
+      early([value], later, set);
+      if (name !== undefined) set.add(name);
+    }
     const own = (e: ts.Expression): string | undefined =>
       ts.isPropertyAccessExpression(e) && e.expression.kind === ts.SyntaxKind.ThisKeyword && open.has(e.name.text) ? e.name.text : undefined;
-    const whole = (): Set<string> => new Set(open.keys());   // (a way that ends here leaves nothing to assign)
+    const whole = (): Set<string> => new Set(open);   // (a way that ends here leaves nothing to assign)
     const both = (a: Set<string>, b: Set<string>): Set<string> => new Set([...a].filter((n) => b.has(n)));
     const walk = (n: ts.Node | undefined, before: Set<string>): Set<string> => {
-      if (n === undefined || ts.isFunctionLike(n) || ts.isClassLike(n)) return before;
+      if (n === undefined) return before;
+      if (n.kind === ts.SyntaxKind.ThisKeyword || ts.isArrowFunction(n) || (ts.isPropertyAccessExpression(n) && n.expression.kind === ts.SyntaxKind.ThisKeyword && !open.has(n.name.text))) {
+        early([n], open, before);
+        return before;
+      }
+      if (ts.isFunctionLike(n) || ts.isClassLike(n)) return before;
       if (ts.isBlock(n)) {
         let s = before;
         for (const x of n.statements) s = walk(x, s);
@@ -13540,17 +13566,63 @@ class Exporter {
       }
       const loop = ts.isIterationStatement(n, false) || ts.isSwitchStatement(n) || ts.isLabeledStatement(n);
       const read = ts.isExpression(n) ? own(n) : undefined;
-      if (read !== undefined && !before.has(read)) unset.add(read);
+      if (read !== undefined) {
+        if (!before.has(read)) unset.add(read);
+        return before;
+      }
       let s = before;
       ts.forEachChild(n, (x) => { s = walk(x, s); });
       return loop ? before : s;
     };
-    const ctor = decl.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
     // (a `return` leaves the rest unassigned: what stood before the first one)
     const returns = ctor !== undefined && this.hasReturn(ctor.body!);
     const assigned = ctor && !returns ? walk(ctor.body, new Set<string>()) : new Set<string>();
-    for (const name of open.keys()) if (!assigned.has(name)) unset.add(name);
+    for (const name of open) if (!assigned.has(name)) unset.add(name);
     return [...unset].map((name) => this.internField(name));
+  }
+  private subclassIds: Map<number, number[]> | undefined;
+  /** A class's parents, the class and its subclasses, in this order. */
+  private classFamily(id: number): ts.ClassLikeDeclaration[] {
+    if (this.subclassIds === undefined) {
+      this.subclassIds = new Map();
+      for (const c of this.classInfos) {
+        const parent = this.parentIdOf(c.id);
+        if (parent !== undefined) this.subclassIds.set(parent, [...(this.subclassIds.get(parent) ?? []), c.id]);
+      }
+    }
+    const ids = [id];
+    for (let p = this.parentIdOf(id); p !== undefined && !ids.includes(p); p = this.parentIdOf(p)) ids.unshift(p);
+    for (let i = ids.length - 1; i < ids.length; i++) for (const sub of this.subclassIds.get(ids[i]) ?? []) if (!ids.includes(sub)) ids.push(sub);
+    return [...new Set(ids.flatMap((x) => this.classNodeOfId.get(x) ?? []))];
+  }
+  /** Which members of `this` running `from` can read: in it, and in the methods and accessors of the family that it
+   *  names. All of them where the object itself goes out (`register(this)`). */
+  private readsOfThis(from: readonly ts.Node[], family: readonly ts.ClassLikeDeclaration[]): (name: string) => boolean {
+    const names = new Set<string>();
+    const queue: ts.Node[] = [...from];
+    let all = false;
+    const member = (name: string): void => {
+      if (names.has(name)) return;
+      names.add(name);
+      for (const c of family) for (const m of c.members) {
+        if ((ts.isMethodDeclaration(m) || ts.isAccessor(m)) && m.body && !this.isStaticMember(m) && memberKeyName(m.name) === name) queue.push(m.body);
+      }
+    };
+    const visit = (n: ts.Node): void => {
+      if (all || ts.isTypeNode(n) || ts.isClassLike(n) || (ts.isFunctionLike(n) && !ts.isArrowFunction(n))) return;
+      if (n.kind === ts.SyntaxKind.ThisKeyword) { all = true; return; }
+      const receiver = ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) ? n.expression.kind : undefined;
+      if (receiver === ts.SyntaxKind.ThisKeyword || receiver === ts.SyntaxKind.SuperKeyword) {
+        const key = ts.isPropertyAccessExpression(n) ? n.name.text : (n as ts.ElementAccessExpression).argumentExpression;
+        if (typeof key === "string") { member(key); return; }
+        if (!ts.isStringLiteralLike(key)) { all = true; return; }
+        member(key.text);
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (let i = 0; i < queue.length && !all; i++) visit(queue[i]);
+    return (name) => all || names.has(name);
   }
   private hasReturn(n: ts.Node): boolean {
     if (ts.isFunctionLike(n) || ts.isClassLike(n)) return false;

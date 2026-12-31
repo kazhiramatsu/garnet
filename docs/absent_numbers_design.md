@@ -15,7 +15,10 @@ observes it. Session 381 makes that hold for the whole program.
 - a read by name through an index signature (`d.zz`): the exporter marks the load's local (`markIndexSignatureRead`),
   where the receiver's type declares no such property;
 - a field without a value (`ClassDef.unset_fields`): declared `x!: number`, or in a project that does not ask for a value, and
-  not assigned on every way through the constructor, or read there before it is (`unsetNumberFields`);
+  not assigned on every way through the constructor (`unsetNumberFields`);
+- a field that is read before it is assigned: by the constructor, by a method or an arrow function that it calls or makes, by a
+  parent's constructor through a method that the class overrides (`readsOfThis` follows `this.m` over the class's parents and
+  subclasses; where `this` itself goes out, `register(this)`, every field that has no value yet counts as read);
 - a parameter that is not given;
 - a value held boxed whose type says number: `m.get(k)!`, `xs.pop()!`, a type parameter's, an `any`'s.
 
@@ -125,8 +128,6 @@ changes; 16 of the 102 programs in `benchmarks/` do, by a dozen lines.
   compiled raw reads NaN for a string and for null: `n + 1` is NaN or 6 where V8 says "51".
 - A method called by a computed key with too few arguments (`o[k]()`), a field stored by a computed key, `Object.assign` or
   `Reflect.set` through `any`: not seen, the number is NaN there.
-- A field that a method reads in the constructor before the constructor assigns it is 0 where nothing gives the field, or
-  another of its name, a value that is not there.
 
 `TSAOT_UNSURE_NUMBERS=0` takes the types' word, `TSAOT_UNSURE_NUMBERS_LOADS=class` marks the loads of the class alone,
 `TSAOT_UNSURE_NUMBERS_DEMAND=0` takes every call for a look,
