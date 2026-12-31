@@ -2091,7 +2091,7 @@ fn format_vtable_direct_args(ctx: &Ctx, sig: &DirectSig, argv: &[u32]) -> String
             },
             None => match kind {
                 ParamKind::Boxed => "TS_UNDEFINED".to_string(),
-                ParamKind::F64 => "0.0".to_string(),
+                ParamKind::F64 => "NAN".to_string(),
                 ParamKind::I64 | ParamKind::I32 => "0LL".to_string(),
                 ParamKind::Bool => "0".to_string(),
             },
@@ -10698,7 +10698,7 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
                 let j = i - ncap;
                 match k {
                     ParamKind::Boxed => format!("(nargs > {0} ? args[{0}] : TS_UNDEFINED)", j),
-                    ParamKind::F64 => format!("(nargs > {0} ? ts_to_num(args[{0}]) : 0.0)", j),
+                    ParamKind::F64 => format!("(nargs > {0} ? ts_to_num(args[{0}]) : NAN)", j),
                     ParamKind::I64 => format!(
                         "(nargs > {j} ? {} : {})",
                         i64_read(format!("args[{}]", j)),
@@ -21099,6 +21099,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
         .filter(|l| matches!(l.ref_kind, RefKind::Reference))
         .map(|l| l.id.0)
         .collect();
+    let converted: BTreeSet<u32> = f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect();
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
     let mut set: BTreeSet<u32> = BTreeSet::new();
@@ -21122,7 +21123,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
             // out-of-bounds `a[5]` / short-destructure element with a Reference
             // undefined scalar; or `let n: number = anyVal`). Treat the Primitive
             // dst as maybe-undefined so an observing use boxes it.
-            Inst::Copy { dst, src } if prim.contains(&dst.0) && reference.contains(&src.0) => {
+            Inst::Copy { dst, src } if prim.contains(&dst.0) && reference.contains(&src.0) && !converted.contains(&dst.0) => {
                 set.insert(dst.0);
             }
             _ => {}
@@ -21136,7 +21137,7 @@ fn maybe_undef_numeric_locals(f: &Function) -> BTreeSet<u32> {
         changed = false;
         for inst in &flat {
             if let Inst::Copy { dst, src } = inst {
-                if set.contains(&src.0) && prim.contains(&dst.0) && set.insert(dst.0) {
+                if set.contains(&src.0) && prim.contains(&dst.0) && !converted.contains(&dst.0) && set.insert(dst.0) {
                     changed = true;
                 }
             }
@@ -21158,6 +21159,7 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
         .filter(|l| matches!(l.ref_kind, RefKind::Primitive))
         .map(|l| l.id.0)
         .collect();
+    let converted: BTreeSet<u32> = f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect();
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
     // a local that holds a number whatever happens: typed as one, never a constant of another kind,
@@ -21226,7 +21228,7 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
             // so the source must stay boxed. Copies into a tracked dst are handled
             // by forward seeding (prim dst) + the backward propagation below.
             Inst::Copy { dst, src } => {
-                if maybe_undef.contains(&src.0) && !maybe_undef.contains(&dst.0) {
+                if maybe_undef.contains(&src.0) && !maybe_undef.contains(&dst.0) && !converted.contains(&dst.0) {
                     obs(src.0, &mut nb);
                 }
             }
@@ -21255,6 +21257,248 @@ fn needs_box_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>) -> BTreeS
         }
     }
     nb
+}
+
+/// Marks every number of the program that can be something else where its type says number: `undefined` out of an
+/// element or a key that is not there, or a value held boxed (`m.get(k)!`, a type parameter's). What observes a marked
+/// local has it boxed; arithmetic takes NaN for it as it did. The mark goes with the value: out of a function by its
+/// result, into one by its argument (one that is not given is undefined too), through a field or a closure's
+/// variable. What comes boxed from a call that is not resolved, an `await` or a `yield` is marked, and so are the
+/// parameters of a closure, which is called with anything. A method and a constructor keep their raw parameters unless
+/// a call by the method's name or a `new` of a class value gives them an unsure argument, or the method is read as a
+/// value: a constructor that stores its numbers is hot. (`o[k]()` with a computed key and fewer arguments than the
+/// method has parameters is not seen.)
+/// It runs before the scalar replacement, which gives a field's local the field's representation, and after it.
+/// TSAOT_UNSURE_NUMBERS=0: takes the types' word, for a measurement.
+pub(crate) fn mark_unsure_numbers(program: &mut Program) {
+    if std::env::var("TSAOT_UNSURE_NUMBERS").as_deref() == Ok("0") {
+        return;
+    }
+    let index: BTreeMap<u32, usize> = program.functions.iter().enumerate().map(|(i, f)| (f.id.0, i)).collect();
+    let params: Vec<Vec<u32>> = program.functions.iter().map(|f| f.params.iter().map(|p| p.0).collect()).collect();
+    let every = |g: usize| params[g].iter().map(move |&p| (g, p));
+    // the methods by the id of their name, and by the name a property is read or written by
+    let mut methods: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut properties: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // the names that a getter answers for: what it hands back is read as a field
+    let mut getters: BTreeSet<String> = BTreeSet::new();
+    for m in program.classes.iter().flat_map(|c| &c.own_methods) {
+        let Some(&g) = index.get(&m.func.0) else { continue };
+        methods.entry(m.name.0).or_default().push(g);
+        if let Some(name) = &m.prop_name {
+            properties.entry(name.clone()).or_default().push(g);
+            if m.kind == MethodKind::Getter {
+                getters.insert(name.clone());
+            }
+        }
+    }
+    let named: BTreeMap<u32, Vec<usize>> = program
+        .fields
+        .iter()
+        .filter_map(|f| Some((f.id.0, properties.get(f.name.as_deref()?)?.clone())))
+        .collect();
+    let mut callers: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut loads: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut constructors: BTreeSet<usize> = BTreeSet::new();
+    let mut mark: Vec<(usize, u32)> = Vec::new();
+    for (i, f) in program.functions.iter().enumerate() {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        let mut text: BTreeMap<u32, &str> = BTreeMap::new();
+        for inst in flat {
+            match inst {
+                Inst::Call { dst: Some(dst), callee, .. } | Inst::CallSpread { dst: Some(dst), callee, .. } => match callee {
+                    CalleeRef::Direct { func } => callers.entry(func.0).or_default().push((i, dst.0)),
+                    CalleeRef::Set { funcs } => funcs.iter().for_each(|g| callers.entry(g.0).or_default().push((i, dst.0))),
+                    _ => mark.push((i, dst.0)),
+                },
+                Inst::Await { dst: Some(dst), .. } | Inst::Yield { dst: Some(dst), .. } | Inst::LoadGlobal { dst, .. } => mark.push((i, dst.0)),
+                Inst::LoadField { dst, field, .. } => {
+                    loads.entry(field.0).or_default().push((i, dst.0));
+                    mark.extend(named.get(&field.0).into_iter().flatten().flat_map(|&g| every(g)));
+                }
+                Inst::Const { dst, value: ConstVal::Str { value } } => {
+                    text.insert(dst.0, value.as_str());
+                }
+                Inst::LoadFieldDynamic { key, .. } => {
+                    let of = text.get(&key.0).and_then(|name| properties.get(*name));
+                    mark.extend(of.into_iter().flatten().flat_map(|&g| every(g)));
+                }
+                Inst::CallBuiltinStatic { builtin, args, .. } if builtin.starts_with("object.defineAccessor") => {
+                    getters.extend(args.get(1).and_then(|key| text.get(&key.0)).map(|name| name.to_string()));
+                }
+                Inst::LoadMethodValue { method, .. } => mark.extend(methods.get(method).into_iter().flatten().flat_map(|&g| every(g))),
+                Inst::AllocClosure { func, .. } => mark.extend(index.get(&func.0).into_iter().flat_map(|&g| every(g))),
+                // (the variables that a class captures stand among its constructor's parameters)
+                Inst::AllocClassValue { ctor, captures, .. } => match index.get(&ctor.0) {
+                    Some(&g) if captures.is_empty() => { constructors.insert(g); }
+                    Some(&g) => mark.extend(every(g)),
+                    None => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    for f in program.fields.iter().filter(|f| f.name.as_ref().is_some_and(|n| getters.contains(n))) {
+        mark.extend(loads.get(&f.id.0).into_iter().flatten().copied());
+    }
+    let constructors: Vec<usize> = constructors.into_iter().collect();
+    let mut unsure_result: BTreeSet<u32> = BTreeSet::new();
+    let mut unsure_field: BTreeSet<u32> = program.classes.iter().flat_map(|c| c.unset_fields.iter().copied()).collect();
+    mark.extend(unsure_field.iter().filter_map(|f| loads.get(f)).flatten().copied());
+    let mut check: BTreeSet<usize> = (0..program.functions.len()).collect();
+    loop {
+        for (i, id) in std::mem::take(&mut mark) {
+            for l in &mut program.functions[i].locals {
+                if l.id.0 == id && matches!(l.ref_kind, RefKind::Primitive) && !l.nullable_numeric {
+                    l.nullable_numeric = true;
+                    check.insert(i);
+                }
+            }
+        }
+        if check.is_empty() {
+            break;
+        }
+        for i in std::mem::take(&mut check) {
+            let f = &program.functions[i];
+            let mut unsure = maybe_undef_numeric_locals(f);
+            unsure.extend(f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Reference)).map(|l| l.id.0));
+            let (returned, valueless) = return_sources(&f.body);
+            if (valueless || returned.iter().any(|s| unsure.contains(s))) && unsure_result.insert(f.id.0) {
+                mark.extend(callers.get(&f.id.0).into_iter().flatten().copied());
+            }
+            // the parameters of `g` that these arguments, the receiver's first, leave unsure
+            let given = |g: usize, args: &[u32]| -> Vec<(usize, u32)> {
+                every(g).enumerate().filter(|(k, _)| args.get(*k).map_or(true, |a| unsure.contains(a))).map(|(_, p)| p).collect()
+            };
+            let mut flat: Vec<&Inst> = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in flat {
+                match inst {
+                    Inst::StoreField { field, src, .. } if unsure.contains(&src.0) && unsure_field.insert(field.0) => {
+                        mark.extend(loads.get(&field.0).into_iter().flatten().copied());
+                        // (a setter behind a receiver that is not resolved)
+                        mark.extend(named.get(&field.0).into_iter().flatten().flat_map(|&g| every(g)));
+                    }
+                    Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } => {
+                        // (a spread hands over what the array holds, and may hold less than there are parameters)
+                        let args: Vec<u32> = match inst {
+                            Inst::Call { recv, args, .. } => recv.iter().chain(args).map(|a| a.0).collect(),
+                            _ => Vec::new(),
+                        };
+                        match callee {
+                            CalleeRef::Direct { func } => mark.extend(index.get(&func.0).into_iter().flat_map(|&g| given(g, &args))),
+                            CalleeRef::Set { funcs } => mark.extend(funcs.iter().filter_map(|g| index.get(&g.0)).flat_map(|&g| given(g, &args))),
+                            CalleeRef::Method { method, .. } => mark.extend(methods.get(&method.0).into_iter().flatten().flat_map(|&g| given(g, &args))),
+                            _ => {}
+                        }
+                    }
+                    Inst::NewDynamic { callee, args, .. } => {
+                        let args: Vec<u32> = std::iter::once(callee).chain(args).map(|a| a.0).collect();
+                        mark.extend(constructors.iter().flat_map(|&g| given(g, &args)));
+                    }
+                    Inst::CallBuiltinStatic { builtin, .. } if builtin == "reflect.construct" => {
+                        mark.extend(constructors.iter().flat_map(|&g| every(g)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if std::env::var("TSAOT_UNSURE_NUMBERS_LOG").is_ok() {
+        let marked: usize = program.functions.iter().map(|f| f.locals.iter().filter(|l| l.nullable_numeric).count()).sum();
+        let raw = |c: &ClassDef, kept: bool| c.field_types.iter().filter(|(f, k)| *k == "number" && f.parse().is_ok_and(|f: u32| unsure_field.contains(&f) != kept)).count();
+        let (lost, kept) = program.classes.iter().fold((0, 0), |(l, k), c| (l + raw(c, false), k + raw(c, true)));
+        eprintln!("[unsure-numbers] {marked} locals marked, {lost} number fields boxed, {kept} raw");
+    }
+    // what can be undefined is no raw double in the object either
+    for c in &mut program.classes {
+        c.field_types.retain(|field, kind| kind != "number" || !field.parse().is_ok_and(|f: u32| unsure_field.contains(&f)));
+    }
+}
+
+/// A function that is called directly and is a value too (`fib(38)`, `[10, 20].map(fib)`) gets a clone for the value where
+/// its number parameters would have to be boxed there (a value is called with anything, see `mark_unsure_numbers`), so
+/// that its direct calls keep the raw ones. The clone calls the function itself. A coroutine is left as it is.
+/// TSAOT_VALUE_ENTRIES=0: one function for both.
+pub(crate) fn split_value_entries(program: &mut Program) {
+    let off = |name: &str| std::env::var(name).as_deref() == Ok("0");
+    // (function ids are the indices of the functions: a clone takes the next one)
+    if off("TSAOT_UNSURE_NUMBERS") || off("TSAOT_VALUE_ENTRIES") || program.functions.iter().enumerate().any(|(i, f)| f.id.0 as usize != i) {
+        return;
+    }
+    let mut values: BTreeSet<u32> = BTreeSet::new();
+    let mut called: BTreeSet<u32> = BTreeSet::new();
+    for f in &program.functions {
+        let mut flat: Vec<&Inst> = Vec::new();
+        flatten_inst(&f.body, &mut flat);
+        for inst in flat {
+            match inst {
+                Inst::AllocClosure { func, .. } => { values.insert(func.0); }
+                Inst::Call { callee, .. } | Inst::CallSpread { callee, .. } => match callee {
+                    CalleeRef::Direct { func } => { called.insert(func.0); }
+                    CalleeRef::Set { funcs } => called.extend(funcs.iter().map(|g| g.0)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    let boxed = |f: &Function| needs_box_numeric_locals(f, &maybe_undef_numeric_locals(f));
+    let mut clone_of: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut clones: Vec<Function> = Vec::new();
+    for &id in values.intersection(&called) {
+        let f = &program.functions[id as usize];
+        if f.is_async || f.is_generator {
+            continue;
+        }
+        let mut g = f.clone();
+        let params: BTreeSet<u32> = g.params.iter().skip(g.capture_count as usize).map(|p| p.0).collect();
+        for l in &mut g.locals {
+            l.nullable_numeric |= params.contains(&l.id.0) && matches!(l.ref_kind, RefKind::Primitive);
+        }
+        if boxed(&g).is_subset(&boxed(f)) {
+            continue;
+        }
+        g.id = FunctionId((program.functions.len() + clones.len()) as u32);
+        g.is_exported = false;
+        clone_of.insert(id, g.id.0);
+        clones.push(g);
+    }
+    if clones.is_empty() {
+        return;
+    }
+    fn enter(body: &mut [Inst], clone_of: &BTreeMap<u32, u32>) {
+        for inst in body {
+            match inst {
+                Inst::AllocClosure { func, .. } => {
+                    if let Some(&g) = clone_of.get(&func.0) {
+                        *func = FunctionId(g);
+                    }
+                }
+                Inst::Loop { cond_body, body, .. } => { enter(cond_body, clone_of); enter(body, clone_of); }
+                Inst::If { then_body, else_body, .. } => { enter(then_body, clone_of); enter(else_body, clone_of); }
+                Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
+                    enter(try_body, clone_of);
+                    enter(catch_body, clone_of);
+                    enter(finally_body, clone_of);
+                }
+                _ => {}
+            }
+        }
+    }
+    program.functions.extend(clones);
+    for f in &mut program.functions {
+        enter(&mut f.body, &clone_of);
+    }
+    for (&id, &g) in &clone_of {
+        if let Some(&module) = program.function_modules.get(&id) {
+            program.function_modules.insert(g, module);
+        }
+    }
+    if std::env::var("TSAOT_UNSURE_NUMBERS_LOG").is_ok() {
+        eprintln!("[unsure-numbers] {} functions have an entry of their own as a value", clone_of.len());
+    }
 }
 
 fn unboxed_candidates(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSet<u32> {
@@ -27897,7 +28141,7 @@ fn emit_known_callee_guards(
                 },
                 None => match kind {
                     ParamKind::Boxed => "TS_UNDEFINED".to_string(),
-                    ParamKind::F64 => "0.0".to_string(),
+                    ParamKind::F64 => "NAN".to_string(),
                     ParamKind::I64 | ParamKind::I32 => "0LL".to_string(),
                     ParamKind::Bool => "0".to_string(),
                 },
@@ -42637,7 +42881,11 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                     format!("(ts_array_push_hole({}), TS_UNDEFINED)", v(0)),
                     false,
                 ),
-                "array.newLength" => (format!("ts_array_new_length({})", n(0)), false),
+                "array.newLength" if args.first().is_some_and(|a| ctx.unboxed.contains(&a.0) || ctx.int_local.contains(&a.0)) => {
+                    (format!("ts_array_new_length({})", n(0)), false)
+                }
+                // (held boxed: a number by its type, and undefined after all is an element)
+                "array.newLength" => (format!("ts_array_construct1({})", v(0)), false),
                 // new Array(v) with v of no type that says whether it is a length or an element
                 "array.construct1" => (format!("ts_array_construct1({})", v(0)), false),
                 "array.from" => (
@@ -42711,11 +42959,13 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
             }
             // Map a stdlib method to its runtime helper. `r` is the receiver value
             // (boxed tsv); numeric/string args are passed in the helper's ABI. A string
-            // method's receiver is tested for null and undefined (RequireObjectCoercible:
+            // method's receiver, and a number's that is held boxed, is tested for null and undefined (RequireObjectCoercible:
             // a read past an array's end, a `get()!` that missed, both typed string; the
             // helpers would convert it), but for the code unit read, whose typed string
             // view tests it for free.
-            let r = if builtin.starts_with("string.") && builtin != "string.charCodeAt" {
+            let r = if (builtin.starts_with("string.") && builtin != "string.charCodeAt")
+                || (builtin.starts_with("number.") && !ctx.unboxed.contains(&recv.0) && !ctx.int_local.contains(&recv.0))
+            {
                 format!("ts_recv_coercible({})", ctx.val(recv.0))
             } else {
                 ctx.val(recv.0)
@@ -43336,7 +43586,8 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                     },
                     false,
                 ),
-                "number.valueOf" => (ctx.num(recv.0), true),
+                "number.valueOf" if ctx.unboxed.contains(&recv.0) || ctx.int_local.contains(&recv.0) => (ctx.num(recv.0), true),
+                "number.valueOf" => (format!("ts_to_num({})", r), true),
                 "boolean.toString" => (
                     format!(
                         "(ts_truthy_fast({}) ? ts_new_string(\"true\", 4) : ts_new_string(\"false\", 5))",
@@ -44914,7 +45165,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                             },
                             None => match kind {
                                 ParamKind::Boxed => "TS_UNDEFINED".to_string(),
-                                ParamKind::F64 => "0.0".to_string(),
+                                ParamKind::F64 => "NAN".to_string(),
                                 ParamKind::I64 | ParamKind::I32 => "0LL".to_string(),
                                 ParamKind::Bool => "0".to_string(),
                             },

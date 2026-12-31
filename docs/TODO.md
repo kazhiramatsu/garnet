@@ -17285,3 +17285,21 @@ Of the 45 kernels compared only `property_pic_kernel` is behind Node there. tsc-
 
 **Left**: whether garnet tests the types it is told by default (the +0.66% above; Kaz's decision); the ten silent programs of
 `lies.silent`; what is left of `property_pic_kernel` is spread thinly, with no defect in sight.
+
+## Session 381 (2027-01-01): numbers that are not there; the README (branch `linux-ci`)
+
+- **`d.missing` with `d: Record<string, number>` was NaN** (V8: undefined), one of the README's "known differences". The read
+  by name believed the annotation. Behind it stood the same fault in every way out of the function that reads: a
+  function's result, an argument, a field, a captured variable, an `await`, a field without a value. All of them now carry
+  the mark that `d["missing"]` had inside one function (`docs/absent_numbers_design.md`): `mark_unsure_numbers` over the
+  whole program, `ClassDef.unset_fields` and `Local.converted` in the IR, a clone for a function that is called and is a value too.
+  None of the kernels that the KPIs time changes.
+- Of the 12 programs in `tests/lying_types`, 4 differ from V8 now: an error's wording, a refusal that says so, and two that add 1 to
+  a string typed number.
+- `+x` and the old value of `x++` are numbers though x is undefined; a number's method on undefined is a TypeError;
+  `new Array(n)` with n undefined is an array of one element.
+- The remainder of two numbers of which nothing is known was a call of fmod: x5 of Node on a loop that counts primes. It is a
+  division where both are integers (`ts_rem`): 0.81 s to 0.07 s.
+- `scripts/fuzz/run.sh absent`: random programs of such values.
+- The README is written for somebody who has not seen garnet; the measurements of type checking are in
+  `docs/typecheck_benchmark.md`.

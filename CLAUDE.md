@@ -227,20 +227,15 @@ Rust in §315; selfhost is kept as a performance metric).
   arrow function inside the method (its `this` is a capture). An own method assigned through an `any` value
   (`const d: any = new D(); d.y = f`) is not seen by `this.y()` in D's methods: writes through `any` are trusted,
   where a write through a value typed as D makes the class dynamic.
-- A monomorphized numeric class field (`x: number`, unboxed double) reads as 0 before its first
-  assignment (V8: undefined). Boxed fields and typed cells are initialized to undefined (Session 350).
-- Likewise a `number`-typed parameter that receives no argument (a call or `new` through an `any`
-  cast with fewer arguments) reads as 0 in typed mode (V8: undefined); the direct entry has no
-  representation for a missing number (Session 350 x32 note).
-- An `any` value that holds a non-number, assigned to a `number`-typed local, is unboxed in
-  typed mode (V8 keeps the value; garnet reads NaN): typed mode trusts the annotation (Session 350
-  x53 note). So does a `var` TypeScript types as a number, read through a closure before its initializer runs
-  (TypeScript assumes the closure runs after; garnet reads NaN where V8 has undefined, Session 371). An explicit `x as number` with nothing behind it, and a number field out of JSON, are `any`
+- A value typed `number` that is undefined (an absent key, an element past the end, a field without a value, an argument that
+  is not given) is undefined where something looks at it, through calls, fields and captures (Session 381,
+  `docs/absent_numbers_design.md`). What is left: a method that the constructor calls before it assigns a `number` field reads
+  0 there (V8: undefined); a method called by a computed key with too few arguments, and a field stored by a computed
+  key through `any`, are not seen (NaN).
+- An `any` value that holds a non-number, assigned to a `number`-typed local, keeps its value where it is observed, and
+  arithmetic reads NaN or the number of a string where V8 joins strings (`n + 1` with `n: number = "5" as any`: 6, V8
+  "51"). An explicit `x as number` with nothing behind it, and a number field out of JSON, are `any`
   used in place and a TypeError flowing into a number slot (`docs/cast_to_number_design.md`).
-- A property read through an index signature (`d.zz` with `d: Record<string, number>`, the key absent)
-  is typed `number` by the annotation and read unboxed in typed mode: garnet reads NaN and `typeof`
-  says "number" where V8 gives undefined. The keyed form (`d[k]`, `d["zz"]`) keeps the value
-  (Session 353 real-projects note; lowering `obj["lit"]` as a named access was reverted for this).
 - A declared class field without an initializer is laid out (and enumerated) at its declaration
   position, the ES2022 `useDefineForClassFields` semantics; under the legacy semantics (the
   conformance oracle transpiles at ES2020, a project with a lower target) V8 creates it at its first

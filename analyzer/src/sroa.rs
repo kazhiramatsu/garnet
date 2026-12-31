@@ -269,6 +269,7 @@ fn fresh(next: &mut u32, new_locals: &mut Vec<Local>, reference: bool) -> u32 {
         binding: None,
         name: None,
         nullable_numeric: false,
+        converted: false,
         key_kind: None,
         ty_kind: None,
         non_callable: false,
@@ -3127,6 +3128,9 @@ fn inline_free_fn(
             continue;
         }
         let nl = fresh(next, new_locals, !matches!(l.ref_kind, RefKind::Primitive));
+        // (a number that may be undefined is one in the caller's body too)
+        let made = new_locals.last_mut().unwrap();
+        (made.nullable_numeric, made.converted) = (l.nullable_numeric, l.converted);
         subst.insert(l.id.0, nl);
     }
     let m = |id: LocalId| -> LocalId { LocalId(*subst.get(&id.0).unwrap_or(&id.0)) };
@@ -3301,6 +3305,9 @@ fn inline_callee(
             continue;
         }
         let nl = fresh(next, new_locals, !matches!(l.ref_kind, RefKind::Primitive));
+        // (a number that may be undefined is one in the caller's body too)
+        let made = new_locals.last_mut().unwrap();
+        (made.nullable_numeric, made.converted) = (l.nullable_numeric, l.converted);
         subst.insert(l.id.0, nl);
     }
     let cx = InlineCx {

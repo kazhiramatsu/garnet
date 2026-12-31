@@ -238,6 +238,10 @@ pub struct ClassDef {
     /// Those of them whose declared type leaves undefined out.
     #[serde(default)]
     pub compact_objects: std::collections::BTreeSet<u32>,
+    /// The number fields an instance can be read without: declared with no value, and not assigned on every way through
+    /// the constructor (undefined until then).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unset_fields: Vec<u32>,
     /// Diagnostic: why the class was demoted to unstable (empty if stable).
     #[serde(default)]
     pub reasons: Vec<String>,
@@ -573,6 +577,10 @@ pub struct Local {
     /// by unboxing the arithmetic-only ones (flow-sensitive, see emit_c).
     #[serde(default)]
     pub nullable_numeric: bool,
+    /// A copy into this local is ToNumber (`+x` and the old value of `x++`, where the type of x is a number's): it
+    /// holds a number even where x is undefined after all.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub converted: bool,
     /// The kind of key the frontend's checker types this local as where it is
     /// a collection key: "string" (a string type, nullable or not) or
     /// "reference" (object, array or function types, nullable or not). A hint

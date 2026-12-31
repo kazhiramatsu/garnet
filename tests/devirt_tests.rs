@@ -2,14 +2,14 @@ mod escape_ir; mod call_graph; mod interproc; mod codegen; mod devirt;
 use escape_ir::*;
 use devirt::{run_devirt, Dispatch, ClassTable};
 
-fn refl(n:u32)->Local{Local{id:LocalId(n),type_id:TypeId(0),ref_kind:RefKind::Reference,binding:None,name:None,nullable_numeric:false,key_kind:None,ty_kind:None,non_callable:false}}
+fn refl(n:u32)->Local{Local{id:LocalId(n),type_id:TypeId(0),ref_kind:RefKind::Reference,binding:None,name:None,nullable_numeric:false, converted: false,key_kind:None,ty_kind:None,non_callable:false}}
 fn func(id:u32,params:Vec<u32>,nl:u32,exp:bool,body:Vec<Inst>)->Function{
   Function{id:FunctionId(id),name:None,params:params.into_iter().map(LocalId).collect(),
     ret:TypeId(0),locals:(0..nl).map(refl).collect(),body,is_exported:exp,param_classes:Default::default(),rest_param:None,is_async:false,is_generator:false, capture_count: 0,takes_this: false, arity: 0,has_prototype:false, debug_name: None, src: None}}
 fn method(name:u32,func:u32,kind:MethodKind)->MethodDef{MethodDef{name:Name(name),prop_name:None,prop_name_units:Vec::new(),func:FunctionId(func),kind}}
 fn class(id:u32,parent:Option<u32>,methods:Vec<MethodDef>,fields:Vec<u32>,inst:bool,stable:bool)->ClassDef{
   ClassDef{id:ClassId(id),specialization_of:None,name:Some(format!("C{}", id)),parent:parent.map(ClassId),own_methods:methods,
-    own_fields:fields.into_iter().map(Name).collect(),instantiated:inst,is_internal_ctx:false,stable,reasons:vec![],field_types:Default::default(),compact_fields:Default::default(),compact_objects:Default::default(),error_proto_kind:None}}
+    own_fields:fields.into_iter().map(Name).collect(),instantiated:inst,is_internal_ctx:false,stable,reasons:vec![],field_types:Default::default(),compact_fields:Default::default(),compact_objects:Default::default(),unset_fields:vec![],error_proto_kind:None}}
 
 const AREA:u32=10; const SCALE:u32=11;
 

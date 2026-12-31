@@ -269,10 +269,9 @@ More than a thousand programs, and workloads over the sources of Hono, Vue, Zod,
 garnet goes by the types it is given. Where a value is not what its type says, which TypeScript lets through an `any`, a cast or an
 index signature, the program can read another value than under Node.js, without a word:
 
-- `d.missing` with `d: Record<string, number>` is `NaN`, not `undefined` (`d["missing"]` is `undefined`, and
-  `noUncheckedIndexedAccess` makes TypeScript ask);
-- a `number` field before its first assignment, or a `number` parameter that gets no argument through an `any` call, is `0`; an `any`
-  that is no number, given to a `number` variable, is `NaN`;
+- an `any` that is no number, given to a `number` variable, prints as it is, but `n + 1` with `n: number` that holds `"5"` is 6 and not
+  `"51"`;
+- a method that a constructor calls before it assigns a `number` field reads 0 there, not `undefined`;
 - an object of a sibling class behind a wrong cast is read by the layout of the class that the type names.
 
 `--untyped` takes these away and costs speed. Besides, a FinalizationRegistry never calls back, and `Function.prototype.toString` gives

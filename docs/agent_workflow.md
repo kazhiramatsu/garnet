@@ -104,10 +104,11 @@ Tips for judging:
 
 ### 2.3 The differential fuzzers
 
-`scripts/fuzz/run.sh numbers|writes|statements|features|objects <first-seed> <last-seed>` compiles random programs and compares each with
+`scripts/fuzz/run.sh numbers|writes|absent|statements|features|objects <first-seed> <last-seed>` compiles random programs and compares each with
 Node, one at a time. `numbers` is number functions (recursion on a counter, loops, constants at single call sites: what
 integer and range inference believes), `writes` is number functions that assign (parameters written on some paths, loops that
-move their counter before they use it, values a `catch` binds), `statements` is locals, arrays, object literals, class instances, closures, `switch`,
+move their counter before they use it, values a `catch` binds), `absent` is values typed number that are undefined, on their way through
+calls, fields, captures and loops (docs/absent_numbers_design.md), `statements` is locals, arrays, object literals, class instances, closures, `switch`,
 `try` (store-proven fields, scalar replacement, captures), `features` is snippets over strings, collections, patterns,
 coroutines, captures in loops, classes, typed arrays and nullable values, `objects` is objects used as objects (property order
 and delete, walks that change what they walk, descriptors, getters and traps that write to a log, spread and rest, JSON

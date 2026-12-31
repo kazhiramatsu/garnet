@@ -1115,6 +1115,8 @@ interface Local {
   binding?: number;
   name?: string;
   nullableNumeric?: boolean;
+  /** A copy into this local is ToNumber (`+x`, the old value of `x++`): a number even where x, typed one, is undefined. */
+  converted?: boolean;
   /** The kind of key the checker types this local as where it is a Map/Set
    *  key: "string" (string types, nullable or not) or "reference" (object,
    *  array or function types, nullable or not). A hint for the emitter's
@@ -2011,6 +2013,16 @@ class Exporter {
    *  `typeIsNullableNumeric`) when `node`'s type qualifies. */
   markNullableNumeric(ctx: FnCtx, localId: number, node: ts.Node): void {
     if (this.typeIsNullableNumeric(node)) ctx.locals[localId].nullableNumeric = true;
+  }
+  /** `d.zz` with `d: Record<string, number>`: the type says number of every key, and an object has only some. The
+   *  load is marked as one that may be undefined, as the keyed form `d["zz"]` is: a reader that observes the value
+   *  has it boxed, arithmetic takes NaN for it as before. */
+  markIndexSignatureRead(ctx: FnCtx, localId: number, node: ts.PropertyAccessExpression): void {
+    if (ctx.locals[localId].refKind !== "primitive") return;
+    const receiver = this.checker.getApparentType(this.checker.getTypeAtLocation(node.expression));
+    const parts = receiver.isUnion() ? receiver.types : [receiver];
+    const declared = (t: ts.Type) => this.checker.getPropertyOfType(this.checker.getApparentType(t), node.name.text) !== undefined;
+    if (parts.some((t) => !declared(t))) ctx.locals[localId].nullableNumeric = true;
   }
 
   typeHasAnyOrUnknown(t: ts.Type): boolean {
@@ -8038,6 +8050,7 @@ class Exporter {
       }
       const base = this.lowerExpr(ctx, node.expression);
       const dst = this.newLocal(ctx, this.refKindOf(node));
+      this.markIndexSignatureRead(ctx, dst, node);
       const load = this.withClassHint(this.withSlots({ kind: "LoadField", dst, obj: base, field: this.internField(node.name.text) }, this.staticSlotHint(node.expression, node.name.text)), node.expression);
       // (a typed array's length from its cell, unless a subclass of the program redefines `length`: a getter the cell's
       // length ignored)
@@ -9758,6 +9771,7 @@ class Exporter {
         }
         // snapshot the pre-update (already-numeric) value (postfix returns this)
         const old = this.newLocal(ctx, "primitive");
+        ctx.locals[old].converted = true;
         if (isPostfix) ctx.body.push({ kind: "Copy", dst: old, src: base });
         const one = this.newLocal(ctx, "primitive");
         ctx.body.push({ kind: "Const", dst: one, value: { kind: "Num", value: 1 } });
@@ -9787,7 +9801,8 @@ class Exporter {
         let isNum = false;
         try { isNum = (this.checker.getTypeAtLocation(node.operand).flags & ts.TypeFlags.NumberLike) !== 0; } catch { /* not number */ }
         if (isNum) {
-          ctx.body.push({ kind: "Copy", dst, src: operand });  // already a number: identity
+          ctx.locals[dst].converted = true;
+          ctx.body.push({ kind: "Copy", dst, src: operand });  // a number, or undefined behind the type: NaN then
         } else {
           ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "number.coerce", args: [operand] });
         }
@@ -13338,6 +13353,76 @@ class Exporter {
     } catch { return []; }
     return out;
   }
+  /** The number fields an instance can be read without: declared with no value (`x!: number`, a project that does not
+   *  ask for one), and not assigned by the constructor on every way through it, or read there before they are. */
+  unsetNumberFields(c: ClassInfo): number[] {
+    const decl = this.classNodeOfId.get(c.id);
+    if (!decl || c.isInternalCtx) return [];
+    const open = new Map<string, ts.PropertyDeclaration>();
+    for (const m of decl.members) {
+      if (!ts.isPropertyDeclaration(m) || m.initializer || this.isStaticMember(m)) continue;
+      const name = memberKeyName(m.name);
+      if (name !== undefined && this.refKindOf(m.name) === "primitive") open.set(name, m);
+    }
+    if (open.size === 0) return [];
+    const unset = new Set<string>();
+    const own = (e: ts.Expression): string | undefined =>
+      ts.isPropertyAccessExpression(e) && e.expression.kind === ts.SyntaxKind.ThisKeyword && open.has(e.name.text) ? e.name.text : undefined;
+    const whole = (): Set<string> => new Set(open.keys());   // (a way that ends here leaves nothing to assign)
+    const both = (a: Set<string>, b: Set<string>): Set<string> => new Set([...a].filter((n) => b.has(n)));
+    const walk = (n: ts.Node | undefined, before: Set<string>): Set<string> => {
+      if (n === undefined || ts.isFunctionLike(n) || ts.isClassLike(n)) return before;
+      if (ts.isBlock(n)) {
+        let s = before;
+        for (const x of n.statements) s = walk(x, s);
+        return s;
+      }
+      if (ts.isReturnStatement(n) || ts.isThrowStatement(n)) { walk(n.expression, before); return ts.isThrowStatement(n) ? whole() : before; }
+      if (ts.isIfStatement(n)) {
+        const s = walk(n.expression, before);
+        return both(walk(n.thenStatement, s), walk(n.elseStatement, s));
+      }
+      if (ts.isConditionalExpression(n)) {
+        const s = walk(n.condition, before);
+        return both(walk(n.whenTrue, s), walk(n.whenFalse, s));
+      }
+      if (ts.isTryStatement(n)) {
+        const tried = walk(n.tryBlock, before);
+        const s = n.catchClause ? both(tried, walk(n.catchClause.block, before)) : tried;
+        return n.finallyBlock ? new Set([...s, ...walk(n.finallyBlock, before)]) : s;
+      }
+      if (ts.isBinaryExpression(n)) {
+        const op = n.operatorToken.kind;
+        const target = own(n.left);
+        if (op === ts.SyntaxKind.EqualsToken && target !== undefined) return new Set([...walk(n.right, before), target]);
+        if (op === ts.SyntaxKind.EqualsToken && (ts.isArrayLiteralExpression(n.left) || ts.isObjectLiteralExpression(n.left))) {
+          const s = new Set(walk(n.right, before));
+          const targets = (x: ts.Node): void => { const t = ts.isExpression(x) ? own(x) : undefined; if (t !== undefined) s.add(t); else ts.forEachChild(x, targets); };
+          targets(n.left);
+          return s;
+        }
+        const s = walk(n.left, before);
+        const right = walk(n.right, s);
+        return op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken ? s : right;
+      }
+      const loop = ts.isIterationStatement(n, false) || ts.isSwitchStatement(n) || ts.isLabeledStatement(n);
+      const read = ts.isExpression(n) ? own(n) : undefined;
+      if (read !== undefined && !before.has(read)) unset.add(read);
+      let s = before;
+      ts.forEachChild(n, (x) => { s = walk(x, s); });
+      return loop ? before : s;
+    };
+    const ctor = decl.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined);
+    // (a `return` leaves the rest unassigned: what stood before the first one)
+    const returns = ctor !== undefined && this.hasReturn(ctor.body!);
+    const assigned = ctor && !returns ? walk(ctor.body, new Set<string>()) : new Set<string>();
+    for (const name of open.keys()) if (!assigned.has(name)) unset.add(name);
+    return [...unset].map((name) => this.internField(name));
+  }
+  private hasReturn(n: ts.Node): boolean {
+    if (ts.isFunctionLike(n) || ts.isClassLike(n)) return false;
+    return ts.isReturnStatement(n) || ts.forEachChild(n, (x) => this.hasReturn(x) || undefined) === true;
+  }
   /** The properties an assignment gives a value that may be undefined whatever its type says: a class's declaration of
    *  one, or the name where the assignment sees no class. */
   missingStores = new Set<ts.Node | string>();
@@ -16390,6 +16475,7 @@ class Exporter {
                     recvStable: this.recvStable(lhs.expression, `.${lhs.name.text}`) } });
         return dst;
       }
+      this.markIndexSignatureRead(ctx, dst, lhs);
       ctx.body.push(this.withClassHint(this.withSlots({ kind: "LoadField", dst, obj: pre.obj!, field: this.internField(lhs.name.text) }, this.staticSlotHint(lhs.expression, lhs.name.text)), lhs.expression));
       return dst;
     }
@@ -20375,6 +20461,7 @@ class Exporter {
         fieldTypes,
         compactFields: isSpecializationClone || hasSpecializations ? [] : this.compactFieldIds(c, false),
         compactObjects: isSpecializationClone || hasSpecializations ? [] : this.compactFieldIds(c, true),
+        unsetFields: this.unsetNumberFields(c),
         errorProtoKind: errorProtoKind ?? null,
       };
     });

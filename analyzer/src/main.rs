@@ -80,14 +80,19 @@ fn main() {
     if mode == "emit" {
         emit_c::optimize_ir_before_escape(&mut prog);
         emit_c::elide_repeated_data_reads(&mut prog);
+        // (a closure that nothing uses is not called)
+        emit_c::prune_unused_closures(&mut prog);
+        emit_c::split_value_entries(&mut prog);
     }
     let res = analyze_program(&prog);
     report_phase(timings, &mut phase_started, "escape");
     // Scalar-replace NoEscape class instances + inline their methods/ctors before
     // codegen, so the object is eliminated and emit_c keeps everything in scalars.
     if mode == "emit" {
+        emit_c::mark_unsure_numbers(&mut prog);
         sroa::run_sroa(&mut prog, &res);
         emit_c::prune_unused_closures(&mut prog);
+        emit_c::mark_unsure_numbers(&mut prog);
         report_phase(timings, &mut phase_started, "sroa");
     }
     match mode {
