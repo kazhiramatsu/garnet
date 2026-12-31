@@ -564,6 +564,17 @@ enum { TS_GEN_YOUNG = 0, TS_GEN_OLD = 1, TS_GEN_NONHEAP = 3 };
 #define TS_STATE_FROZEN 0x20u
 #define TS_STATE_OBJ_BITS 0xF8u
 #define TS_STATE_OF_SHAPE(w) ((uint8_t)(((w) >> 24) & TS_STATE_OBJ_BITS))
+/* A plain object whose shape word and property map stand in its own cell: of kind OBJECT, no compact class instance
+   (state's bit), no map in a sidecar (flags' bit). The four bytes are read as one word: this is the head of every
+   property read in line. A sized instance passes, and has the hidden class NONE. */
+_Static_assert(offsetof(ts_gc_header, kind) == 0 && offsetof(ts_gc_header, TS_HDR_STATE_FIELD) == 1 && offsetof(ts_gc_header, flags) == 3,
+               "the header's first word is kind, state, csite, flags");
+#define TS_HDR_PLAIN_MASK (0xffu | (uint32_t)TS_STATE_COMPACT << 8 | (uint32_t)TS_HDR_SIDECAR << 24)
+static inline int ts_hdr_is_plain_object(const ts_gc_header* h){
+  uint32_t w;
+  memcpy(&w, h, sizeof w);
+  return (w & TS_HDR_PLAIN_MASK) == TS_KIND_OBJECT;
+}
 /* The collector's mark and the cell's generation (young, old, non-heap; the collector's freed state) of a
    ts_gc_header*: read-modify-writes of the state byte, which keep its other bits. A new cell's header takes
    ts_hdr_init_state, one store: unmarked, the generation, no object bits yet. */
@@ -931,15 +942,16 @@ extern ts_key* g_ts_probe_wkeys;
 #define TS_PIC_SLOT_MASK 0x00FFFFFFu
 #define TS_PIC_FLAGS_SHIFT 24u
 /* A sized class instance's entry (docs/pic_sized_inline_design.md): `shape`
-   holds the instance's class word tagged with this bit (a shape id never
-   has it: shape ids stay under 2^29, and the top three bits of an object's
-   shape word are its integrity flags, which the probe masks off), `slot`
-   the struct offset under TS_PIC_SLOT_MASK and the slot's kind above it
-   (the TS_FIELD_* kind from the class descriptor). A class word
-   names one layout for the program's run (layouts are registered before
-   main), and an instance relinked by the program carries TS_CLS_RELINKED,
-   which never matches a stored word. */
-#define TS_PIC_SIZED_TAG 0x80000000u
+   holds the instance's class word tagged with these bits, `slot` the struct
+   offset under TS_PIC_SLOT_MASK and the slot's kind above it (the TS_FIELD_*
+   kind from the class descriptor). The plain-object probes compare a
+   receiver's whole shape word, integrity bits included, with the same
+   entries: the tag has the compact bit, which no receiver of theirs has (the
+   top bit alone was a sealed object's of the hidden class with the class
+   word's number). A class word names one layout for the program's run
+   (layouts are registered before main); an instance relinked by the program
+   has its allocation class's layout and matches that class's entry. */
+#define TS_PIC_SIZED_TAG 0x90000000u
 #define TS_PIC_SIZED_FLAG 0x80u
 /* the site has read a property a plain receiver inherits from its direct prototype (ts_rt.c,
    the inherited reads' table): only such a site probes the table on its inline misses */
@@ -4025,6 +4037,52 @@ TS_RT_ALWAYS_INLINE tsv* ts_prop_ic_probe_fixed_inline(
   }
   return NULL;
 }
+/* The read of a constant key at a site (docs/property_pic_design.md, "The read in line"): 1 and the value when
+   the receiver is a plain shaped object and the site knows, or finds out from what it knows, where the key is.
+   In this order:
+   - the first entry's shape: the site of one layout;
+   - the key at the first entry's slot in the receiver's own layout: layouts that agree on the slot, the most
+     of a compiler's reads. The probe table's row for the shape answers it in one load: the row holds a plain data
+     property's key, an integer slot's tagged key and nothing for an accessor, so a match needs no flags, and none
+     for the layouts without properties of their own (the dictionary's and the empty one's rows match no key). The
+     slot is taken modulo the row: a match there is the key's place too;
+   - the other entries' shapes;
+   - the other entries' slots, or a slot beyond the row, against the layout's whole key vector.
+   A megamorphic site stops after the second: its entries are true still, and only more of them would be a waste. */
+static inline tsv ts_int_slot_box(tsv w);
+#define TS_PIC_NO_SLOT 0xFFFFFFFFu
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) uint32_t ts_prop_ic_slot_of_key(const ts_prop_ic* ic, uint32_t sid, ts_key key);
+TS_RT_ALWAYS_INLINE int ts_prop_ic_read_inline(tsv obj, ts_key key, ts_prop_ic* ic, tsv* out){
+  if (TS_RT_COLD_BRANCH(!ic || TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
+  ts_object* o = (ts_object*)ts_obj_ptr(obj);
+  if (TS_RT_COLD_BRANCH(!ts_hdr_is_plain_object(&o->h))) return 0;
+  uint32_t w = ts_shape_word_plain(o), sid = w & TS_SHAPE_MAX, sw, slot;
+  if (sid == TS_SHAPE_NONE) return 0;
+  const ts_prop_ic_entry* e = ic->entries;
+  if (e[0].shape == w){ TS_RT_STAT_PIC_ENTRY(0); sw = e[0].slot; goto entry; }
+  slot = e[0].slot & (TS_STATIC_SLOT_LIMIT - 1u);
+  if (g_ts_probe_rkeys[(size_t)sid * TS_STATIC_SLOT_LIMIT + slot] == key){ TS_RT_STAT_PIC_KEYVAL(); goto plain; }
+  if (TS_RT_COLD_BRANCH(ic->megamorphic)) return 0;
+  if (e[1].shape == w){ TS_RT_STAT_PIC_ENTRY(1); sw = e[1].slot; goto entry; }
+  if (e[2].shape == w){ TS_RT_STAT_PIC_ENTRY(2); sw = e[2].slot; goto entry; }
+  if (e[3].shape == w){ TS_RT_STAT_PIC_ENTRY(3); sw = e[3].slot; goto entry; }
+  sw = ts_prop_ic_slot_of_key(ic, sid, key);
+  if (sw != TS_PIC_NO_SLOT) goto entry;
+  return 0;
+entry:
+  slot = sw & TS_PIC_SLOT_MASK;
+  if (TS_RT_COLD_BRANCH(sw & ((uint32_t)(TS_PROP_ACCESSOR | TS_PROP_INT32) << TS_PIC_FLAGS_SHIFT))){
+    if (sw & ((uint32_t)TS_PROP_ACCESSOR << TS_PIC_FLAGS_SHIFT)) return 0;
+    *out = ts_int_slot_box(*ts_obj_slot_ptr_plain(o, slot));
+    goto hit;
+  }
+plain:
+  TS_RT_STAT_SLOT(o, slot);
+  *out = *ts_obj_slot_ptr_plain(o, slot);
+hit:
+  TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
+  return 1;
+}
 /* The per-site entry of a sized class instance's struct field, when the
    receiver is a sized instance of the class the entry was filled from: the
    entry, or NULL (the out-of-line read or write fills one on its struct
@@ -4221,12 +4279,8 @@ static inline void ts_instance_of_evaluation(tsv inst){
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline(
     tsv obj, ts_key key, ts_prop_ic* ic){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
-    TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
-  }
+  tsv v;
+  if (TS_RT_HOT_BRANCH(ts_prop_ic_read_inline(obj, key, ic, &v))) return v;
   return ts_get_pic_checked(obj, key, ic);
 }
 /* The method of a dynamic call whose receiver the program does not type as a
@@ -4239,12 +4293,8 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline(
    instructions). The lookup's answers are those of the two cached reads. */
 tsv ts_method_lookup_dyn_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field_ic, ts_prop_ic* proto_ic, ts_method_site_ic* sic);
 TS_RT_ALWAYS_INLINE tsv ts_method_lookup_dyn_ic(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field_ic, ts_prop_ic* proto_ic, ts_method_site_ic* sic){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(recv, fkey, field_ic, &flags);
-  if (p && !(flags & TS_PROP_ACCESSOR)){
-    tsv v = (flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
-    if (ts_is_callable(v)) return v;
-  }
+  tsv v;
+  if (ts_prop_ic_read_inline(recv, fkey, field_ic, &v) && ts_is_callable(v)) return v;
   if (TS_TOP16(recv) == TS_SEL_OBJECT && ts_obj_is_sized((const ts_object*)ts_obj_ptr(recv)))
     return ts_method_lookup_dyn_fill(recv, fkey, mkey, field_ic, proto_ic, sic);
   tsv mv = ts_get_pic_checked(recv, fkey, field_ic);
@@ -4254,20 +4304,40 @@ TS_RT_ALWAYS_INLINE tsv ts_method_lookup_dyn_ic(tsv recv, ts_key fkey, ts_key mk
 #ifndef TSAOT_PIC_STORE_FAST
 #define TSAOT_PIC_STORE_FAST 1
 #endif
+#if TSAOT_PIC_STORE_FAST
+/* The store of a constant key at a site: the read's steps (ts_prop_ic_read_inline) over the rows that hold plain
+   writable data alone. */
+TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
+  if (TS_RT_COLD_BRANCH(!ic || TS_TOP16(obj) != TS_SEL_OBJECT)) return 0;
+  ts_object* o = (ts_object*)ts_obj_ptr(obj);
+  if (TS_RT_COLD_BRANCH(!ts_hdr_is_plain_object(&o->h))) return 0;
+  uint32_t w = ts_shape_word_plain(o), sid = w & TS_SHAPE_MAX, sw, slot;
+  if (sid == TS_SHAPE_NONE || (w & TS_OBJ_FROZEN_BIT)) return 0;
+  const ts_prop_ic_entry* e = ic->entries;
+  if (e[0].shape == w){ TS_RT_STAT_PIC_ENTRY(0); sw = e[0].slot; goto entry; }
+  slot = e[0].slot & (TS_STATIC_SLOT_LIMIT - 1u);
+  if (g_ts_probe_wkeys[(size_t)sid * TS_STATIC_SLOT_LIMIT + slot] == key){ TS_RT_STAT_PIC_KEYVAL(); goto plain; }
+  if (TS_RT_COLD_BRANCH(ic->megamorphic)) return 0;
+  if (e[1].shape == w){ TS_RT_STAT_PIC_ENTRY(1); sw = e[1].slot; goto entry; }
+  if (e[2].shape == w){ TS_RT_STAT_PIC_ENTRY(2); sw = e[2].slot; goto entry; }
+  if (e[3].shape == w){ TS_RT_STAT_PIC_ENTRY(3); sw = e[3].slot; goto entry; }
+  sw = ts_prop_ic_slot_of_key(ic, sid, key);
+  if (sw == TS_PIC_NO_SLOT) return 0;
+entry:
+  if (TS_RT_COLD_BRANCH((sw & ((uint32_t)(TS_PROP_WRITABLE | TS_PROP_ACCESSOR | TS_PROP_INT32) << TS_PIC_FLAGS_SHIFT)) != (uint32_t)TS_PROP_WRITABLE << TS_PIC_FLAGS_SHIFT)) return 0;
+  slot = sw & TS_PIC_SLOT_MASK;
+plain:;
+  TS_RT_STAT_SLOT(o, slot);
+  TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
+  tsv* p = ts_obj_slot_ptr_plain(o, slot);
+  *p = value;
+  ts_write_barrier_ptr(obj, p, value);
+  return 1;
+}
+#else
 TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
   uint8_t flags = 0;
   tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-#if TSAOT_PIC_STORE_FAST
-  if (TS_RT_LIKELY(p && (flags & (TS_PROP_WRITABLE | TS_PROP_ACCESSOR | TS_PROP_INT32)) == TS_PROP_WRITABLE)){
-    ts_object* o = (ts_object*)ts_obj_ptr(obj);
-    if (TS_RT_LIKELY(!(ts_obj_integrity_plain(o) & 1u))){
-      TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_set, key);
-      *p = value;
-      ts_write_barrier_ptr(obj, p, value);
-      return 1;
-    }
-  }
-#else
   if (p && !(flags & TS_PROP_ACCESSOR) && (flags & TS_PROP_WRITABLE)){
     ts_object* o = (ts_object*)ts_obj_ptr(obj);
     if (!(ts_obj_integrity_plain(o) & 1u)){
@@ -4279,9 +4349,9 @@ TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_i
       if (ts_int32_exact(value, &_iv)){ TS_RT_STAT_PIC_SET_CALL(); TS_RT_STAT_PIC_SET_HIT(); ts_int_slot_store(p, _iv); return 1; }
     }
   }
-#endif
   return 0;
 }
+#endif
 TS_RT_ALWAYS_INLINE void ts_set_pic_inline(
     tsv obj, ts_key key, tsv value, ts_prop_ic* ic){
   if (ts_set_pic_try(obj, key, value, ic)) return;
@@ -4296,12 +4366,8 @@ TS_RT_ALWAYS_INLINE void ts_set_pic_inline(
    the typed compiler 1.3% of its instructions. */
 TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_sized(
     tsv obj, ts_key key, ts_prop_ic* ic){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
-    TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
-  }
+  tsv v;
+  if (TS_RT_HOT_BRANCH(ts_prop_ic_read_inline(obj, key, ic, &v))) return v;
   { tsv _sv; if (ts_get_sized_pic_try(obj, key, ic, &_sv)) return _sv; }
   return ts_get_pic_checked(obj, key, ic);
 }
@@ -4313,12 +4379,8 @@ TS_RT_ALWAYS_INLINE void ts_set_pic_inline_sized(
 }
 TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_sized_lazy(
     tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
-    TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
-  }
+  tsv v;
+  if (TS_RT_HOT_BRANCH(ts_prop_ic_read_inline(obj, key, ic, &v))) return v;
   { tsv _sv; if (ts_get_sized_pic_try(obj, key, ic, &_sv)) return _sv; }
   ts_frame_push(frame, nslots);
   tsv r = ts_get_pic_checked(obj, key, ic);
@@ -4368,12 +4430,8 @@ static inline void ts_lit_store_int(tsv obj, uint32_t i, long long v){
    frame's slots are fully initialized before any of these can run. */
 TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline_lazy(
     tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
-    TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    return TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p;
-  }
+  tsv v;
+  if (TS_RT_HOT_BRANCH(ts_prop_ic_read_inline(obj, key, ic, &v))) return v;
   ts_frame_push(frame, nslots);
   tsv r = ts_get_pic_checked(obj, key, ic);
   ts_frame_pop(frame);
@@ -5563,13 +5621,7 @@ TS_RT_ALWAYS_INLINE int ts_get_static_try(tsv obj, ts_key key, uint32_t slot, ts
 }
 
 TS_RT_ALWAYS_INLINE int ts_get_pic_try(tsv obj, ts_key key, ts_prop_ic* ic, tsv* out){
-  uint8_t flags = 0;
-  tsv* p = ts_prop_ic_probe_fixed_inline(obj, key, ic, &flags);
-  if (TS_RT_HOT_BRANCH(p && !(flags & TS_PROP_ACCESSOR))){
-    TS_RT_STAT_PIC_GET_CALL(); TS_RT_STAT_PIC_GET_HIT(); TS_RT_STAT_INLINE_KEY(g_ts_key_inline_get, key);
-    *out = TS_RT_COLD_BRANCH(flags & TS_PROP_INT32) ? ts_int_slot_box(*p) : *p; return 1;
-  }
-  return 0;
+  return ts_prop_ic_read_inline(obj, key, ic, out);
 }
 tsv ts_get_linked(tsv obj, ts_key key, ts_prop_ic* ic, ts_frame_hdr* frame, uint32_t nslots);
 

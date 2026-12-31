@@ -86,6 +86,24 @@ compiler despite reducing property searches. The final design preserves the
 existing ordinary-object layout and guard sequence. Hit rates alone do not
 establish profitability; whole-project comparisons remain the deciding measure.
 
+## The read in line
+
+`ts_prop_ic_read_inline` and `ts_set_pic_try` (`ts_rt.h`) are what generated code runs at a site of a constant key. A
+hit took about 65 instructions in a site of four layouts, most of them not the search. What each step is now:
+
+1. One word of the header says that the receiver is a plain object with its shape and its properties in its own cell
+   (`ts_hdr_is_plain_object`); kind, state and flags were three loads.
+2. The first entry's shape.
+3. The key at the first entry's slot in the receiver's own layout. The static probes' table (`g_ts_probe_rkeys`,
+   `g_ts_probe_wkeys`: sixteen keys a layout, a plain data property's key or a value that matches no key) answers in
+   one load what took the layout's length, key vector and flag vector. The slot is taken modulo sixteen: a match there
+   is the key's place, whatever the entry meant.
+4. The other three shapes, compared one after the other without a loop.
+5. The other slots, and slots past the table's row, out of line (`ts_prop_ic_slot_of_key`).
+
+The first two entries' answers hold at a megamorphic site too, so its flag is read after step 3. An entry's flags are
+tested once, for an accessor and an integer slot together.
+
 ## The module's top-level code
 
 The module initialization runs once, so its property sites have no caches: each would be text and data that nothing

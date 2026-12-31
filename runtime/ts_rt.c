@@ -27301,6 +27301,21 @@ static void prop_ic_fill_shape(ts_prop_ic* ic, ts_object* o, ts_key key, uint32_
   if (++ic->next == 0) ic->next = TS_PROP_IC_SIZE;
   ic->entries[target] = (ts_prop_ic_entry){key, ts_shape_word(o), slot};
 }
+/* The last step of the inline read and store (ts_rt.h ts_prop_ic_read_inline): the slots the site knows against the
+   layout's key vector, past the probe table's row too. The slot with the property's flags above it, as an entry has
+   them, or TS_PIC_NO_SLOT. */
+uint32_t ts_prop_ic_slot_of_key(const ts_prop_ic* ic, uint32_t sid, ts_key key){
+  const ts_key* keys = g_ts_shape_keys[sid];
+  uint32_t len = g_shapes[sid].depth;
+  for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++){
+    uint32_t slot = ic->entries[i].slot & TS_PIC_SLOT_MASK;
+    if (ic->entries[i].shape != TS_SHAPE_NONE && slot < len && keys[slot] == key){
+      TS_RT_STAT_PIC_KEYVAL();
+      return slot | (uint32_t)g_ts_shape_flags[sid][slot] << TS_PIC_FLAGS_SHIFT;
+    }
+  }
+  return TS_PIC_NO_SLOT;
+}
 /* Unsized objects cannot contain registered struct storage. Their own slots
    need only a live key/bounds check, even after deletion or prototype changes.
    This avoids the auxiliary table and keeps small property vectors contiguous. */
