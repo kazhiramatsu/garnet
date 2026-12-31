@@ -2636,6 +2636,8 @@ struct Ctx<'a> {
     shl_const_def: BTreeMap<u32, (u32, u8)>,
     /// locals known to hold nonnegative integer values.
     nonnegative_int: BTreeSet<u32>,
+    /// the largest value of a not negative integer local that is the left side of a `%` (int_upper_bounds)
+    int_upper: BTreeMap<u32, i64>,
     /// The locals that hold an array at every use (`known_array_locals`): their length, element reads,
     /// element stores and pushes test no receiver.
     known_arrays: BTreeSet<u32>,
@@ -13467,6 +13469,8 @@ struct NumericAnalysis {
     /// sign-extension peephole of `(x << k) >> k`
     shl_const_def: BTreeMap<u32, (u32, u8)>,
     nonnegative_int: BTreeSet<u32>,
+    /// the largest value of a not negative integer local that is the left side of a `%` (int_upper_bounds)
+    int_upper: BTreeMap<u32, i64>,
     /// locals whose every definition is a bitwise operator, `~`, an int32 constant or a copy of
     /// such a local: an int32 value whatever the loop joins did to its range
     int32_by_definition: BTreeSet<u32>,
@@ -23387,6 +23391,84 @@ fn signed_int32_definitions(f: &Function, int_local: &BTreeSet<u32>, mut candida
     candidates
 }
 
+/// The largest value of each integer local that is not negative and the left side of a `%`, where its definitions bound
+/// it: a remainder by a constant is below the constant whatever its left side is, so `sum = (sum + a * b) % m` with
+/// bounded a and b has one, which the ranges of the facts are too narrow to keep (NUMFACT_RANGE_MAX_WIDTH). A `%` whose
+/// left side stays below twice the divisor needs no division.
+/// Each value a local takes is bounded by the bounds of the operands it was made of, taken before it; a local met again
+/// on the way to its own bound has none.
+fn int_upper_bounds(flat: &[&Inst], outside: &BTreeSet<u32>, facts: &BTreeMap<u32, NumFact>) -> BTreeMap<u32, i64> {
+    let mut wanted: Vec<u32> = flat.iter().filter_map(|i| match i {
+        Inst::BinOp { op, lhs, .. } if op == "%" => Some(lhs.0),
+        _ => None,
+    }).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut defs: BTreeMap<u32, Vec<&Inst>> = BTreeMap::new();
+    for inst in flat {
+        if let Some(d) = inst_def_local(inst) {
+            defs.entry(d).or_default().push(inst);
+        }
+    }
+    struct Bounds<'a> {
+        defs: BTreeMap<u32, Vec<&'a Inst>>,
+        outside: &'a BTreeSet<u32>,
+        facts: &'a BTreeMap<u32, NumFact>,
+        // the bound found; while it is being found, and where the definitions give none, what the fact's range says
+        known: BTreeMap<u32, Option<i128>>,
+    }
+    impl Bounds<'_> {
+        fn of(&mut self, x: u32, depth: u32) -> Option<i128> {
+            let fact = self.facts.get(&x).filter(|f| f.i64_safe && f.nonneg)?;
+            if let Some(known) = self.known.get(&x) {
+                return *known;
+            }
+            let ranged = fact.max_i64.map(|m| m as i128);
+            self.known.insert(x, ranged);
+            if self.outside.contains(&x) || depth > 64 {
+                return ranged;
+            }
+            let list = self.defs.get(&x).cloned().unwrap_or_default();
+            let mut most: Option<i128> = if list.is_empty() { None } else { Some(0) };
+            for inst in list {
+                let one = match inst {
+                    Inst::Const { value: ConstVal::Num { value }, .. } => safe_i64_num(*value).map(|v| v as i128),
+                    // (read by nothing: a fact of a local that could be read as undefined is not an integer's)
+                    Inst::Const { value: ConstVal::Undef, .. } => Some(0),
+                    Inst::Copy { src, .. } => self.of(src.0, depth + 1),
+                    Inst::BinOp { op, lhs, rhs, .. } => match op.as_str() {
+                        "+" => self.of(lhs.0, depth + 1).zip(self.of(rhs.0, depth + 1)).map(|(a, b)| a + b),
+                        "*" => self.of(lhs.0, depth + 1).zip(self.of(rhs.0, depth + 1)).map(|(a, b)| a * b),
+                        // what is taken away is not negative (its own fact says so)
+                        "-" if self.facts.get(&rhs.0).map_or(false, |f| f.i64_safe && f.nonneg) => self.of(lhs.0, depth + 1),
+                        "%" => match self.facts.get(&rhs.0).and_then(|f| f.const_i64) {
+                            Some(c) if c > 0 => Some(self.of(lhs.0, depth + 1).map_or(c as i128 - 1, |l| l.min(c as i128 - 1))),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                most = most.zip(one).map(|(a, b)| a.max(b)).filter(|m| *m <= JS_SAFE_INT_I64 as i128);
+                if most.is_none() {
+                    break;
+                }
+            }
+            let bound = match (most, ranged) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            self.known.insert(x, bound);
+            bound
+        }
+    }
+    let mut bounds = Bounds { defs, outside, facts, known: BTreeMap::new() };
+    wanted.into_iter().filter_map(|x| Some((x, bounds.of(x, 0)? as i64))).collect()
+}
+
 /// The locals whose first value no instruction of the body gives: the parameters and what a `catch` binds. What is
 /// concluded of a local from its definitions leaves these out.
 fn defined_outside(f: &Function) -> BTreeSet<u32> {
@@ -23794,19 +23876,10 @@ fn infer_numeric_analysis(
                                     if let Some(a) = l.const_i64 {
                                         NumFact::int_const(a % b)
                                     } else {
+                                        // a wide one in its bucket: `(h * 31 + c) % 1000007` stays an integer, its
+                                        // product being far below 2^53
                                         let max = b.abs().saturating_sub(1);
-                                        if range_width_ok(0, max) {
-                                            NumFact::range(0, max)
-                                        } else {
-                                            NumFact {
-                                                i64_safe: true,
-                                                nonneg: true,
-                                                maybe_zero: true,
-                                                const_i64: None,
-                                                min_i64: None,
-                                                max_i64: None,
-                                            }
-                                        }
+                                        checked_range_or_bucket(0, max as i128).unwrap_or_else(NumFact::nonnegative_i64_value)
                                     }
                                 } else {
                                     NumFact::unknown()
@@ -24016,6 +24089,7 @@ fn infer_numeric_analysis(
             }
         }
     }
+    let int_upper = int_upper_bounds(&flat, &outside, &facts);
     NumericAnalysis {
         facts,
         int_local,
@@ -24023,6 +24097,7 @@ fn infer_numeric_analysis(
         nonzero_int,
         int_const,
         nonnegative_int,
+        int_upper,
         shl_const_def,
         int32_by_definition,
     }
@@ -25638,6 +25713,7 @@ fn emit_i64_function(
     let numeric_facts = numeric.facts;
     let signed_int32_defs = signed_int32_definitions(f, &int_local, numeric.int32_by_definition);
     let nonnegative_int = numeric.nonnegative_int;
+    let int_upper = numeric.int_upper;
     let numeric_targets = numeric_fast_targets(i64_fast, f64_fast);
     let numeric_value_local = numeric_value_locs(&f.body, &info.params, &numeric_targets);
     let params = if info.params.is_empty() {
@@ -25832,6 +25908,7 @@ fn emit_i64_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        int_upper,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
         fresh_objects: fresh_object_locals(f),
@@ -25911,6 +25988,7 @@ fn emit_f64_function(
     let numeric_facts = numeric.facts;
     let signed_int32_defs = signed_int32_definitions(f, &int_local, numeric.int32_by_definition);
     let nonnegative_int = numeric.nonnegative_int;
+    let int_upper = numeric.int_upper;
     let numeric_targets = numeric_fast_targets(i64_fast, f64_fast);
     let numeric_value_local = numeric_value_locs(&f.body, &info.params, &numeric_targets);
     let params = if info.params.is_empty() {
@@ -26105,6 +26183,7 @@ fn emit_f64_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        int_upper,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
         fresh_objects: fresh_object_locals(f),
@@ -26236,6 +26315,7 @@ fn emit_function(
     let numeric_facts = numeric.facts;
     let signed_int32_defs = signed_int32_definitions(f, &int_local, numeric.int32_by_definition);
     let nonnegative_int = numeric.nonnegative_int;
+    let int_upper = numeric.int_upper;
     let numeric_targets = numeric_fast_targets(i64_fast, f64_fast);
     let numeric_params: Vec<u32> = f.params.iter().map(|p| p.0).collect();
     let numeric_value_local = numeric_value_locs(&f.body, &numeric_params, &numeric_targets);
@@ -26319,6 +26399,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            int_upper,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
             fresh_objects: fresh_object_locals(f),
@@ -26421,6 +26502,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            int_upper,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
             fresh_objects: fresh_object_locals(f),
@@ -26523,6 +26605,7 @@ fn emit_function(
             int_const,
             shl_const_def: BTreeMap::new(),
             nonnegative_int,
+            int_upper,
             known_arrays: BTreeSet::new(),
             maybe_arrays: BTreeSet::new(),
             fresh_objects: fresh_object_locals(f),
@@ -26914,6 +26997,7 @@ fn emit_function(
         int_const,
         shl_const_def,
         nonnegative_int,
+        int_upper,
         known_arrays: BTreeSet::new(),
         maybe_arrays: BTreeSet::new(),
         fresh_objects,
@@ -45442,6 +45526,21 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                             let fast_bound = (divisor as i128) * 2;
                             if fast_bound <= i64::MAX as i128 {
                                 let tmp = format!("_mr{}", dst.0);
+                                // the largest value the left side takes is known: nothing to do, or one subtraction
+                                let most = ctx.int_upper.get(&lhs.0).copied().unwrap_or(i64::MAX);
+                                if most < divisor {
+                                    let _ = writeln!(s, "  d{} = d{};", dst.0, lhs.0);
+                                    return;
+                                }
+                                if (most as i128) < fast_bound {
+                                    let _ = writeln!(s, "  {{ long long {t} = d{l}; d{d} = ({t} >= {div}LL ? {t} - {div}LL : {t}); }}", t = tmp, l = lhs.0, d = dst.0, div = divisor);
+                                    return;
+                                }
+                                // most values need the division, and it is one of 32 bits
+                                if most <= u32::MAX as i64 && most / 4 >= divisor {
+                                    let _ = writeln!(s, "  d{} = (long long)((uint32_t)d{} % {}u);", dst.0, lhs.0, divisor);
+                                    return;
+                                }
                                 let _ = writeln!(
                                     s,
                                     "  {{ long long {t} = d{l}; d{d} = ({t} < {bound}LL ? ({t} >= {div}LL ? {t} - {div}LL : {t}) : ({t} % {div}LL)); }}",

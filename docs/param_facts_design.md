@@ -88,3 +88,28 @@ bodies do not run in a program whose computed calls pass what the written ones d
   where the receiver is a stable class, as a resolved call does.
 - The join starts from nothing known and runs eight rounds: a parameter passed along a recursion, or along
   more than eight calls, stays unknown.
+
+## The number facts inside a function
+
+`infer_numeric_analysis` concludes from a function's own instructions which locals are integers, their sign and their
+range. Three rules it has to keep, each broken once (the first two silently, from the first commit to 2027-01-01):
+
+- **A parameter, and what a `catch` binds, has a value no instruction gives** (`defined_outside`). Without a fact from
+  its calls it starts as unknown. `if (x < 0) x = 0; return x + 1` was an integer's sum, and f(0.75) was 1.
+- **What a loop's condition says holds up to the first write of either side** (`collect_loop_nonneg_subs`): `n - i` is
+  not negative in a loop that runs while `i < n`, until the body moves `i` or `n`. A loop or a `try` that writes one
+  anywhere says nothing inside.
+- **A condition's knowledge is applied to a range as well as to a value without one.** `n - i` of two known ranges was
+  [-n, n], the sign was lost, and `int_kernel` did its remainders on doubles.
+
+A remainder by a constant c then asks for the largest value of its left side (`int_upper_bounds`: over the definitions,
+through copies, sums, products, differences and remainders; the ranges of the facts are 4096 wide at most, so that a
+loop's fixed point ends). Below c the remainder is the value; below 2c it is one subtraction; from 4c on, within 32
+bits, it is a division of 32 bits; else the test for 2c stands before a division of 64. `sum = (sum + a * b) % m` is the
+usual second case, and there the division was on the loop's one chain of dependent instructions.
+
+Cycles on the development machine: `int_kernel` 983 M to 345 M, `obj_kernel` 327 M to 218 M,
+`s = (s * 31 + 17) % 1000007` 1,743 M to 977 M for 50 million rounds.
+
+`scripts/fuzz/run.sh writes` makes programs of this kind: parameters written on some paths, loops that move their
+counter before they use it, values a `catch` binds, remainders of bounded sums.
