@@ -391,6 +391,19 @@ static inline double ts_rem_const_int(double x, double divisor){
   return fmod(x, divisor);
 }
 
+/* `x % y` of two numbers of which nothing is known: most are integers all the same, whose remainder is a division
+   (of 32 bits where both fit), and fmod takes ten times as long. */
+static inline double ts_rem(double x, double y){
+  if (fabs(x) <= 0x1p53 && fabs(y) <= 0x1p53){
+    const int64_t xi = (int64_t)x, yi = (int64_t)y;
+    if ((double)xi == x && (double)yi == y && yi != 0){
+      const int64_t r = (((uint64_t)xi | (uint64_t)yi) >> 32) == 0 ? (int64_t)((uint32_t)xi % (uint32_t)yi) : xi % yi;
+      return r ? (double)r : copysign(0.0, x);
+    }
+  }
+  return fmod(x, y);
+}
+
 /* JS ToInt32 / ToUint32 (ECMA-262): NaN/Inf -> 0; truncate toward zero; reduce
    modulo 2^32; interpret as signed/unsigned 32-bit. Used by bitwise operators. */
 /* ToInt32 / ToUint32 of a value outside the exact range: NaN and infinities

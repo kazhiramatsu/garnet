@@ -45512,7 +45512,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
             }
             // safe integer modulo: `intLocal % nonzeroIntConst` — divisor proven
             // nonzero so no FPE, and the result is integer. (JS `x % 0` is NaN and
-            // dynamic `x % y` fall through to fmod below.)
+            // dynamic `x % y` fall through to ts_rem below.)
             if op == "%" && both_int && ctx.nonzero_int_const.contains(&rhs.0) {
                 if dst_int {
                     if let Some(residue) = ctx.loop_mod_residue(lhs.0, rhs.0) {
@@ -45638,9 +45638,9 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 // 0/0 === NaN); cast to double so we never emit a trapping
                 // integer divide when operands happen to be int-typed.
                 "/" => format!("((double)({}) / (double)({}))", l, r),
-                // JS `%` is fmod on doubles (x % 0 === NaN), not C integer %,
-                // which would trap. Use fmod for correct, trap-free semantics.
-                "%" => format!("fmod((double)({}), (double)({}))", l, r),
+                // JS `%` is a remainder of doubles (x % 0 === NaN), not C's of integers,
+                // which would trap: ts_rem tests for integers and falls back on fmod.
+                "%" => format!("ts_rem((double)({}), (double)({}))", l, r),
                 // Relational: numeric fast path when both operands are unboxed
                 // numbers; otherwise the runtime handles string-string (lexico-
                 // graphic) and mixed string/number/object coercion per spec.
