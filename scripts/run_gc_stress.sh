@@ -14,6 +14,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="$ROOT/scripts"
 THRESHOLD="${TSAOT_GC_YOUNG_THRESHOLD:-1}"
 ASAN_CC="${TSAOT_GC_STRESS_ASAN_CC:-gcc -O0 -g -fsanitize=address}"
+# A program keeps its shapes and its tables until it ends, and the process's end frees them: that is no leak. The address
+# sanitizer looks for leaks at the exit by default on Linux and does not on macOS.
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
 RUN_ASAN="${TSAOT_GC_STRESS_ASAN:-1}"
 RUN_RUNTIME_ASAN="${TSAOT_GC_STRESS_RUNTIME_ASAN:-1}"
 RUN_PROTECT="${TSAOT_GC_STRESS_PROTECT:-1}"

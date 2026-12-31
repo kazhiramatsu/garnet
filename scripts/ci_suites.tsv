@@ -1,18 +1,31 @@
-# The suites of the hosted run (.github/workflows/ci.yml, docs/hosted_ci.md): name, the job's limit in minutes,
-# the command (run from the checkout's root, with tsaot and the exporter built). One job each, in parallel.
+# The suites of the hosted run (.github/workflows/ci.yml, docs/hosted_ci.md): name, the runner, the job's limit in
+# minutes, the command (run from the checkout's root, with tsaot and the exporter built for that runner). One job each, in parallel.
 # `scripts/gate.sh hosted suites` prints this table; a failing job is reproduced by running its command here.
 # A limit is about three times what the suite takes on a runner (docs/hosted_ci.md has the times): a hang ends
 # there. The GC stress is two suites, its two halves of a quarter of an hour each: one job of half an hour was
 # the run's length whenever it started in the second wave.
-unit	25	scripts/gate.sh unit
-ci	40	TSAOT_PREBUILT=1 scripts/gate.sh ci
-conf	40	scripts/gate.sh conf all
-conf-strict	40	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
-conf-units	45	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
-conf-proof	40	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
-conf-compact	40	TSAOT_COMPACT_REFS=all TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
-misc	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
-gc	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
-gc-knobs	40	TSAOT_GC_STRESS_BASE=0 scripts/gate.sh gc
-gc-compact	40	TSAOT_COMPACT_REFS=all TSAOT_GC_STRESS_RUNTIME_ASAN=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
-threads	25	scripts/gate.sh threads
+unit	macos-26	25	scripts/gate.sh unit
+ci	macos-26	40	TSAOT_PREBUILT=1 scripts/gate.sh ci
+conf	macos-26	40	scripts/gate.sh conf all
+conf-strict	macos-26	40	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+conf-units	macos-26	45	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
+conf-proof	macos-26	40	TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+conf-compact	macos-26	40	TSAOT_COMPACT_REFS=all TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+misc	macos-26	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
+gc	macos-26	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
+gc-knobs	macos-26	40	TSAOT_GC_STRESS_BASE=0 scripts/gate.sh gc
+gc-compact	macos-26	40	TSAOT_COMPACT_REFS=all TSAOT_GC_STRESS_RUNTIME_ASAN=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
+threads	macos-26	25	scripts/gate.sh threads
+# Linux, by clang and lld (scripts/ci_linux_setup.sh): the same gates on arm64, and what the word size and the
+# byte order cannot change but the code generator can on x86-64.
+linux-unit	ubuntu-24.04-arm	25	scripts/gate.sh unit
+linux-ci	ubuntu-24.04-arm	40	TSAOT_PREBUILT=1 scripts/gate.sh ci
+linux-conf	ubuntu-24.04-arm	40	scripts/gate.sh conf all
+linux-conf-strict	ubuntu-24.04-arm	40	TSAOT_CONF_STRICT=1 scripts/gate.sh conf all
+linux-conf-units	ubuntu-24.04-arm	45	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
+linux-misc	ubuntu-24.04-arm	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
+linux-gc	ubuntu-24.04-arm	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
+linux-threads	ubuntu-24.04-arm	25	scripts/gate.sh threads
+linux-gcc	ubuntu-24.04-arm	25	TSAOT_CC="gcc-13 -O2" scripts/gate.sh conf basic
+linux-x64-conf	ubuntu-24.04	40	scripts/gate.sh conf all
+linux-x64-unit	ubuntu-24.04	25	scripts/gate.sh unit

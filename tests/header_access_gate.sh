@@ -19,7 +19,9 @@ check() { # <file> <defines...>
     fail=1
   fi
 }
-for defs in "-DTS_ISO_MODE=0" "-DTS_ISO_MODE=3" "-DTS_ISO_MODE=0 -DTSAOT_RT_STATS" "-DTS_ISO_MODE=0 -DTSAOT_STACK_CHECK"; do
+# (the isolates' accessor is Darwin arm64's own register there, a thread-local elsewhere: scripts/lib/runtime_flags.sh)
+ISO=1; if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then ISO=3; fi
+for defs in "-DTS_ISO_MODE=0" "-DTS_ISO_MODE=$ISO" "-DTS_ISO_MODE=0 -DTSAOT_RT_STATS" "-DTS_ISO_MODE=0 -DTSAOT_STACK_CHECK"; do
   # shellcheck disable=SC2086
   check ts_rt.c -DTSAOT_ENABLE_FETCH=1 $defs
 done

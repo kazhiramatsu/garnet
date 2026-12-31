@@ -108,7 +108,7 @@ EOF
     [[ -n "$mllvm" ]] && ltocache="$cache/lto-$(printf '%s' "$mllvm" | shasum -a 256 | cut -c1-12)"
     case "$(uname -s)" in
       Darwin) linklto+=("-Wl,-cache_path_lto,$ltocache" "-Wl,-prune_after_lto,$((days * 86400))") ;;
-      *) linklto+=("-Wl,--thinlto-cache-dir=$ltocache") ;;
+      *) linklto+=("-fuse-ld=lld" "-Wl,--thinlto-cache-dir=$ltocache") ;;   # (GNU ld has none of the options above)
     esac
   fi
   # the link takes the optimization level from the compile command (ThinLTO

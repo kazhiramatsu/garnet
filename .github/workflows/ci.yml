@@ -1,7 +1,7 @@
 # The heavy gates, on GitHub's runners (docs/hosted_ci.md).
 #
 # A push runs every correctness gate of the milestone set as parallel jobs on macOS/arm64, the platform garnet
-# is developed on. What has to be measured on a quiet machine stays local: the benchmark budgets and the
+# is developed on, and on Linux. What has to be measured on a quiet machine stays local: the benchmark budgets and the
 # instruction A/B (`scripts/gate.sh local`). Read a commit's result with `scripts/gate.sh hosted status`
 # (`wait`, `logs`); the suites and their commands are scripts/ci_suites.tsv.
 name: ci
@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       suites:
-        description: "all, or suite names of scripts/ci_suites.tsv separated by spaces"
+        description: "all, linux, or suite names of scripts/ci_suites.tsv separated by spaces"
         default: all
 
 # a newer push of a branch replaces its run; main's runs each finish
@@ -51,6 +51,7 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      runners: ${{ steps.plan.outputs.runners }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,20 +82,26 @@ jobs:
               line = line.rstrip("\n")
               if not line or line.startswith("#"):
                   continue
-              name, minutes, command = line.split("\t", 2)
-              if "all" in want or name in want:
-                  rows.append({"name": name, "minutes": int(minutes), "run": command})
+              name, runner, minutes, command = line.split("\t", 3)
+              if "all" in want or name in want or ("linux" in want and name.startswith("linux-")):
+                  rows.append({"name": name, "runner": runner, "minutes": int(minutes), "run": command})
           if not rows:
               sys.exit("no suite of scripts/ci_suites.tsv is named by: " + " ".join(want))
           print("matrix=" + json.dumps({"include": rows}))
+          print("runners=" + json.dumps(sorted({r["runner"] for r in rows})))
           PY
 
-  # tsaot and the exporter, built once for every suite
+  # tsaot and the exporter, built once a platform for its suites
   build:
     needs: plan
     if: needs.plan.outputs.run == 'true'
-    runs-on: macos-26
+    name: build (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,7 +113,7 @@ jobs:
           cache-dependency-path: exporter/package-lock.json
       - name: versions
         run: |
-          sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize
+          uname -a; if [ "$(uname -s)" = Darwin ]; then sw_vers; sysctl -n hw.ncpu hw.memsize; else nproc; free -m; fi
           node --version; cargo --version; rustc --version; cc --version; bash --version | head -1; python3 --version
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -123,7 +130,7 @@ jobs:
         run: tar -czf toolchain.tgz analyzer/target/release/tsaot exporter/*.js
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: toolchain
+          name: toolchain-${{ matrix.runner }}
           path: toolchain.tgz
           retention-days: 1
           if-no-files-found: error
@@ -132,7 +139,7 @@ jobs:
     needs: [plan, build]
     if: needs.plan.outputs.run == 'true'
     name: ${{ matrix.name }}
-    runs-on: macos-26
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
@@ -148,7 +155,10 @@ jobs:
           cache-dependency-path: exporter/package-lock.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: toolchain
+          name: toolchain-${{ matrix.runner }}
+      - name: Linux's compiler
+        if: runner.os == 'Linux'
+        run: bash scripts/ci_linux_setup.sh
       - name: toolchain
         run: |
           tar -xzf toolchain.tgz && rm toolchain.tgz
@@ -159,3 +169,10 @@ jobs:
         run: |
           echo "+ $GATE"
           eval "$GATE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && startsWith(matrix.name, 'linux-kpi')
+        with:
+          name: ${{ matrix.name }}
+          path: build/kpi.tsv
+          retention-days: 90
+          if-no-files-found: ignore

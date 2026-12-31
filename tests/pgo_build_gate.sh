@@ -58,7 +58,7 @@ if build pgo --pgo-train '"$TSAOT_PGO_BIN" > /dev/null'; then
   if TSAOT_REGEXP_TRACE=1 "$W/pgo/work" 2>&1 >/dev/null | grep -q 'native table: bound'; then ok "the run-time pattern binds its native matcher"; else bad "no table binding reported"; fi
   if build rxoff --regexps off && ! grep -q "regexps:" "$W/rxoff.err" && ! (TSAOT_REGEXP_TRACE=1 "$W/rxoff/work" 2>&1 >/dev/null | grep -q 'native table'); then ok "--regexps off leaves the pattern on the interpreter"; else bad "--regexps off"; fi
   expect_output rxoff
-else bad "--pgo-train"; head -5 "$W/pgo.err"; fi
+else bad "--pgo-train"; tail -8 "$W/pgo.err"; fi
 # a later plain build picks it up; --pgo off ignores it
 build auto && grep -q "profile-guided: $P/default.pgo" "$W/auto.err" && ok "a later build applies default.pgo" || bad "a later build does not apply default.pgo"
 expect_output auto
@@ -72,7 +72,7 @@ if build u1 --units --pgo-train '"$TSAOT_PGO_BIN" > /dev/null; "$TSAOT_PGO_BIN" 
   build u3 --units --pgo-train '"$TSAOT_PGO_BIN" > /dev/null'; n3=$(ls "$W"/cache/*.o | wc -l | tr -d ' ')
   [[ "$n3" -gt "$n2" ]] && ok "a changed profile recompiles the units" || bad "a changed profile hit the cache ($n2 -> $n3 objects)"
   expect_output u3
-else bad "--units --pgo-train"; head -5 "$W/u1.err"; fi
+else bad "--units --pgo-train"; tail -8 "$W/u1.err"; fi
 mkdir -p "$W/empty"
 : > "$W/empty/empty.profraw"
 if tsaot_pgo_merge "$W/empty" "$W/empty.pgo" 2> "$W/empty.err"; then

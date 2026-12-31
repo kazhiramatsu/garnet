@@ -49,7 +49,7 @@ run_of() { # <sha>
   while read -r id status conclusion url; do
     [ -n "$id" ] || continue
     if [ "$conclusion" = success ] && [ "$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100&filter=latest" \
-         --jq '[.jobs[] | select(.name == "build")][0].conclusion // "-"' 2>/dev/null)" = skipped ]; then
+         --jq '[.jobs[] | select(.name | startswith("build"))][0].conclusion // "-"' 2>/dev/null)" = skipped ]; then
       [ -n "$deferred" ] || deferred="$id $status $conclusion $url"
       continue
     fi
@@ -93,7 +93,7 @@ for line in sys.stdin:
     if t(start) and t(end) and conclusion != "skipped":
         s = int((t(end) - t(start)).total_seconds())
         took = "%dm%02ds" % (s // 60, s % 60)
-    print("  %-14s %-12s %s" % (name, conclusion if status == "completed" else status, took))
+    print("  %-26s %-12s %s" % (name, conclusion if status == "completed" else status, took))
 '
 }
 
@@ -195,7 +195,7 @@ case "$cmd" in
       echo "[hosted] started by hand on $branch ($(git rev-parse --short "origin/$branch")): $suites"
     ;;
   suites)
-    grep -v '^#' "$ROOT/scripts/ci_suites.tsv" | awk -F'\t' 'NF { printf "%-12s %4s min  %s\n", $1, $2, $3 }'
+    grep -v '^#' "$ROOT/scripts/ci_suites.tsv" | awk -F'\t' 'NF { printf "%-18s %-16s %4s min  %s\n", $1, $2, $3, $4 }'
     ;;
   help|-h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command '$cmd' (status, wait, logs, rerun, run, suites)" ;;
