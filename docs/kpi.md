@@ -28,7 +28,7 @@ about that is still measured as cycles and wall time on a quiet machine (`docs/a
 | **A real program is right.** What tsc-ts answers wrongly: of the TypeScript compiler, whose types are right, and of a file with one wrong line | `tsc.wrong` | 0 | 0 |
 | **What every program pays.** An empty program's instructions, memory and size | `hello.*` | 2% (memory 5%) | down |
 | **Size of a real program** | `tsc.size` | 2% | down |
-| Time over Node's, the median of the kernels that run at least four times as long as Node takes to start, and how many are slower than Node (the job's log names each) | `node.time_ratio`, `node.slower` | reported | down |
+| Time over Node's, each without its process's start: the median of the kernels Node needs its own start's time for or longer and of those garnet is slower at, and how many garnet is slower at (the job's log names each) | `node.time_ratio`, `node.slower` | reported | down |
 
 Two numbers more are not in the table because a suite is red without them: every conformance fixture agrees with V8 on
 macOS/arm64, Linux/arm64 and Linux/x86-64 (the `conf` suites), and every gate that runs on macOS runs on Linux.

@@ -87,9 +87,10 @@ import os, statistics, subprocess, sys, time
 w, root = sys.argv[1:]
 def took(cmd):
     t = time.perf_counter(); subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return time.perf_counter() - t
-def median(f): return statistics.median(f() for _ in range(5))
+def median(f, n=5): return statistics.median(f() for _ in range(n))
 open(w + "/empty.mjs", "w").write("")
-empty = median(lambda: took(["node", w + "/empty.mjs"]))
+empty = median(lambda: took(["node", w + "/empty.mjs"]), 15)
+start = median(lambda: took([w + "/hello/bin"]), 15)
 rs = {}
 for line in open(w + "/list.tsv"):
     n, src = line.split("\t")[:2]
@@ -98,8 +99,12 @@ for line in open(w + "/list.tsv"):
     ts = f"{w}/{n}/node.ts"; open(ts, "w").write(open(src).read())
     subprocess.run(["node", root + "/build/noderun.js", ts], stderr=subprocess.DEVNULL)
     if not os.path.exists(ts[:-3] + ".mjs"): continue
-    if took(["node", ts[:-3] + ".mjs"]) < 4 * empty: continue   # Node's start, not the kernel, would be compared
-    rs[n] = median(lambda: took([b]) / took(["node", ts[:-3] + ".mjs"]))
+    # Each without the start of its own process. A kernel Node is through with sooner than it starts says little, and is
+    # left out when garnet is the faster one; a slower one is always in the list.
+    node = median(lambda: took(["node", ts[:-3] + ".mjs"])) - empty
+    ours = median(lambda: took([b])) - start
+    if node <= 0 or (node < empty and ours < node): continue
+    rs[n] = ours / node
 slower = {n: r for n, r in rs.items() if r > 1.05}
 print(f"node.time_ratio\t{statistics.median(rs.values()):.3f}\tof Node's time, the median of {len(rs)} kernels")
 print(f"node.slower\t{len(slower)}\tkernels slower than Node")
