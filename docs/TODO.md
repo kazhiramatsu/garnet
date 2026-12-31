@@ -17289,15 +17289,30 @@ Of the 45 kernels compared only `property_pic_kernel` is behind Node there. tsc-
 ## Session 381 (2027-01-01): numbers that are not there; the README (branch `linux-ci`)
 
 - **`d.missing` with `d: Record<string, number>` was NaN** (V8: undefined), one of the README's "known differences". The read
-  by name believed the annotation. Behind it stood the same fault in every way out of the function that reads: a
-  function's result, an argument, a field, a captured variable, an `await`, a field without a value. All of them now carry
-  the mark that `d["missing"]` had inside one function (`docs/absent_numbers_design.md`): `mark_unsure_numbers` over the
-  whole program, `ClassDef.unset_fields` and `Local.converted` in the IR, a clone for a function that is called and is a value too.
-  None of the kernels that the KPIs time changes.
-- Of the 12 programs in `tests/lying_types`, 4 differ from V8 now: an error's wording, a refusal that says so, and two that add 1 to
-  a string typed number.
+  by name believed the annotation. Behind it stood the same fault in every way out of the function that reads: a function's
+  result, an argument, a field, a captured variable, an `await`, a getter, a field that has no value yet. All of them now carry the
+  mark that `d["missing"]` had inside one function (`docs/absent_numbers_design.md`): `mark_unsure_numbers` over the whole
+  program.
+- **The first version (8d0626b) was right and cost tsc-ts 19% more instructions and 10% more memory** (the hosted KPIs; the small
+  programs that I had timed showed nothing): it made a number field that can hold undefined a boxed one, and it marked every
+  field of a name. It was not merged. What brought it to +0.4% (5.494 G to 5.515 G), in this order:
+  - undefined is a NaN of its own in the field's double (`FieldKind::Number`): no write barrier, no slot to trace (-3%);
+  - a store through a class type marks what can stand behind the type, by the exporter's structural flows, not every field of
+    the name (-8%), and an array's `length` or a typed array's `set` is no class's (`Local.builtin`);
+  - a value that the program asked is a number (`Local.narrowed`: `if (v !== undefined) f(v)`);
+  - an argument or a result that the other side only counts with stays raw (`settle_unobserved_numbers`, the way back over the
+    call graph);
+  - two such fields that are only compared stay doubles (`coded_numeric_locals`): one function of the compiler
+    (`isSimpleTypeRelatedTo`, the `numberValue` of two literal types) was half of what was left.
+- What found each step: the KPI job's program built once with the types' word taken (`TSAOT_UNSURE_NUMBERS=0`) and once without, `perf`
+  samples per function beside one another, and `TSAOT_UNSURE_NUMBERS_LOG=1` for where a mark comes from.
+- A field that a constructor's callee reads before it is assigned read 0, another "known difference": undefined now (`readsOfThis`).
 - `+x` and the old value of `x++` are numbers though x is undefined; a number's method on undefined is a TypeError;
   `new Array(n)` with n undefined is an array of one element.
+- Of the 12 programs in `tests/lying_types`, 4 differ from V8 now: an error's wording, a refusal that says so, and two that add 1 to
+  a string typed number.
+- What is left: a call by a computed key with too few arguments, a field stored by a computed key through `any`, a string or null
+  behind the type number in arithmetic.
 - The remainder of two numbers of which nothing is known was a call of fmod: x5 of Node on a loop that counts primes. It is a
   division where both are integers (`ts_rem`): 0.81 s to 0.07 s.
 - `scripts/fuzz/run.sh absent`: random programs of such values.

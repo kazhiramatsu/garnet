@@ -21,6 +21,7 @@ observes it. Session 381 makes that hold for the whole program.
   subclasses; where `this` itself goes out, `register(this)`, every field that has no value yet counts as read);
 - a parameter that is not given;
 - a value held boxed whose type says number: `m.get(k)!`, `xs.pop()!`, a type parameter's, an `any`'s.
+  (Not what an operator gives, boxed or not: `sum = sum + r.length + r.indexOf("+")` leaves `sum` a double.)
 
 ## Where it goes
 
