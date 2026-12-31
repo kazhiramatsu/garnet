@@ -9655,9 +9655,15 @@ static inline tsv ts_add_i64_operand(tsv v, int64_t i, int digits_first){
 tsv ts_str_add_i64(tsv a, int64_t b){ return ts_add_i64_operand(a, b, 0); }
 tsv ts_i64_add_str(int64_t a, tsv b){ return ts_add_i64_operand(b, a, 1); }
 
+/* Two numbers, two strings: no call but the last one, so no frame. Everything else keeps its digits and its roots on the
+   stack, and the registers it saves for them were the most of a number's addition when the two were one function. */
+static __attribute__((noinline)) tsv ts_add_mixed(tsv a, tsv b);
 tsv ts_add(tsv a, tsv b){
   if (ts_is_num(a)&&ts_is_num(b)) return ts_num(ts_to_num(a)+ts_to_num(b));
   if (TS_RT_LIKELY(ts_is_str(a)) && TS_RT_LIKELY(ts_is_str(b))) return ts_str_add2(a, b);
+  return ts_add_mixed(a, b);
+}
+static __attribute__((noinline)) tsv ts_add_mixed(tsv a, tsv b){
   if (ts_is_str(a) && ts_is_num(b)){
     char nb[24]; uint32_t nl; tsv r;
     if (ts_int_digits(ts_to_num(b), nb, &nl) &&
