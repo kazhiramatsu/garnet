@@ -13472,8 +13472,8 @@ class Exporter {
     for (const m of this.checker.getPropertiesOfType(this.checker.getDeclaredTypeOfSymbol(symbol))) {
       if ((m.declarations ?? []).some((d) => (ts.getCombinedModifierFlags(d) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0)) return ["#"];
       // (every object has the members of Object.prototype; a symbol's name is not known to the analyzer; a private name is
-      // one per class)
-      if ((m.flags & ts.SymbolFlags.Optional) !== 0 || m.name.startsWith("__@") || m.name in Object.prototype) continue;
+      // one per class; a name with half a surrogate pair cannot be spelled in the IR: one requirement less)
+      if ((m.flags & ts.SymbolFlags.Optional) !== 0 || m.name.startsWith("__@") || m.name in Object.prototype || /\p{Cs}/u.test(m.name)) continue;
       names.push(ts.unescapeLeadingUnderscores(m.escapedName));
     }
     return names;
