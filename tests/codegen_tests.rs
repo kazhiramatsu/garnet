@@ -1,4 +1,4 @@
-mod escape_ir; mod call_graph; mod interproc; mod codegen;
+mod escape_ir; mod fast_hash; mod call_graph; mod interproc; mod parallel; mod codegen;
 use escape_ir::*;
 use codegen::{decide, decide_with_pretenure, AllocStrategy};
 

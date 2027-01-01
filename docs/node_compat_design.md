@@ -58,7 +58,10 @@ already in the program (then Node's own declarations type the program, and
 ours would conflict). A program with `@types/node` type-checks against Node's
 full surface; what it uses must exist in `lib/node` (a missing module export
 is a TS error at the import; a missing method on our class is a TS error at
-the use), so the reject stays at compile time.
+the use), so the reject stays at compile time. TypeScript resolves `node:fs` of such a program to the
+package's `declare module "node:fs"`, which wins over the exporter's `paths`: the exporter checks the program
+against Node's types, then builds it again without that package's files, and the imports are `lib/node`'s
+(`tests/node_types_gate.sh`; until Session 382 every such import was a ReferenceError at run time).
 
 The prelude (generated per program by the exporter into build/prelude/, from the
 globals the program and its lib modules name; see "As built, N4") installs `process`, `Buffer`, the timer

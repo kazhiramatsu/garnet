@@ -1,8 +1,8 @@
 // `o.p.q++` and `o.a[0]++` evaluate what stands before the last name once (the getter `p` ran twice), and the
 // variable of `s += (s = "b", "c")` is read before the right side assigns it (the new value was taken).
-class S { static get m() { log.push("m"); return S.b; } static b = { n: 1 }; b = new Uint8Array(3); i = 1; f() { this.b[this.i]++; this.b[this.i++]--; ++this.b[this.i]; return [this.b, this.i, S.m.n++, S.b.n]; } }
 {
   let c = 0; const log: string[] = []; const t = { get o() { c++; log.push("o"); return v; } };
+  class S { static get m() { log.push("m"); return S.b; } static b = { n: 1 }; b = new Uint8Array(3); i = 1; f() { this.b[this.i]++; this.b[this.i++]--; ++this.b[this.i]; return [this.b, this.i, S.m.n++, S.b.n]; } }
   const v: any = { q: 1, a: [1, 2, 3], get g() { log.push("g"); return this.q; }, set g(x) { log.push("s" + x); this.q = x; } };
   console.log(t.o.q++, ++t.o.q, t.o.a[0]++, --t.o.a[1], t.o.g++, v, c, log); const k = { get i() { log.push("i"); return 2; } };
   t.o.a[k.i]++; console.log(v.a, log.length); console.log(new S().f(), log.length); const nest = { a: { b: { c: 1 } } };

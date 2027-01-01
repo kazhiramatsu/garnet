@@ -1,4 +1,5 @@
 mod c_units;
+mod fast_hash;
 // The emitter's unit mode (analyzer/src/c_units.rs, docs/build_split_design.md):
 // a synthetic one-file program split into units. The native builds compile
 // the real units (tests/units_build_gate.sh); this checks the split itself.

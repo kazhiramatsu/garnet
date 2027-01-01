@@ -1,7 +1,8 @@
 mod escape_ir;
 mod escape_analysis;
 mod call_graph;
-mod interproc;
+mod fast_hash;
+mod interproc; mod parallel;
 use escape_ir::*;
 use interproc::analyze_program;
 

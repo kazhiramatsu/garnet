@@ -199,13 +199,13 @@ async function main(): Promise<void> {
   ac.abort();
   console.log(ac.signal.aborted === true);
   console.log((ac.signal as any).reason.name === "AbortError");
-  console.log((ac.signal as any).reason.message === "fetch aborted");
+  console.log((ac.signal as any).reason.message === "This operation was aborted");
   try {
     await fetch("https://example.invalid/", { signal: ac.signal } as any);
     console.log(false);
   } catch (e: any) {
     console.log(e.name === "AbortError");
-    console.log(e.message === "fetch aborted");
+    console.log(e.message === "This operation was aborted");
   }
   const qc = new AbortController();
   const queued = fetch("https://example.invalid/", { signal: qc.signal } as any);
@@ -215,7 +215,7 @@ async function main(): Promise<void> {
     console.log(false);
   } catch (e: any) {
     console.log(e.name === "AbortError");
-    console.log(e.message === "fetch aborted");
+    console.log(e.message === "This operation was aborted");
   }
   const rc = new AbortController();
   rc.abort("custom reason");
@@ -235,7 +235,7 @@ async function main(): Promise<void> {
     console.log(tsig.aborted === true);
     console.log((tsig as any).reason.name === "TimeoutError");
     console.log(e.name === "TimeoutError");
-    console.log(e.message === "signal timed out");
+    console.log(e.message === "The operation was aborted due to timeout");
   }
 }
 main();

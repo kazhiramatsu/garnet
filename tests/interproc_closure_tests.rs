@@ -2,7 +2,8 @@
 //! Build as the crate `main.rs` alongside escape_ir/call_graph/interproc.
 mod escape_ir;
 mod call_graph;
-mod interproc;
+mod fast_hash;
+mod interproc; mod parallel;
 use escape_ir::*;
 use interproc::analyze_program;
 

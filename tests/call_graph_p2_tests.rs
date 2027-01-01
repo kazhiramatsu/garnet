@@ -1,6 +1,7 @@
 mod escape_ir;
 mod escape_analysis;
 mod call_graph;
+mod fast_hash;
 use escape_ir::*;
 use call_graph::{build_call_graph, CallGraph};
 

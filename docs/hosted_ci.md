@@ -13,13 +13,15 @@ of them, in parallel; the development machine keeps what only it can measure.
 |---|---|---|
 | the build, a conformance smoke, the fixtures the change is about, **the benchmark budgets** | local: `scripts/gate.sh local [filter]` | before a push, about a minute |
 | the KPIs: instructions of the benchmarks and of tsc-ts, memory, sizes, silent wrong values, six real projects, and what each stage of a build takes (`docs/kpi.md`) | hosted, on Linux: `linux-kpi`, `linux-kpi-tsc`, `linux-kpi-real` | every push |
+| what gets among numbers and is none: a table and random programs against Node (`docs/absent_numbers_design.md`, "Checking it") | hosted, on Linux: `linux-nan` | every push |
 | cycles, wall times, profiles | local | when the change is about speed and the counts do not say enough |
 | unit, ci, conformance (default, strict, units, proof-check, four-byte references), syntax, bundler, the benchmarks' outputs, the real projects, the threads, the GC stress | hosted: `.github/workflows/ci.yml` | every push, about half an hour |
 
 A time is measured on the development machine and nowhere else: a runner is a virtual machine with
 neighbours, its times say nothing. A count of instructions is another matter: the Linux arm64 runners give the same one at every
 run, so what a push does to the speed of the generated code is judged there (`docs/kpi.md`, since 2026-12-31). So the benchmark budgets (`gate.sh bench`) and every A/B stay local, and the
-hosted run checks the benchmarks' outputs only (`TSAOT_NO_BUDGET=1`).
+hosted run checks the benchmarks' outputs only (`TSAOT_NO_BUDGET=1`). A count that got worse is named with the functions it comes
+from in the job's summary (`docs/kpi.md`, "Which function"); building both versions to find out is no longer the first step.
 
 ## The hosted run
 
