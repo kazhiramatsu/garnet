@@ -403,6 +403,7 @@ fn emit_program_with_string_plans(
     string_metric_plan: &StringMetricPlan,
     string_materialization_plan: &StringMaterializationPlan,
 ) -> String {
+    let _memo = FunctionMemoScope::of(program);
     let strat: BTreeMap<u32, AllocStrategy> = decide(program, result)
         .into_iter()
         .map(|d| (d.site.0, d.strategy))
@@ -8682,6 +8683,7 @@ thread_local! {
 }
 fn set_bool_callees(set: &BTreeSet<u32>) {
     BOOL_CALLEES.with(|b| *b.borrow_mut() = set.clone());
+    forget_functions(|m| m.unboxed.iter_mut().for_each(Vec::clear));
 }
 fn is_bool_callee(func: u32) -> bool {
     BOOL_CALLEES.with(|b| b.borrow().contains(&func))
@@ -21406,12 +21408,73 @@ fn set_param_class_hints(program: &Program) {
     if class_types_are_hints(program) {
         let internal: BTreeSet<u32> = program.classes.iter().filter(|c| c.is_internal_ctx).map(|c| c.id.0).collect();
         *PARAM_CLASS_HINTS.write().unwrap() = Some(internal);
+        forget_functions(|m| m.local_class.iter_mut().for_each(|c| *c = None));
     }
 }
 fn receiver_classes_trusted() -> bool {
     PARAM_CLASS_HINTS.read().unwrap().is_none()
 }
+/// The passes before the emission ask the same two questions of every function again and again, each in rounds of its
+/// own: which class a local holds (`local_class_map`), and which locals can be a raw number (`unboxed_candidates`). The
+/// answers are kept for the functions of the program that is being emitted, by their place in it; what the answers
+/// depend on besides the function (`BOOL_CALLEES`, `PARAM_CLASS_HINTS`) drops them where it is set. A function that is
+/// not the program's own (a clone with another body) is asked anew.
+struct FunctionMemo {
+    base: usize,
+    local_class: Vec<Option<BTreeMap<u32, u32>>>,
+    unboxed: Vec<Vec<(BTreeMap<u32, u32>, BTreeSet<u32>)>>,
+}
+thread_local! {
+    static FUNCTION_MEMO: std::cell::RefCell<Option<FunctionMemo>> = const { std::cell::RefCell::new(None) };
+}
+struct FunctionMemoScope<'a>(std::marker::PhantomData<&'a Program>);
+impl<'a> FunctionMemoScope<'a> {
+    fn of(program: &'a Program) -> Self {
+        let n = program.functions.len();
+        let memo = FunctionMemo { base: program.functions.as_ptr() as usize, local_class: vec![None; n], unboxed: vec![Vec::new(); n] };
+        FUNCTION_MEMO.with(|m| *m.borrow_mut() = Some(memo));
+        FunctionMemoScope(std::marker::PhantomData)
+    }
+}
+impl Drop for FunctionMemoScope<'_> {
+    fn drop(&mut self) {
+        FUNCTION_MEMO.with(|m| *m.borrow_mut() = None);
+    }
+}
+/// What `read` finds in the memo of `f`'s place, or what `make` gives, kept there by `keep`.
+fn memo_of<T>(f: &Function, read: impl Fn(&FunctionMemo, usize) -> Option<T>, make: impl FnOnce() -> T, keep: impl FnOnce(&mut FunctionMemo, usize, &T)) -> T {
+    let at = FUNCTION_MEMO.with(|m| {
+        m.borrow().as_ref().and_then(|m| {
+            let i = (f as *const Function as usize).wrapping_sub(m.base) / std::mem::size_of::<Function>();
+            (i < m.local_class.len()).then(|| (i, read(m, i)))
+        })
+    });
+    match at {
+        Some((_, Some(known))) => known,
+        None => make(),
+        Some((i, None)) => {
+            let made = make();
+            FUNCTION_MEMO.with(|m| {
+                if let Some(m) = m.borrow_mut().as_mut() {
+                    keep(m, i, &made);
+                }
+            });
+            made
+        }
+    }
+}
+fn forget_functions(what: impl FnOnce(&mut FunctionMemo)) {
+    FUNCTION_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            what(m);
+        }
+    });
+}
+
 fn local_class_map(f: &Function) -> BTreeMap<u32, u32> {
+    memo_of(f, |m, i| m.local_class[i].clone(), || local_class_map_of(f), |m, i, made| m.local_class[i] = Some(made.clone()))
+}
+fn local_class_map_of(f: &Function) -> BTreeMap<u32, u32> {
     let mut local_class: BTreeMap<u32, u32> = BTreeMap::new();
     let hints = PARAM_CLASS_HINTS.read().unwrap();
     for (pid, cid) in &f.param_classes {
@@ -23352,6 +23415,14 @@ const UNSURE_NUMBER: &str = "number?";
 pub(crate) const STRAY_NUMBER: &str = "number~";
 
 fn unboxed_candidates(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSet<u32> {
+    memo_of(
+        f,
+        |m, i| m.unboxed[i].iter().find(|(c, _)| c == local_class).map(|(_, u)| u.clone()),
+        || unboxed_candidates_of(f, local_class),
+        |m, i, made| m.unboxed[i].push((local_class.clone(), made.clone())),
+    )
+}
+fn unboxed_candidates_of(f: &Function, local_class: &BTreeMap<u32, u32>) -> BTreeSet<u32> {
     let mut non_numeric: BTreeSet<u32> = BTreeSet::new();
     collect_non_numeric_consts(&f.body, &converted_locals(f), &mut non_numeric);
     let mut unboxed: BTreeSet<u32> = f
