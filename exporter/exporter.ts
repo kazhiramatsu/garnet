@@ -794,6 +794,8 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
   // read is the same file in all of them)
   const read = new Map<string, ts.SourceFile | undefined>();
   return Object.assign({}, base, {
+    // (the library's declarations are half comments, and nothing here asks for what is written in one)
+    jsDocParsingMode: ts.JSDocParsingMode.ParseForTypeInfo,
     getSourceFile(fileName: string, languageVersion: ts.ScriptTarget | ts.CreateSourceFileOptions, onError?: (m: string) => void, shouldCreate?: boolean) {
       const version = typeof languageVersion === "object" ? `${languageVersion.languageVersion} ${languageVersion.impliedNodeFormat} ${languageVersion.jsDocParsingMode}` : `${languageVersion}`;
       const key = `${version} ${fileName}`;
@@ -7751,7 +7753,7 @@ class Exporter {
     // (`within`: the types whose members led here. What has more to compare than MOST_PAIRS is not looked through: its numbers are unsure)
     interface Within { readonly type: ts.Symbol; readonly up: Within | undefined }
     interface Pair { readonly from: ts.Type; readonly to: ts.Type; readonly lend: boolean; readonly depth: number; readonly within: Within | undefined }
-    const queue: Pair[] = [], MOST_PAIRS = 300_000;
+    const queue: Pair[] = [], MOST_PAIRS = 300_000, pairsOf = ENV.TSAOT_LOOSE_CONTENTS_LOG === "1" ? new Map<string, number>() : undefined;
     let within: Within | undefined, pairs = 0, comparing = false;
     // (an `any` that comes to stand for something with numbers in it, on its way through a function's type or inside an object)
     const passes = (from: ts.Type, to: ts.Type, lend: boolean, depth: number): void => {
@@ -7803,6 +7805,7 @@ class Exporter {
             if (times > 1) continue;
             within = { type: f.symbol, up: outside };
           }
+          if (pairsOf !== undefined) { const k = `${f.symbol?.name} ${m.symbol?.name}`; pairsOf.set(k, (pairsOf.get(k) ?? 0) + 1); }
           const [inF, inM] = [elements(f), elements(m)], keeps = lend && !readOnly(m);
           if (inF.length > 0 && inM.length > 0) {
             if (c.isArrayType(f) || c.isTupleType(f) || f.symbol === m.symbol || (!isLib(f) && !isLib(m))) inF.forEach((e, k) => element(e, inM[Math.min(k, inM.length - 1)], keeps));
@@ -8087,6 +8090,7 @@ class Exporter {
     const stored = (lentStore & 1) !== 0 || wideStore;
     if (log) console.error(`[loose] all: ${words(said())} | ${pairs} pairs | names=${[...unsure].map(([k, v]) => `${k}=${v}`).join(" ")}`);
     this.comparedPairs = pairs;
+    if (pairsOf !== undefined) for (const [k, v] of [...pairsOf].sort((a, b) => b[1] - a[1]).slice(0, 25)) console.error(`[loose] pairs: ${v} ${k}`);
     return found | ((wideView && stored) || ((lentView & 1) !== 0 && (stored || (lentNames && namedStore))) ? 1 : 0) | (lentView & lentStore & 2);
   }
   private mayHoldNumber(t: ts.Type): boolean {
