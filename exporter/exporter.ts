@@ -1471,7 +1471,6 @@ class Exporter {
   jsxRuntimeExports = new Map<ts.SourceFile, JsxRuntimeExports>();
   jsxSites = new Map<ts.Node, JsxSite>();
   // value namespaces already materialized (so repeated `namespace N {}` merge).
-  materializedNamespaces = new Set<ts.Symbol>();
   private namespaceBindings = new Map<ts.Symbol, { namespace: ts.Identifier; name: string }>();
   private moduleNamespaceLocals = new Map<ts.Symbol, number>();
   private namespaceGetterFunctions = new Map<ts.Symbol, number>();
@@ -4015,7 +4014,7 @@ class Exporter {
           // exported function closure) get their cells allocated here.
           const s = this.symbolOf(c.name);
           if (s) decl.add(s);
-          if (c.body && ts.isModuleBlock(c.body)) for (const st of c.body.statements) visitOwn(st);
+          for (const st of this.namespaceStatements(c)) visitOwn(st);
           return;
         }
         if (!isFunctionLike(c)) visitOwn(c);
@@ -5731,6 +5730,7 @@ class Exporter {
   // its initializer (and is treated as non-numeric, so it gets no reverse entry).
   /** True if `node` has an `export` modifier (namespace member visibility). */
   private isExportedDecl(node: ts.Node): boolean {
+    if (ts.isModuleDeclaration(node) && ts.isModuleDeclaration(node.parent)) return true;   // (the B of `namespace A.B {}`)
     return (ts.getCombinedModifierFlags(node as ts.Declaration) & ts.ModifierFlags.Export) !== 0;
   }
 
@@ -5749,6 +5749,7 @@ class Exporter {
       if (!ts.isModuleDeclaration(m) || !ts.isIdentifier(m.name) || !this.isValueNamespace(m)) return false;
       if (ts.isSourceFile(m.parent)) return true;
       if (ts.isModuleBlock(m.parent) && ts.isModuleDeclaration(m.parent.parent)) { m = m.parent.parent; continue; }
+      if (ts.isModuleDeclaration(m.parent)) { m = m.parent; continue; }
       return false;
     }
   }
@@ -5785,22 +5786,38 @@ class Exporter {
     // `declare global` / `declare namespace`: the environment provides the
     // values, nothing is built here
     if (stmt.flags & AMBIENT_NODE_FLAG) return false;
-    if (!stmt.body || !ts.isModuleBlock(stmt.body)) return false;
-    return stmt.body.statements.some((s) =>
-      (ts.isFunctionDeclaration(s) && !!s.body) ||
-      ts.isVariableStatement(s) ||
-      ts.isClassDeclaration(s) ||
-      (ts.isEnumDeclaration(s) && !this.isErasedConstEnum(s)) ||
-      (ts.isModuleDeclaration(s) && this.isValueNamespace(s)));
+    return this.namespaceStatements(stmt).some((s) =>
+      ts.isFunctionDeclaration(s) ? !!s.body :
+      ts.isEnumDeclaration(s) ? !this.isErasedConstEnum(s) :
+      ts.isModuleDeclaration(s) ? this.isValueNamespace(s) :
+      !ts.isInterfaceDeclaration(s) && !ts.isTypeAliasDeclaration(s) && !ts.isImportEqualsDeclaration(s) &&
+        !ts.isExportDeclaration(s) && s.kind !== ts.SyntaxKind.EmptyStatement);
+  }
+  /** What stands in a namespace: its statements, or the B of `namespace A.B {}`. */
+  private namespaceStatements(stmt: ts.ModuleDeclaration): readonly ts.Statement[] {
+    return !stmt.body ? [] : ts.isModuleBlock(stmt.body) ? stmt.body.statements : ts.isModuleDeclaration(stmt.body) ? [stmt.body] : [];
+  }
+  /** The object that an earlier declaration of this enum's or namespace's name has made (`enum E {} enum E {}`), or the
+   *  function of that name (`function f() {} namespace f {}`): what the declaration adds its members to. */
+  private mergeTarget(ctx: FnCtx, stmt: ts.EnumDeclaration | ts.ModuleDeclaration, sym: ts.Symbol | undefined): number | undefined {
+    for (const d of sym?.declarations ?? []) {
+      if (ts.isFunctionDeclaration(d) && d.body) return this.lowerIdentifier(ctx, stmt.name as ts.Identifier);
+      if (d === stmt) return undefined;
+      if (ts.isEnumDeclaration(d) ? this.isErasedConstEnum(d) : !ts.isModuleDeclaration(d) || !this.isValueNamespace(d)) continue;
+      if (!this.hasCaptured(ctx, sym!)) return ctx.localOfSymbol.get(sym!);
+      const obj = this.newLocal(ctx, "reference", stmt.name.text);
+      this.loadCaptured(ctx, sym!, obj);
+      return obj;
+    }
+    return undefined;
   }
 
   /** Record a value namespace's member bindings (functions, vars, classes, enums,
    *  nested namespaces) in moduleScopeSyms so symbolOwnerFunction routes them to
    *  __module_init (the namespace body is lowered inline there). */
   private registerNamespaceMemberSyms(stmt: ts.ModuleDeclaration): void {
-    if (!stmt.body || !ts.isModuleBlock(stmt.body)) return;
     const add = (n: ts.Node | undefined) => { const s = n ? this.symbolOf(n) : undefined; if (s) this.moduleScopeSyms.add(s); };
-    for (const s of stmt.body.statements) {
+    for (const s of this.namespaceStatements(stmt)) {
       if (ts.isFunctionDeclaration(s) && s.name) add(s.name);
       else if (ts.isVariableStatement(s)) {
         const bind = (name: ts.BindingName) => {
@@ -5991,8 +6008,7 @@ class Exporter {
    *  the existing free-var/cell machinery). A namespace merged with a same-named
    *  CLASS is handled separately via the class's static container (lowerStaticInit),
    *  not here. Mirrors lowerEnumDeclaration. */
-  private lowerModuleDeclaration(ctx: FnCtx, stmt: ts.ModuleDeclaration): void {
-    if (!stmt.body || !ts.isModuleBlock(stmt.body)) return;
+  private lowerModuleDeclaration(ctx: FnCtx, stmt: ts.ModuleDeclaration): number | undefined {
     const nsym = ts.isIdentifier(stmt.name) ? this.symbolOf(stmt.name) : undefined;
     // bind a symbol to a value: through its cell if captured, else a local alias.
     const bindSym = (sym: ts.Symbol | undefined, local: number) => {
@@ -6007,36 +6023,33 @@ class Exporter {
     let obj: number;
     if (mergeCid !== undefined) {
       const cc = this.staticContainerClassOf(mergeCid);
-      if (cc === undefined) { this.unsupported(stmt, "class+namespace merge could not find the class's static container"); return; }
+      if (cc === undefined) { this.unsupported(stmt, "class+namespace merge could not find the class's static container"); return undefined; }
       obj = this.newLocal(ctx, "reference", (stmt.name as ts.Identifier).text);
       ctx.body.push({ kind: "LoadGlobal", dst: obj, gref: this.classStaticGlobal.get(cc)! });
     } else {
-      // Reuse an existing object for repeated `namespace N {}` declarations (merge).
-      const already = nsym !== undefined && this.materializedNamespaces.has(nsym);
-      if (already && nsym) {
-        if (this.hasCaptured(ctx, nsym)) {
-          obj = this.newLocal(ctx, "reference", (stmt.name as ts.Identifier).text);
-          this.loadCaptured(ctx, nsym, obj);
-        } else {
-          obj = ctx.localOfSymbol.get(nsym)!;
-        }
-      } else {
+      const merged = this.mergeTarget(ctx, stmt, nsym);
+      if (merged !== undefined) obj = merged;
+      else {
         const site = this.site++;
         obj = this.newLocal(ctx, "reference", (stmt.name as ts.Identifier).text);
         this.recordSite(site, "object", "once", false, stmt);
         ctx.body.push({ kind: "AllocObject", dst: obj, typeId: 0, site });
         bindSym(nsym, obj);
-        if (nsym) this.materializedNamespaces.add(nsym);
       }
     }
     const put = (name: string, src: number) =>
       ctx.body.push({ kind: "StoreField", obj, field: this.internField(name), src });
-    for (const s of stmt.body.statements) {
+    const statements = this.namespaceStatements(stmt), functions = new Map<ts.Statement, number>();
+    for (const s of statements) if (ts.isFunctionDeclaration(s) && s.body && s.name) {   // (functions are there from the start)
+      const fnLocal = this.lowerClosure(ctx, s as FnLike, s.name.text, false);
+      bindSym(this.symbolOf(s.name), fnLocal);
+      functions.set(s, fnLocal);
+    }
+    for (const s of statements) {
       const exported = this.isExportedDecl(s);
-      if (ts.isFunctionDeclaration(s) && s.body && s.name) {
-        const fnLocal = this.lowerClosure(ctx, s as FnLike, s.name.text, false);
-        bindSym(this.symbolOf(s.name), fnLocal);
-        if (exported) put(s.name.text, fnLocal);
+      if (ts.isFunctionDeclaration(s)) {
+        const fnLocal = functions.get(s);
+        if (exported && fnLocal !== undefined) put(s.name!.text, fnLocal);
       } else if (ts.isVariableStatement(s)) {
         this.lowerStmt(ctx, s);
         for (const d of s.declarationList.declarations) {
@@ -6056,39 +6069,32 @@ class Exporter {
           publish(d.name);
         }
       } else if (ts.isClassDeclaration(s) && s.name) {
-        const csym = this.symbolOf(s.name);
-        const cid = csym ? this.classSymToId.get(csym) : undefined;
-        if (cid !== undefined) {
-          const cv = this.emitClassValue(ctx, cid, s.name.text, s, false);
-          if (cv !== undefined) {
-            if (cv.classValue) this.linkClassValueStaticContainer(ctx, cv.local, cid);
-            bindSym(csym, cv.local);
-            if (exported) put(s.name.text, cv.local);
-          }
-        }
+        this.lowerStmt(ctx, s);   // (its value, its computed members, its static initializers)
+        if (exported) put(s.name.text, this.lowerIdentifier(ctx, s.name));
       } else if (ts.isModuleDeclaration(s) && ts.isIdentifier(s.name) && this.isValueNamespace(s)) {
-        this.lowerModuleDeclaration(ctx, s);
-        const msym = this.symbolOf(s.name);
-        if (exported && msym && ctx.localOfSymbol.has(msym)) put(s.name.text, ctx.localOfSymbol.get(msym)!);
+        const inner = this.lowerModuleDeclaration(ctx, s);
+        if (exported && inner !== undefined) put(s.name.text, inner);
       } else if (ts.isEnumDeclaration(s)) {
         if (!this.isErasedConstEnum(s)) {
-          this.lowerEnumDeclaration(ctx, s);
-          const esym = this.symbolOf(s.name);
-          if (exported && esym && ctx.localOfSymbol.has(esym)) put(s.name.text, ctx.localOfSymbol.get(esym)!);
+          const made = this.lowerEnumDeclaration(ctx, s);
+          if (exported) put(s.name.text, made);
         }
-      }
+      } else if (!ts.isInterfaceDeclaration(s) && !ts.isTypeAliasDeclaration(s) && !ts.isModuleDeclaration(s) && !ts.isClassDeclaration(s)) this.lowerStmt(ctx, s);
       // interface / type alias / `export type` -> erased (type-only)
     }
+    return mergeCid === undefined ? obj : undefined;   // (a class's: its value stands in the enclosing namespace already)
   }
 
   /** The enum whose members are being stored, and its object (`lowerIdentifier` reads a member it names off it). */
   private enumUnderConstruction: { decl: ts.EnumDeclaration; obj: number } | undefined;
-  private lowerEnumDeclaration(ctx: FnCtx, stmt: ts.EnumDeclaration): void {
-    const esym = this.symbolOf(stmt.name);
-    const site = this.site++;
-    const obj = this.newLocal(ctx, "reference", stmt.name.text);
-    this.recordSite(site, "object", "once", false, stmt);
-    ctx.body.push({ kind: "AllocObject", dst: obj, typeId: 0, site });
+  private lowerEnumDeclaration(ctx: FnCtx, stmt: ts.EnumDeclaration): number {
+    const esym = this.symbolOf(stmt.name), merged = this.mergeTarget(ctx, stmt, esym);
+    const obj = merged ?? this.newLocal(ctx, "reference", stmt.name.text);
+    if (merged === undefined) {
+      const site = this.site++;
+      this.recordSite(site, "object", "once", false, stmt);
+      ctx.body.push({ kind: "AllocObject", dst: obj, typeId: 0, site });
+    }
     const memberName = (m: ts.EnumMember): string | undefined => {
       const n = m.name;
       if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n)) return n.text;
@@ -6128,13 +6134,14 @@ class Exporter {
         ctx.body.push({ kind: "StoreFieldDynamic", obj, key: valLocal, src: nameLocal });
       }
     }
-    if (esym) {
+    if (esym && merged === undefined) {
       if (this.hasCaptured(ctx, esym)) {
         this.storeCaptured(ctx, esym, obj);
       } else {
         this.ensureLocalAlias(ctx, esym, obj);
       }
     }
+    return obj;
   }
 
   private defineDataField(ctx: FnCtx, obj: number, key: string, value: number, enumerable: 0 | 1, writable: 0 | 1, configurable: 0 | 1): void {
@@ -10952,7 +10959,12 @@ class Exporter {
     }
     // import X = require("...") / import X = NS  (TS/CJS style)
     if (ts.isImportEqualsDeclaration(stmt)) {
-      this.unsupported(stmt, "`import =` (CommonJS/namespace import-equals) is not supported (tsaot is ESM-only)");
+      // `import C = A.B`: another name of the same binding, which every use resolves to (symbolOf); of a variable that
+      // changes TypeScript makes a copy, and an exported one is a member of its namespace: not built
+      const target = ts.isExternalModuleReference(stmt.moduleReference) ? undefined : this.symbolOf(stmt.name);
+      const d = target?.valueDeclaration;
+      if (target === undefined || this.isExportedDecl(stmt) || (d !== undefined && ts.isVariableDeclaration(d) && !(ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const)))
+        this.unsupported(stmt, "`import =` (CommonJS/namespace import-equals) is not supported (tsaot is ESM-only)");
       return true;
     }
     return false;
@@ -10977,7 +10989,7 @@ class Exporter {
     // off the enum object (`R.U`), as a constant when it has one. It read as no binding at all (0, Session 374).
     if (sym && (sym.flags & ts.SymbolFlags.EnumMember) && this.enumUnderConstruction !== undefined) {
       const decl = sym.valueDeclaration;
-      if (decl && ts.isEnumMember(decl) && decl.parent === this.enumUnderConstruction.decl) {
+      if (decl && ts.isEnumMember(decl) && (decl.parent === this.enumUnderConstruction.decl || this.symbolOf(decl.parent.name) === this.symbolOf(this.enumUnderConstruction.decl.name))) {
         let cv: string | number | undefined;
         try { cv = this.checker.getConstantValue(decl); } catch { cv = undefined; }
         if (typeof cv === "string") return this.constString(ctx, cv);
@@ -22299,7 +22311,8 @@ class Exporter {
     // as module cells too, so the static-init body reads them via LoadGlobal.
     const registerModuleRef = (id: ts.Identifier) => {
       if (!this.isVarRef(id)) return;
-      const s = this.symbolOf(id);
+      const own = this.symbolOf(id), member = own && this.namespaceBindings.get(own);   // (a namespace's exported variable is its object's property)
+      const s = member ? this.symbolOf(member.namespace) : own;
       if (s && !this.isScriptGlobalVarSymbol(s) && this.moduleScopeSyms.has(s) && !this.moduleCellGlobal.has(s)) {
         const gid = this.internGlobal(`__modcell_${this.irSymbolName(s) ?? "v"}_${this.bindingId.get(s) ?? this.moduleCellGlobal.size}`);
         this.moduleCellGlobal.set(s, gid);
