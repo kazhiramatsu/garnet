@@ -7839,10 +7839,11 @@ class Exporter {
         }
       }
     };
-    const convert = (e: ts.Expression, from: ts.Type, to: ts.Type): void => {
+    // (`unasked`: a cast by way of an `any`, `["5"] as unknown as number[]`. What the literal is made of was held against nothing)
+    const convert = (e: ts.Expression, from: ts.Type, to: ts.Type, unasked = false): void => {
       const all = branches(e);
-      if (all.length > 1) { for (const b of all) convert(b, c.getTypeAtLocation(b), to); return; }
-      if (from !== to && !fresh(e) && !(this.looseness(from) === 2 && this.foreignSource(e)) && !made(all[0], to)) relate(from, to, !this.libraryArgument(e));
+      if (all.length > 1) { for (const b of all) convert(b, c.getTypeAtLocation(b), to, unasked); return; }
+      if (from !== to && !fresh(e) && !(this.looseness(from) === 2 && this.foreignSource(e)) && !(made(all[0], to) && !unasked)) relate(from, to, !this.libraryArgument(e));
       if (from === to || this.looseness(to) === 2) return;
       if (this.looseness(from) === 2) {
         // (a text's own array or dictionary of numbers; what lies deeper is a type of the program's, `markForeign`)
@@ -8025,9 +8026,10 @@ class Exporter {
         if (!ts.isConstTypeReference(n.type) && !passing) {
           const to = c.getTypeFromTypeNode(n.type);
           let e: ts.Expression = unwrap(n.expression);
+          const asked = e;
           while ((ts.isAsExpression(e) || ts.isTypeAssertionExpression(e)) && this.looseness(c.getTypeFromTypeNode(e.type)) === 2) e = unwrap(e.expression);
           const from = c.getTypeAtLocation(e);
-          convert(e, from, to);
+          convert(e, from, to, e !== asked);
           if (!this.foreignSource(e) && !fresh(e)) lacks(from, to);
           if ((to.flags & F.TypeParameter) !== 0 && from !== to) throughParameter = true;
           // (a cast between two types that say otherwise of a property)
