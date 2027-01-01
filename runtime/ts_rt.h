@@ -3318,6 +3318,18 @@ static inline tsv ts_cast_number(tsv v){
   if (TS_RT_UNLIKELY(!ts_is_num(v) && !ts_is_null(v) && !ts_is_undef(v))) ts_throw_bad_number_cast(v);
   return v;
 }
+/* an argument that a call the compiler does not resolve gives for a parameter typed number */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_arg_num_slow(tsv v, const char* fn, int index);
+static inline double ts_arg_num(tsv v, const char* fn, int index){
+  return TS_RT_LIKELY(ts_is_num(v)) ? ts_to_num(v) : ts_arg_num_slow(v, fn, index);
+}
+/* a plain object's property typed number, in a program that stores an `any` by a computed key (docs/absent_numbers_design.md) */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_loaded_number(tsv v, uint32_t key);
+static inline tsv ts_loaded_number(tsv v, uint32_t key){
+  if (TS_RT_UNLIKELY(!ts_is_num(v))) ts_check_loaded_number(v, key);
+  return v;
+}
+static inline double ts_cast_to_num(tsv v){ return TS_RT_UNLIKELY(ts_is_null(v)) ? 0.0 : ts_to_num(v); }
 /* a property of data out of JSON, typed number, flowing into a number slot: nothing else fits there */
 TS_RT_NORETURN void   ts_throw_foreign_number(tsv v, const char* name);
 static inline tsv ts_cast_foreign_number(tsv v, const char* name){
@@ -3593,6 +3605,9 @@ TS_RT_ALWAYS_INLINE double ts_add_number(tsv a, tsv b, tsv* sum){
   }
   *sum = ts_add(a, b);
   return ts_to_num(*sum);
+}
+TS_RT_ALWAYS_INLINE tsv ts_add_any(tsv a, tsv b){
+  return TS_RT_LIKELY(ts_is_num(a) && ts_is_num(b)) ? ts_num(ts_to_num(a) + ts_to_num(b)) : ts_add(a, b);
 }
 tsv ts_str_add_i64(tsv a, int64_t b);
 tsv ts_i64_add_str(int64_t a, tsv b);

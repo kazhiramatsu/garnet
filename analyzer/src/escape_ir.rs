@@ -78,6 +78,10 @@ pub struct Program {
     /// that raises g_typed_slow, so typed accesses drop the flag's test.
     #[serde(default, rename = "closedReceivers")]
     pub closed_receivers: ClosedReceivers,
+    /// What the program says of the numbers inside an object though nothing backs it: 1, an array, a Map or a dictionary of
+    /// numbers can hold anything; 2, an object's number property can.
+    #[serde(default, rename = "looseContents")]
+    pub loose_contents: u8,
     /// The classes whose instances the argument of a direct `Object.freeze` call can hold, by the argument's
     /// static type (emit_c.rs `frozen_class_facts_enabled`). Present when the program has such a call.
     #[serde(default, rename = "freezeArgs")]
@@ -594,6 +598,10 @@ pub struct Local {
     /// An array, a Map, a string or another of the library's values, by the frontend's types: no instance of `Program.classes`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub builtin: bool,
+    /// What the frontend's type leaves open: 2, it is `any` or `unknown` (of a number parameter: the type that its argument comes
+    /// from is); 1, an instance of any class can be this object, or this is undefined or a number; 0, neither.
+    #[serde(default, skip_serializing_if = "no_view_elem")]
+    pub loose: u8,
     /// The kind of key the frontend's checker types this local as where it is
     /// a collection key: "string" (a string type, nullable or not) or
     /// "reference" (object, array or function types, nullable or not). A hint

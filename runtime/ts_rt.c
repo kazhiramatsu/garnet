@@ -20327,6 +20327,30 @@ void ts_throw_param_fact(tsv v, const char* fn, int index){
   }
   ts_throw_type_error_msg(msg);
 }
+static const char* kind_in_words(tsv v){
+  return ts_is_undef(v) ? "undefined" : ts_is_null(v) ? "null" : ts_is_bool(v) ? "a boolean" : ts_is_str(v) ? "a string" :
+         ts_is_func(v) ? "a function" : ts_is_symbol(v) ? "a symbol" : ts_is_bigint(v) ? "a BigInt" : "an object";
+}
+/* A parameter typed number holds a double. Arithmetic is all that reads it (what observes the value has it boxed), so
+   null and a boolean are their numbers and undefined its NaN; a string could be joined where the double is added. */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_arg_num_slow(tsv v, const char* fn, int index){
+  if (ts_is_undef(v)) return ts_to_num(v);
+  if (ts_is_null(v)) return 0.0;
+  if (ts_is_bool(v)) return ts_truthy(v) ? 1.0 : 0.0;
+  char msg[256];
+  snprintf(msg, sizeof msg, "parameter %d of '%s' is typed number, and a call through a value gives it %s", index + 1, fn, kind_in_words(v));
+  ts_throw_type_error_msg(msg);
+}
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_loaded_number(tsv v, uint32_t key){
+  if (!ts_is_undef(v) && !ts_is_null(v)) ts_throw_foreign_number(v, ts_field_name(key));
+}
+/* A field typed number holds a double: undefined is its NaN, and no other value has a place in it. */
+static TS_RT_NORETURN void throw_number_field(tsv v, ts_key key){
+  const char* nm = ts_field_name(key);
+  char msg[256];
+  snprintf(msg, sizeof msg, "the field '%s' is typed number, and a store the compiler does not see gives it %s", nm ? nm : "?", kind_in_words(v));
+  ts_throw_type_error_msg(msg);
+}
 TS_RT_ALWAYS_INLINE tsv struct_field_get(ts_object* o, size_t off, int numeric){
   return ts_class_field_read((char*)o + off, numeric);
 }
@@ -20336,7 +20360,10 @@ static void struct_field_set(ts_object* o, size_t off, int numeric, tsv v, ts_ke
     case TS_FIELD_INT32: { int32_t i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_INTEGER: { long long i = ts_int_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
     case TS_FIELD_WIDE_INT32: { long long i = ts_int32_field_value_k(ts_to_num(v), key); memcpy(at, &i, sizeof i); break; }
-    case TS_FIELD_DOUBLE: case TS_FIELD_NUMBER: { double d = ts_to_num(v); memcpy(at, &d, sizeof d); break; }
+    case TS_FIELD_DOUBLE: case TS_FIELD_NUMBER: {
+      if (TS_RT_UNLIKELY(!ts_is_num(v) && !ts_is_undef(v))) throw_number_field(v, key);
+      double d = ts_to_num(v); memcpy(at, &d, sizeof d); break;
+    }
     case TS_FIELD_COMPACT: {
       if (TS_RT_UNLIKELY(g_fact_fields)){
         int level = fact_level_of(o, key);

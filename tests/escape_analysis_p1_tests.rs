@@ -4,7 +4,7 @@ use escape_ir::*;
 use escape_analysis::analyze;
 
 // ---- tiny builders (analyzer only reads functions, so program tables stay empty) ----
-fn refl(n: u32) -> Local { Local { id: LocalId(n), type_id: TypeId(0), ref_kind: RefKind::Reference, binding: None, name: None, nullable_numeric: false, converted: false, narrowed: false, builtin: false, key_kind: None, ty_kind: None, non_callable: false } }
+fn refl(n: u32) -> Local { Local { id: LocalId(n), type_id: TypeId(0), ref_kind: RefKind::Reference, binding: None, name: None, nullable_numeric: false, converted: false, narrowed: false, builtin: false, loose: 0, key_kind: None, ty_kind: None, non_callable: false } }
 fn func(id: u32, params: Vec<u32>, nlocals: u32, body: Vec<Inst>) -> Function {
     Function {
         id: FunctionId(id), name: None,
@@ -15,7 +15,7 @@ fn func(id: u32, params: Vec<u32>, nlocals: u32, body: Vec<Inst>) -> Function {
     }
 }
 fn prog(fns: Vec<Function>) -> Program {
-    Program { version: 1, strict_type_optimizations: Default::default(), closed_receivers: Default::default(), freeze_args: None, types: vec![], fields: vec![], signatures: vec![], globals: vec![],
+    Program { version: 1, strict_type_optimizations: Default::default(), closed_receivers: Default::default(), loose_contents: 0, freeze_args: None, types: vec![], fields: vec![], signatures: vec![], globals: vec![],
         scopes: vec![], bindings: vec![], functions: fns, modules: vec![], function_modules: Default::default(), exports: vec![], site_meta: vec![], classes: vec![], object_proto_methods: vec![], array_proto_methods: vec![], promise_proto_methods: vec![], map_proto_methods: vec![], set_proto_methods: vec![], weak_map_proto_methods: vec![], weak_set_proto_methods: vec![], headers_proto_methods: vec![], function_proto_methods: vec![], string_proto_methods: vec![], regexp_proto_methods: vec![], number_proto_methods: vec![], boolean_proto_methods: vec![], well_known_symbols: vec![] }
 }
 fn state_of(r: &EscapeResult, site: u32) -> EscapeState {

@@ -7,6 +7,7 @@ from gen_numbers import CMP
 KEYS = ["a", "b", "c", "x", "y", "zz"]     # the last three are in no record
 INTS = ["0", "1", "2", "3", "7", "-1", "-0", "0.5", "100"]
 class Gen:
+    OPERATORS, ASSIGNMENTS = ["+", "-", "*", "/", "%", "|", "&"], ["=", "=", "=", "+=", "-=", "??=", "||="]
     def __init__(self, r):
         self.r, self.n, self.fns, self.methods, self.fuel = r, 0, [], [], r.randint(10, 26)
     def new(self, p="v"):
@@ -24,7 +25,7 @@ class Gen:
         if k < 0.38 or not scope: return self.source()
         if k < 0.58 or depth == 0: return r.choice(scope)
         if k < 0.72: return self.call(scope, depth - 1)
-        if k < 0.80: return f"({self.value(scope, depth - 1)} {r.choice(['+', '-', '*', '/', '%', '|', '&'])} {self.value(scope, depth - 1)})"
+        if k < 0.80: return f"({self.value(scope, depth - 1)} {r.choice(self.OPERATORS)} {self.value(scope, depth - 1)})"
         if k < 0.86: return f"({self.cond(scope, depth - 1)} ? {self.value(scope, depth - 1)} : {self.value(scope, depth - 1)})"
         if k < 0.90: return f"({r.choice(scope)} {r.choice(['??', '||', '&&'])} {self.value(scope, depth - 1)})"
         if k < 0.93: return f"{r.choice(['+', '-', '~'])}{r.choice(scope)}"
@@ -51,10 +52,15 @@ class Gen:
         args = ", ".join(self.value(scope, depth) for _ in range(count))
         if kind == "method": return f"{r.choice(['one', 'pick(' + str(r.randint(0, 1)) + ')'])}.{name}({args})"
         how = r.random()
+        if how < 0.15 and self.through(name, count): return self.through(name, count)
         if how < 0.7: return f"{name}({args})"
         if how < 0.8: return f"{name}.call(null, {args})"
         if how < 0.9 and count == 1: return f"xs.map({name})[{r.randint(0, 3)}]"
         return f"apply{count}({name}, {args})"
+    def through(self, name, count):      # a call through something else than the function's type
+        return ""
+    def extra(self, scope):              # a statement of another kind
+        return ""
     def block(self, scope, writable, depth):
         r, out, scope, writable = self.r, [], list(scope), list(writable)
         for _ in range(r.randint(1, 4)):
@@ -67,7 +73,7 @@ class Gen:
                 scope.append(v)
                 if mutable: writable.append(v)
             elif k < 0.48 and writable:
-                out.append(f"{r.choice(writable)} {r.choice(['=', '=', '=', '+=', '-=', '??=', '||='])} {self.value(scope)};")
+                out.append(f"{r.choice(writable)} {r.choice(self.ASSIGNMENTS)} {self.value(scope)};")
             elif k < 0.58 and writable:
                 w = r.choice(writable)
                 v = self.new(); out.append(f"const {v}: number = {w}{r.choice(['++', '--'])};"); scope.append(v)
@@ -86,14 +92,16 @@ class Gen:
                 v = self.new("g")
                 w = r.choice(writable) if writable else None
                 out.append(f"const {v} = (): number => {'(' + w + ' = ' + self.value(scope, 1) + ')' if w and r.random() < 0.5 else self.value(scope, 1)}; note({v}());")
+            more = self.extra(scope)
+            if more: out.append(more)
             if r.random() < 0.6: out.append(f"note({self.value(scope, 1)});")
         return " ".join(out)
     def body(self, params):
         self.fuel = self.r.randint(4, 10)
         return f"if (--fuel < 0) return {self.r.choice(params + ['0'])}; {self.block(params, params, 2)} return {self.value(params)};"
-def program(seed):
+def program(seed, kind=Gen, first=()):
     r = random.Random(seed)
-    g = Gen(r)
+    g = kind(r)
     out = ["let fuel = 3000; let trace = \"\";",
            "function note(x: number): void { if (trace.length < 600) trace += (Object.is(x, -0) ? \"-0\" : String(x)) + (typeof x === \"number\" ? \"\" : \"!\") + \" \"; }",
            "function same<T>(x: T): T { return x; }",
@@ -114,6 +122,7 @@ def program(seed):
            "const rec: Record<string, number> = { a: 1, b: 2.5, c: -3 }; const xs: number[] = [4, 5, 6]; const map = new Map<string, number>([[\"a\", 8], [\"c\", 9]]);",
            "const holder = new Holder(rec.zz); let shared: number = 3;",
            "const pairs: Pair[] = [new Pair(1, 2), new Twin(0.5, 3), asPair({ a: 4, b: 5, sum() { return this.a * this.b; }, swap() { return new Pair(this.b, this.a); } })];"]
+    out += first
     for f in range(r.randint(2, 5)):
         ps = [f"p{j}" for j in range(r.randint(1, 2))]
         sig = ", ".join(p + ": number" for p in ps)

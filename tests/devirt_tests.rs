@@ -2,7 +2,7 @@ mod escape_ir; mod call_graph; mod interproc; mod codegen; mod devirt;
 use escape_ir::*;
 use devirt::{run_devirt, Dispatch, ClassTable};
 
-fn refl(n:u32)->Local{Local{id:LocalId(n),type_id:TypeId(0),ref_kind:RefKind::Reference,binding:None,name:None,nullable_numeric:false, converted: false, narrowed: false, builtin: false, key_kind:None,ty_kind:None,non_callable:false}}
+fn refl(n:u32)->Local{Local{id:LocalId(n),type_id:TypeId(0),ref_kind:RefKind::Reference,binding:None,name:None,nullable_numeric:false, converted: false, narrowed: false, builtin: false, loose: 0, key_kind:None,ty_kind:None,non_callable:false}}
 fn func(id:u32,params:Vec<u32>,nl:u32,exp:bool,body:Vec<Inst>)->Function{
   Function{id:FunctionId(id),name:None,params:params.into_iter().map(LocalId).collect(),
     ret:TypeId(0),locals:(0..nl).map(refl).collect(),body,is_exported:exp,param_classes:Default::default(),rest_param:None,is_async:false,is_generator:false, capture_count: 0,takes_this: false, arity: 0,has_prototype:false, debug_name: None, src: None}}
@@ -55,7 +55,7 @@ fn main(){
            callee:CalleeRef::Method{recv_class:ClassId(0),method:Name(AREA),recv_stable:true,method_field:None}, args:vec![], resolved_sig:None},
       StoreGlobal{gref:GlobalId(0),src:LocalId(1)},  // leak the returned object
   ]);
-  let mut prog = Program{version:1,strict_type_optimizations: Default::default(), closed_receivers: Default::default(), freeze_args: None,types:vec![],fields:vec![],signatures:vec![],globals:vec![],
+  let mut prog = Program{version:1,strict_type_optimizations: Default::default(), closed_receivers: Default::default(), loose_contents: 0, freeze_args: None,types:vec![],fields:vec![],signatures:vec![],globals:vec![],
     scopes:vec![],bindings:vec![],functions:vec![g,circle_area,square_area,shape_area],modules:vec![],function_modules:Default::default(),exports:vec![],
     site_meta:vec![], classes: base_classes(true,true,true), object_proto_methods: vec![], array_proto_methods: vec![], promise_proto_methods: vec![], map_proto_methods: vec![], set_proto_methods: vec![], weak_map_proto_methods: vec![], weak_set_proto_methods: vec![], headers_proto_methods: vec![], function_proto_methods: vec![], string_proto_methods: vec![], regexp_proto_methods: vec![], number_proto_methods: vec![], boolean_proto_methods: vec![], well_known_symbols: vec![]};
 

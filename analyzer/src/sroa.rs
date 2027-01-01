@@ -272,6 +272,7 @@ fn fresh(next: &mut u32, new_locals: &mut Vec<Local>, reference: bool) -> u32 {
         converted: false,
         narrowed: false,
         builtin: false,
+        loose: 0,
         key_kind: None,
         ty_kind: None,
         non_callable: false,

@@ -1125,6 +1125,10 @@ interface Local {
   narrowed?: boolean;
   /** An array, a Map, a string or another of the library's values: no instance of the program's classes. */
   builtin?: boolean;
+  /** What the type leaves open (docs/absent_numbers_design.md, "Anything behind the type number"): 2, it is `any` or `unknown`, and
+   *  so is the type that a number parameter gets its argument from; 1, an instance of any class can be this object (`object`,
+   *  a type parameter, an index signature of `any`), or this is undefined or a number. */
+  loose?: 1 | 2;
   /** The kind of key the checker types this local as where it is a Map/Set
    *  key: "string" (string types, nullable or not) or "reference" (object,
    *  array or function types, nullable or not). A hint for the emitter's
@@ -2376,6 +2380,8 @@ class Exporter {
     const existing = ctx.localOfSymbol.get(sym);
     if (existing !== undefined) { (ctx.storageLocals ??= new Set()).add(existing); return existing; }
     const id = this.newLocal(ctx, refKind, name);
+    const loose = this.untyped ? 0 : this.looseness(this.rawChecker.getTypeOfSymbol(sym));
+    if (loose !== 0) ctx.locals[id].loose = loose;
     const decl = sym.valueDeclaration;
     if (this.typedTruthy && decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) && ts.isIdentifier(decl.name)) {
       ctx.locals[id].tyKind = this.declaredKind(decl.name);
@@ -2969,8 +2975,9 @@ class Exporter {
     else ctx.body.push({ kind: "BinOp", dst: res, op, lhs, rhs });
   }
   private checkedNumber(ctx: FnCtx, v: number): number {
-    ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "cast.number", args: [v] });
-    return v;
+    const dst = this.newLocal(ctx, "reference");
+    ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "cast.number", args: [v] });
+    return dst;
   }
   /** Is this cast a claim that a value is a number, which the operand's static type does not back? */
   private unbackedNumberCast(node: ts.AsExpression | ts.TypeAssertion): boolean {
@@ -7153,8 +7160,246 @@ class Exporter {
       ctx.locals[id].nonCallable = true;
     }
     if (!ctx.locals[id].builtin && this.isBuiltinReceiver(node) && !this.isMutableStorageLocal(ctx, id)) ctx.locals[id].builtin = true;
+    if (!this.untyped && ctx.locals[id].loose !== 2 && ctx.locals[id].refKind !== "primitive") this.markLoose(ctx, id, node);
     return id;
   }
+  /** What the value of `node` can be where its type does not say: `Local.loose`. A string that is stored by way of an `any` is as
+   *  good as an `any` itself, since a number's place can be what takes it. */
+  private markLoose(ctx: FnCtx, id: number, node: ts.Expression): void {
+    const local = ctx.locals[id];
+    const type = this.rawChecker.getTypeAtLocation(node);
+    const p = node.parent;
+    if (!this.isMutableStorageLocal(ctx, id)) {
+      const loose = this.looseness(type);
+      if (loose !== 0) local.loose = loose;
+      if (loose === 2) return;
+    }
+    const given = (ts.isCallExpression(p) || ts.isNewExpression(p)) ? p.expression !== node
+      : ts.isBinaryExpression(p) ? p.right === node && p.operatorToken.kind === ts.SyntaxKind.EqualsToken : ts.isPropertyAssignment(p) || ts.isReturnStatement(p);
+    if (!given) return;
+    const asked = this.rawChecker.getContextualType(node);
+    if (asked === undefined || this.looseness(asked) !== 2) return;
+    const parts = (type.isUnion() ? type.types : [type]).filter((m) => (m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Never)) === 0);
+    local.loose = parts.every((m) => (m.flags & ts.TypeFlags.NumberLike) !== 0) ? 1 : 2;
+  }
+  /** The object of a computed key. An instance of a class can stand behind what its type says, with the key of a number field or
+   *  of a method: marked, in a copy where it is a variable whose own type says more. */
+  private openReceiver(ctx: FnCtx, id: number, e: ts.Expression): number {
+    if (this.untyped || ctx.locals[id].loose !== undefined || !this.holdsInstance(this.rawChecker.getTypeAtLocation(e))) return id;
+    let at = id;
+    if (this.isMutableStorageLocal(ctx, id)) {
+      at = this.newLocal(ctx, ctx.locals[id].refKind);
+      ctx.body.push({ kind: "Copy", dst: at, src: id });
+    }
+    ctx.locals[at].loose = 1;
+    return at;
+  }
+  private holdsInstance(t: ts.Type): boolean {
+    const F = ts.TypeFlags;
+    if (t.isUnion()) return t.types.some((m) => this.holdsInstance(m));
+    if (t.flags & (F.Any | F.Unknown | F.Instantiable | F.NonPrimitive)) return true;
+    if ((t.flags & F.Object) === 0 || this.checker.isArrayType(t) || this.checker.isTupleType(t)) return false;
+    if (t.symbol !== undefined && LIBRARY_CONTAINERS.has(t.symbol.name) && this.isDefaultLibSymbol(t.symbol)) return false;
+    const index = this.rawChecker.getIndexInfoOfType(t, ts.IndexKind.String)?.type;
+    const flags = (t as ts.ObjectType).objectFlags;
+    if (index !== undefined || (flags & ts.ObjectFlags.Mapped) !== 0)
+      return [index, ...(index === undefined ? t.getProperties().map((m) => this.rawChecker.getTypeOfSymbol(m)) : [])].some((m) => m !== undefined && this.looseness(m) !== 0);
+    return (flags & ts.ObjectFlags.ObjectLiteral) === 0 && (t.getCallSignatures().length === 0 || t.getProperties().length > 0);
+  }
+  /** `Local.loose` of a value of this type. */
+  private looseness(t: ts.Type): 0 | 1 | 2 {
+    let known = this.looseTypes.get(t);
+    if (known !== undefined) return known;
+    const F = ts.TypeFlags;
+    this.looseTypes.set(t, 0);   // (a type that holds itself)
+    if (t.flags & (F.Any | F.Unknown)) known = 2;
+    else if (t.isUnion()) known = t.types.some((m) => this.looseness(m) !== 0) || t.types.every((m) => (m.flags & (F.NumberLike | F.Undefined | F.Void)) !== 0) ? 1 : 0;
+    else if (t.flags & (F.Instantiable | F.NonPrimitive)) known = 1;
+    else if (t.flags & F.Object) {
+      const index = this.rawChecker.getIndexInfoOfType(t, ts.IndexKind.String);
+      known = index !== undefined ? ((index.type.flags & (F.Any | F.Unknown)) !== 0 ? 1 : 0)
+        : this.rawChecker.getPropertiesOfType(t).length === 0 && t.getCallSignatures().length === 0 && t.getConstructSignatures().length === 0 ? 1
+        : t.symbol?.name === "Object" && this.isDefaultLibSymbol(t.symbol) ? 1 : 0;
+    } else known = 0;
+    this.looseTypes.set(t, known);
+    return known;
+  }
+  /** Whether the function is written where a function of an `any` is asked for, and its parameter says number: `data.map((x: number) => ...)`
+   *  over an `any[]`. */
+  private givenAnything(p: ts.ParameterDeclaration): boolean {
+    const f = p.parent;
+    if (this.untyped || p.type === undefined || (!ts.isArrowFunction(f) && !ts.isFunctionExpression(f) && !ts.isMethodDeclaration(f)) ||
+        (ts.isMethodDeclaration(f) && !ts.isObjectLiteralExpression(f.parent)) || !this.mayHoldNumber(this.rawChecker.getTypeAtLocation(p))) return false;
+    let asked: ts.Type | undefined;
+    if (ts.isMethodDeclaration(f)) {
+      const member = this.rawChecker.getContextualType(f.parent as ts.ObjectLiteralExpression)?.getProperty(f.name.getText());
+      asked = member && this.rawChecker.getTypeOfSymbolAtLocation(member, f);
+    } else asked = this.rawChecker.getContextualType(f);
+    const at = f.parameters.indexOf(p) - (f.parameters[0].name.getText() === "this" ? 1 : 0);
+    for (const sig of asked === undefined ? [] : (asked.isUnion() ? asked.types : [asked]).flatMap((t) => t.getCallSignatures())) {
+      const given = sig.parameters[at];
+      if (given !== undefined && this.looseness(this.rawChecker.getTypeOfSymbolAtLocation(given, f)) === 2) return true;
+    }
+    return false;
+  }
+  /** Is the expression an argument of one of the library's functions, which store nothing into it? */
+  private libraryArgument(e: ts.Expression): boolean {
+    const p = e.parent;
+    if ((!ts.isCallExpression(p) && !ts.isNewExpression(p)) || p.expression === e) return false;
+    const of = this.rawChecker.getResolvedSignature(p)?.declaration;
+    return of !== undefined && this.program.isSourceFileDefaultLibrary(of.getSourceFile());
+  }
+  /** `looseContents`, and the parameters that say number of functions that are handed on as functions of an `any` (`data.map(twice)`). */
+  private contents = 0;
+  private givenParameters = new Set<ts.Node>();
+  /** Where the program says of the numbers inside an object what nothing backs (docs/absent_numbers_design.md, "What is inside"):
+   *  1, an array, a Map or a dictionary of numbers can hold anything; 2, an object's number property can. */
+  looseContents(): number {
+    if (this.untyped) return 0;
+    const c = this.rawChecker, F = ts.TypeFlags;
+    let found = 0, wideView = false, wideStore = false, lentView = false, lentStore = false;
+    const nothing = F.Undefined | F.Null | F.Void;
+    const parts = (t: ts.Type): ts.Type[] => (t.isUnion() ? t.types : [t]).filter((m) => (m.flags & nothing) === 0);
+    const isLib = (t: ts.Type): boolean => t.symbol !== undefined && this.isDefaultLibSymbol(t.symbol);
+    const elements = (t: ts.Type): readonly ts.Type[] => {
+      if ((t.flags & F.Object) === 0) return [];
+      if (c.isArrayType(t) || c.isTupleType(t) || isLib(t)) return ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 ? c.getTypeArguments(t as ts.TypeReference) : [];
+      const index = c.getIndexInfoOfType(t, ts.IndexKind.String) ?? c.getIndexInfoOfType(t, ts.IndexKind.Number);
+      return index === undefined ? [] : [index.type];
+    };
+    // 1: its elements are numbers; 2: they can be something else, a number too; 4: what is `any` there
+    const contents = new Map<ts.Type, number>();
+    const content = (t: ts.Type): number => {
+      let known = contents.get(t);
+      if (known === undefined) {
+        known = 0;
+        for (const e of parts(t).flatMap((m) => elements(m))) {
+          if (this.onlyNumbers(e, true)) known |= 1;
+          else if (this.looseness(e) === 2) known |= 6;
+          else if (this.mayHoldNumber(e)) known |= 2;
+        }
+        contents.set(t, known);
+      }
+      return known;
+    };
+    const insides = new Map<ts.Type, number>();
+    const inside = (t: ts.Type): number => {
+      let known = insides.get(t);
+      if (known !== undefined) return known;
+      known = 0;
+      const seen = new Set<ts.Type>(), work = [t];
+      while (work.length > 0 && known !== 3) {
+        const at = work.pop()!;
+        for (const m of parts(at)) {
+          if (seen.has(m)) continue;
+          seen.add(m);
+          if (m.isIntersection()) { work.push(...m.types); continue; }
+          if (m.flags & F.Instantiable) { const k = c.getBaseConstraintOfType(m); if (k !== undefined) work.push(k); continue; }
+          if ((m.flags & F.Object) === 0) continue;
+          if ((content(m) & 1) !== 0) known |= 1;
+          work.push(...elements(m));
+          if (isLib(m)) continue;
+          for (const p of c.getPropertiesOfType(m)) {
+            if ((p.flags & ts.SymbolFlags.Property) === 0) continue;
+            const of = c.getTypeOfSymbol(p);
+            if (this.onlyNumbers(of, true)) known |= 2; else work.push(of);
+          }
+        }
+      }
+      insides.set(t, known);
+      return known;
+    };
+    const unwrap = (e: ts.Expression): ts.Expression => {
+      while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) e = e.expression;
+      return e;
+    };
+    // `new Array(n)`, `Array(n).fill(0)`, `[]`: an `any[]` with nothing of an `any` in it
+    const fresh = (e: ts.Expression): boolean => {
+      e = unwrap(e);
+      if (ts.isArrayLiteralExpression(e)) return e.elements.length === 0;
+      if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "fill")
+        return fresh(e.expression.expression) && e.arguments.length > 0 && this.onlyNumbers(c.getTypeAtLocation(e.arguments[0]), true);
+      return (ts.isNewExpression(e) || ts.isCallExpression(e)) && ts.isIdentifier(e.expression) && e.expression.text === "Array";
+    };
+    const inserts = (e: ts.Expression): boolean => {
+      const p = e.parent;
+      if (ts.isArrayLiteralExpression(p)) return true;
+      if (ts.isBinaryExpression(p)) return p.right === e && ts.isElementAccessExpression(p.left);
+      return ts.isCallExpression(p) && p.expression !== e && ts.isPropertyAccessExpression(p.expression) &&
+        ["push", "unshift", "fill", "splice", "toSpliced", "with", "set", "add", "concat"].includes(p.expression.name.text);
+    };
+    const convert = (e: ts.Expression, from: ts.Type, to: ts.Type): void => {
+      if (this.looseness(to) === 2) lentView ||= (content(from) & 1) !== 0 && !this.libraryArgument(e);
+      if (from === to || this.looseness(to) === 2) return;
+      if (this.looseness(from) === 2) {
+        if (fresh(e) || this.foreignSource(e)) return;
+        if (inserts(e) && this.onlyNumbers(to, true)) found |= 1;
+        found |= inside(to);
+        return;
+      }
+      for (const f of parts(from).flatMap((t) => t.getCallSignatures())) {
+        const takes = f.declaration === undefined ? [] : f.declaration.parameters.filter((p) => p.name.getText() !== "this");
+        takes.forEach((p, k) => {
+          if (!ts.isParameter(p) || p.type === undefined || !this.mayHoldNumber(c.getTypeAtLocation(p))) return;
+          for (const t of parts(to).flatMap((m) => m.getCallSignatures()))
+            if (t.parameters[k] !== undefined && this.looseness(c.getTypeOfSymbol(t.parameters[k])) === 2) this.givenParameters.add(p);
+        });
+      }
+      const a = content(from), b = content(to);
+      if ((a & 2) !== 0 && (b & 1) !== 0 && !fresh(e)) found |= 1;
+      if ((a & 1) !== 0 && (b & 2) !== 0 && !parts(to).every((m) => m.symbol !== undefined && /^Readonly|^Iter/.test(m.symbol.name))) wideView = true;
+    };
+    const visit = (n: ts.Node): void => {
+      // (a value that is no number put into an array behind an `any`)
+      if (!lentStore) {
+        const into = ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(n.left) ? n.left.expression
+          : ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ["push", "unshift", "fill", "splice"].includes(n.expression.name.text) ? n.expression.expression : undefined;
+        const values = into === undefined ? [] : ts.isCallExpression(n) ? n.arguments : [(n as ts.BinaryExpression).right];
+        lentStore = values.some((v) => !this.onlyNumbers(c.getTypeAtLocation(v), true)) && this.looseness(c.getTypeAtLocation(into!)) === 2;
+      }
+      if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) {
+        if (!ts.isConstTypeReference(n.type)) {
+          const to = c.getTypeFromTypeNode(n.type);
+          let e: ts.Expression = unwrap(n.expression);
+          while ((ts.isAsExpression(e) || ts.isTypeAssertionExpression(e)) && this.looseness(c.getTypeFromTypeNode(e.type)) === 2) e = unwrap(e.expression);
+          const from = c.getTypeAtLocation(e);
+          convert(e, from, to);
+          // (a cast between two types that say otherwise of a property)
+          if (this.looseness(from) !== 2 && this.looseness(to) !== 2 && (from.flags & F.Object) !== 0 && (found & 2) === 0) {
+            for (const p of parts(to).flatMap((m) => (m.flags & F.Object) !== 0 && !isLib(m) ? c.getPropertiesOfType(m) : [])) {
+              const was = (p.flags & ts.SymbolFlags.Property) !== 0 ? from.getProperty(p.name) : undefined;
+              if (was !== undefined && this.onlyNumbers(c.getTypeOfSymbol(p), true) && !this.onlyNumbers(c.getTypeOfSymbol(was), true) && parts(c.getTypeOfSymbol(was)).length > 0) { found |= 2; break; }
+            }
+          }
+        }
+      }
+      if (ts.isExpression(n) && n.parent !== undefined) {
+        const p = n.parent;
+        const given = (ts.isCallExpression(p) || ts.isNewExpression(p)) ? p.expression !== n && !ts.isTypeNode(n)
+          : ts.isBinaryExpression(p) ? p.right === n && p.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          : ts.isVariableDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isParameter(p) || ts.isPropertyAssignment(p) ? p.initializer === n
+          : ts.isReturnStatement(p) || ts.isArrayLiteralExpression(p) || ts.isYieldExpression(p) || (ts.isArrowFunction(p) && p.body === n);
+        if (given && !(ts.isVariableDeclaration(p) && p.type === undefined)) {
+          const from = c.getTypeAtLocation(n);
+          const insert = !wideStore && inserts(n) && !this.onlyNumbers(from, true);
+          if (insert || this.looseness(from) === 2 || content(from) !== 0 || from.getCallSignatures().length > 0) {
+            const to = c.getContextualType(n);
+            if (to !== undefined) {
+              if (insert && (this.looseness(to) === 2 || (this.mayHoldNumber(to) && !this.onlyNumbers(to, true)))) wideStore = true;
+              convert(n, from, to);
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const m of this.modules) visit(m);
+    return found | ((wideView && wideStore) || (lentView && lentStore) ? 1 : 0);
+  }
+  private mayHoldNumber(t: ts.Type): boolean {
+    return (t.isUnion() ? t.types : [t]).some((m) => (m.flags & ts.TypeFlags.NumberLike) !== 0);
+  }
+  private looseTypes = new Map<ts.Type, 0 | 1 | 2>();
   /** Whether a property of `node` is read, written or called, and its type is one of the library's containers or a primitive. (A
    *  variable is asked for its declared type: another reading of it can be narrowed to a class.) */
   private isBuiltinReceiver(node: ts.Expression): boolean {
@@ -8180,10 +8425,11 @@ class Exporter {
       // not array indexing. Detect by the index expression's static type.
       const ak = this.indexAccessKind(node);
       if (ak === "string") {
+        const obj = this.openReceiver(ctx, base, node.expression);
         const key = this.lowerExpr(ctx, node.argumentExpression);
         const dst = this.newLocal(ctx, this.refKindOf(node));
         this.markNullableNumeric(ctx, dst, node);
-        ctx.body.push({ kind: "LoadFieldDynamic", dst, obj: base, key });
+        ctx.body.push({ kind: "LoadFieldDynamic", dst, obj, key });
         return dst;
       }
       const idx = this.lowerExpr(ctx, node.argumentExpression);
@@ -9234,8 +9480,9 @@ class Exporter {
           const symLocal = this.lowerExpr(ctx, argExpr);
           ctx.body.push({ kind: "CallBuiltinStatic", dst: fnVal, builtin: "symbol.get", args: [baseL, symLocal] });
         } else if (this.indexAccessKind(fn) === "string") {
+          const obj = this.openReceiver(ctx, baseL, fn.expression);
           const key = this.lowerExpr(ctx, argExpr);
-          ctx.body.push({ kind: "LoadFieldDynamic", dst: fnVal, obj: baseL, key });
+          ctx.body.push({ kind: "LoadFieldDynamic", dst: fnVal, obj, key });
         } else {
           const idx = this.lowerExpr(ctx, argExpr);
           ctx.body.push({ kind: "LoadIndex", dst: fnVal, arr: baseL, index: idx });
@@ -9876,6 +10123,7 @@ class Exporter {
         if (isPostfix) ctx.body.push({ kind: "Copy", dst: old, src: base });
         const one = this.newLocal(ctx, "primitive");
         ctx.body.push({ kind: "Const", dst: one, value: { kind: "Num", value: 1 } });
+        ctx.locals[one].converted = true;   // (this `+` adds, where `x + 1` can be a string)
         const res = this.newLocal(ctx, "primitive");
         ctx.body.push({ kind: "BinOp", dst: res, op: op === ts.SyntaxKind.PlusPlusToken ? "+" : "-", lhs: base, rhs: one });
         this.lowerAssignTarget(ctx, updateTarget ?? node.operand, res, updatePre);
@@ -16922,8 +17170,9 @@ class Exporter {
       }
       const base = pre?.obj ?? this.lowerExpr(ctx, lhs.expression);
       if (this.indexAccessKind(lhs) === "string" || this.checksElementStores(lhs)) {
+        const obj = this.openReceiver(ctx, base, lhs.expression);
         const key = pre?.key ?? this.lowerExpr(ctx, lhs.argumentExpression);
-        ctx.body.push({ kind: "StoreFieldDynamic", obj: base, key, src: rhs });
+        ctx.body.push({ kind: "StoreFieldDynamic", obj, key, src: rhs });
       } else {
         const idx = pre?.key ?? this.lowerExpr(ctx, lhs.argumentExpression);
         ctx.body.push(this.withViewElem({ kind: "StoreIndex", arr: base, index: idx, src: rhs }, lhs.expression));
@@ -19507,6 +19756,7 @@ class Exporter {
         ? this.ensureLocal(ctx, psym, pkind, p.name.text)
         : this.newLocal(ctx, pkind, p.name.text);
       ctx.params.push(lid);
+      if (ctx.locals[lid].loose === undefined && (this.givenParameters.has(p) || this.givenAnything(p))) ctx.locals[lid].loose = 2;
       parameterBindings.push({ node: p, local: lid });
       // Typed-field codegen: if the parameter's type is a (specialized) class,
       // record its class id so the callee uses the typed struct layout for it.
@@ -21211,6 +21461,7 @@ class Exporter {
     for (const fn of this.lazyInitNodes.values()) allFns.push(fn as unknown as FnLike);
     this.computeAssignedBindings();
     if (!this.untyped) this.computeForeignTypes();
+    this.contents = this.looseContents();
     // can the program make a BigInt? It takes a literal or the name, in the program's own text
     const bigIntText = /\bBigInt|\bbigint\b|\b\d[\d_]*n\b|\b0[xXoObB][\da-fA-F_]+n\b/;
     this.usesBigInt = this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, bigIntText));
@@ -21574,6 +21825,7 @@ class Exporter {
       // In version 1 tyKind also held flow-narrowed collection-key hints.
       version: 3,   // 3: a class's `specializationOf` (Session 373)
       strictTypeOptimizations: this.strictTypeOptimizationProfile(),
+      looseContents: this.contents,
       closedReceivers: process.env.TSAOT_CLOSED_RECEIVERS === "0"
         ? { closed: false, reasons: ["TSAOT_CLOSED_RECEIVERS=0"], count: 0 }
         : this.closedReceivers,
