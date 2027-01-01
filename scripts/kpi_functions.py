@@ -4,16 +4,19 @@ number that got worse comes with the names of what made it worse.
 
   kpi_functions.py sizes METRIC BINARY          every byte of an ELF program: its functions, its named data, the rest by section
   kpi_functions.py counts METRIC CALLGRIND.OUT  the instructions that each function executed itself (valgrind --tool=callgrind)
+  kpi_functions.py sampled METRIC FILE TOTAL    the same of a stage of a build, whose instructions are TOTAL: of the analyzer from perf's
+                                                record (FILE.perf), of the exporter from Node's (FILE.cpuprofile)
   kpi_functions.py beyond START.tsv TSV...      those of TSV without what START, the empty program, has of them: a benchmark's own work
   kpi_functions.py baseline TSV...              what the repository keeps of them (benchmarks/kpi/linux-arm64.functions.tsv)
   kpi_functions.py compare WAS.tsv NOW.tsv      the functions that make the difference, metric by metric
 
 A row is a metric, a function, a value. What a compiler splits off a function (`f.cold`, `f.part.0`) is counted to it."""
-import re, subprocess, sys
+import json, os, re, subprocess, sys
 from collections import defaultdict
 
 # a function smaller than this share of its metric's total is kept in one row with the others like it
 KEPT = {"hello.size": 0.00005, "tsc.size": 0.00008, "tsc.instructions": 0.00008, "hello.instructions": 0.0005}
+KEPT_OF_A_BUILD, KEPT_OF_A_PROJECT = 0.002, 0.0003   # (`build.*`, which is sampled, and `real.*`)
 KEPT_OF_A_BENCHMARK = 300   # (instructions: of most of them nearly all is what every program's start takes)
 SMALL = "(smaller ones)"
 
@@ -70,6 +73,60 @@ def counts(path):
     for k, v in of.items(): out[base(re.sub(r"'\d+$", "", names.get(k, "?")))] += v
     return out
 
+def rust(name):
+    """the path that a mangled Rust name says: `tsaot::emit_c::emit_program`"""
+    if not name.startswith(("_R", "_ZN")): return re.sub(r"::h[0-9a-f]{16}$", "", name)
+    s, out, i = re.sub(r"C?s[0-9A-Za-z]*_(?=\d)", "", name), [], 0
+    while i < len(s):
+        m = re.match(r"(\d+)_?", s[i:]) if s[i].isdigit() else None
+        if not m: i += 1; continue
+        n = int(m[1]); i += m.end()
+        if 0 < n <= len(s) - i: out.append(s[i:i + n]); i += n
+    return "::".join(x for x in out if not re.fullmatch(r"h[0-9a-f]{16}", x)) or name
+
+def sampled_by_perf(path):
+    """function -> samples, each after the same number of instructions"""
+    of = defaultdict(int)
+    with subprocess.Popen(["perf", "script", "-i", path, "-F", "ip,sym"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as p:
+        for line in p.stdout:
+            w = line.split(None, 1)
+            if w: of[w[1].strip() if len(w) > 1 else "[unknown]"] += 1
+    out = defaultdict(int)
+    for name, n in of.items(): out[rust(name)] += n
+    return out
+
+# names that say nothing without the function that they are in
+INNER = {"", "visit", "walk", "scan", "add", "note", "collect", "check", "member", "descend", "go", "rec", "look", "each", "get", "set"}
+
+def sampled_by_node(path):
+    """function of the exporter -> the time in it and in what it calls that is not the exporter's (the checker, the engine)"""
+    p = json.load(open(path)); nodes = {n["id"]: n for n in p["nodes"]}
+    time = defaultdict(float)
+    for i, d in zip(p["samples"], p["timeDeltas"]): time[i] += max(d, 0)
+    parent = {c: n["id"] for n in p["nodes"] for c in n.get("children", ())}
+    label, key = {}, {}
+    def name(i):
+        todo = []
+        while i is not None and i not in label: todo.append(i); i = parent.get(i)
+        for i in reversed(todo):
+            f, up = nodes[i]["callFrame"], parent.get(i)
+            of_up, key_up = (label[up], key[up]) if up is not None else ("(before and after)", None)
+            at = f["url"]
+            if "/exporter/" not in at or "/node_modules/" in at: label[i], key[i] = of_up, key_up; continue
+            k = (at, f["lineNumber"], f["columnNumber"]); fn = f["functionName"].split(".")[-1]
+            if k == key_up: label[i], key[i] = of_up, k; continue
+            file = os.path.basename(at).rsplit(".", 1)[0]
+            label[i] = f"{file}:{f['functionName']}" if fn not in INNER else of_up if fn == "" else of_up if of_up.endswith("/" + fn) else f"{of_up}/{fn}"
+            key[i] = k
+    out = defaultdict(float)
+    for i, t in time.items(): name(i); out[label[i]] += t
+    return out
+
+def sampled(metric, path, total):
+    of = sampled_by_perf(path) if path.endswith(".perf") else sampled_by_node(path)
+    whole = sum(of.values())
+    if whole: put(metric, {n: round(v / whole * total) for n, v in of.items()})
+
 def put(metric, of):
     for name, v in sorted(of.items(), key=lambda x: (-x[1], x[0])):
         if v: print(f"{metric}\t{name}\t{v}")
@@ -89,7 +146,8 @@ def beyond(start, paths):
         put(metric, of)
 
 def small(metric, total):
-    return total * KEPT[metric] if metric in KEPT else KEPT_OF_A_BENCHMARK
+    share = KEPT.get(metric) or (KEPT_OF_A_BUILD if metric.startswith("build.") else KEPT_OF_A_PROJECT if metric.startswith("real.") else 0)
+    return total * share if share else KEPT_OF_A_BENCHMARK
 
 def baseline(paths):
     print("# What main's KPIs are made of, function by function (docs/kpi.md; made by `scripts/kpi.sh baseline-functions`): a metric, a function, its value.")
@@ -146,6 +204,7 @@ if __name__ == "__main__":
     cmd, rest = (sys.argv + [""])[1], sys.argv[2:]
     if cmd == "sizes": put(rest[0], sizes(rest[1]))
     elif cmd == "counts": put(rest[0], counts(rest[1]))
+    elif cmd == "sampled": sampled(rest[0], rest[1], int(rest[2]))
     elif cmd == "beyond": beyond(rest[0], rest[1:])
     elif cmd == "baseline": baseline(rest)
     elif cmd == "compare": print(report(read(rest[0]), read(rest[1]), top=int(rest[2]) if len(rest) > 2 else 15) or "no metric changed by more than 0.1%")

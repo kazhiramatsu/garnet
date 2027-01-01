@@ -39,6 +39,9 @@ case "$pgo_mode" in
   auto) ;;
   *) echo "[$name] TSAOT_REAL_PGO must be auto, off or train (got $pgo_mode)"; exit 1 ;;
 esac
+# TSAOT_REAL_STEP=build|run: one half of it (scripts/kpi.sh builds the projects side by side and runs them one after another)
+step="${TSAOT_REAL_STEP:-both}"
+if [ "$step" != run ]; then
 echo "[$name] garnet build (pgo: $pgo_mode)"
 ( cd "$ROOT" && "$ROOT/garnet" "${pgo_args[@]}" -p "$proj/garnet-tsconfig.json" -o "$work/driver.c" "$proj/garnet-driver.ts" ) > "$work/build.log" 2>&1 \
   || { echo "[$name] garnet build FAILED:"; grep -v "^\s*$" "$work/build.log" | tail -25; exit 1; }
@@ -46,6 +49,8 @@ grep -o "(profile-guided: [^)]*)\|(regexps: [^)]*)" "$work/build.log" | sed "s/^
 # a workspace's bare specifiers for the Node side (benchmarks/real/<name>/paths.js writes it)
 pathsArg=""; [ -f "$proj/garnet-paths.json" ] && pathsArg="$proj/garnet-paths.json"
 echo "[$name] node transpile: $(ROOT="$ROOT" node "$ROOT/benchmarks/real/transpile_tree.js" "$proj" "$work/node" garnet-driver.ts $pathsArg 2>&1 | tr '\n' ' ')"
+fi
+[ "$step" != build ] || exit 0
 median() { sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}'; }
 tn=(); tg=()
 for i in $(seq 1 "$runs"); do

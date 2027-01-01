@@ -12,7 +12,7 @@ of them, in parallel; the development machine keeps what only it can measure.
 | | where | when |
 |---|---|---|
 | the build, a conformance smoke, the fixtures the change is about, **the benchmark budgets** | local: `scripts/gate.sh local [filter]` | before a push, about a minute |
-| the KPIs: instructions of the benchmarks and of tsc-ts, memory, sizes, silent wrong values (`docs/kpi.md`) | hosted, on Linux: `linux-kpi`, `linux-kpi-tsc` | every push |
+| the KPIs: instructions of the benchmarks and of tsc-ts, memory, sizes, silent wrong values, six real projects, and what each stage of a build takes (`docs/kpi.md`) | hosted, on Linux: `linux-kpi`, `linux-kpi-tsc`, `linux-kpi-real` | every push |
 | cycles, wall times, profiles | local | when the change is about speed and the counts do not say enough |
 | unit, ci, conformance (default, strict, units, proof-check, four-byte references), syntax, bundler, the benchmarks' outputs, the real projects, the threads, the GC stress | hosted: `.github/workflows/ci.yml` | every push, about half an hour |
 

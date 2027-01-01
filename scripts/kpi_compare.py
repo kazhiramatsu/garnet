@@ -15,7 +15,7 @@ import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kpi_functions
 
-HIDDEN = 0.002
+HIDDEN, HIDDEN_OF_A_BUILD = 0.002, 0.01   # (the functions of a build are sampled)
 
 def rows(p):
     return [l.rstrip("\n").split("\t") for l in open(p) if l.strip() and not l.startswith("#")]
@@ -25,10 +25,27 @@ def shown(v, unit):
     if unit == "instructions": return f"{v / 1e9:.3f} G" if v >= 1e8 else f"{v / 1e6:.3f} M"
     if unit == "KB": return f"{v / 1024:.1f} MB"
     if unit == "bytes": return f"{v / 1024 / 1024:.2f} MB"
+    if unit == "seconds": return f"{v:.1f} s"
     return f"{v:g} {unit}"
 
 LIMITS = {"hello.memory": "5%", "tsc.memory": "3%", "tsc.instructions": "0.5%", "hello.instructions": "0.5%", "hello.size": "0.5%", "tsc.size": "0.5%",
-          "compile.instructions": "1%", "compile.memory": "5%", "compile.export": "5%", "bench.wrong": "0", "lies.silent": "0", "tsc.wrong": "0"}
+          "bench.wrong": "0", "lies.silent": "0", "tsc.wrong": "0", "real.wrong": "0"}
+REPORTED = ("lies.as_v8", "lies.loud")
+
+def limit_of(name):
+    """how much worse a metric may be; None: it is reported and not judged"""
+    if name == "toolchain": return "-"
+    if name in LIMITS: return LIMITS[name]
+    kind, last = name.split(".")[0], name.split(".")[-1]
+    if kind == "node" or name in REPORTED or last in ("seconds", "time_ratio"): return None
+    if kind == "bench": return BENCH_LIMIT
+    if kind == "build": return {"memory": "5%", "ir": "0.5%", "c": "0.5%"}.get(last, "1%")
+    if kind == "real": return {"memory": "5%", "instructions": "0.5%", "size": "0.5%"}[last]
+    sys.exit(f"no limit is known for {name}")
+
+def kind(name):
+    """what is measured together: a suite that has one of them has all (`build.tsc`, `real.zod`, `bench`)"""
+    p = name.split("."); return ".".join(p[:2]) if p[0] in ("build", "real") else p[0]
 BENCH_LIMIT, BENCH_ALL_LIMIT = "1%+2000", "0.3%"
 OWN = 20_000   # (a benchmark whose own work is a few instructions weighs little in the mean)
 
@@ -44,9 +61,9 @@ def baseline(files):
     print(f"bench.all\t1\tratio\t{BENCH_ALL_LIMIT}"); seen = set()
     for f in files:
         for r in rows(f):
-            if r[0] in seen or r[0].startswith("node.") or r[0] in ("lies.as_v8", "lies.loud"): continue
-            seen.add(r[0]); limit = LIMITS.get(r[0]) or ("-" if r[0] == "toolchain" else BENCH_LIMIT if r[0].startswith("bench.") else None)
-            if limit is None: sys.exit(f"no limit is known for {r[0]}")
+            limit = limit_of(r[0])
+            if r[0] in seen or limit is None: continue
+            seen.add(r[0])
             print("\t".join(r[:3] + [limit]))
     return 0
 
@@ -65,9 +82,9 @@ def functions(measured, base, judged, most):
         d, (total, _) = kpi_functions.differences(was[m], now[m], m)
         if m.startswith("bench."): total = max(total, OWN)
         # (of a benchmark that does little: the same number of instructions that its limit gives)
-        least = max(HIDDEN * total, 1000 if m.startswith("bench.") else 0)
+        least = max((HIDDEN_OF_A_BUILD if m.startswith("build.") else HIDDEN) * total, 1000 if m.startswith("bench.") else 0)
         hidden += [f"| {m} | `{n}` | {x:,} | {y:,} | {c / total * 100:+.2f}% |" for c, n, x, y in d if c > least and not n.startswith("(")]
-    if hidden: out.append(f"\n## Worse inside a number that is within its limit\n\nMore than {HIDDEN:.1%} of the whole each.\n\n| metric | function | main | here | of all |\n|---|---|---:|---:|---:|\n" + "\n".join(hidden[:60]) +
+    if hidden: out.append(f"\n## Worse inside a number that is within its limit\n\nMore than {HIDDEN:.1%} of the whole each ({HIDDEN_OF_A_BUILD:.0%} of a stage of a build, which is sampled).\n\n| metric | function | main | here | of all |\n|---|---|---:|---:|---:|\n" + "\n".join(hidden[:60]) +
                           (f"\n\n(and {len(hidden) - 60} more)" if len(hidden) > 60 else ""))
     return out
 
@@ -111,9 +128,9 @@ def main():
         _, verdict = judge("bench.all", g, 1.0, "ratio", limit)
         table.insert(0, (f"bench.all ({len(ratios)} programs)", "1", f"{g:.4f}", f"{(g - 1) * 100:+.2f}%", verdict))
     # a metric of this kind of run that is gone is a hole, not a pass
-    kinds = {n.split(".")[0] for n in got}
+    kinds = {kind(n) for n in got} | ({f"real.{r[0].split('.')[1]}" for r in base.values() if r[0].startswith("real.")} if "real.wrong" in got else set())
     for name in base:
-        if name not in got and name != "bench.all" and name.split(".")[0] in kinds: bad.append(name); table.append((name, base[name][1], "", "", "**MISSING**"))
+        if name not in got and name != "bench.all" and kind(name) in kinds: bad.append(name); table.append((name, base[name][1], "", "", "**MISSING**"))
     out.append(f"## KPIs\n\nCompiler: {here}" + ("" if same else f" (the baseline's: {there})") + "\n\n| metric | main | here | change | |\n|---|---|---|---|---|")
     out += ["| " + " | ".join(t) + " |" for t in table]
     if better: out.append("\nBetter by more than the limit: " + ", ".join(better) + ". Put the new values into the baseline, or the gain can be lost again unseen.")

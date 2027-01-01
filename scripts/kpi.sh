@@ -4,16 +4,17 @@
 #
 #   scripts/kpi.sh base OUT.tsv      the benchmarks, the programs whose types lie, an empty program
 #   scripts/kpi.sh tsc OUT.tsv       tsc-ts, built and checking the TypeScript compiler (benchmarks/tsc_ts_native)
+#   scripts/kpi.sh real OUT.tsv      the real projects (benchmarks/real), built and run
 #   scripts/kpi.sh baseline OUT.tsv...   the file below, made of the numbers of a run
 #   scripts/kpi.sh baseline-functions OUT.functions.tsv...   the same of what the numbers are made of
 #   scripts/kpi.sh compare OUT.tsv   against benchmarks/kpi/linux-arm64.tsv; exit status 1 when a limit is passed
 #
 # OUT.tsv: a metric, its value, its unit. OUT.functions.tsv, beside it: the bytes and the instructions of each function
-# (scripts/kpi_functions.py), by which `compare` says what made a number worse. TSAOT_CC names the compiler (scripts/ci_linux_setup.sh).
+# and of each stage of a build (scripts/lib/stage.sh) (scripts/kpi_functions.py), by which `compare` says what made a number worse. TSAOT_CC names the compiler (scripts/ci_linux_setup.sh).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cmd="${1:-}"; OUT="${2:-}"
-[[ -n "$cmd" && -n "$OUT" ]] || { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ -n "$cmd" && -n "$OUT" ]] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ "$OUT" == /* ]] || OUT="$PWD/$OUT"
 cd "$ROOT"
 if [[ "$cmd" == baseline ]]; then cd "$OLDPWD"; shift; exec python3 "$ROOT/scripts/kpi_compare.py" --baseline "$@"; fi
@@ -48,7 +49,23 @@ functions() { # <metric> <command...>
   local m="$1"; shift
   timeout 900 env -i PATH="$PATH" TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR="${TSC_TS_LIB_DIR:-}" valgrind --tool=callgrind --callgrind-out-file="$W/$m.callgrind" "$@" > /dev/null 2> "$W/$m.valgrind" || true
   [[ -s "$W/$m.callgrind" ]] || { echo "[kpi] $m: not counted by function" >&2; tail -3 "$W/$m.valgrind" >&2; return 0; }
-  python3 scripts/kpi_functions.py counts "$m" "$W/$m.callgrind" > "$W/$m.functions"
+  python3 "$ROOT/scripts/kpi_functions.py" counts "$m" "$W/$m.callgrind" > "$W/$m.functions"
+}
+# what each stage of a build took (scripts/lib/stage.sh): its instructions, its largest process, its time, which is reported only;
+# the bytes of the IR and of the C; and what the exporter's and the analyzer's functions had of it
+build_rows() { # <program> <directory of its stages>
+  local p="build.$1" d="$2" s
+  [[ -s "$d/stages.tsv" ]] || { echo "[kpi] $1: the stages of its build were not counted" >&2; return 0; }
+  awk -F'\t' -v p="$p" '!($1 in n) { at[++k] = $1 } { n[$1] += $2; t[$1] += $3; if ($4 > m[$1]) m[$1] = $4 }
+    END { for (i = 1; i <= k; i++) { s = at[i]; all += t[s]
+            printf "%s.%s\t%.0f\tinstructions\n%s.%s.memory\t%d\tKB\n%s.%s.seconds\t%.1f\tseconds\n", p, s, n[s], p, s, m[s], p, s, t[s] }
+          printf "%s.seconds\t%.1f\tseconds\n", p, all }' "$d/stages.tsv" >> "$OUT"
+  [[ ! -s "$d/files.tsv" ]] || awk -F'\t' -v p="$p" '{ printf "%s.%s\t%d\tbytes\n", p, $1, $2 }' "$d/files.tsv" >> "$OUT"
+  for s in export analyze; do
+    [[ ! -s "$d/$s.cpuprofile" && ! -s "$d/$s.perf" ]] ||
+      python3 scripts/kpi_functions.py sampled "$p.$s" "$d/$s".[cp]* "$(awk -F'\t' -v s="$s" '$1 == s { n += $2 } END { printf "%.0f", n }' "$d/stages.tsv")" >> "$FUNCTIONS" ||
+      echo "[kpi] $p.$s: not taken apart" >&2
+  done
 }
 total() { awk -F'\t' '{ n += $3 } END { printf "%d", n }' "$W/$1.functions"; }
 kpi_base() {
@@ -94,6 +111,11 @@ kpi_base() {
   done < "$W/list.tsv"
   cat "$W/hello.instructions.functions" >> "$FUNCTIONS"
   python3 scripts/kpi_functions.py beyond "$W/hello.instructions.functions" "$W"/bench.*.functions >> "$FUNCTIONS"
+  # and what building it takes, as anybody's program is built: the time of every small change to a small program
+  # (Node keeps the code of the exporter and of TypeScript, by its own options: a user's second build is what is counted)
+  node --single-threaded --hash-seed=1 --random-seed=1 exporter/exporter.js "$W/hello.ts" "$W/warm.json" "$W/warm.labels.json" > /dev/null 2>&1
+  TSAOT_STAGES="$W/hello.stages" TSAOT_STAGES_FUNCTIONS=1 ./garnet --pgo off -o "$W/hello.driver.c" "$W/hello.ts" > "$W/hello.build" 2>&1 || { tail -5 "$W/hello.build"; exit 1; }
+  build_rows hello "$W/hello.stages"
   # the programs whose types lie: V8's output, a loud refusal, or another value and no word
   local same=0 loud=0 silent=0 line
   export DT_EXPORT_FLAGS=--strict
@@ -153,16 +175,10 @@ kpi_tsc() {
   fi
   lib="$W/lib/package/dist/lib/typescript/lib"; [[ -f "$lib/lib.es5.d.ts" ]] || { echo "[kpi] no library files at $lib" >&2; exit 1; }
   local cc="${TSAOT_CC:-clang -O2} -fomit-frame-pointer"
-  TSAOT_TSC_TS_ENTRY="$ROOT/$up" TSAOT_PGO=off TSAOT_UNITS_JOBS="$(nproc)" TSAOT_NATIVE_CC="$cc" TSAOT_HOST_CC="$cc" \
+  # (no object and no link of an earlier build is at hand: every stage does its whole work)
+  TSAOT_STAGES="$W/tsc.stages" TSAOT_STAGES_FUNCTIONS=1 TSAOT_PHASE_TIMINGS=1 TSAOT_UNITS_CACHE="$W/tsc.stages/unit-cache" TSAOT_TSC_TS_ENTRY="$ROOT/$up" TSAOT_PGO=off TSAOT_UNITS_JOBS="$(nproc)" TSAOT_NATIVE_CC="$cc" TSAOT_HOST_CC="$cc" \
     bash scripts/build_tsc_ts_native.sh "$W/tsc-ts" "$W/tsc-build" > "$W/tsc-build.log" 2>&1 || { tail -30 "$W/tsc-build.log"; exit 1; }
-  # what the analyzer itself takes for a program of this size, the same work once more
-  mkdir -p "$W/units"
-  if perf stat -x, -e instructions:u -o "$W/emit.p" /usr/bin/time -f '%M' -o "$W/emit.t" analyzer/target/release/tsaot "$W/tsc-build/program.json" emit --units "$W/units" > /dev/null 2> "$W/emit.err"; then
-    put compile.instructions "$(awk -F, '/instructions/{print $1}' "$W/emit.p")" instructions; put compile.memory "$(tail -1 "$W/emit.t")" KB
-  else tail -3 "$W/emit.err"; fi
-  # and the exporter (Node's compiler threads make this count less exact than the others)
-  (cd "$W/tsc-build/source" && perf stat -x, -e instructions:u -o "$W/export.p" node --max-old-space-size=8192 "$ROOT/exporter/exporter.js" --project tsconfig.json garnet/main.ts "$W/again.json" "$W/again.labels.json" > /dev/null 2> "$W/export.err") &
-  local exporting=$!
+  build_rows tsc "$W/tsc.stages"; grep "phase=" "$W/tsc-build.log" | sed 's/^/[kpi] tsc: /'
   strip -o "$W/tsc.stripped" "$W/tsc-build/tsc-ts"; put tsc.size "$(stat -c %s "$W/tsc.stripped")" bytes
   python3 scripts/kpi_functions.py sizes tsc.size "$W/tsc-build/tsc-ts" >> "$FUNCTIONS"
   export TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR="$lib"
@@ -179,8 +195,42 @@ kpi_tsc() {
   "$W/tsc-build/tsc-ts" -p "$W/bad" --singleThreaded --pretty false > "$W/bad.out" 2>&1; [[ $? -ne 0 ]] || wrong=$((wrong + 1))
   [[ "$(grep -c 'error TS' "$W/bad.out")" == 1 && "$(cat "$W/bad.out")" == *"a.ts(1,14): error TS2322"* ]] || { wrong=$((wrong + 1)); head -5 "$W/bad.out"; }
   put tsc.wrong "$wrong" answers
-  wait "$exporting" && put compile.export "$(awk -F, '/instructions/{print $1}' "$W/export.p")" instructions || tail -3 "$W/export.err"
   wait "$counting"; [[ ! -s "$W/tsc.instructions.functions" ]] || cat "$W/tsc.instructions.functions" >> "$FUNCTIONS"
 }
-case "$cmd" in base) kpi_base ;; tsc) kpi_tsc ;; *) echo "[kpi] unknown: $cmd" >&2; exit 2 ;; esac
+# The real projects (benchmarks/real/pins.tsv): what building each takes and what running it takes, and whether it says what Node says
+kpi_real() {
+  : > "$OUT"; : > "$FUNCTIONS"; put toolchain "$(${TSAOT_CC:-gcc} --version | head -1)" text
+  local names=() n wrong=0 i r
+  while IFS= read -r n; do names+=("$n"); done < <(awk -F'\t' '!/^#/ && NF { print $1 }' benchmarks/real/pins.tsv)
+  bash benchmarks/real/fetch.sh "${names[@]}" || exit 1
+  export TSAOT_REAL_PGO=off TSAOT_PHASE_TIMINGS=1 TSAOT_STAGES_FUNCTIONS=1
+  # (the first alone: it compiles the runtime, which the others take from it)
+  for n in "${names[@]}"; do
+    while [[ "$(jobs -rp | wc -l)" -ge 3 ]]; do wait -n; done
+    TSAOT_REAL_STEP=build TSAOT_STAGES="$W/$n.stages" bash benchmarks/real/run.sh "$n" > "$W/$n.build" 2>&1 &
+    [[ "$n" != "${names[0]}" ]] || wait
+  done
+  wait
+  for n in "${names[@]}"; do
+    grep "phase=" "$ROOT/build/real/$n-work/build.log" | sed "s/^/[kpi] $n: /"
+    if [[ ! -x "$ROOT/build/real/$n-work/driver" ]]; then tail -8 "$W/$n.build"; wrong=$((wrong + 1)); continue; fi
+    # (the runtime is the same in all of them, and only the first compiles it)
+    grep -v '^runtime' "$W/$n.stages/stages.tsv" > "$W/$n.stages/s"; mv "$W/$n.stages/s" "$W/$n.stages/stages.tsv"
+    build_rows "$n" "$W/$n.stages"
+    TSAOT_REAL_STEP=run bash benchmarks/real/run.sh "$n" 3 > "$W/$n.run" 2>&1 || wrong=$((wrong + 1))
+    cat "$W/$n.run"
+    put "real.$n.time_ratio" "$(sed -n 's/.*garnet \([0-9.]*\) ms, node \([0-9.]*\) ms (median.*/\1 \2/p' "$W/$n.run" | awk '$2 > 0 { printf "%.3f", $1 / $2 }')" "of Node's time"
+    cd "$ROOT/build/real/$n"; read -r i r <<< "$(count "$W/$n.out" "$ROOT/build/real/$n-work/driver")"; cd "$ROOT"
+    put "real.$n.instructions" "$i" instructions; put "real.$n.memory" "$r" KB
+    put "real.$n.size" "$(size "$ROOT/build/real/$n-work/driver" | awk 'NR == 2 { print $1 + $2 }')" bytes
+    python3 scripts/kpi_functions.py sizes "real.$n.size" "$ROOT/build/real/$n-work/driver" >> "$FUNCTIONS"
+  done
+  put real.wrong "$wrong" programs
+  for n in "${names[@]}"; do
+    [[ ! -x "$ROOT/build/real/$n-work/driver" ]] || (cd "$ROOT/build/real/$n" && functions "real.$n.instructions" "$ROOT/build/real/$n-work/driver") &
+  done
+  wait
+  for n in "${names[@]}"; do [[ ! -s "$W/real.$n.instructions.functions" ]] || cat "$W/real.$n.instructions.functions" >> "$FUNCTIONS"; done
+}
+case "$cmd" in base) kpi_base ;; tsc) kpi_tsc ;; real) kpi_real ;; *) echo "[kpi] unknown: $cmd" >&2; exit 2 ;; esac
 echo "[kpi] $(wc -l < "$OUT") rows in $OUT"

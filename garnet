@@ -307,6 +307,7 @@ TSAOT_PROP_PIC="${TSAOT_PROP_PIC:-1}"
 TSAOT_FRAME_ROOTS="${TSAOT_FRAME_ROOTS:-1}"
 TSAOT_PRETENURE="${TSAOT_PRETENURE:-1}"
 export TSAOT_PROP_PIC TSAOT_FRAME_ROOTS TSAOT_PRETENURE
+. "$ROOT/scripts/lib/stage.sh" || die "failed to load the stages of a build"
 # Analyzer selection (TSAOT_ANALYZER): the Rust analyzer is the main
 # implementation and the default since session 315 (roles inverted; flipped
 # here in s318 — the frozen analyzer_ts still carries silent-miscompile fixes
@@ -319,7 +320,7 @@ case "${TSAOT_ANALYZER:-rust}" in
   rust)
     ANALYZER="$ROOT/analyzer/target/release/tsaot"
     [ -x "$ANALYZER" ] || die "analyzer not built ($ANALYZER missing). Run: scripts/setup.sh"
-    run_analyzer() { "$ANALYZER" "$1" emit; }
+    run_analyzer() { tsaot_stage analyze "$ANALYZER" "$1" emit; }
     ;;
   native)
     NATIVE_TSAN="${TSAOT_TSAN_NATIVE:-}"
@@ -352,9 +353,9 @@ case "${TSAOT_ANALYZER:-rust}" in
 esac
 # Exporter prints diagnostics to stderr and exits non-zero on UNSUPPORTED.
 if [ -n "$project" ]; then
-  node "$EXPORTER" --project "$project" "$input_abs" "$work/ir.json" "$work/labels.json" 1>&2
+  tsaot_stage export node "$EXPORTER" --project "$project" "$input_abs" "$work/ir.json" "$work/labels.json" 1>&2
 else
-  node "$EXPORTER" "$input_abs" "$work/ir.json" "$work/labels.json" 1>&2
+  tsaot_stage export node "$EXPORTER" "$input_abs" "$work/ir.json" "$work/labels.json" 1>&2
 fi
 
 # ----- stage 2: IR JSON → C -----
@@ -368,8 +369,9 @@ if [ "$units" = 1 ]; then
   [ "${TSAOT_ANALYZER:-rust}" = rust ] || die "--units needs the Rust analyzer"
   units_dir="${out_c%.c}.units"
   rm -rf "$units_dir"
-  "$ANALYZER" "$work/ir.json" emit --units "$units_dir" > "$work/units.order" || die "unit emission failed"
+  tsaot_stage analyze "$ANALYZER" "$work/ir.json" emit --units "$units_dir" > "$work/units.order" || die "unit emission failed"
   markers_c="$units_dir/prog.h"
+  tsaot_stage_file ir "$work/ir.json"; tsaot_stage_file c "$units_dir"/*.c "$units_dir"/*.h
   if [ "$emit_only" -eq 1 ]; then
     echo "$PROG: wrote $units_dir" >&2
     exit 0
@@ -377,6 +379,7 @@ if [ "$units" = 1 ]; then
 else
   run_analyzer "$work/ir.json" > "$out_c"
   markers_c="$out_c"
+  tsaot_stage_file ir "$work/ir.json"; tsaot_stage_file c "$out_c"
   if [ "$emit_only" -eq 1 ]; then
     echo "$PROG: wrote $out_c" >&2
     exit 0
@@ -466,7 +469,7 @@ native_build() { # <extra cflags> <output executable> <pass directory>
   esac
   if [ ! -f "$rt_obj" ] ||
      [ -n "$(find "$ROOT/runtime" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$rt_obj" -print -quit)" ]; then   # ts_rt.c includes the other runtime files
-    $CC -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$rt_obj" || die "failed to build runtime ($rt_obj)"
+    tsaot_stage runtime $CC -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$rt_obj" || die "failed to build runtime ($rt_obj)"
   fi
   # Optional runtime objects, gated by markers the emitted C declares.
   tsaot_prepare_regexp_objs "$markers_c" "$pw" || die "failed to prepare RegExp runtime"
@@ -488,7 +491,7 @@ native_build() { # <extra cflags> <output executable> <pass directory>
     local gen_ssp
     gen_ssp="$(tsaot_generated_stack_flags "$CC")"
     # shellcheck disable=SC2086  # object/lib arg vars are intentionally word-split
-    $CC $gen_ssp "$out_c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS \
+    tsaot_stage compile $CC $gen_ssp "$out_c" "$TSAOT_FETCH_RT_OBJ_ARG" $TSAOT_REGEXP_OBJ_ARGS $TSAOT_UNICODE_OBJ_ARGS \
       -I"$ROOT/runtime" -lm $TSAOT_FETCH_LDLIBS ${TSAOT_LDLIBS:-} -o "$out" \
       || die "C compilation failed"
   fi

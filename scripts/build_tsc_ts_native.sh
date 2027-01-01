@@ -116,9 +116,10 @@ if [[ "${TSAOT_TSC_TS_PATCHES:-1}" != "0" ]]; then
     PATCHES+=("$(basename "$patch_file" .patch)")
   done
 fi
+. "$ROOT/scripts/lib/stage.sh"   # (what each stage takes, where TSAOT_STAGES asks for it)
 (
   cd "$SOURCE"
-  node --max-old-space-size=8192 "$ROOT/exporter/exporter.js" \
+  tsaot_stage export node --max-old-space-size=8192 "$ROOT/exporter/exporter.js" \
     --project tsconfig.json garnet/main.ts "$WORK/program.json" "$WORK/labels.json"
 )
 # The generated C as parallel units (docs/build_split_design.md; main lives in
@@ -126,7 +127,8 @@ fi
 UNITS="${TSAOT_NATIVE_UNITS:-1}"
 if [[ "$UNITS" == "1" ]]; then
   rm -rf "$WORK/units"
-  "$ROOT/analyzer/target/release/tsaot" "$WORK/program.json" emit --units "$WORK/units" > "$WORK/units.order"
+  tsaot_stage analyze "$ROOT/analyzer/target/release/tsaot" "$WORK/program.json" emit --units "$WORK/units" > "$WORK/units.order"
+  tsaot_stage_file ir "$WORK/program.json"; tsaot_stage_file c "$WORK"/units/*.c "$WORK"/units/*.h
   MAIN_C="$WORK/units/data.c"; MARKERS_C="$WORK/units/prog.h"
 else
   "$ROOT/analyzer/target/release/tsaot" "$WORK/program.json" emit > "$WORK/tsc-ts.c"
@@ -169,6 +171,7 @@ TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/regexp_link_flags.sh"
 . "$ROOT/scripts/lib/pgo.sh"
 . "$ROOT/scripts/lib/generated_c_flags.sh"
+. "$ROOT/scripts/lib/stage.sh"
 if [[ -n "${TSAOT_MIMALLOC_ACTIVE:-}" ]]; then
   GEN_CC="$GEN_CC -DTSAOT_USE_MIMALLOC -I$ROOT/third_party/mimalloc/include"
 fi
@@ -186,7 +189,7 @@ native_build() { # <extra cflags> <output executable> <pass directory>
   if [[ "$UNITS" == "1" && "${TSAOT_UNITS_LTO:-1}" == "1" && "${TSAOT_RT_LTO:-1}" == "1" ]]; then
     rt_lto="-flto=thin"
   fi
-  $CC $rt_lto -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$pw/rt.o"
+  tsaot_stage runtime $CC $rt_lto -c "$ROOT/runtime/ts_rt.c" -I"$ROOT/runtime" -o "$pw/rt.o"
   tsaot_prepare_regexp_objs "$MARKERS_C" "$pw"
   # the native matchers of the regexps the training run recorded (docs/regexp_vm_design.md)
   if [[ -n "${RX_PROFILE:-}" && -n "$TSAOT_REGEXP_OBJ_ARGS" ]]; then

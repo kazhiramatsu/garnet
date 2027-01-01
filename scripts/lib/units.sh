@@ -33,6 +33,7 @@ tsaot_units_build() {
   local cc="${TSAOT_UNITS_CC:-cc -O2}"
   local cflags="${TSAOT_UNITS_CFLAGS:-}"
   . "$root/scripts/lib/generated_c_flags.sh" || return 1
+  . "$root/scripts/lib/stage.sh" || return 1
   local gen_ssp
   gen_ssp="$(tsaot_generated_stack_flags "$cc" "$cflags")"
   cflags="$cflags${gen_ssp:+ $gen_ssp}"
@@ -78,7 +79,7 @@ fi
 ln -f "\$obj" "\${f%.c}.o" 2>/dev/null || cp -f "\$obj" "\${f%.c}.o"
 EOF
   chmod +x "$dir/.cc_unit.sh"
-  ( cd "$dir" && ls -S *.c | xargs -P "$jobs" -n 1 ./.cc_unit.sh ) || return 1
+  ( cd "$dir" && ls -S *.c > .units.list && tsaot_stage compile xargs -P "$jobs" -n 1 ./.cc_unit.sh < .units.list ) || return 1
   local objs=()
   local f
   for f in "$dir"/*.c; do objs+=("${f%.c}.o"); done
@@ -113,7 +114,7 @@ EOF
   fi
   # the link takes the optimization level from the compile command (ThinLTO
   # backends); bash 3.2 rejects an empty array's "${a[@]}" under set -u
-  $cc $cflags ${linklto[@]+"${linklto[@]}"} "${objs[@]}" "$@" -o "$out" || return 1
+  tsaot_stage link $cc $cflags ${linklto[@]+"${linklto[@]}"} "${objs[@]}" "$@" -o "$out" || return 1
   # a hit refreshes an object's time; what no build used for a while goes
   find "$cache" -maxdepth 1 -name '*.o' -mtime +"$days" -delete 2>/dev/null
   return 0

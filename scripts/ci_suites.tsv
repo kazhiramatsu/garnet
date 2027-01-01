@@ -33,3 +33,4 @@ linux-x64-unit	ubuntu-24.04	25	scripts/gate.sh unit
 # The KPIs of docs/kpi.md: instructions, memory, sizes, and the values a lying type makes wrong, against main's.
 linux-kpi	ubuntu-24.04-arm	30	bash scripts/ci_linux_setup.sh kpi && scripts/gate.sh kpi base build/kpi.tsv && scripts/gate.sh kpi compare build/kpi.tsv
 linux-kpi-tsc	ubuntu-24.04-arm	45	bash scripts/ci_linux_setup.sh kpi && scripts/gate.sh kpi tsc build/kpi.tsv && scripts/gate.sh kpi compare build/kpi.tsv
+linux-kpi-real	ubuntu-24.04-arm	60	bash scripts/ci_linux_setup.sh kpi && scripts/gate.sh kpi real build/kpi.tsv && scripts/gate.sh kpi compare build/kpi.tsv
