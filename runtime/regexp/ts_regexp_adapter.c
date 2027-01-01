@@ -313,7 +313,8 @@ static uint32_t advance_index(tsv s, uint32_t i, int unicode){
    The plain case (the input a string, lastIndex a number in its slot) runs no user code, so it
    neither roots (a handle only moves at a collection, which only an allocation triggers) nor
    reads the string's view twice. */
-static int builtin_exec(tsv re, tsv s, int32_t* caps){
+/* (`p` is re's program when the caller made `caps` for it: reading lastIndex can run the program's own code, and that `re.compile(...)`) */
+static int builtin_exec(tsv re, rx_program* p, tsv s, int32_t* caps){
   ts_regexp* r = as_re(re);
   uint32_t flags = r->flags;
   int gy = (flags & (TSAOT_REGEXP_FLAG_GLOBAL | TSAOT_REGEXP_FLAG_STICKY)) != 0;
@@ -327,7 +328,7 @@ static int builtin_exec(tsv re, tsv s, int32_t* caps){
       start = to_length_u32(ts_to_num(*slot));
       if (start > sv.len){ *slot = ts_num(0); return 0; }
     }
-    int m = rx_exec(r->prog, data, sv.len, (sv.flags & TS_STR_FLAG_UTF16) != 0, start, caps);
+    int m = rx_exec(p, data, sv.len, (sv.flags & TS_STR_FLAG_UTF16) != 0, start, caps);
     if (m == RX_EXEC_OVERFLOW){ ts_throw_range_error_msg("Maximum call stack size exceeded"); return 0; }
     if (gy) *slot = ts_num(m ? (double)caps[1] : 0.0);
     return m;
@@ -338,7 +339,7 @@ static int builtin_exec(tsv re, tsv s, int32_t* caps){
     start = last_index_get(re);
     if (start > ts_str_len_typed(s)){ last_index_set(re, 0); ts_gc_unroot(2); return 0; }
   }
-  int m = exec_string(as_re(re)->prog, s, start, caps);
+  int m = exec_string(p, s, start, caps);
   if (!m){ if (gy) last_index_set(re, 0); ts_gc_unroot(2); return 0; }
   if (gy) last_index_set(re, (uint32_t)caps[1]);
   ts_gc_unroot(2);
@@ -563,14 +564,14 @@ tsv ts_regexp_adapter_object_test_tsv(tsv re, tsv input){
   require_regexp(re, "RegExp.prototype.exec");
   if (ts_is_str(input)){
     capsbuf cb; caps_init_n(&cb, as_re(re)->ncaps);
-    int m = builtin_exec(re, input, cb.v);
+    int m = builtin_exec(re, as_re(re)->prog, input, cb.v);
     caps_free(&cb);
     return ts_bool(m);
   }
   ts_gc_root(&re); ts_gc_root(&input);
   tsv s = to_str(input); ts_gc_root(&s);
   capsbuf cb; caps_init_n(&cb, as_re(re)->ncaps);
-  int m = builtin_exec(re, s, cb.v);
+  int m = builtin_exec(re, as_re(re)->prog, s, cb.v);
   caps_free(&cb);
   ts_gc_unroot(3);
   return ts_bool(m);
@@ -579,9 +580,10 @@ tsv ts_regexp_adapter_object_test_tsv(tsv re, tsv input){
    before the allocations (builtin_exec roots it itself on the path that runs user code), and
    build_result roots the string while it allocates. */
 static tsv exec_result(tsv re, tsv s){
+  rx_program* p = as_re(re)->prog;
   capsbuf cb; caps_init_n(&cb, as_re(re)->ncaps);
-  int m = builtin_exec(re, s, cb.v);
-  tsv r = m ? build_result(s, cb.v, as_re(re)->prog) : TS_NULL;
+  int m = builtin_exec(re, p, s, cb.v);
+  tsv r = m ? build_result(s, cb.v, p) : TS_NULL;
   caps_free(&cb);
   return r;
 }
@@ -602,8 +604,9 @@ double ts_regexp_adapter_object_search_tsv(tsv input, tsv re){
   tsv s = to_str(input); ts_gc_root(&s);
   tsv saved = ts_get_ic(re, k_lastIndex, &g_ic_last); ts_gc_root(&saved);
   last_index_set(re, 0);
-  capsbuf cb; caps_init(&cb, as_re(re)->prog);
-  int m = builtin_exec(re, s, cb.v);
+  rx_program* p = as_re(re)->prog;
+  capsbuf cb; caps_init(&cb, p);
+  int m = builtin_exec(re, p, s, cb.v);
   double r = m ? (double)cb.v[0] : -1.0;
   caps_free(&cb);
   ts_set_ic(re, k_lastIndex, saved, &g_ic_last);
@@ -626,10 +629,11 @@ tsv ts_regexp_adapter_object_match_tsv(tsv input, tsv re){
   int unicode = (flags & (TSAOT_REGEXP_FLAG_UNICODE | TSAOT_REGEXP_FLAG_UNICODE_SETS)) != 0;
   last_index_set(re, 0);
   tsv arr = ts_new_array(0); ts_gc_root(&arr);
-  capsbuf cb; caps_init(&cb, as_re(re)->prog);
+  rx_program* p = as_re(re)->prog;
+  capsbuf cb; caps_init(&cb, p);
   uint32_t n = 0;
   for (;;){
-    if (!builtin_exec(re, s, cb.v)) break;
+    if (!builtin_exec(re, p, s, cb.v)) break;
     tsv part = slice(s, cb.v[0], cb.v[1]); ts_gc_root(&part);
     ts_array_push(arr, part); ts_gc_unroot(1); n++;
     if (cb.v[0] == cb.v[1]) last_index_set(re, advance_index(s, last_index_get(re), unicode));
@@ -650,14 +654,15 @@ static tsv match_all_next(tsv* args, int nargs){
   tsv s = ts_get(iter, k_iter_input); ts_gc_root(&s);
   if (!ts_is_regexp(re) || !ts_is_str(s)){ ts_set(iter, k_iter_done, ts_bool(1)); ts_gc_unroot(3); return ts_iter_result(TS_UNDEFINED, 1); }
   uint32_t flags = as_re(re)->flags;
-  capsbuf cb; caps_init(&cb, as_re(re)->prog);
-  if (!builtin_exec(re, s, cb.v)){
+  rx_program* p = as_re(re)->prog;
+  capsbuf cb; caps_init(&cb, p);
+  if (!builtin_exec(re, p, s, cb.v)){
     caps_free(&cb);
     ts_set(iter, k_iter_done, ts_bool(1));
     ts_gc_unroot(3);
     return ts_iter_result(TS_UNDEFINED, 1);
   }
-  tsv match = build_result(s, cb.v, as_re(re)->prog); ts_gc_root(&match);
+  tsv match = build_result(s, cb.v, p); ts_gc_root(&match);
   if (flags & TSAOT_REGEXP_FLAG_GLOBAL){
     if (cb.v[0] == cb.v[1]){
       int unicode = (flags & (TSAOT_REGEXP_FLAG_UNICODE | TSAOT_REGEXP_FLAG_UNICODE_SETS)) != 0;
@@ -806,9 +811,13 @@ tsv ts_regexp_adapter_object_replace_tsv(tsv input, tsv re, tsv replacement, int
   if (global) last_index_set(re, 0);
   capsbuf cb; caps_init(&cb, p);
   tsv out = TS_UNDEFINED; ts_gc_root(&out);
-  uint32_t next_source = 0; int any = 0;
+  uint32_t next_source = 0, from = 0; int any = 0;
+  /* Every match is found before the first replacement is asked for (the specification): what the function does with the same
+     regexp (`re.test(x)`, `re.lastIndex = 0`) is no part of the search, and it finds lastIndex at 0. So the position is kept
+     here, and the regexp's own only where an accessor or a read-only property stands for it. */
+  int apart = global && ts_regexp_last_index_slot(re, 1) != NULL;
   for (;;){
-    if (!builtin_exec(re, s, cb.v)) break;
+    if (!(apart ? from <= ts_str_len_typed(s) && exec_string(p, s, from, cb.v) : builtin_exec(re, p, s, cb.v))) break;
     if (!any){ out = ts_sb_new(ts_new_string("", 0)); any = 1; }
     uint32_t ms = (uint32_t)cb.v[0], me = (uint32_t)cb.v[1];
     if (ms >= next_source){
@@ -818,7 +827,8 @@ tsv ts_regexp_adapter_object_replace_tsv(tsv input, tsv re, tsv replacement, int
       next_source = me;
     }
     if (!global) break;
-    if (ms == me) last_index_set(re, advance_index(s, last_index_get(re), unicode));
+    if (apart) from = ms == me ? advance_index(s, me, unicode) : me;
+    else if (ms == me) last_index_set(re, advance_index(s, last_index_get(re), unicode));
   }
   caps_free(&cb);
   if (!any){ ts_gc_unroot(6); return s; }
@@ -964,6 +974,24 @@ tsv ts_regexp_adapter_construct_tsv(tsv pattern, tsv flags, int as_constructor){
   return re;
 }
 static tsv construct_from_string(tsv pattern, tsv flags){ return ts_regexp_adapter_construct_tsv(pattern, flags, 1); }
+
+/* RegExp.prototype.compile (Annex B): the same object with another pattern. */
+static tsv proto_compile(tsv* a, int n){
+  tsv re = n > 0 ? a[0] : TS_UNDEFINED, pattern = n > 1 ? a[1] : TS_UNDEFINED, flags = n > 2 ? a[2] : TS_UNDEFINED;
+  require_regexp(re, "RegExp.prototype.compile");
+  if (ts_is_regexp(pattern) && flags != TS_UNDEFINED) ts_throw_type_error_msg("Cannot supply flags when constructing one RegExp from another");
+  ts_gc_root(&re); ts_gc_root(&pattern); ts_gc_root(&flags);
+  if (!ts_is_regexp(pattern)) pattern = pattern == TS_UNDEFINED ? ts_new_string("", 0) : to_str(pattern);
+  tsv made = ts_regexp_adapter_construct_tsv(pattern, flags, 1);
+  /* (the program it had stays: an exec that runs the code we are called from can be in it) */
+  ts_regexp *r = as_re(re), *m = as_re(made);
+  rx_retain(m->prog);
+  r->prog = m->prog; r->source = m->source; r->flags = m->flags; r->ncaps = m->ncaps;
+  ts_write_barrier(re, r->source);
+  last_index_set(re, 0);
+  ts_gc_unroot(3);
+  return re;
+}
 
 /* ---- source / flags / toString ---- */
 static tsv source_text(tsv re){
@@ -1137,4 +1165,9 @@ void ts_regexp_adapter_init(void){
   define_getter(proto, "unicodeSets", get_unicodeSets);
   define_getter(proto, "sticky", get_sticky);
   define_getter(proto, "hasIndices", get_hasIndices);
+  tsv cf = ts_make_fn_t(proto_compile, NULL, 0, 1);
+  ts_gc_root(&cf);
+  ts_set_fn_meta(cf, 2u, "compile");
+  ts_define_data(proto, ts_intern_field("compile", 7), cf, 0, 1, 1);
+  ts_gc_unroot(1);
 }
