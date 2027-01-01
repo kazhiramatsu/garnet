@@ -28257,29 +28257,29 @@ static uint32_t prop_ic_victim(const ts_prop_ic* ic){
 static inline void prop_ic_count_fill(ts_prop_ic* ic){ ic->next = ic->next == 7u ? 4u : ic->next + 1u; }
 static inline void prop_ic_put(ts_prop_ic* ic, uint32_t i, ts_prop_ic_entry e, ts_key key){ ic->entries[i] = e; ic->keys[i] = key; }
 /* Give `n`, a plain receiver's entry at a site of one key, the place where the read in line looks for it. The site's
-   other layouts must keep theirs, so the bits of the shape word that choose are chosen here: the first two neighbours
-   that tell all of them apart. Where there are none, or no room, `n` takes the place of the layout in its way. */
+   other layouts must keep theirs, so the factor is chosen here (ts_prop_ic_at): the first that tells all of them apart.
+   Where there is none, or no room, `n` takes the place of the layout in its way. */
 static void prop_ic_seat(ts_prop_ic* ic, ts_prop_ic_entry n, ts_key key){
   ts_prop_ic_entry all[TS_PROP_IC_SIZE + 1];
   uint32_t count = 0;
   all[count++] = n;
   for (uint32_t i = 0; i < TS_PROP_IC_SIZE; i++) if (!prop_ic_free(ic, i)) all[count++] = ic->entries[i];
-  for (uint32_t t = 0; count <= TS_PROP_IC_SIZE && t <= 32u; t++){
-    uint32_t turn = t == 0 ? ic->turn : (t + 28u) & 31u, taken = 0, k;   /* as it is, then from the lowest bits up */
+  for (uint32_t t = 0; count <= TS_PROP_IC_SIZE && t <= 128u; t++){
+    uint32_t factor = t == 0 ? ic->factor : 2u * t - 1u, taken = 0, k;       /* as it is, then the odd numbers */
     for (k = 0; k < count; k++){
       if (!prop_ic_shape_plain(all[k].shape)) continue;
-      uint32_t bit = 1u << ts_prop_ic_at(all[k].shape, turn);
+      uint32_t bit = 1u << ts_prop_ic_at(all[k].shape, factor);
       if (taken & bit) break;
       taken |= bit;
     }
     if (k < count) continue;
-    ic->turn = (uint8_t)turn;
+    ic->factor = (uint8_t)factor;
     for (k = 0; k < TS_PROP_IC_SIZE; k++) prop_ic_put(ic, k, (ts_prop_ic_entry){TS_SHAPE_NONE, n.slot & TS_PIC_SLOT_MASK}, 0);
-    for (k = 0; k < count; k++) if (prop_ic_shape_plain(all[k].shape)) prop_ic_put(ic, ts_prop_ic_at(all[k].shape, turn) / 8u, all[k], key);
+    for (k = 0; k < count; k++) if (prop_ic_shape_plain(all[k].shape)) prop_ic_put(ic, ts_prop_ic_at(all[k].shape, factor), all[k], key);
     for (k = 0; k < count; k++) if (!prop_ic_shape_plain(all[k].shape)) prop_ic_put(ic, prop_ic_victim(ic), all[k], key);
     return;
   }
-  prop_ic_put(ic, ts_prop_ic_at(n.shape, ic->turn) / 8u, n, key);
+  prop_ic_put(ic, ts_prop_ic_at(n.shape, ic->factor), n, key);
 }
 static void prop_ic_fill_shape(ts_prop_ic* ic, ts_object* o, ts_key key, uint32_t slot){
   if (!ic || ic->megamorphic || ts_obj_is_sized(o)) return;

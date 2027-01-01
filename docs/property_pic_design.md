@@ -93,8 +93,11 @@ hit took about 65 instructions in a site of four layouts, most of them not the s
 
 1. One word of the header says that the receiver is a plain object with its shape and its properties in its own cell
    (`ts_hdr_is_plain_object`); kind, state and flags were three loads.
-2. The entry that the receiver's shape word names: two of its bits, which the site chooses when an entry is made so that
-   the layouts it knows stand apart (`prop_ic_seat`; the first pair of neighbouring bits that does). One load brings the
+2. The entry that the receiver's shape word names: two bits of its product with an odd factor below 256, which the site
+   chooses when an entry is made so that the layouts it knows stand apart (`prop_ic_seat`; the first that does). Until
+   Session 382 they were two neighbouring bits of the word itself: no pair told four layouts apart in every other case,
+   and in two of three when the layouts were made one after the other, so that a site's speed hung on how many layouts the
+   runtime had made before (two properties more on the global object: 12.7% more instructions in `property_pic_kernel`). One load brings the
    entry's shape and its slot, and one bit of the slot says that it is plain data. An empty entry has shape 0, as an
    object without a hidden class has, but not that bit.
 3. The key at that entry's slot in the receiver's own layout, for the sites of many layouts that agree on the slot. The

@@ -1023,7 +1023,7 @@ typedef struct {
      their readers compare all four, with their keys. An empty entry's slot is one the site knows from another layout. */
   ts_prop_ic_entry entries[TS_PROP_IC_SIZE];
   ts_key keys[TS_PROP_IC_SIZE];
-  uint8_t turn;      /* how far the shape word is turned: which bits tell the site's layouts apart (ts_rt.c prop_ic_seat) */
+  uint8_t factor;    /* of the shape word: what tells the site's layouts apart (ts_prop_ic_at; ts_rt.c prop_ic_seat) */
   uint8_t misses;
   uint8_t megamorphic : 1;
   uint8_t next : 3;  /* the entries filled, up to four; then 4 + the next to give up */
@@ -1057,13 +1057,15 @@ typedef struct {
   };
 } ts_prop_ic;
 #define TS_PROP_IC_INIT {0}
-/* the offset of the entry of a shape word: two of its bits, those that the turn brings to the place of an entry's size */
+/* Which entry is a shape word's: two bits of its product with the site's odd factor (0: the first entry, for a
+   site of one layout). Some factor below 256 tells the layouts of 98 of 100 sites of four apart; two neighbouring bits
+   of the word itself do that for half of them. */
 _Static_assert(offsetof(ts_prop_ic, entries) == 0 && sizeof(ts_prop_ic_entry) == 8 && TS_PROP_IC_SIZE == 4, "an entry's place");
-static inline uint32_t ts_prop_ic_at(uint32_t shape_word, uint32_t turn){ return (shape_word >> (turn & 31u) | shape_word << (-turn & 31u)) & 0x18u; }
+static inline uint32_t ts_prop_ic_at(uint32_t shape_word, uint32_t factor){ return shape_word * factor >> 8 & 3u; }
 /* that entry in one load: the shape word below, the slot word above */
 static inline uint64_t ts_prop_ic_load(const ts_prop_ic* ic, uint32_t shape_word){
   uint64_t x;
-  memcpy(&x, (const char*)ic + ts_prop_ic_at(shape_word, ic->turn), sizeof x);
+  memcpy(&x, (const char*)ic + 8u * (size_t)ts_prop_ic_at(shape_word, ic->factor), sizeof x);
   return x;
 }
 #if TS_ISO_MODE
@@ -4220,7 +4222,7 @@ TS_RT_ALWAYS_INLINE int ts_prop_ic_read_inline(tsv obj, ts_key key, ts_prop_ic* 
   uint32_t w = ts_shape_word_plain(o), sid = w & TS_SHAPE_MAX, sw, slot;
   uint64_t e = ts_prop_ic_load(ic, w);
   sw = (uint32_t)(e >> 32);
-  if ((uint32_t)e == w){ TS_RT_STAT_PIC_ENTRY(ts_prop_ic_at(w, ic->turn) / 8u); goto entry; }
+  if ((uint32_t)e == w){ TS_RT_STAT_PIC_ENTRY(ts_prop_ic_at(w, ic->factor)); goto entry; }
   slot = sw & (TS_STATIC_SLOT_LIMIT - 1u);
   if (g_ts_probe_rkeys[(size_t)sid * TS_STATIC_SLOT_LIMIT + slot] == key){ TS_RT_STAT_PIC_KEYVAL(); goto plain; }
   sw = ts_prop_ic_slot_of_key(ic, o, key);
@@ -4498,7 +4500,7 @@ TS_RT_ALWAYS_INLINE int ts_set_pic_try(tsv obj, ts_key key, tsv value, ts_prop_i
   if (w & TS_OBJ_FROZEN_BIT) return 0;
   uint64_t e = ts_prop_ic_load(ic, w);
   sw = (uint32_t)(e >> 32);
-  if ((uint32_t)e == w){ TS_RT_STAT_PIC_ENTRY(ts_prop_ic_at(w, ic->turn) / 8u); goto entry; }
+  if ((uint32_t)e == w){ TS_RT_STAT_PIC_ENTRY(ts_prop_ic_at(w, ic->factor)); goto entry; }
   slot = sw & (TS_STATIC_SLOT_LIMIT - 1u);
   if (g_ts_probe_wkeys[(size_t)sid * TS_STATIC_SLOT_LIMIT + slot] == key){ TS_RT_STAT_PIC_KEYVAL(); goto plain; }
   sw = ts_prop_ic_slot_of_key(ic, o, key);
