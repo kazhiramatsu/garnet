@@ -62,21 +62,21 @@ const generic: any = {
     return O;
   },
   every(this: any, fn: any, thisArg: any): boolean {
-    const O = toObject(this);
+    const O = toObject(this, "every");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = 0; k < len; k++) if (k in O && !fn.call(thisArg, O[k], k, O)) return false;
     return true;
   },
   some(this: any, fn: any, thisArg: any): boolean {
-    const O = toObject(this);
+    const O = toObject(this, "some");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = 0; k < len; k++) if (k in O && fn.call(thisArg, O[k], k, O)) return true;
     return false;
   },
   forEach(this: any, fn: any, thisArg: any): void {
-    const O = toObject(this);
+    const O = toObject(this, "forEach");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = 0; k < len; k++) if (k in O) fn.call(thisArg, O[k], k, O);
@@ -90,7 +90,7 @@ const generic: any = {
     return O;
   },
   find(this: any, fn: any, thisArg: any): any {
-    const O = toObject(this);
+    const O = toObject(this, "find");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = 0; k < len; k++) {
@@ -100,14 +100,14 @@ const generic: any = {
     return undefined;
   },
   findIndex(this: any, fn: any, thisArg: any): number {
-    const O = toObject(this);
+    const O = toObject(this, "findIndex");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = 0; k < len; k++) if (fn.call(thisArg, O[k], k, O)) return k;
     return -1;
   },
   findLast(this: any, fn: any, thisArg: any): any {
-    const O = toObject(this);
+    const O = toObject(this, "findLast");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = len - 1; k >= 0; k--) {
@@ -117,7 +117,7 @@ const generic: any = {
     return undefined;
   },
   findLastIndex(this: any, fn: any, thisArg: any): number {
-    const O = toObject(this);
+    const O = toObject(this, "findLastIndex");
     const len = lengthOf(O);
     requireCallable(fn);
     for (let k = len - 1; k >= 0; k--) if (fn.call(thisArg, O[k], k, O)) return k;
@@ -137,7 +137,7 @@ const generic: any = {
     return false;
   },
   indexOf(this: any, search: any, fromIndex: any): number {
-    const O = toObject(this);
+    const O = toObject(this, "indexOf");
     const len = lengthOf(O);
     if (len === 0) return -1;
     const n = toIntegerOrInfinity(fromIndex);
@@ -192,7 +192,7 @@ const generic: any = {
     return len;
   },
   reduce(this: any, fn: any, initial: any): any {
-    const O = toObject(this);
+    const O = toObject(this, "reduce");
     const len = lengthOf(O);
     requireCallable(fn);
     let k = 0;
@@ -210,7 +210,7 @@ const generic: any = {
     return accumulator;
   },
   reduceRight(this: any, fn: any, initial: any): any {
-    const O = toObject(this);
+    const O = toObject(this, "reduceRight");
     const len = lengthOf(O);
     requireCallable(fn);
     let k = len - 1;

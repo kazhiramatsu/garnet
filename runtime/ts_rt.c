@@ -17332,6 +17332,7 @@ static tsv array_clone(tsv arr){
    reached by String(e) / `${e}` / e.toString() via ToPrimitive's toString lookup. */
 static tsv ts_error_proto_tostring(tsv* args, int n){
   tsv self = (n > 0) ? args[0] : TS_UNDEFINED;
+  if (TS_RT_UNLIKELY(!((ts_is_obj(self) && !ts_is_prim_cell(self)) || ts_is_func(self)))) ts_throw_incompatible("Error.prototype.toString", self);
   ts_gc_root(&self);
   tsv namev = ts_get(self, ts_intern_field("name", 4));
   tsv name = ts_is_undef(namev) ? ts_new_string("Error", 5) : ts_to_string_template(namev);
@@ -24554,15 +24555,14 @@ static void ab_getters_init(void){
   ta_getter(g_sab_proto, mx, "get maxByteLength", sab_g_max);
   ta_getter(g_sab_proto, ts_intern_field("growable", 8), "get growable", sab_g_growable);
 }
-static tsv ab_m_slice(tsv* a, int n){
+static tsv ab_slice(tsv* a, int n, int shared){
   tsv b = n ? a[0] : TS_UNDEFINED;
-  if (n > 0 && ts_is_array_buffer(a[0]) && ((ts_arraybuffer*)ts_ptr(a[0]))->detached) ts_throw_type_error_msg("Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer");
-  if (!ts_is_array_buffer(b)) ts_throw_incompatible("ArrayBuffer.prototype.slice", b);
+  if (!ts_is_array_buffer(b) || ((ts_arraybuffer*)ts_ptr(b))->shared != shared) ts_throw_incompatible(shared ? "SharedArrayBuffer.prototype.slice" : "ArrayBuffer.prototype.slice", b);
+  if (((ts_arraybuffer*)ts_ptr(b))->detached) ts_throw_type_error_msg("Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer");
   ts_gc_root(&b);
   uint32_t len = ((ts_arraybuffer*)ts_ptr(b))->byte_length;
   uint32_t s = ta_rel(a, n, 1, len, 0), e = ta_rel(a, n, 2, len, len);
   uint32_t count = e > s ? e - s : 0;
-  int shared = ((ts_arraybuffer*)ts_ptr(b))->shared;
   tsv r;
   if (TS_RT_UNLIKELY(g_species)){
     tsv c = species_constructor(b, shared ? g_sab_ctor : g_ab_ctor);
@@ -24580,6 +24580,8 @@ static tsv ab_m_slice(tsv* a, int n){
   ts_gc_unroot(1);
   return r;
 }
+static tsv ab_m_slice(tsv* a, int n){ return ab_slice(a, n, 0); }
+static tsv sab_m_slice(tsv* a, int n){ return ab_slice(a, n, 1); }
 static tsv ta_m_to_locale_string(tsv* a, int n){
   tsv t = ta_require(n ? a[0] : TS_UNDEFINED, "toLocaleString"); ts_gc_root(&t);
   tsv out = ts_new_string("", 0); ts_gc_root(&out);
@@ -24676,7 +24678,7 @@ static void ta_protos_init(void){
   ts_root_static_once(&g_sab_proto, &rooted_sab);
   if (ts_proto_ref(g_object_proto_v)){ ts_set_proto(g_arraybuffer_proto, g_object_proto_v); ts_set_proto(g_sab_proto, g_object_proto_v); }
   ta_proto_method(g_arraybuffer_proto, "slice", ab_m_slice, 2);
-  ta_proto_method(g_sab_proto, "slice", ab_m_slice, 2);
+  ta_proto_method(g_sab_proto, "slice", sab_m_slice, 2);
   ab_getters_init();
   ta_ctors_init();
 }
@@ -27023,13 +27025,26 @@ tsv ts_dyn_this_check(tsv self){
 void ts_dyn_bind_check(tsv self){
   if (!ts_is_undef(self)) ts_throw(ts_new_error(TS_ERR_REFERENCE, ts_new_string("Super constructor may only be called once", 41)));
 }
+/* (V8's words: the parent by its name, as the class; a function without one is null to it) */
+static TS_RT_NORETURN void super_refused(tsv active, tsv parent){
+  char of[128] = "anonymous class", to[128] = "null", buf[320];
+  for (int i = 0; i < 2; i++){
+    tsv f = i ? parent : active;
+    tsv d = ts_is_func(f) ? ts_get_own_property_descriptor(f, ts_new_string("name", 4)) : TS_UNDEFINED;
+    tsv name = ts_is_obj(d) ? ts_get(d, ts_intern_field("value", 5)) : TS_UNDEFINED;
+    if (ts_is_str(name) && ts_str_view_typed(name).len > 0) value_text(name, i ? to : of, sizeof to);
+    else if (i && !ts_is_func(f)) value_text(f, to, sizeof to);
+  }
+  snprintf(buf, sizeof buf, "Super constructor %s of %s is not a constructor", to, of);
+  ts_throw_type_error_msg(buf);
+}
 /* super(...): the parent constructs under the same new.target. A dynamic class makes its instance from
    it; any other constructor makes its own, relinked to it afterwards. */
 tsv ts_dyn_super(tsv active, tsv new_target, tsv args){
   ts_gc_root(&new_target);
   tsv parent = ts_get_proto(active);
   ts_gc_root(&parent);
-  if (!ts_value_is_constructor(parent)) throw_with_value("Super constructor %s of anonymous class is not a constructor", parent);
+  if (!ts_value_is_constructor(parent)) super_refused(active, parent);
   g_construct_target = new_target;
   tsv inst = ts_reflect_construct(parent, args);
   ts_gc_root(&inst);

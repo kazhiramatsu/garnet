@@ -59,8 +59,8 @@ function flattenIntoArray(target: any, source: any, sourceLen: number, start: nu
   }
   return targetIndex;
 }
-export function toObject(v: any): any {
-  if (v === undefined || v === null) throw new TypeError("Cannot convert undefined or null to object");
+export function toObject(v: any, method: string = ""): any {
+  if (v === undefined || v === null) throw new TypeError(method === "" ? "Cannot convert undefined or null to object" : `Array.prototype.${method} called on null or undefined`);
   if (typeof v === "object" && v instanceof String) v = v.toString();
   if (typeof v !== "string") return Object(v);
   // a String's elements read-only, as its exotic object has them
@@ -73,7 +73,7 @@ export function toObject(v: any): any {
 export const arrayMethods = {
   Array,
   map(this: any, fn: any, thisArg?: any): any {
-    const O = toObject(this);
+    const O = toObject(this, "map");
     const len = lengthOf(O);
     requireCallable(fn);
     const A = arraySpeciesCreate(O, len);
@@ -81,7 +81,7 @@ export const arrayMethods = {
     return A;
   },
   filter(this: any, fn: any, thisArg?: any): any {
-    const O = toObject(this);
+    const O = toObject(this, "filter");
     const len = lengthOf(O);
     requireCallable(fn);
     const A = arraySpeciesCreate(O, 0);
@@ -133,7 +133,7 @@ export const arrayMethods = {
     return A;
   },
   concat(this: any, ...items: any[]): any {
-    const O = toObject(this);
+    const O = toObject(this, "concat");
     const A = arraySpeciesCreate(O, 0);
     let n = 0;
     for (const E of [O, ...items]) {
