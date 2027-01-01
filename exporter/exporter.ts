@@ -1323,6 +1323,9 @@ class Exporter {
    *  (docs/bigint_design.md). Any other program's operators are untouched. */
   private usesBigInt = false;
   /** The program carries lib/node/web/regexp_protocol.ts: `exec`, `test` and the string methods that take a
+  /** the program can give a class or a built-in constructor a `Symbol.hasInstance` outside of its declaration: every
+   *  `instanceof` asks the constructor's value */
+  private hasInstanceGiven = false;
    *  matcher are dynamic calls (docs/well_known_symbols_design.md). */
   private regexpProtocol = false;
   private dynamicReceivers = new Set<ts.Node>();
@@ -9894,7 +9897,7 @@ class Exporter {
       // and ToBooleans the result. This OVERRIDES the ordinary proto-walk, so it
       // takes precedence over the staticallyTrue shortcut below. The hook lives on
       // C's static container (proto-linked, so an inherited hook resolves too).
-      if (rclass !== undefined && this.classHasHasInstanceHook(rclass)) {
+      if (rclass !== undefined && !this.hasInstanceGiven && this.classHasHasInstanceHook(rclass)) {
         const obj = this.lowerExpr(ctx, node.left);
         const cc = this.staticContainerClassOf(rclass)!; // has-or-inherits statics => has a container
         const container = this.newLocal(ctx, "reference");
@@ -9906,7 +9909,7 @@ class Exporter {
       // (rclass undefined), so check obj's prototype chain against the shared
       // runtime prototype. (instanceof.dyn can't help: built-in constructors carry
       // no class_id.)
-      if (rclass === undefined && ts.isIdentifier(node.right) &&
+      if (rclass === undefined && ts.isIdentifier(node.right) && !this.hasInstanceGiven &&
           this.isBuiltinSymbol(this.checker.getSymbolAtLocation(node.right))) {
         const ek = this.errorKindIndex(node.right.text);
         const builtinProtoKinds: Record<string, string> = {
@@ -10174,6 +10177,7 @@ class Exporter {
       } else if (kind === ts.SyntaxKind.BarBarToken) {
         // || : res starts as lhs; if lhs falsy, overwrite with rhs
         ctx.body.push({ kind: "If", cond: lhs, thenBody: [], elseBody: rhsBody });
+      if (this.hasInstanceGiven) rclass = undefined;
       } else {
         // ?? : overwrite with rhs ONLY if lhs is null/undefined (not merely falsy,
         // so 0 ?? x === 0). Test via a dedicated nullish UnOp (keeps lhs boxed).
@@ -10943,7 +10947,14 @@ class Exporter {
   }
 
   linkClassValueStaticContainer(ctx: FnCtx, dst: number, classId: number) {
-    const ccc = this.staticContainerClassOf(classId);
+    const ccc = this.staticContainerClassOf(classId), parentId = this.parentIdOf(classId);
+    if (parentId !== undefined && ccc !== classId && ccc !== parentId) {
+      // the class value inherits from its parent's: what the program gives the parent at run time
+      // (`(Base as any).registry = ...`) is the class's too. (A parent with statics of its own keeps such properties
+      // in its container.)
+      const parentValue = this.parentClassValue(ctx, parentId);
+      if (parentValue !== undefined) { ctx.body.push({ kind: "SetProto", obj: dst, proto: parentValue }); return; }
+    }
     if (ccc !== undefined) {
       const cont = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "LoadGlobal", dst: cont, gref: this.classStaticGlobal.get(ccc)! });
@@ -11048,10 +11059,7 @@ class Exporter {
 
   linkClassValuePrototypeParent(ctx: FnCtx, classValue: number, classId: number) {
     const parentId = this.parentIdOf(classId);
-    if (parentId === undefined) return;
-    const psym = this.classSymbolOfId(parentId);
-    if (!psym) return;
-    const parentValue = this.loadBoundClassValue(ctx, psym, this.classInfos[parentId]?.name);
+    const parentValue = parentId === undefined ? undefined : this.parentClassValue(ctx, parentId);
     if (parentValue === undefined) return;
     const childProto = this.loadClassValuePrototype(ctx, classValue);
     const parentProto = this.loadClassValuePrototype(ctx, parentValue);
@@ -11269,6 +11277,11 @@ class Exporter {
   genericInferencePattern(typeNode: ts.TypeNode | undefined, names: Set<string>): GenericInferencePattern | undefined {
     const direct = this.directTypeParameterName(typeNode, names);
     if (direct) return { kind: "direct", tpName: direct };
+  parentClassValue(ctx: FnCtx, parentId: number): number | undefined {
+    const sym = this.classSymbolOfId(parentId);
+    return sym && this.loadBoundClassValue(ctx, sym, this.classInfos[parentId]?.name);
+  }
+
     const arrayElement = this.arrayElementTypeParameterName(typeNode, names);
     if (arrayElement) return { kind: "arrayElement", tpName: arrayElement };
     return undefined;
@@ -13122,6 +13135,37 @@ class Exporter {
    *  `const K = C` becomes a proper ts_func class value (not a static-container
    *  object / undefined). The body runs the same implicit construction (field inits
    *  + parent chain) as a static `new C()`, with `this` = args[0]. Memoized per
+  /** Whether module `m` can give a constructor `Symbol.hasInstance` by another way than a class's own member. A property
+   *  given to a function or an object literal of the program does not count (their `instanceof` is the runtime's already). */
+  givesHasInstance(m: ts.SourceFile): boolean {
+    const ownThing = (e: ts.Expression): boolean => {
+      if (!ts.isIdentifier(e)) return false;
+      const d = this.checker.getSymbolAtLocation(e)?.valueDeclaration;
+      if (d === undefined) return false;
+      if (ts.isFunctionDeclaration(d)) return true;
+      const init = ts.isVariableDeclaration(d) && (ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const) !== 0 ? d.initializer : undefined;
+      return init !== undefined && (ts.isFunctionExpression(init) || ts.isArrowFunction(init) || ts.isObjectLiteralExpression(init));
+    };
+    const harmless = (n: ts.Node): boolean => {
+      const use = n.parent;
+      if (!ts.isPropertyAccessExpression(use) || use.name !== n || !ts.isIdentifier(use.expression) || use.expression.text !== "Symbol") return false;
+      const p = use.parent;
+      if (ts.isComputedPropertyName(p)) return !ts.isObjectLiteralExpression(p.parent.parent) || !/\bsetPrototypeOf\b|\b__proto__\b|\bassign\b/.test(m.text);
+      if (ts.isElementAccessExpression(p)) return p.argumentExpression === use;   // (Function.prototype's is read-only: no assignment makes one)
+      if (ts.isBinaryExpression(p)) return p.operatorToken.kind === ts.SyntaxKind.InKeyword;
+      return ts.isCallExpression(p) && p.arguments[1] === use && ts.isPropertyAccessExpression(p.expression) &&
+        p.expression.name.text === "defineProperty" && ownThing(p.arguments[0]!);
+    };
+    let gives = false;
+    const walk = (n: ts.Node): void => {
+      if (gives) return;
+      if ((ts.isIdentifier(n) || ts.isStringLiteralLike(n)) && n.text === "hasInstance" && !harmless(n)) { gives = true; return; }
+      ts.forEachChild(n, walk);
+    };
+    walk(m);
+    return gives;
+  }
+
    *  class. Returns undefined when synthesis is impossible — a field initializer
    *  captures an enclosing function local, which a top-level synthetic function
    *  can't see (the caller then falls back to the container representation).
@@ -15991,19 +16035,7 @@ class Exporter {
     // return completion too; merely stopping pulls leaves their finally blocks
     // suspended forever.
     let returnCall: (() => void) | undefined;
-    if (useBuiltin) {
-      returnCall = () => {
-        const undefA = this.newLocal(ctx, "reference");
-        ctx.body.push({ kind: "Const", dst: undefA, value: { kind: "Undef" } });
-        const rr = this.newLocal(ctx, "reference");
-        const returnBuiltin = nextBuiltin === "asyncgen.next" ? "asyncgen.return" : "generator.return";
-        ctx.body.push({ kind: "CallBuiltin", dst: rr, builtin: returnBuiltin, recv: itLocal, args: [undefA] });
-        if (isAsync) {
-          const awaited = this.newLocal(ctx, "reference");
-          ctx.body.push({ kind: "Await", dst: awaited, operand: rr });
-        }
-      };
-    } else if (this.iteratorMayHaveReturn(expr, isIterable || objSymIterable, hasAsyncIter || useAsyncSym)) {
+    if (useBuiltin || this.iteratorMayHaveReturn(expr, isIterable || objSymIterable, hasAsyncIter || useAsyncSym)) {
       // IteratorClose: the iterator's `return`, looked up at run time (a class
       // iterator's prototype method, an own function, nothing), called without an
       // argument; a generator object standing in as an iterator is returned from.
@@ -20994,7 +21026,12 @@ class Exporter {
     // with this=the receiver container (subclass-aware). The parent's __static_init
     // ran earlier (declared first), so its container global is populated.
     const pcc = this.staticContainerClassOf(this.parentIdOf(classId));
-    if (pcc !== undefined) {
+    if (takesThis && pcc !== this.parentIdOf(classId)) {
+      // the parent has no statics of its own: its class value, which the prototypes name already
+      const pvalue = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "GetProto", dst: pvalue, obj: thisLocal });
+      ctx.body.push({ kind: "SetProto", obj: container, proto: pvalue });
+    } else if (pcc !== undefined) {
       const pcont = this.newLocal(ctx, "reference");
       ctx.body.push({ kind: "LoadGlobal", dst: pcont, gref: this.classStaticGlobal.get(pcc)! });
       ctx.body.push({ kind: "SetProto", obj: container, proto: pcont });
@@ -21990,6 +22027,7 @@ class Exporter {
       ["reduce","ts_arrproto_reduce"],["reduceRight","ts_arrproto_reduceRight"],["copyWithin","ts_arrproto_copyWithin"],["find","ts_arrproto_find"],["findIndex","ts_arrproto_findIndex"],
       ["findLast","ts_arrproto_findLast"],["findLastIndex","ts_arrproto_findLastIndex"],
       ["some","ts_arrproto_some"],["every","ts_arrproto_every"],["flatMap","ts_arrproto_flatMap"],
+    this.hasInstanceGiven = this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\bhasInstance\b/) && this.givesHasInstance(m));
       ["keys","ts_arrproto_keys"],["values","ts_arrproto_values"],["entries","ts_arrproto_entries"],
       ["toSorted","ts_arrproto_toSorted"],["toReversed","ts_arrproto_toReversed"],["with","ts_arrproto_with"],["toSpliced","ts_arrproto_toSpliced"],
     ];
@@ -22045,7 +22083,7 @@ class Exporter {
       ["toUpperCase","ts_strproto_toUpperCase"],["toLowerCase","ts_strproto_toLowerCase"],
       ["toLocaleUpperCase","ts_strproto_toLocaleUpperCase"],["toLocaleLowerCase","ts_strproto_toLocaleLowerCase"],
       ["slice","ts_strproto_slice"],["substring","ts_strproto_substring"],
-      ["substr","ts_strproto_substr"],["toString","ts_strproto_toString"],["valueOf","ts_strproto_toString"],
+      ["substr","ts_strproto_substr"],["toString","ts_strproto_toString"],["valueOf","ts_strproto_valueOf"],
       ["indexOf","ts_strproto_indexOf"],["lastIndexOf","ts_strproto_lastIndexOf"],
       ["includes","ts_strproto_includes"],["startsWith","ts_strproto_startsWith"],
       ["endsWith","ts_strproto_endsWith"],["charAt","ts_strproto_charAt"],

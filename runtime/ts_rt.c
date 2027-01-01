@@ -272,11 +272,19 @@ static void* prof_pc_sampler(void* arg){
     if (n >= g_prof_cap) break;
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (thread_suspend(g_prof_target) != KERN_SUCCESS) continue;
+#if defined(__x86_64__)
+    x86_thread_state64_t st; mach_msg_type_number_t cnt = x86_THREAD_STATE64_COUNT;
+    if (thread_get_state(g_prof_target, x86_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS){
+      uint64_t fp = st.__rbp;
+      g_prof_pcs[n].pc = st.__rip;
+      g_prof_pcs[n].lr = 0;   /* (on the stack) */
+#else
     arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
     if (thread_get_state(g_prof_target, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS){
       uint64_t fp = (uint64_t)arm_thread_state64_get_fp(st);
       g_prof_pcs[n].pc = (uint64_t)arm_thread_state64_get_pc(st);
       g_prof_pcs[n].lr = (uint64_t)arm_thread_state64_get_lr(st);
+#endif
       /* the return address saved in the current frame: the caller of a
          function that set up a frame (a frameless leaf's fp is its caller's) */
       g_prof_pcs[n].lr2 = (fp >= g_prof_stack_lo && fp + 16 <= g_prof_stack_hi) ? *(uint64_t*)(uintptr_t)(fp + 8) : 0;
@@ -6531,10 +6539,6 @@ static __attribute__((noinline)) tsv ts_get_full(tsv obj, ts_key key){
       if (lookup_prop_chain_until(obj, sc, ts_proto_ptr(g_object_proto_v), key, &found)) return found;
     }
     { int which = fn_virtual(f, key); if (which) return fn_virtual_value(f, which); }
-    if (ts_is_class_value(obj) && ts_proto_ref(g_function_proto_v)){
-      tsv found;
-      if (lookup_prop_chain(obj, ts_proto_ptr(g_function_proto_v), key, &found)) return found;
-    }
   }
   /* (A promise carries the common header since Session 358: its own properties and then
      Promise.prototype, where `p.then` / `.catch` / `.finally` are first-class values, take the
@@ -6561,6 +6565,14 @@ static __attribute__((noinline)) tsv ts_get_full(tsv obj, ts_key key){
     if (class_field_lookup(o, key, &off, &numeric)) return struct_field_get(o, off, numeric); }
   tsv found;
   if (lookup_prop_chain(obj, o, key, &found)) return found;
+  /* a class value: its container's chain may end at Object.prototype, and a built-in parent's constructor is not on it */
+  if (TS_RT_UNLIKELY(o->h.kind == TS_KIND_FUNC) && !((ts_func*)o)->user_proto){
+    for (tsv up = obj; ts_is_class_value(up); ){
+      up = ts_get_proto(up);
+      if (!ts_proto_ref(up)) break;
+      if (lookup_prop_chain(obj, ts_proto_ptr(up), key, &found)) return found;
+    }
+  }
   if (TS_RT_UNLIKELY(g_has_wrappers)){
     /* the first look at a String object's character */
     uint32_t idx;
@@ -6633,6 +6645,29 @@ TS_RT_NORETURN static void ts_throw_readonly_write(tsv obj, ts_key key){
   snprintf(buf, sizeof(buf), "Cannot assign to read only property '%s' of %s '%s'", nm, !strncmp(text, "function ", 9) ? "function" : "object", text);
   ts_throw_type_error_msg(buf);
 }
+/* What a message reads of an object: a data property. No code of the program runs for a message (V8's GetDataProperty): what a
+   getter or a Proxy's trap would answer is undefined here, and `*code` says so. */
+static tsv message_get(tsv v, ts_key key, int* code){
+  for (tsv o = v; ts_object_like(o) && !ts_is_prim_cell(o); o = ts_get_proto(o)){
+    int proxy = g_has_proxies && ts_is_proxy(o);
+    ts_pref p = proxy ? (ts_pref){0} : prop_find((ts_object*)ts_ptr(o), key);
+    if (proxy || (pref_ok(p) && pref_is_accessor(p))){ if (code) *code = 1; return TS_UNDEFINED; }
+    if (pref_ok(p)) break;
+  }
+  return ts_get(v, key);
+}
+/* an Error in a message: its name and its message, where they are strings */
+static void message_error(tsv v, ts_message_text out){
+  tsv name = message_get(v, ts_intern_field("name", 4), NULL);
+  ts_gc_root(&name);
+  tsv text = message_get(v, ts_intern_field("message", 7), NULL);
+  char* n = ts_is_str(name) ? ts_string_cstr_copy(name, NULL) : NULL;
+  char* m = ts_is_str(text) ? ts_string_cstr_copy(text, NULL) : NULL;
+  int both = n && *n && m && *m;
+  snprintf(out, sizeof(ts_message_text), "%.60s%s%.90s", n ? n : "", both ? ": " : "", m ? m : "");
+  free(n); free(m);
+  ts_gc_unroot(1);
+}
 /* The receiver's constructor name for a message, as V8 prints it in
    `#<C>`: its prototype's `constructor`, "Object" for a plain object. */
 static const char* ts_obj_ctor_name_for_message(tsv obj){
@@ -6644,7 +6679,7 @@ static const char* ts_obj_ctor_name_for_message(tsv obj){
     const char* cn = ts_class_name_of_word(ts_obj_cls(o));
     if (cn) return cn;
   }
-  tsv ctor = ts_get(obj, ts_intern_field("constructor", 11));   /* as inspect_ctor_prefix reads it */
+  tsv ctor = message_get(obj, ts_intern_field("constructor", 11), NULL);
   if (!ts_is_func(ctor)) return "Object";
   const char* nm = ((ts_func*)ts_ptr(ctor))->name;
   return nm && *nm ? nm : "Object";
@@ -6656,22 +6691,23 @@ static const char* message_object(tsv v, ts_message_text out){
   ts_gc_root(&v); ts_gc_root(&text);
   if (!(g_has_proxies && ts_is_proxy(v))){
     const char* ctor = ts_is_indexed_array_fast(v) || ts_is_func(v) ? NULL : ts_obj_ctor_name_for_message(v);
-    tsv name = ts_is_func(v) || !strcmp(ctor ? ctor : "", "Function") ? ts_get(v, ts_intern_field("name", 4)) : TS_UNDEFINED;
+    tsv name = ts_is_func(v) || !strcmp(ctor ? ctor : "", "Function") ? message_get(v, ts_intern_field("name", 4), NULL) : TS_UNDEFINED;
     if (ts_is_str(name) || ts_is_func(v)){
-      uint32_t n = 0; char* u = ts_is_str(name) ? ts_string_cstr_copy(name, &n) : NULL;
-      snprintf(out, sizeof(ts_message_text), "function %.100s() { [native code] }", u ? u : "");
+      char* u = ts_is_str(name) ? ts_string_cstr_copy(name, NULL) : NULL;
+      const char* known = u ? u : ts_is_func(v) && ((ts_func*)ts_ptr(v))->name ? ((ts_func*)ts_ptr(v))->name : "";
+      snprintf(out, sizeof(ts_message_text), "function %.100s() { [native code] }", known);
       free(u);
       ts_gc_unroot(2);
       return out;
     }
     ts_key k_to_string = ts_intern_field("toString", 8);
-    tsv own = ts_get(v, k_to_string);
-    if (ctor && own == ts_get(ts_object_proto(), k_to_string) && ts_is_func(ts_get(v, ts_intern_field("constructor", 11)))){
+    tsv own = message_get(v, k_to_string, NULL);
+    if (ctor && own == message_get(ts_object_proto(), k_to_string, NULL) && ts_is_func(message_get(v, ts_intern_field("constructor", 11), NULL))){
       snprintf(out, sizeof(ts_message_text), "#<%.120s>", ctor);
       ts_gc_unroot(2);
       return out;
     }
-    if (objproto_tostring_is_error(v)) text = ts_error_proto_tostring(&v, 1);
+    if (objproto_tostring_is_error(v)){ message_error(v, out); ts_gc_unroot(2); return out; }
   }
   if (!ts_is_str(text)){
     tsv w = TS_RT_UNLIKELY(g_has_wrappers) ? wrapper_value(v) : TS_UNDEFINED;
@@ -6680,6 +6716,9 @@ static const char* message_object(tsv v, ts_message_text out){
       ts_gc_unroot(2);
       return out;
     }
+    int code = 0;
+    if (!(g_has_proxies && ts_is_proxy(v))) text = message_get(v, TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG), &code);
+    if (code){ snprintf(out, sizeof(ts_message_text), "[object Object]"); ts_gc_unroot(2); return out; }
     text = ts_objproto_tostring_call(v);
   }
   uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
@@ -7757,6 +7796,7 @@ static inline ts_u16x8 ts_u16x8_splat(uint16_t u){ return vdupq_n_u16(u); }
 static inline ts_u16x8 ts_u16x8_eq(ts_u16x8 a, ts_u16x8 b){ return vceqq_u16(a, b); }
 static inline ts_u16x8 ts_u16x8_or(ts_u16x8 a, ts_u16x8 b){ return vorrq_u16(a, b); }
 static inline ts_u16x8 ts_u16x8_and(ts_u16x8 a, ts_u16x8 b){ return vandq_u16(a, b); }
+/* whether a lane of a mask is set (of a mask only: the other processor looks at the top bits) */
 static inline int ts_u16x8_any(ts_u16x8 m){ return vmaxvq_u16(m) != 0; }
 /* the lanes of `v` not below `u`, each as all ones */
 static inline ts_u16x8 ts_u16x8_ge(ts_u16x8 v, ts_u16x8 u){ return vcgeq_u16(v, u); }
@@ -9380,8 +9420,20 @@ tsv ts_regexp_proto(void){
   return ts_proto_ref(g_regexp_proto_v) ? g_regexp_proto_v : TS_NULL;
 }
 tsv ts_regexpproto_toString(tsv* a, int n){
-  if (n < 1 || !ts_is_regexp(a[0])) ts_throw_type_error_msg("RegExp.prototype.toString requires that 'this' be a RegExp");
-  return ts_regexp_to_string(a[0]);
+  tsv re = n > 0 ? a[0] : TS_UNDEFINED;
+  if (ts_is_regexp(re)) return ts_regexp_to_string(re);
+  if (!ts_is_object(re)) ts_throw_incompatible("RegExp.prototype.toString", re);
+  /* any object: what it has as `source` and `flags` */
+  tsv text = TS_UNDEFINED, part = TS_UNDEFINED;
+  ts_gc_root(&re); ts_gc_root(&text); ts_gc_root(&part);
+  tsv slash = ts_new_string("/", 1); ts_gc_root(&slash);
+  part = ts_to_string_v(ts_get(re, ts_intern_field("source", 6)));
+  text = ts_str_concat(slash, part);
+  text = ts_str_concat(text, slash);
+  part = ts_to_string_v(ts_get(re, ts_intern_field("flags", 5)));
+  text = ts_str_concat(text, part);
+  ts_gc_unroot(4);
+  return text;
 }
 void ts_regexp_proto_register(ts_key method_key, const char* name, ts_code fn){
   if (!ts_proto_ref(g_regexp_proto_v)) ts_regexp_proto_init();
@@ -11991,13 +12043,15 @@ tsv ts_str_substr(tsv s, tsv start, tsv length){
   return result;
 }
 static tsv wrapper_value(tsv v);
-tsv ts_str_value(tsv s){
+static tsv str_value_of(tsv s, const char* refused){
   if (ts_is_str(s)) return s;
   if (s == ts_string_proto()) return ts_new_string("", 0);
   { tsv w = wrapper_value(s); if (ts_is_str(w)) return w; }
-  ts_throw_type_error_msg("String.prototype.toString requires that 'this' be a String");
+  ts_throw_type_error_msg(refused);
   return TS_UNDEFINED;
 }
+tsv ts_str_value(tsv s){ return str_value_of(s, "String.prototype.toString requires that 'this' be a String"); }
+tsv ts_strproto_valueOf(tsv* a, int n){ return str_value_of(n > 0 ? a[0] : TS_UNDEFINED, "String.prototype.valueOf requires that 'this' be a String"); }
 double ts_str_indexof(tsv s, tsv needle, double from, int has_from){
   return ts_str_indexof_fast(s, needle, from, has_from);
 }
@@ -14541,7 +14595,7 @@ static tsv ts_array_iterator_next(tsv* args, int n){
     static ts_rt_ic ic_index;
     tsv index = ts_get_ic(iter, g_ai_index, &ic_index);
 #endif
-    if (!ts_is_num(index)) ts_throw_type_error_msg("Array iterator next called on incompatible receiver");
+    if (!ts_is_num(index)) ts_throw_incompatible("Array Iterator.prototype.next", iter);
   }
   ts_gc_root(&iter);
 #if TS_ISO_MODE
@@ -14732,8 +14786,7 @@ static inline uint32_t mapset_after(mapset_view v, double last, double prev){
   while (low < v.len && v.keys[low] == TS_MAPSET_HOLE) low++;
   return low;
 }
-static tsv ts_map_iterator_next(tsv* args, int n){
-  tsv iter = n ? args[0] : TS_UNDEFINED;
+static tsv collection_iterator_next(tsv iter, int is_set){
   ts_gc_root(&iter);
   /* the slots of an iterator in the layout's shape (frozen or not; iter_state_slots), else its hidden
      properties through the runtime caches */
@@ -14749,8 +14802,8 @@ static tsv ts_map_iterator_next(tsv* args, int n){
   ts_rt_ic* ic_last_p = &ic_last;
 #endif
   tsv kindv = st ? st[2] : ts_get_ic(iter, g_mi_kind, ic_kind_p);
-  if (!ts_is_num(kindv)) ts_throw_type_error_msg("Collection iterator next called on incompatible receiver");
-  int kind = (int)ts_to_num(kindv);
+  int kind = ts_is_num(kindv) ? (int)ts_to_num(kindv) : -1;
+  if (kind < 0 || (kind >= 3) != is_set) ts_throw_incompatible(is_set ? "Set Iterator.prototype.next" : "Map Iterator.prototype.next", iter);
   tsv source = st ? st[0] : ts_get_ic(iter, g_mi_source, ic_source_p); ts_gc_root(&source);
   tsv value = TS_UNDEFINED; ts_gc_root(&value);
   int done = 1;
@@ -14778,6 +14831,8 @@ static tsv ts_map_iterator_next(tsv* args, int n){
   ts_gc_unroot(3);
   return result;
 }
+static tsv ts_map_iterator_next(tsv* args, int n){ return collection_iterator_next(n ? args[0] : TS_UNDEFINED, 0); }
+static tsv ts_set_iterator_next(tsv* args, int n){ return collection_iterator_next(n ? args[0] : TS_UNDEFINED, 1); }
 static int is_runtime_fn(tsv f, void* code){ return ts_is_heap_func(f) && ((ts_func*)ts_ptr(f))->code == code; }
 static tsv array_iter_walks(tsv it, tsv next){
   tsv* st = iter_state_slots(it, &g_ai_layout);
@@ -14795,7 +14850,7 @@ static tsv array_iter_walks(tsv it, tsv next){
 }
 static tsv mapset_iter_walks(tsv it, tsv next, int is_map){
   tsv* st = iter_state_slots(it, &g_mi_layout);
-  if (!st || !is_runtime_fn(next, (void*)ts_map_iterator_next) || st[1] != ts_num(0)) return TS_UNDEFINED;
+  if (!st || !(is_runtime_fn(next, (void*)ts_map_iterator_next) || is_runtime_fn(next, (void*)ts_set_iterator_next)) || st[1] != ts_num(0)) return TS_UNDEFINED;
   return is_map ? (ts_is_map(st[0]) && st[2] == ts_num(2) ? st[0] : TS_UNDEFINED) : (ts_is_set(st[0]) && st[2] == ts_num(3) ? st[0] : TS_UNDEFINED);
 }
 static void ts_map_iterator_proto_init(int is_set){
@@ -14806,7 +14861,7 @@ static void ts_map_iterator_proto_init(int is_set){
   *proto = ts_new_proto();
   ts_root_static_once(proto, &rooted[is_set != 0]);
   ((ts_object*)ts_ptr(*proto))->proto = ts_iterator_proto();
-  tsv next = ts_make_fn_t(ts_map_iterator_next, NULL, 0, 1); ts_gc_root(&next);
+  tsv next = ts_make_fn_t(is_set ? ts_set_iterator_next : ts_map_iterator_next, NULL, 0, 1); ts_gc_root(&next);
   ts_set_fn_meta(next, 0, "next");
   ts_define_data(*proto, g_mi_next, next, 0, 1, 1);
   tsv identity = ts_make_fn_t(ts_map_iterator_identity, NULL, 0, 1); ts_gc_root(&identity);
@@ -15261,45 +15316,41 @@ static void weak_key_require(tsv key, const char* collection){
   snprintf(msg, sizeof msg, strcmp(collection, "weak set") ? "Invalid value used as %s key" : "Invalid value used in %s", collection);
   ts_throw_type_error_msg(msg);
 }
-static void weak_receiver_require(tsv value, int want_map){
-  if (want_map ? ts_is_weakmap(value) : ts_is_weakset(value)) return;
-  ts_throw_type_error_msg(
-    want_map
-      ? "Method WeakMap.prototype called on incompatible receiver"
-      : "Method WeakSet.prototype called on incompatible receiver");
+static void weak_receiver_require(tsv value, int want_map, const char* method){
+  if (!(want_map ? ts_is_weakmap(value) : ts_is_weakset(value))) ts_throw_incompatible(method, value);
 }
 
 tsv ts_weakmap_set(tsv mv, tsv key, tsv value){
-  weak_receiver_require(mv, 1);
+  weak_receiver_require(mv, 1, "WeakMap.prototype.set");
   weak_key_require(key, "weak map");
   return map_set_unchecked(mv, key, value);
 }
 tsv ts_weakmap_get(tsv mv, tsv key){
-  weak_receiver_require(mv, 1);
+  weak_receiver_require(mv, 1, "WeakMap.prototype.get");
   if (!weak_key_valid(key)) return TS_UNDEFINED;
   ts_map* m = (ts_map*)ts_obj_ptr(mv);
   long i = map_find(m, key);
   return i >= 0 ? ts_map_vals(m)[i] : TS_UNDEFINED;
 }
 int ts_weakmap_has(tsv mv, tsv key){
-  weak_receiver_require(mv, 1);
+  weak_receiver_require(mv, 1, "WeakMap.prototype.has");
   return weak_key_valid(key) && map_find((ts_map*)ts_obj_ptr(mv), key) >= 0;
 }
 int ts_weakmap_delete(tsv mv, tsv key){
-  weak_receiver_require(mv, 1);
+  weak_receiver_require(mv, 1, "WeakMap.prototype.delete");
   return weak_key_valid(key) ? map_delete_unchecked(mv, key) : 0;
 }
 tsv ts_weakset_add(tsv sv, tsv key){
-  weak_receiver_require(sv, 0);
+  weak_receiver_require(sv, 0, "WeakSet.prototype.add");
   weak_key_require(key, "weak set");
   return set_add_unchecked(sv, key);
 }
 int ts_weakset_has(tsv sv, tsv key){
-  weak_receiver_require(sv, 0);
+  weak_receiver_require(sv, 0, "WeakSet.prototype.has");
   return weak_key_valid(key) && set_find((ts_set_t*)ts_obj_ptr(sv), key) >= 0;
 }
 int ts_weakset_delete(tsv sv, tsv key){
-  weak_receiver_require(sv, 0);
+  weak_receiver_require(sv, 0, "WeakSet.prototype.delete");
   return weak_key_valid(key) ? set_delete_unchecked(sv, key) : 0;
 }
 
@@ -16323,9 +16374,16 @@ tsv ts_date_to_json(double ms){ return ms != ms ? TS_NULL : ts_date_to_iso(ms); 
 #if !TS_ISO_MODE
 static tsv g_date_proto_v = TS_NULL;
 #endif
-static double date_this(tsv* a, int n){
+static double date_this_of(tsv* a, int n, const char* method);
+static double date_this(tsv* a, int n){ return date_this_of(a, n, NULL); }
+/* `method`: V8 names the methods that write, and those that make a text */
+static double date_this_of(tsv* a, int n, const char* method){
   tsv v = n > 0 ? a[0] : TS_UNDEFINED;
-  if (!date_is(v)) ts_throw_type_error_msg("this is not a Date object.");
+  if (!date_is(v)){
+    if (!method) ts_throw_type_error_msg("this is not a Date object.");
+    char m[64]; snprintf(m, sizeof m, "Date.prototype.%s", method);
+    ts_throw_incompatible(m, v);
+  }
   tsv ms = ts_get(v, date_key());
   return ts_is_num(ms) ? ts_to_num(ms) : NAN;
 }
@@ -16336,9 +16394,9 @@ DATE_GETTER(getUTCFullYear, 16) DATE_GETTER(getUTCMonth, 17) DATE_GETTER(getUTCD
 DATE_GETTER(getUTCHours, 20) DATE_GETTER(getUTCMinutes, 21) DATE_GETTER(getUTCSeconds, 22) DATE_GETTER(getUTCMilliseconds, 23)
 #undef DATE_GETTER
 static tsv dp_getTime(tsv* a, int n){ return ts_num(date_this(a, n)); }
-static tsv dp_getYear(tsv* a, int n){ double t = date_this(a, n); return ts_num(t != t ? t : ts_date_component(t, 0) - 1900.0); }
+static tsv dp_getYear(tsv* a, int n){ double t = date_this_of(a, n, "getYear"); return ts_num(t != t ? t : ts_date_component(t, 0) - 1900.0); }
 static tsv dp_setTime(tsv* a, int n){
-  (void)date_this(a, n);
+  (void)date_this_of(a, n, "setTime");
   double t = date_time_clip(ts_number_coerce(n > 1 ? a[1] : TS_UNDEFINED));
   ts_set(a[0], date_key(), ts_num(t));
   return ts_num(t);
@@ -16346,9 +16404,9 @@ static tsv dp_setTime(tsv* a, int n){
 enum { DS_MS, DS_SEC, DS_MIN, DS_HOUR, DS_DATE, DS_MONTH, DS_YEAR };
 /* the setters: the time value is read before the arguments are converted; what an argument's conversion does
    to the date afterwards does not count */
-static tsv date_set(tsv* a, int n, int which, int utc){
+static tsv date_set(tsv* a, int n, int which, int utc, const char* name){
   static const int maxargs[] = { 1, 2, 3, 4, 1, 2, 3 };
-  double t = date_this(a, n);
+  double t = date_this_of(a, n, name);
   tsv self = a[0];
   ts_gc_root(&self);
   double v[4] = { NAN, NAN, NAN, NAN };
@@ -16379,14 +16437,14 @@ static tsv date_set(tsv* a, int n, int which, int utc){
   ts_gc_unroot(1);
   return ts_num(u);
 }
-#define DATE_SETTER(name, which, utc) static tsv dp_##name(tsv* a, int n){ return date_set(a, n, which, utc); }
+#define DATE_SETTER(name, which, utc) static tsv dp_##name(tsv* a, int n){ return date_set(a, n, which, utc, #name); }
 DATE_SETTER(setMilliseconds, DS_MS, 0) DATE_SETTER(setSeconds, DS_SEC, 0) DATE_SETTER(setMinutes, DS_MIN, 0) DATE_SETTER(setHours, DS_HOUR, 0)
 DATE_SETTER(setDate, DS_DATE, 0) DATE_SETTER(setMonth, DS_MONTH, 0) DATE_SETTER(setFullYear, DS_YEAR, 0)
 DATE_SETTER(setUTCMilliseconds, DS_MS, 1) DATE_SETTER(setUTCSeconds, DS_SEC, 1) DATE_SETTER(setUTCMinutes, DS_MIN, 1) DATE_SETTER(setUTCHours, DS_HOUR, 1)
 DATE_SETTER(setUTCDate, DS_DATE, 1) DATE_SETTER(setUTCMonth, DS_MONTH, 1) DATE_SETTER(setUTCFullYear, DS_YEAR, 1)
 #undef DATE_SETTER
 static tsv dp_setYear(tsv* a, int n){
-  double t = date_this(a, n);
+  double t = date_this_of(a, n, "setYear");
   tsv self = a[0];
   ts_gc_root(&self);
   double y = ts_number_coerce(n > 1 ? a[1] : TS_UNDEFINED);
@@ -16437,12 +16495,12 @@ static tsv date_string(double tv, int parts){
   int len = snprintf(out, sizeof out, "%s%s%s", date, parts == 3 ? " " : "", time_part);
   return ts_new_string(out, (uint32_t)len);
 }
-static tsv dp_toString(tsv* a, int n){ return date_string(date_this(a, n), 3); }
-static tsv dp_toDateString(tsv* a, int n){ return date_string(date_this(a, n), 1); }
-static tsv dp_toTimeString(tsv* a, int n){ return date_string(date_this(a, n), 2); }
-static tsv dp_toISOString(tsv* a, int n){ return ts_date_to_iso(date_this(a, n)); }
-static tsv dp_toUTCString(tsv* a, int n){ return ts_date_to_utc_string(date_this(a, n)); }
-static tsv dp_toLocaleTimeString(tsv* a, int n){ return ts_date_to_locale_time(date_this(a, n), n > 1 ? a[1] : TS_UNDEFINED, n > 2 ? a[2] : TS_UNDEFINED); }
+static tsv dp_toString(tsv* a, int n){ return date_string(date_this_of(a, n, "toString"), 3); }
+static tsv dp_toDateString(tsv* a, int n){ return date_string(date_this_of(a, n, "toDateString"), 1); }
+static tsv dp_toTimeString(tsv* a, int n){ return date_string(date_this_of(a, n, "toTimeString"), 2); }
+static tsv dp_toISOString(tsv* a, int n){ return ts_date_to_iso(date_this_of(a, n, "toISOString")); }
+static tsv dp_toUTCString(tsv* a, int n){ return ts_date_to_utc_string(date_this_of(a, n, "toUTCString")); }
+static tsv dp_toLocaleTimeString(tsv* a, int n){ return ts_date_to_locale_time(date_this_of(a, n, "toLocaleTimeString"), n > 1 ? a[1] : TS_UNDEFINED, n > 2 ? a[2] : TS_UNDEFINED); }
 static tsv date_locale_date(double t, tsv locales, tsv options){
   if (!ts_is_undef(locales) || !ts_is_undef(options)) ts_unsupported_builtin("Date.toLocaleDateString with locales or options");
   double y; int mo, d;
@@ -16452,12 +16510,12 @@ static tsv date_locale_date(double t, tsv locales, tsv options){
   return ts_new_string(out, (uint32_t)len);
 }
 static tsv dp_toLocaleDateString(tsv* a, int n){
-  double t = date_this(a, n);
+  double t = date_this_of(a, n, "toLocaleDateString");
   if (t != t) return ts_new_string("Invalid Date", 12);
   return date_locale_date(t, n > 1 ? a[1] : TS_UNDEFINED, n > 2 ? a[2] : TS_UNDEFINED);
 }
 static tsv dp_toLocaleString(tsv* a, int n){
-  double t = date_this(a, n);
+  double t = date_this_of(a, n, "toLocaleString");
   if (t != t) return ts_new_string("Invalid Date", 12);
   tsv locales = n > 1 ? a[1] : TS_UNDEFINED, options = n > 2 ? a[2] : TS_UNDEFINED;
   tsv date = date_locale_date(t, locales, options); ts_gc_root(&date);
@@ -18938,7 +18996,7 @@ static int map_builtin_entries(tsv method){
   ts_pref p = prop_find((ts_object*)ts_ptr(g_map_iterator_proto), g_mi_next);
   if (!pref_ok(p) || pref_is_accessor(p)) return 0;
   tsv next = *pref_valp(p);
-  return ts_is_heap_func(next) && ((ts_func*)ts_ptr(next))->code == (void*)ts_map_iterator_next;
+  return is_runtime_fn(next, (void*)ts_map_iterator_next) || is_runtime_fn(next, (void*)ts_set_iterator_next);
 }
 static void* map_copy_buffer(ts_map* m, const void* data, size_t size, uint32_t len, uint32_t cap){
   void* copy = gc_owned_alloc(&m->o.h, size * cap);
@@ -23513,9 +23571,18 @@ static tsv g_ta_ctor[TS_TA_COUNT], g_ab_ctor = TS_UNDEFINED, g_sab_ctor = TS_UND
 #endif
 static inline ts_typedarray* ta_ptr(tsv v){ return (ts_typedarray*)ts_obj_ptr(v); }
 static tsv ta_require(tsv v, const char* method){
-  (void)method;
-  if (!ts_is_typed_array(v)) ts_throw_type_error_msg("this is not a typed array.");
-  if (TS_RT_UNLIKELY(((ts_typedarray*)ts_obj_ptr(v))->out_of_bounds)) ts_throw_type_error_msg("Cannot perform the operation on a detached or out-of-bounds typed array");
+  if (!ts_is_typed_array(v)){
+    static const char* const named[] = { "at", "join", "slice", "sort", "subarray", "toReversed", "toSorted", "toLocaleString" };
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) if (!strcmp(method, named[i])){
+      char m[64]; snprintf(m, sizeof m, "%%TypedArray%%.prototype.%s", method);
+      ts_throw_incompatible(m, v);
+    }
+    ts_throw_type_error_msg("this is not a typed array.");
+  }
+  if (TS_RT_UNLIKELY(((ts_typedarray*)ts_obj_ptr(v))->out_of_bounds)){
+    char m[96]; snprintf(m, sizeof m, "Cannot perform %%TypedArray%%.prototype.%s on a detached ArrayBuffer", method);
+    ts_throw_type_error_msg(m);
+  }
   return v;
 }
 /* Element load and store (the header's in-line forms with the view's element
@@ -24104,7 +24171,6 @@ static int ta_default_cmp(double x, double y){
 static int ta_cmp_i64(const void* a, const void* b){ int64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return x < y ? -1 : x > y; }
 static int ta_cmp_u64(const void* a, const void* b){ uint64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return x < y ? -1 : x > y; }
 static tsv ta_m_sort(tsv* a, int n){
-  tsv t = ta_require(n ? a[0] : TS_UNDEFINED, "sort"); ts_gc_root(&t);
   tsv cmp = n > 1 ? a[1] : TS_UNDEFINED; ts_gc_root(&cmp);
   if (!ts_is_undef(cmp) && !ts_is_callable(cmp)){
     char txt[96], buf[160];
@@ -24112,6 +24178,7 @@ static tsv ta_m_sort(tsv* a, int n){
     snprintf(buf, sizeof buf, "The comparison function must be either a function or undefined: %s", txt);
     ts_throw_type_error_msg(buf);
   }
+  tsv t = ta_require(n ? a[0] : TS_UNDEFINED, "sort"); ts_gc_root(&t);
   uint32_t len = ta_ptr(t)->length;
   if (ta_is_big(ta_ptr(t))){
     /* the elements as values, through the array sort; by value without a comparator */
@@ -24379,9 +24446,9 @@ static tsv ta_m_with(tsv* a, int n){
 static tsv ta_get_this(tsv* a, int n, const char* what){
   tsv v = n > 0 ? a[0] : TS_UNDEFINED;
   if (!ts_is_typed_array(v)){
-    char m[96];
-    snprintf(m, sizeof m, "Method get %%TypedArray%%.prototype.%s called on incompatible receiver", what);
-    ts_throw_type_error_msg(m);
+    char m[64];   /* (V8 spells `buffer` another way than the rest) */
+    snprintf(m, sizeof m, strcmp(what, "buffer") ? "get TypedArray.prototype.%s" : "get %%TypedArray%%.prototype.%s", what);
+    ts_throw_incompatible(m, v);
   }
   return v;
 }
@@ -24406,17 +24473,17 @@ static void ta_getter(tsv p, ts_key key, const char* name, ts_code fn){
 static tsv ta_m_values(tsv* a, int n){ return ts_array_iter_new(ta_require(n ? a[0] : TS_UNDEFINED, "values"), 0); }
 static tsv ta_m_keys(tsv* a, int n){ return ts_array_iter_new(ta_require(n ? a[0] : TS_UNDEFINED, "keys"), 1); }
 static tsv ta_m_entries(tsv* a, int n){ return ts_array_iter_new(ta_require(n ? a[0] : TS_UNDEFINED, "entries"), 2); }
-static ts_arraybuffer* ab_this(tsv* a, int n, int shared, const char* what){
+static ts_arraybuffer* ab_this(tsv* a, int n, int shared, const char* what, int getter){
   tsv v = n > 0 ? a[0] : TS_UNDEFINED;
   if (!ts_is_array_buffer(v) || ((ts_arraybuffer*)ts_ptr(v))->shared != shared){
     char m[96];
-    snprintf(m, sizeof m, "Method %s.prototype.%s called on incompatible receiver", shared ? "SharedArrayBuffer" : "ArrayBuffer", what);
-    ts_throw_type_error_msg(m);
+    snprintf(m, sizeof m, "%s%s.prototype.%s", getter ? "get " : "", shared ? "SharedArrayBuffer" : "ArrayBuffer", what);
+    ts_throw_incompatible(m, v);
   }
   return (ts_arraybuffer*)ts_ptr(v);
 }
 static tsv ab_m_resize(tsv* a, int n){
-  ts_arraybuffer* b = ab_this(a, n, 0, "resize");
+  ts_arraybuffer* b = ab_this(a, n, 0, "resize", 0);
   if (!b->resizable) ts_throw_type_error_msg("Method ArrayBuffer.prototype.resize called on a fixed-length buffer");
   double want = ta_to_index(n > 1 ? a[1] : TS_UNDEFINED, 1);
   b = (ts_arraybuffer*)ts_ptr(a[0]);
@@ -24429,7 +24496,7 @@ static tsv ab_m_resize(tsv* a, int n){
   return TS_UNDEFINED;
 }
 static tsv ab_m_grow(tsv* a, int n){
-  ts_arraybuffer* b = ab_this(a, n, 1, "grow");
+  ts_arraybuffer* b = ab_this(a, n, 1, "grow", 0);
   if (!b->resizable) ts_throw_type_error_msg("Method SharedArrayBuffer.prototype.grow called on a fixed-length buffer");
   double want = ta_to_index(n > 1 ? a[1] : TS_UNDEFINED, 1);
   b = (ts_arraybuffer*)ts_ptr(a[0]);
@@ -24440,7 +24507,7 @@ static tsv ab_m_grow(tsv* a, int n){
 }
 /* transfer, transferToFixedLength: the bytes move to a new buffer, this one is detached */
 static tsv ab_transfer(tsv* a, int n, int fixed, const char* what){
-  ts_arraybuffer* b = ab_this(a, n, 0, what);
+  ts_arraybuffer* b = ab_this(a, n, 0, what, 0);
   tsv self = a[0]; ts_gc_root(&self);
   double want = n > 1 && !ts_is_undef(a[1]) ? ta_to_index(a[1], 1) : (double)b->byte_length;
   b = (ts_arraybuffer*)ts_ptr(self);
@@ -24460,13 +24527,13 @@ static tsv ab_transfer(tsv* a, int n, int fixed, const char* what){
 }
 static tsv ab_m_transfer(tsv* a, int n){ return ab_transfer(a, n, 0, "transfer"); }
 static tsv ab_m_transfer_fixed(tsv* a, int n){ return ab_transfer(a, n, 1, "transferToFixedLength"); }
-static tsv ab_g_byte_length(tsv* a, int n){ return ts_num((double)ab_this(a, n, 0, "byteLength")->byte_length); }
-static tsv ab_g_max(tsv* a, int n){ ts_arraybuffer* b = ab_this(a, n, 0, "maxByteLength"); return ts_num(b->detached ? 0.0 : (double)b->max_byte_length); }
-static tsv ab_g_resizable(tsv* a, int n){ return ts_bool(ab_this(a, n, 0, "resizable")->resizable); }
-static tsv ab_g_detached(tsv* a, int n){ return ts_bool(ab_this(a, n, 0, "detached")->detached); }
-static tsv sab_g_byte_length(tsv* a, int n){ return ts_num((double)ab_this(a, n, 1, "byteLength")->byte_length); }
-static tsv sab_g_max(tsv* a, int n){ return ts_num((double)ab_this(a, n, 1, "maxByteLength")->max_byte_length); }
-static tsv sab_g_growable(tsv* a, int n){ return ts_bool(ab_this(a, n, 1, "growable")->resizable); }
+static tsv ab_g_byte_length(tsv* a, int n){ return ts_num((double)ab_this(a, n, 0, "byteLength", 1)->byte_length); }
+static tsv ab_g_max(tsv* a, int n){ ts_arraybuffer* b = ab_this(a, n, 0, "maxByteLength", 1); return ts_num(b->detached ? 0.0 : (double)b->max_byte_length); }
+static tsv ab_g_resizable(tsv* a, int n){ return ts_bool(ab_this(a, n, 0, "resizable", 1)->resizable); }
+static tsv ab_g_detached(tsv* a, int n){ return ts_bool(ab_this(a, n, 0, "detached", 1)->detached); }
+static tsv sab_g_byte_length(tsv* a, int n){ return ts_num((double)ab_this(a, n, 1, "byteLength", 1)->byte_length); }
+static tsv sab_g_max(tsv* a, int n){ return ts_num((double)ab_this(a, n, 1, "maxByteLength", 1)->max_byte_length); }
+static tsv sab_g_growable(tsv* a, int n){ return ts_bool(ab_this(a, n, 1, "growable", 1)->resizable); }
 static void ta_proto_method(tsv proto, const char* name, ts_code fn, uint32_t arity);
 static void ab_getters_init(void){
   ts_key mx = ts_intern_field("maxByteLength", 13);
@@ -24485,7 +24552,7 @@ static void ab_getters_init(void){
 static tsv ab_m_slice(tsv* a, int n){
   tsv b = n ? a[0] : TS_UNDEFINED;
   if (n > 0 && ts_is_array_buffer(a[0]) && ((ts_arraybuffer*)ts_ptr(a[0]))->detached) ts_throw_type_error_msg("Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer");
-  if (!ts_is_array_buffer(b)) ts_throw_type_error_msg("ArrayBuffer.prototype.slice called on incompatible receiver");
+  if (!ts_is_array_buffer(b)) ts_throw_incompatible("ArrayBuffer.prototype.slice", b);
   ts_gc_root(&b);
   uint32_t len = ((ts_arraybuffer*)ts_ptr(b))->byte_length;
   uint32_t s = ta_rel(a, n, 1, len, 0), e = ta_rel(a, n, 2, len, len);
@@ -25697,11 +25764,11 @@ static void ta_set_key(tsv obj, ts_key key, tsv val){
    chain to the static builtins. The size accessor also supports generic reads
    and optional chains, which use the ordinary property lookup path. */
 static tsv ts_mapproto_size(tsv* a, int n){
-  if (!n || !ts_is_map(a[0])) ts_throw_type_error_msg("Map size getter called on incompatible receiver");
+  if (!n || !ts_is_map(a[0])) ts_throw_incompatible("get Map.prototype.size", n ? a[0] : TS_UNDEFINED);
   return ts_num_nonnan(ts_map_size(a[0]));
 }
 static tsv ts_setproto_size(tsv* a, int n){
-  if (!n || !ts_is_set(a[0])) ts_throw_type_error_msg("Set size getter called on incompatible receiver");
+  if (!n || !ts_is_set(a[0])) ts_throw_incompatible("get Set.prototype.size", n ? a[0] : TS_UNDEFINED);
   return ts_num_nonnan(ts_set_size(a[0]));
 }
 static void ts_collection_size_accessor(tsv proto, ts_code code){
@@ -26357,7 +26424,7 @@ static tsv g_string_iterator_proto = TS_NULL;
 static tsv ts_string_iterator_next(tsv* a, int n){
   tsv it = n > 0 ? a[0] : TS_UNDEFINED;
   if (!ts_is_obj(it) || ts_is_prim_cell(it) || ((ts_gc_header*)ts_ptr(it))->kind != TS_KIND_OBJECT || !ts_has_own(it, g_ai_source) ||
-      ts_get_proto(it) != g_string_iterator_proto) ts_throw_type_error_msg("next method called on incompatible receiver");
+      ts_get_proto(it) != g_string_iterator_proto) ts_throw_incompatible("String Iterator.prototype.next", it);
   return ts_array_iterator_next(a, n);
 }
 static tsv ts_string_iterator(tsv* a, int n){
@@ -30904,6 +30971,12 @@ static tsv finally_resume(tsv cv){
 /* V8's text for a value named in a promise TypeError: "123", "abc", "undefined", "null", "true",
    "Symbol(s)", "[object Array]", "#<Object>", "#<Foo>" */
 static void value_text(tsv v, char* out, size_t cap){ ta_value_text(v, 0, out, cap); }
+void ts_throw_incompatible(const char* method, tsv v){
+  char txt[128], buf[256];
+  value_text(v, txt, sizeof txt);
+  snprintf(buf, sizeof buf, "Method %s called on incompatible receiver %s", method, txt);
+  ts_throw_type_error_msg(buf);
+}
 static void throw_with_value(const char* fmt, tsv v){
   char txt[128], buf[256];
   value_text(v, txt, sizeof txt);
@@ -32833,6 +32906,13 @@ static tsv global_eval_fn(tsv* a, int n){
   ts_throw(ts_new_error(TS_ERR_EVAL, ts_new_string("Code generation from strings is not available in a compiled program (eval)", 74)));
   return TS_UNDEFINED;
 }
+/* the library's own methods refuse a receiver in the runtime's words */
+static tsv garnet_incompatible_fn(tsv* a, int n){
+  char* method = ts_string_cstr_copy(a[0], NULL);
+  char name[64]; snprintf(name, sizeof name, "%s", method); free(method);
+  ts_throw_incompatible(name, n > 1 ? a[1] : TS_UNDEFINED);
+  return TS_UNDEFINED;
+}
 static void ts_garnet_global_init(tsv global){
   ts_gc_root(&global);
   tsv ev = ts_make_fn_t(global_eval_fn, NULL, 0, 0); ts_gc_root(&ev);
@@ -32852,6 +32932,8 @@ static void ts_garnet_global_init(tsv global){
   ts_set_fn_meta(f6, 1u, "isConstructor"); ts_set_cstr(g, "isConstructor", f6);
   tsv f10 = ts_make_fn_t(garnet_is_proxy_fn, NULL, 0, 0); ts_gc_root(&f10);
   ts_set_fn_meta(f10, 1u, "isProxy"); ts_set_cstr(g, "isProxy", f10);
+  tsv fi = ts_make_fn_t(garnet_incompatible_fn, NULL, 0, 0); ts_gc_root(&fi);
+  ts_set_fn_meta(fi, 2u, "incompatible"); ts_set_cstr(g, "incompatible", fi);
   tsv f7 = ts_make_fn_t(garnet_is_promise_fn, NULL, 0, 0); ts_gc_root(&f7);
   ts_set_fn_meta(f7, 1u, "isPromise"); ts_set_cstr(g, "isPromise", f7);
   tsv f8 = ts_make_fn_t(garnet_atomics_wait_start_fn, NULL, 0, 0); ts_gc_root(&f8);
@@ -32874,7 +32956,7 @@ static void ts_garnet_global_init(tsv global){
   tsv f14 = ts_make_fn_t(garnet_young_budget_fn, NULL, 0, 0); ts_gc_root(&f14);
   ts_set_fn_meta(f14, 1u, "youngBudget"); ts_set_cstr(g, "youngBudget", f14);
   ts_set_cstr(global, "__garnet", g);
-  ts_gc_unroot(17);
+  ts_gc_unroot(18);
 }
 /* The `__garnet_json` global the garnet:json module calls (lib/garnet/json.ts,
    docs/typed_json_design.md): `layout(keys)` interns a key sequence as a
@@ -35976,7 +36058,6 @@ double ts_length_slow(tsv v){
 /* ---------------- generators (function* / yield) ---------------- */
 static uint32_t F_coro=0, F_value=0, F_done=0, F_gen_return_tag=0, F_gen_return_value=0;
 #if !TS_ISO_MODE
-static ts_rt_ic g_ic_coro;
 static tsv g_gen_return_tag=TS_UNDEFINED;
 #endif
 /* The layouts of the generator machinery's objects: a generator object `{__coro}` and an iteration
@@ -36024,6 +36105,33 @@ static void ensure_gen_fields_slow(void){
     static int rooted = 0;
     ts_root_static_once(&g_gen_return_tag, &rooted);
   }
+}
+/* A generator object as it was made: no own property but its coroutine. What has more may have a `next`, a `return` or a
+   `throw` of its own, and what has less (`Object.create(g)`, another iterator behind the type) is no generator. */
+static inline int gen_as_made(tsv g){
+  return ts_is_obj(g) && ts_hdr_is_plain_object(&((ts_object*)ts_obj_ptr(g))->h) &&
+         g_gen_layout.shape != 0u && ts_shape_word_plain((ts_object*)ts_obj_ptr(g)) == g_gen_layout.shape;
+}
+/* a generator object's coroutine: its own, not one behind it */
+static inline tsv gen_coro(tsv g){
+  if (TS_RT_LIKELY(gen_as_made(g))) return *ts_obj_slot_ptr_plain((ts_object*)ts_obj_ptr(g), 0u);
+  if (!ts_is_obj(g) || ts_is_prim_cell(g) || (g_has_proxies && ts_is_proxy(g))) return TS_UNDEFINED;
+  ts_pref p = prop_find((ts_object*)ts_ptr(g), F_coro);
+  return pref_ok(p) && !pref_is_accessor(p) ? pref_val(p) : TS_UNDEFINED;
+}
+static void gen_receiver_refused(const char* name, tsv g){
+  char m[64]; snprintf(m, sizeof m, "[Generator].prototype.%s", name);
+  ts_throw_incompatible(m, g);
+}
+/* A driver or a call whose types say "generator": the methods of a generator as it was made are known. */
+static tsv gen_method_call(tsv g, const char* name, tsv arg, int driver){
+  if (driver && (ts_is_undef(g) || ts_is_null(g))) throw_not_iterable(g);
+  tsv a[1] = { arg };
+  ts_gc_root(&arg);
+  tsv r = ts_method_dynamic(g, name, a, 1);
+  ts_gc_unroot(1);
+  if (driver && !ts_iter_object(r)) throw_iterator_result(r);
+  return r;
 }
 /* a fresh {value, done} in the iteration result's layout */
 static tsv gen_result_new(void){ ensure_gen_fields(); return ts_new_object_layout(&g_iter_layout); }
@@ -36084,6 +36192,7 @@ static tsv ts_genproto_throw(tsv* a, int n){ return ts_gen_throw(n?a[0]:TS_UNDEF
 static tsv ts_asyncgenproto_next(tsv* a, int n){ return ts_asyncgen_next(n?a[0]:TS_UNDEFINED, n>1?a[1]:TS_UNDEFINED); }
 static tsv ts_asyncgenproto_return(tsv* a, int n){ return ts_asyncgen_return(n?a[0]:TS_UNDEFINED, n>1?a[1]:TS_UNDEFINED); }
 static tsv ts_asyncgenproto_throw(tsv* a, int n){ return ts_asyncgen_throw(n?a[0]:TS_UNDEFINED, n>1?a[1]:TS_UNDEFINED); }
+static tsv genfn_proto(int kind);
 static void ts_generator_proto_init(int async){
   if (g_generator_protos[async] != TS_NULL) return;
   static int rooted[2];
@@ -36107,6 +36216,7 @@ static void ts_generator_proto_init(int async){
   tsv tag = async ? ts_new_string("AsyncGenerator", 14) : ts_new_string("Generator", 9); ts_gc_root(&tag);
   ts_define_data(g_generator_protos[async], TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG), tag, 0, 0, 1);
   ts_gc_unroot(2);
+  (void)genfn_proto(async);   /* its `constructor` (`it.constructor` was wrongly Iterator) */
 }
 /* A generator function's `prototype` (docs/generator_functions_design.md): one object per function code,
    the prototype of the generators that code makes, so the entry needs no function value and a generator
@@ -36241,10 +36351,11 @@ tsv ts_iter_next_method(tsv iter, ts_key nmk){
 }
 /* One step: the method with this = iter and arg0 = sent; without a callable method the iterator is
    one of our generator coroutine objects, driven by the generator.next builtin. */
-/* An iterator whose `next` is no function steps only as a native generator. */
+/* An iterator whose `next` is no function steps only as a generator as it was made. */
 static void iter_next_require(tsv iter, tsv nf){
-  if (!ts_is_obj(iter) || !ts_is_coro_value(ts_get_ic(iter, F_coro, &g_ic_coro))) array_not_callable(nf);
+  if (!F_coro || !gen_as_made(iter)) array_not_callable(nf);
 }
+static tsv gen_step_scratch(tsv genobj, tsv sent);
 static tsv iter_step(tsv iter, tsv nf, tsv sent, int scratch){
   ts_gc_root(&iter); ts_gc_root(&sent); ts_gc_root(&nf);
   tsv r;
@@ -36255,7 +36366,8 @@ static tsv iter_step(tsv iter, tsv nf, tsv sent, int scratch){
      token: the result objects were the minor collections' trigger. */
   if (scratch && ts_is_heap_func(nf) && ((ts_func*)ts_ptr(nf))->code == (ts_code)ts_genproto_next && ts_is_obj(iter)){
     RT_STAT_INC(iter_step_scratch);
-    r = ts_gen_step(iter, sent);
+    ensure_gen_fields();
+    r = gen_step_scratch(iter, sent);
     ts_gc_unroot(3);
     return r;
   }
@@ -36281,12 +36393,11 @@ tsv ts_iter_step_fresh(tsv iter, tsv nf, tsv sent){ return iter_step(iter, nf, s
 static tsv gen_next_into(tsv genobj, tsv sent, tsv result){
   ts_gc_root(&genobj); ts_gc_root(&sent);
   ts_gc_root(&result);
-  if (!ts_is_obj(genobj)){ ts_lit_store(result, 0, TS_UNDEFINED); ts_lit_store(result, 1, ts_bool(1)); ts_gc_unroot(3); return result; }
-  tsv cv = ts_get_ic(genobj, F_coro, &g_ic_coro);
+  tsv cv = gen_coro(genobj);
   ts_gc_root(&cv);
   if (!ts_is_coro_value(cv)){
     ts_gc_unroot(4);
-    ts_throw_type_error_msg("Generator.prototype.next called on incompatible receiver");
+    gen_receiver_refused("next", genobj);
   }
   ts_coro* c = (ts_coro*)ts_ptr(cv);
   if (c->gen_status==TS_GEN_EXECUTING) gen_throw_busy();
@@ -36331,12 +36442,18 @@ static tsv gen_next_into(tsv genobj, tsv sent, tsv result){
   return result;
 }
 /* A `.next()` the types call a generator's: the value may be another iterator (an unchecked program's
-   reassignment, a cast), and takes its own method */
+   reassignment, a cast) or have a `next` of its own, and takes its own method */
 tsv ts_gen_next_site(tsv genobj, tsv sent){
   ensure_gen_fields();
-  if (ts_is_obj(genobj) && ts_is_coro_value(ts_get_ic(genobj, F_coro, &g_ic_coro))) return ts_gen_next(genobj, sent);
-  tsv a[1] = { sent };
-  return ts_method_dynamic(genobj, "next", a, 1);
+  return TS_RT_LIKELY(gen_as_made(genobj)) ? ts_gen_next(genobj, sent) : gen_method_call(genobj, "next", sent, 0);
+}
+tsv ts_gen_throw_site(tsv genobj, tsv exc){
+  ensure_gen_fields();
+  return TS_RT_LIKELY(gen_as_made(genobj)) ? ts_gen_throw(genobj, exc) : gen_method_call(genobj, "throw", exc, 0);
+}
+tsv ts_gen_return_site(tsv genobj, tsv val){
+  ensure_gen_fields();
+  return TS_RT_LIKELY(gen_as_made(genobj)) ? ts_gen_return(genobj, val) : gen_method_call(genobj, "return", val, 0);
 }
 tsv ts_gen_next(tsv genobj, tsv sent){
   ensure_gen_fields();
@@ -36345,16 +36462,10 @@ tsv ts_gen_next(tsv genobj, tsv sent){
   ts_gc_unroot(2);
   return gen_next_into(genobj, sent, result);
 }
-/* A driver's step of a generator object (the for...of, yield* and spread lowerings; emit_c
-   generator.step): the coroutine's own result object, its two slots rewritten each step. The drivers
-   read done and value at once and never keep the object; a generator object that is not one of ours
-   (the type said generator, the value is a custom iterator) steps through its next() as gen.next does. */
-tsv ts_gen_step(tsv genobj, tsv sent){
-  ensure_gen_fields();
-  if (!ts_is_obj(genobj)) return ts_gen_next(genobj, sent);
+static tsv gen_step_scratch(tsv genobj, tsv sent){
+  tsv cv = gen_coro(genobj);
+  if (!ts_is_coro_value(cv)) return ts_gen_next(genobj, sent);
   ts_gc_root(&genobj); ts_gc_root(&sent);
-  tsv cv = ts_get_ic(genobj, F_coro, &g_ic_coro);
-  if (!ts_is_coro_value(cv)){ ts_gc_unroot(2); return ts_gen_next(genobj, sent); }
   ts_gc_root(&cv);
   if (ts_is_undef(((ts_coro*)ts_ptr(cv))->iter_result)){
     tsv sr = gen_result_new();
@@ -36364,6 +36475,15 @@ tsv ts_gen_step(tsv genobj, tsv sent){
   tsv r = gen_next_into(genobj, sent, ((ts_coro*)ts_ptr(cv))->iter_result);
   ts_gc_unroot(3);
   return r;
+}
+/* A driver's step of a generator object (the for...of, yield* and spread lowerings; emit_c
+   generator.step): the coroutine's own result object, its two slots rewritten each step. The drivers
+   read done and value at once and never keep the object; a generator object that is not one of ours
+   (the type said generator, the value is a custom iterator) steps through its next() as gen.next does. */
+tsv ts_gen_step(tsv genobj, tsv sent){
+  ensure_gen_fields();
+  if (TS_RT_UNLIKELY(!gen_as_made(genobj))) return gen_method_call(genobj, "next", sent, 1);
+  return gen_step_scratch(genobj, sent);
 }
 
 /* .throw(e) on a (sync) generator: raise e at the paused yield point. If the body
@@ -36375,10 +36495,9 @@ tsv ts_gen_throw(tsv genobj, tsv exc){
   ts_gc_root(&genobj); ts_gc_root(&exc);
   tsv result = gen_result_new();
   ts_gc_root(&result);
-  if (!ts_is_obj(genobj)) ts_throw(exc);
-  tsv cv = ts_get_ic(genobj, F_coro, &g_ic_coro);
+  tsv cv = gen_coro(genobj);
   ts_gc_root(&cv);
-  if (!ts_is_coro_value(cv)){ ts_gc_unroot(4); ts_throw_type_error_msg("Generator.prototype.throw called on incompatible receiver"); }
+  if (!ts_is_coro_value(cv)){ ts_gc_unroot(4); gen_receiver_refused("throw", genobj); }
   ts_coro* c = (ts_coro*)ts_ptr(cv);
   if (c->gen_status==TS_GEN_EXECUTING) gen_throw_busy();
   if (c->gen_status==TS_GEN_SUSPENDED_START){
@@ -36428,12 +36547,9 @@ tsv ts_gen_return(tsv genobj, tsv val){
   ts_gc_root(&genobj); ts_gc_root(&val);
   tsv result = gen_result_new();
   ts_gc_root(&result);
-  if (!ts_is_obj(genobj)){
-    ts_lit_store(result, 0, val); ts_lit_store(result, 1, ts_bool(1)); ts_gc_unroot(3); return result;
-  }
-  tsv cv = ts_get_ic(genobj, F_coro, &g_ic_coro);
+  tsv cv = gen_coro(genobj);
   ts_gc_root(&cv);
-  if (!ts_is_coro_value(cv)){ ts_gc_unroot(4); ts_throw_type_error_msg("Generator.prototype.return called on incompatible receiver"); }
+  if (!ts_is_coro_value(cv)){ ts_gc_unroot(4); gen_receiver_refused("return", genobj); }
   ts_coro* c = (ts_coro*)ts_ptr(cv);
   if (c->gen_status==TS_GEN_EXECUTING) gen_throw_busy();
   if (c->done || c->gen_status==TS_GEN_COMPLETED || c->gen_status==TS_GEN_SUSPENDED_START){
@@ -36545,12 +36661,16 @@ tsv ts_iter_acquire(tsv v, int async){
   return it;
 }
 /* IteratorClose: the iterator's `return` (an own or prototype field, then the method key), called
-   without an argument when it exists; a generator object without one is returned from (its finally
+   without an argument when it exists; a generator object as it was made is returned from (its finally
    blocks run). A `return` that is neither nullish nor callable, and a result that is not an object,
    are TypeErrors: a close on a throw completion runs in a `try` that drops them, the drivers' rule
    (`lowerArrayPatternByProtocol`). The call's result, or undefined when there was nothing to call
    (an async close awaits only a result). A Proxy answers the one read of `return`. */
 tsv ts_iter_close(tsv iter, ts_key rmk){
+  if (F_coro && gen_as_made(iter)){
+    tsv cv = gen_coro(iter);
+    return ts_is_coro_value(cv) && ((ts_coro*)ts_ptr(cv))->is_asyncgen ? ts_asyncgen_return(iter, TS_UNDEFINED) : ts_gen_return(iter, TS_UNDEFINED);
+  }
   static ts_key k_return_s;
 #if TS_ISO_MODE
   ts_key k_return = ts_cached_key_at(&k_return_s, "return", 6, 0u);
@@ -36577,12 +36697,7 @@ tsv ts_iter_close(tsv iter, ts_key rmk){
   }
   if (rf != TS_UNDEFINED && rf != TS_NULL){
     ts_gc_unroot(1);
-    ts_throw_type_error_msg("iterator.return is not a function");
-  }
-  if (!proxy && ts_is_obj(iter)){
-    ensure_gen_fields();
-    tsv cv = ts_get_ic(iter, F_coro, &g_ic_coro);
-    if (ts_is_coro_value(cv)) r = ts_gen_return(iter, TS_UNDEFINED);
+    array_not_callable(rf);
   }
   ts_gc_unroot(1);
   return r;
@@ -36791,19 +36906,26 @@ static void asyncgen_start_next_v(tsv cv){
     return;
   }
 }
+static tsv asyncgen_receiver_error(tsv genobj, int kind){
+  static const char* const names[3] = { "next", "throw", "return" };
+  char txt[128], buf[256];
+  value_text(genobj, txt, sizeof txt);
+  snprintf(buf, sizeof buf, "Method [AsyncGenerator].prototype.%s called on incompatible receiver %s", names[kind], txt);
+  return promise_resolution_type_error(buf);
+}
 static tsv asyncgen_enqueue(tsv genobj, tsv value, int kind){
   ensure_gen_fields();
   ts_gc_root(&genobj); ts_gc_root(&value);
   if (!ts_is_obj(genobj)){
-    tsv err=promise_resolution_type_error("AsyncGenerator method called on incompatible receiver");
+    tsv err=asyncgen_receiver_error(genobj, kind);
     ts_gc_root(&err);
     tsv p=ts_promise_rejected(err);
     ts_gc_unroot(3);
     return p;
   }
-  tsv cv=ts_get_ic(genobj, F_coro, &g_ic_coro); ts_gc_root(&cv);
+  tsv cv=gen_coro(genobj); ts_gc_root(&cv);
   if (!ts_is_coro_value(cv) || !((ts_coro*)ts_ptr(cv))->is_asyncgen){
-    tsv err=promise_resolution_type_error("AsyncGenerator method called on incompatible receiver");
+    tsv err=asyncgen_receiver_error(genobj, kind);
     ts_gc_root(&err);
     tsv p=ts_promise_rejected(err);
     ts_gc_unroot(4);
@@ -36834,6 +36956,12 @@ tsv ts_asyncgen_throw(tsv genobj, tsv exc){
 
 tsv ts_asyncgen_return(tsv genobj, tsv val){
   return asyncgen_enqueue(genobj,val,2);
+}
+tsv ts_asyncgen_call_site(tsv genobj, tsv v, int kind){
+  ensure_gen_fields();
+  if (TS_RT_LIKELY(gen_as_made(genobj))) return asyncgen_enqueue(genobj, v, kind);
+  static const char* const names[3] = { "next", "throw", "return" };
+  return gen_method_call(genobj, names[kind], v, 0);
 }
 
 

@@ -217,13 +217,6 @@ for (const name of Object.keys(statics)) {
   Object.defineProperty(NativePromise, name, { value: statics[name], writable: true, enumerable: false, configurable: true });
 }
 
-// How V8 prints a receiver in a message
-function describe(v: any): string {
-  if (Array.isArray(v)) return "[object Array]";
-  if (!isObject(v)) return String(v);
-  const name = typeof v === "function" ? "Function" : v.constructor?.name;
-  return `#<${name || "Object"}>`;
-}
 // A reaction of a promise of another constructor: the handler's result settles that capability.
 function reaction(handler: any, cap: any, rejecting: boolean): any {
   return (value: any): void => {
@@ -242,7 +235,7 @@ function reaction(handler: any, cap: any, rejecting: boolean): any {
 }
 const prototype: any = {
   then(this: any, onFulfilled: any, onRejected: any): any {
-    if (!host.isPromise(this)) throw new TypeError(`Method Promise.prototype.then called on incompatible receiver ${describe(this)}`);
+    if (!host.isPromise(this)) host.incompatible("Promise.prototype.then", this);
     const C = speciesConstructor(this, NativePromise);
     if (C === NativePromise) return nativeThen.call(this, onFulfilled, onRejected);
     const cap = newPromiseCapability(C);

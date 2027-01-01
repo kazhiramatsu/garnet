@@ -369,7 +369,6 @@ typedef struct ts_iso_full {
   void* symreg;
   uint32_t symreg_len, symreg_cap;
   ts_rt_ic forof_ic_done, forof_ic_value;
-  ts_rt_ic ic_coro;
   ts_rt_ic ai_ic_index0, ai_ic_index, ai_ic_source, ai_ic_kind;
   ts_rt_ic mi_ic_kind, mi_ic_source, mi_ic_last;
   ts_prop_ic rx_li_ic_read, rx_li_ic_write;
@@ -671,7 +670,6 @@ typedef struct ts_iso_full {
 #define g_symreg_cap (ISO()->symreg_cap)
 #define forof_ic_done (ISO()->forof_ic_done)
 #define forof_ic_value (ISO()->forof_ic_value)
-#define g_ic_coro (ISO()->ic_coro)
 #define g_gen_slots (*(gen_slot***)&ISO()->gen_slots)
 #define g_gen_slot_cap (ISO()->gen_slot_cap)
 #define ts_json_dom_field_hints (ISO()->json_dom_field_hints)

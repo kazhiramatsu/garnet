@@ -14,7 +14,7 @@ TS_RT_ALWAYS_INLINE uint32_t JR(plain)(const JR_UNIT* s, uint32_t i, uint32_t n,
     ts_u16x8 odd = ts_u16x8_or(ts_u16x8_or(ts_u16x8_eq(v, ts_u16x8_splat('"')), ts_u16x8_eq(v, ts_u16x8_splat('\\'))),
                                ts_u16x8_eq(ts_u16x8_and(v, ts_u16x8_splat(0xFFE0)), ts_u16x8_splat(0)));
     if (ts_u16x8_any(odd)) break;
-    if (ts_u16x8_any(ts_u16x8_and(v, ts_u16x8_splat(0xFF00)))) seen |= 0xFFFFu;
+    if (ts_u16x8_any(ts_u16x8_ge(v, ts_u16x8_splat(0x100)))) seen |= 0xFFFFu;
     else if (ts_u16x8_any(ts_u16x8_and(v, ts_u16x8_splat(0x0080)))) seen |= 0xFFu;
   }
 #elif !JR_WIDE

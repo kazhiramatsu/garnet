@@ -6,7 +6,7 @@ const texts = ["", "a", "abc", "plain words of text", "with \"quotes\" and \\ ba
 const keys = ["a", "b", "name", "value", "é", "日本", "with \"q\"", "line\n", "0", "7", "12", "007", "4294967295", "", "toString", "length", "x y", "constructor", "aVeryLongPropertyNameThatIsPastSixteenCharacters", "\ud800k"];
 const numbers = [0, -0, 1, -1, 42, 99, 100, 101, 12345, 99999999, 100000000, 2147483647, -2147483648, 4294967296, 9007199254740991, -9007199254740991, 1e21, 1.5, -2.53, 0.1, 1e-7, 123456.789, 1.7976931348623157e308, 5e-324, NaN, Infinity, -Infinity, 1e20, 123456789012345680000, 0.000001, 1.37 * 77, 1 / 3];
 class P { x = 1; y: any = 2.5; s = "p"; private z = 3; constructor(n: number) { this.x = n; } }
-class Q extends P { t: any[] = []; u: any; constructor(n: number) { super(n); this.u = n % 2 ? undefined : "u"; } get g(): number { return 1; } }
+class Q extends P { t: any = []; u: any; constructor(n: number) { super(n); this.u = n % 2 ? undefined : "u"; } get g(): number { return 1; } }
 class J { v: any; constructor(v: any) { this.v = v; } toJSON(k: string): any { return { k, v: this.v }; } }
 class G { #h = 1; n: any = null; m(): number { return this.#h; } }
 const log: string[] = [];

@@ -558,13 +558,9 @@ tsv ts_regexp_adapter_split_tsv(tsv input, tsv pattern, uint32_t flags, tsv limi
 }
 
 /* ---- the object entry points ---- */
-static void require_regexp_fail(const char* what){
-  char msg[160]; snprintf(msg, sizeof msg, "%s called on incompatible receiver", what);
-  ts_throw_type_error_msg(msg);
-}
-static inline void require_regexp(tsv re, const char* what){ if (TS_RT_UNLIKELY(!ts_is_regexp(re))) require_regexp_fail(what); }
+static inline void require_regexp(tsv re, const char* what){ if (TS_RT_UNLIKELY(!ts_is_regexp(re))) ts_throw_incompatible(what, re); }
 tsv ts_regexp_adapter_object_test_tsv(tsv re, tsv input){
-  require_regexp(re, "RegExp.prototype.test");
+  require_regexp(re, "RegExp.prototype.exec");
   if (ts_is_str(input)){
     capsbuf cb; caps_init_n(&cb, as_re(re)->ncaps);
     int m = builtin_exec(re, input, cb.v);
@@ -647,7 +643,8 @@ tsv ts_regexp_adapter_object_match_tsv(tsv input, tsv re){
 static tsv match_all_next(tsv* args, int nargs){
   keys_init();
   tsv iter = nargs > 0 ? args[0] : TS_UNDEFINED;
-  if (!ts_is_obj(iter) || ts_truthy(ts_get(iter, k_iter_done))) return ts_iter_result(TS_UNDEFINED, 1);
+  if (!ts_is_obj(iter) || !ts_has_own(iter, k_iter_re)) ts_throw_incompatible("%RegExpStringIterator%.prototype.next", iter);
+  if (ts_truthy(ts_get(iter, k_iter_done))) return ts_iter_result(TS_UNDEFINED, 1);
   ts_gc_root(&iter);
   tsv re = ts_get(iter, k_iter_re); ts_gc_root(&re);
   tsv s = ts_get(iter, k_iter_input); ts_gc_root(&s);

@@ -211,9 +211,9 @@ static tsv ih_helper_this(tsv* a, int n, const char* what){
   IH_KEY(kk, "__ih_kind");
   tsv v = n > 0 ? a[0] : TS_UNDEFINED;
   if (!ih_object(v) || !ts_is_num(ts_get(v, kk))){
-    char m[96];
-    snprintf(m, sizeof m, "Iterator Helper.prototype.%s called on incompatible receiver", what);
-    ts_throw_type_error_msg(m);
+    char m[64];
+    snprintf(m, sizeof m, "Iterator Helper.prototype.%s", what);
+    ts_throw_incompatible(m, v);
   }
   return v;
 }
@@ -377,14 +377,14 @@ static int wrap_receiver(tsv self, ts_key ki){
 static tsv wrap_next(tsv* a, int n){
   IH_KEY(ki, "__ih_it"); IH_KEY(kn, "__ih_next");
   tsv self = n > 0 ? a[0] : TS_UNDEFINED;
-  if (!wrap_receiver(self, ki)) ts_throw_type_error_msg("Wrap for valid iterator: incompatible receiver");
+  if (!wrap_receiver(self, ki)) ts_throw_incompatible("%WrapForValidIteratorPrototype%.next", self);
   tsv it = ts_get(self, ki);
   return ts_call_method(ts_get(self, kn), &it, 1);
 }
 static tsv wrap_return(tsv* a, int n){
   IH_KEY(ki, "__ih_it"); IH_KEY(kr, "return");
   tsv self = n > 0 ? a[0] : TS_UNDEFINED;
-  if (!wrap_receiver(self, ki)) ts_throw_type_error_msg("Wrap for valid iterator: incompatible receiver");
+  if (!wrap_receiver(self, ki)) ts_throw_incompatible("%WrapForValidIteratorPrototype%.return", self);
   tsv it = ts_get(self, ki);
   ts_gc_root(&it);
   tsv ret = ts_get(it, kr);

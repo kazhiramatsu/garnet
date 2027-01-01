@@ -6,12 +6,13 @@
 
 const regexpProto = RegExp.prototype as any;
 const builtinExec = regexpProto.exec;
+const host = (globalThis as any).__garnet;
 const iteratorProto = (globalThis as any).Iterator.prototype;
 
 const isObject = (v: any): boolean => (typeof v === "object" && v !== null) || typeof v === "function";
 const toStr = (v: any): string => `${v}`;
 function thisObject(v: any, name: string): any {
-  if (!isObject(v)) throw new TypeError(`Method RegExp.prototype.${name} called on incompatible receiver ${String(v)}`);
+  if (!isObject(v)) host.incompatible(`RegExp.prototype.${name}`, v);
   return v;
 }
 function toIntegerOrInfinity(v: any): number {
@@ -95,7 +96,7 @@ const regExpStringIteratorProto = Object.create(iteratorProto);
 const iteratorMethods = {
   next(this: any): any {
     const st = isObject(this) ? iterState.get(this) : undefined;
-    if (st === undefined) throw new TypeError("next method called on incompatible receiver");
+    if (st === undefined) return host.incompatible("%RegExpStringIterator%.prototype.next", this);
     if (st.done) return { value: undefined, done: true };
     const match = regExpExec(st.R, st.S);
     if (match === null) { st.done = true; return { value: undefined, done: true }; }
@@ -232,7 +233,7 @@ const methods = {
     return A;
   },
 };
-(globalThis as any).__garnet.replaceMethod(regexpProto, regexpProto.test, methods.test);
+host.replaceMethod(regexpProto, regexpProto.test, methods.test);
 for (const key of Reflect.ownKeys(methods)) {
   Object.defineProperty(regexpProto, key, { value: (methods as any)[key], writable: true, enumerable: false, configurable: true });
 }

@@ -2648,6 +2648,7 @@ double ts_str_locale_compare(tsv a, tsv b);
 tsv ts_strproto_substring(tsv* a, int n);
 tsv ts_strproto_substr(tsv* a, int n);
 tsv ts_strproto_toString(tsv* a, int n);
+tsv ts_strproto_valueOf(tsv* a, int n);
 tsv ts_strproto_at(tsv* a, int n);
 tsv ts_strproto_isWellFormed(tsv* a, int n);
 tsv ts_strproto_toWellFormed(tsv* a, int n);
@@ -6272,6 +6273,7 @@ void        ts_eh_pop(void);
 TS_RT_NORETURN void        ts_throw(tsv v);
 TS_RT_NORETURN void        ts_throw_range_error_msg(const char* msg);
 TS_RT_NORETURN void        ts_throw_type_error_msg(const char* msg);
+TS_RT_NORETURN void ts_throw_incompatible(const char* method, tsv v);   /* "Method ... called on incompatible receiver ..." */
 TS_RT_NORETURN void        ts_throw_eval_error_msg(const char* msg);
 tsv         ts_arguments_array(const tsv* args, uint32_t n);
 tsv         ts_callback_with_this(tsv cb, tsv thisArg); /* arr.forEach(fn, ctx): fn bound to ctx */
@@ -6432,7 +6434,11 @@ tsv ts_gen_new_v(tsv cv);
 tsv ts_gen_new_fn(tsv cv, uint32_t fnid);   /* a generator of the function `fnid` */
 tsv ts_set_fn_kind(tsv fv, int kind, uint32_t fnid);   /* a generator or async function boxed as a value */
 tsv ts_gen_next(tsv genobj, tsv sent);
+/* calls the types say are a generator's: the value's own methods, when it has any */
 tsv ts_gen_next_site(tsv genobj, tsv sent);
+tsv ts_gen_throw_site(tsv genobj, tsv exc);
+tsv ts_gen_return_site(tsv genobj, tsv val);
+tsv ts_asyncgen_call_site(tsv genobj, tsv v, int kind);   /* kind: 0 next, 1 throw, 2 return */
 tsv ts_gen_step(tsv genobj, tsv sent);   /* a driver's step: the coroutine's own result object (emit_c generator.step) */
 tsv ts_asyncgen_next(tsv genobj, tsv sent);
 tsv ts_iter_step_fresh(tsv iter, tsv next_method, tsv sent);
