@@ -6060,6 +6060,7 @@ tsv ts_iter_get_method(tsv iter, const char* name, ts_key mk);
 tsv ts_iter_invoke(tsv method, tsv iter, tsv arg);
 void ts_iter_check_result(tsv r);
 int ts_coro_resume_kind(tsv cv);
+void ts_yield_element_refuse(tsv cv);
 tsv ts_forof_next_slow(tsv it, tsv next_method);
 tsv ts_forof_skip_slow(tsv it, tsv next_method);
 /* An array needs no opening; the three tests of a pattern over one fold into one. */

@@ -22747,11 +22747,11 @@ static int define_property_from(tsv obj, tsv keyv, tsv desc, int throws){
   if (ts_has_prop(desc, k_writ)){ present |= DEF_WRITABLE; w = ts_truthy(ts_get(desc, k_writ)); }
   if (ts_has_prop(desc, k_get)){
     present |= DEF_GET; getter = ts_get(desc, k_get);
-    if (!ts_is_func(getter) && !ts_is_undef(getter)){ ts_gc_unroot(6); ts_throw_type_error("Getter must be a function"); return 0; }
+    if (!ts_is_func(getter) && !ts_is_undef(getter)){ ts_gc_unroot(6); throw_with_value("Getter must be a function: %s", getter); }
   }
   if (ts_has_prop(desc, k_set)){
     present |= DEF_SET; setter = ts_get(desc, k_set);
-    if (!ts_is_func(setter) && !ts_is_undef(setter)){ ts_gc_unroot(6); ts_throw_type_error("Setter must be a function"); return 0; }
+    if (!ts_is_func(setter) && !ts_is_undef(setter)){ ts_gc_unroot(6); throw_with_value("Setter must be a function: %s", setter); }
   }
   if ((present & (DEF_VALUE | DEF_WRITABLE)) && (present & (DEF_GET | DEF_SET))){
     ts_gc_unroot(6);
@@ -22809,7 +22809,7 @@ static tsv normalized_descriptor(tsv desc){
     has[i] = ts_has_prop(desc, k);
     if (!has[i]) continue;
     tsv v = ts_get(desc, k);
-    if (i >= 4 && !ts_is_func(v) && !ts_is_undef(v)) ts_throw_type_error(i == 4 ? "Getter must be a function" : "Setter must be a function");
+    if (i >= 4 && !ts_is_func(v) && !ts_is_undef(v)) throw_with_value(i == 4 ? "Getter must be a function: %s" : "Setter must be a function: %s", v);
     if (i == 2 || i == 3) has_data = 1;
     if (i >= 4) has_accessor = 1;
     read[i] = i < 2 || i == 3 ? ts_bool(ts_truthy(v)) : v;
@@ -36778,6 +36778,17 @@ int ts_coro_resume_kind(tsv cv){
   ts_write_barrier(cv, v);
   return 2;
 }
+/* `throw(e)` into a `yield*` over an array or a string, which the generator walks by index: their iterators have
+   no `throw`, a TypeError in the place of e. */
+void ts_yield_element_refuse(tsv cv){
+  ts_coro* c = (ts_coro*)ts_ptr(cv);
+  if (!c->rejected || ts_is_gen_return_completion(c->result)) return;
+  ts_gc_root(&cv);
+  tsv e = ts_new_error(TS_ERR_TYPE, ts_new_string("The iterator does not provide a 'throw' method.", 47));
+  ts_gc_unroot(1);
+  ((ts_coro*)ts_ptr(cv))->result = e;
+  ts_write_barrier(cv, e);
+}
 tsv ts_iter_throw(tsv iter, ts_key tmk, tsv exc){
   static ts_key k_throw_s;
 #if TS_ISO_MODE
@@ -36792,7 +36803,7 @@ tsv ts_iter_throw(tsv iter, ts_key tmk, tsv exc){
   if (!ts_is_callable(tf)){
     ts_iter_close(iter, ts_intern_field("return", 6));
     ts_gc_unroot(2);
-    ts_throw_type_error_msg("The iterator does not provide a 'throw' method");
+    ts_throw_type_error_msg("The iterator does not provide a 'throw' method.");
   }
   ts_gc_root(&tf);
   tsv a[2] = { iter, exc };

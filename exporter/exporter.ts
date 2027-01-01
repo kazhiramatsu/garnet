@@ -2959,6 +2959,17 @@ class Exporter {
     return this.lowerDynamicValueCall(ctx, calleeLocal, recv, argExprs, resultKind);
   }
 
+  /** Does `node` hold an assignment or an update whose target names the variable `name` names? */
+  private assignsTo(node: ts.Node, name: ts.Identifier): boolean {
+    const sym = this.checker.getSymbolAtLocation(name);
+    const names = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === name.text && this.checker.getSymbolAtLocation(n) === sym) || (ts.forEachChild(n, (c) => names(c) || undefined) ?? false);
+    const visit = (n: ts.Node): boolean => {
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment && names(n.left)) return true;
+      if ((ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) && names(n.operand)) return true;
+      return ts.forEachChild(n, (c) => visit(c) || undefined) ?? false;
+    };
+    return visit(node);
+  }
   /** Conservative: does evaluating `node` possibly mutate a variable (so an
    *  already-read bare-variable operand could change before it's consumed)? */
   mayHaveSideEffect(node: ts.Node): boolean {
@@ -10427,7 +10438,13 @@ class Exporter {
           this.lowerAssignTarget(ctx, lhs, res, pre);
           return res;
         }
-        const cur = this.lowerExpr(ctx, node.left);
+        let cur = this.lowerExpr(ctx, node.left);
+        // (`s += (s = "b", "c")`: the value before the right side has assigned it)
+        if (this.isMutableStorageLocal(ctx, cur) && ts.isIdentifier(lhs) && this.assignsTo(node.right, lhs)) {
+          const before = this.newLocal(ctx, this.refKindOf(node.left));
+          ctx.body.push({ kind: "Copy", dst: before, src: cur });
+          cur = before;
+        }
         const rhs = this.lowerExpr(ctx, node.right);
         const res = this.newLocal(ctx, this.refKindOf(node));
         this.pushCompound(ctx, node, res, op, cur, rhs);
@@ -10616,30 +10633,13 @@ class Exporter {
       // the state-machine builder handles the suspensions automatically.
       if (node.asteriskToken) {
         const innerExpr = node.expression!;
-        // A built-in iterable (array / string / Map / Set) has no runtime iterator
-        // object for resolveIterator to drive: the runtime fast-paths these by index
-        // and registers no [Symbol.iterator] on them (Map/Set would even produce a
-        // runtime "value is not a function" if driven). Yield each element directly via
-        // an index loop, mirroring for-of's built-in dispatch (lowerArrayIndexForOf;
-        // Map/Set materialize to an array first). yield*'s value is the inner iterator's
-        // return value, which for these built-ins is undefined. Must run BEFORE
-        // resolveIterator (Map/Set are otherwise mis-detected as iterable and crash).
+        // An array and a string are walked by index, as for-of walks them (lowerArrayIndexForOf):
+        // no iterator object is made. The value of the yield* is the inner iterator's return
+        // value, undefined for these. (A Map and a Set are driven by their iterator: what the
+        // program adds or deletes between two elements counts.)
         const rk = this.builtinReceiverKind(innerExpr);
-        // (a Map or Set whose class may have an iterator of its own is asked for it, below)
-        if (rk === "array" || rk === "string" || ((rk === "map" || rk === "set") && !this.collectionIterates(rk))) {
-          let arr: number;
-          if (rk === "map" || rk === "set") {
-            const recv = this.lowerExpr(ctx, innerExpr);
-            arr = this.newLocal(ctx, "reference");
-            ctx.body.push({ kind: "CallBuiltin", dst: arr, builtin: rk === "map" ? "map.entries" : "set.values", recv, args: [] });
-            const snapshot = this.newLocal(ctx, "reference");
-            ctx.body.push({ kind: "CallBuiltinStatic", dst: snapshot, builtin: "array.from", args: [arr] });
-            arr = snapshot;
-            this.emitIndexYieldLoop(ctx, arr, false);
-          } else {
-            arr = this.lowerExpr(ctx, innerExpr);
-            this.emitIndexYieldLoop(ctx, arr, rk === "string");
-          }
+        if (rk === "array" || rk === "string") {
+          this.emitIndexYieldLoop(ctx, this.lowerExpr(ctx, innerExpr), rk === "string");
           const exprU = this.newLocal(ctx, "reference");
           ctx.body.push({ kind: "Const", dst: exprU, value: { kind: "Undef" } });
           return exprU;
@@ -10689,10 +10689,11 @@ class Exporter {
       // `f().x++`, `a[i++]--`: the target's reference is evaluated once, for the read and the write
       const update = op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken;
       const updateTarget = update ? this.unwrapAssignTarget(node.operand) : undefined;
+      // (a name, `this` and a literal are what they are both times; `o.p.q++` runs a getter `p` once)
+      const same = (e: ts.Expression): boolean => { const u = this.stripTransparentExpr(e); return ts.isIdentifier(u) || u.kind === ts.SyntaxKind.ThisKeyword || ts.isNumericLiteral(u) || ts.isStringLiteralLike(u); };
       const updatePre = updateTarget && ((ts.isElementAccessExpression(updateTarget) &&
-          (this.mayHaveSideEffect(updateTarget.expression) || this.mayHaveSideEffect(updateTarget.argumentExpression) ||
-           this.keyMayBeObject(updateTarget.argumentExpression))) ||
-        (ts.isPropertyAccessExpression(updateTarget) && this.isPlainFieldStoreTarget(updateTarget) && this.mayHaveSideEffect(updateTarget.expression)))
+          (!same(updateTarget.expression) || !same(updateTarget.argumentExpression) || this.keyMayBeObject(updateTarget.argumentExpression))) ||
+        (ts.isPropertyAccessExpression(updateTarget) && this.isPlainFieldStoreTarget(updateTarget) && !same(updateTarget.expression)))
         ? this.lowerAssignRefPre(ctx, updateTarget, false, true) : undefined;
       const operand = updatePre ? this.lowerReadFromRef(ctx, updateTarget!, updatePre) : this.lowerExpr(ctx, node.operand);
       if (op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken) {
@@ -15800,7 +15801,7 @@ class Exporter {
         const { m, missing } = getMethod("throw");
         const noThrow = this.captureBody(ctx, () => {
           drv.returnCall?.();
-          ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "throw.type:The iterator does not provide a 'throw' method", args: [] });
+          ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "throw.type:The iterator does not provide a 'throw' method.", args: [] });
         });
         ctx.body.push({ kind: "If", cond: missing, thenBody: noThrow, elseBody: this.captureBody(ctx, () => callMethod(m)) });
       });
@@ -16747,7 +16748,7 @@ class Exporter {
       let cp = -1;
       if (isString) cp = this.emitStringIteratorElement(ctx, arr, idx, el);
       else ctx.body.push({ kind: "LoadIndex", dst: el, arr, index: idx });
-      const sent = this.newLocal(ctx, "reference");
+      const sent = this.newLocal(ctx, "reference", "__yield_element");   // (an array's iterator has no `throw`)
       this.emitYieldInst(ctx, sent, el);
       if (isString) this.emitStringIteratorAdvance(ctx, idx, cp);
       else this.emitIndexStep(ctx, idx, 1);

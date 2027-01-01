@@ -33570,6 +33570,9 @@ fn emit_sm_resume_body(s: &mut String, f: &Function, ctx: &Ctx, mode: SmMode) {
                         // .throw(e) injected at this yield resumes by raising e here.
                         // (a yield* forwards the completion instead: yield.resumeKind)
                         if !delegate {
+                            if is_element_yield(f, dst) {
+                                s.push_str("  if (TS_RT_UNLIKELY(_fr->c.rejected)) ts_yield_element_refuse(ts_obj(&_fr->c));\n");
+                            }
                             throw_guard(s);
                             if let Some(d) = dst {
                                 s.push_str(&ctx.set_val(d.0, "_fr->c.result"));
@@ -33592,6 +33595,9 @@ fn emit_sm_resume_body(s: &mut String, f: &Function, ctx: &Ctx, mode: SmMode) {
                         s.push_str("  return TS_UNDEFINED;\n");
                         let _ = writeln!(s, "  S{}: ;", cur_state);
                         if !is_delegate_yield(f, dst) {
+                            if is_element_yield(f, dst) {
+                                s.push_str("  if (TS_RT_UNLIKELY(_fr->c.rejected)) ts_yield_element_refuse(ts_obj(&_fr->c));\n");
+                            }
                             // .throw(e) injected at this yield resumes by raising e here.
                             throw_guard(s);
                             // value sent into the resuming .next(v) arrives in c->result.
@@ -34081,6 +34087,11 @@ fn emit_async_function(s: &mut String, f: &Function, ctx: &Ctx) {
 /// the loop reads how it was resumed (`yield.resumeKind`, `yield.resumeValue`).
 fn is_delegate_yield(f: &Function, dst: &Option<LocalId>) -> bool {
     dst.is_some_and(|d| f.locals.iter().any(|l| l.id.0 == d.0 && l.name.as_deref() == Some("__yield_delegate")))
+}
+
+/// The yield of an element of a `yield*` over an array or a string, whose iterators have no `throw`.
+fn is_element_yield(f: &Function, dst: &Option<LocalId>) -> bool {
+    dst.is_some_and(|d| f.locals.iter().any(|l| l.id.0 == d.0 && l.name.as_deref() == Some("__yield_element")))
 }
 
 fn initial_suspend_of(f: &Function) -> Option<u32> {
