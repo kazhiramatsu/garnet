@@ -7284,6 +7284,27 @@ impl PublishGraph {
                 value_calls.len(),
                 andersen_frozen.len(),
             );
+            // what the points-to sets take: how many there are of a kind, their elements, the words and the runs of 64 words in use
+            let (mut small, mut large, mut of_small, mut of_large, mut used, mut runs) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+            for set in &pts {
+                match set {
+                    ObjSet::Empty => {}
+                    ObjSet::Small(v) => {
+                        small += 1;
+                        of_small += v.len();
+                    }
+                    ObjSet::Large(bits) => {
+                        large += 1;
+                        of_large += bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                        used += bits.iter().filter(|&&w| w != 0).count();
+                        runs += bits.chunks(64).filter(|c| c.iter().any(|&w| w != 0)).count();
+                    }
+                }
+            }
+            eprintln!(
+                "[freeze-trace] sets: nodes={} small={} of {} large={} of {} words each, elements {} in {} words in {} runs",
+                pts.len(), small, of_small, large, bit_words, of_large, used, runs,
+            );
         }
 
         (GetterReachMap { owner_bit, val_mask }, andersen_frozen)

@@ -16,6 +16,7 @@ mod devirt;
 mod emit_c;
 mod escape_ir;
 mod fast_hash;
+mod heap;
 mod interproc;
 mod parallel;
 mod rx_native;
@@ -25,6 +26,9 @@ mod string_accum;
 mod string_materialization;
 mod string_metrics;
 mod string_plan;
+
+#[global_allocator]
+static HEAP: heap::Lists = heap::Lists;
 
 use devirt::run_devirt;
 use escape_ir::Program;
