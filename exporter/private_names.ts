@@ -12,6 +12,7 @@ const done = new WeakSet<ts.SourceFile>();
 export function uniquePrivateNames(sf: ts.SourceFile): void {
   if (done.has(sf)) return;
   done.add(sf);
+  if (!sf.text.includes("#")) return;
   const scopes: Map<string, string>[] = [];
   const visit = (n: ts.Node): void => {
     if (ts.isClassLike(n)) {

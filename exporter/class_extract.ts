@@ -23,6 +23,7 @@
  */
 import * as ts from "typescript";
 import * as path from "path";
+import { ENV } from "./plain_typescript";
 import { privateBrand } from "./private_names";
 
 const GARNET_LIB = path.resolve(__dirname, "..", "lib") + path.sep;
@@ -427,7 +428,7 @@ export class ClassExtractor {
     const root = this.rootOf(id), names = this.shadowed.get(root) ?? new Set<string>();
     if (names.has(name)) return;
     this.shadowed.set(root, names.add(name));
-    if (process.env.TSAOT_STRUCTURAL_LOG === "1") console.error(`[shadowed] ${this.classes[id].name}.${name}: ${how}`);
+    if (ENV.TSAOT_STRUCTURAL_LOG === "1") console.error(`[shadowed] ${this.classes[id].name}.${name}: ${how}`);
   }
   /** Is the member that this names (`o.m`, `C.s`) one that something else can stand in the place of? */
   accessShadowed(e: ts.PropertyAccessExpression): boolean {
@@ -939,7 +940,7 @@ export class ClassExtractor {
   }
   /** ` at file:line` for the structural flow log. */
   private flowSite(n: ts.Node): string {
-    if (process.env.TSAOT_STRUCTURAL_LOG !== "1") return "";
+    if (ENV.TSAOT_STRUCTURAL_LOG !== "1") return "";
     const sf = n.getSourceFile();
     return ` at ${sf.fileName.split("/").slice(-2).join("/")}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
   }
@@ -1462,7 +1463,7 @@ export class ClassExtractor {
         grew = true;
       }
     }
-    if (process.env.TSAOT_STRUCTURAL_LOG === "1") {
+    if (ENV.TSAOT_STRUCTURAL_LOG === "1") {
       for (const c of done) process.stderr.write(`[structural] ${this.classes[c].name}: ${this.flowSeed.get(c)}${this.partial.has(c) ? " (can lack a member)" : ""}\n`);
     }
   }
@@ -2040,23 +2041,23 @@ export class ClassExtractor {
     if (this.methodEscapes.size > 0) {
       for (const b of this.deferredBorrows) this.openAt(b.node, `${b.what} (the program reads methods as values)`);
     }
-    if (process.env.TSAOT_ESCAPE_LOG === "1") {
+    if (ENV.TSAOT_ESCAPE_LOG === "1") {
       for (const [k, v] of this.escapeCounts) process.stderr.write(`[escape] ${v} ${k}\n`);
     }
     const closedReceivers = { closed: this.openCount === 0, reasons: this.openReasons, count: this.openCount };
-    if (process.env.TSAOT_CLOSED_LOG === "1") {
+    if (ENV.TSAOT_CLOSED_LOG === "1") {
       process.stderr.write(`[closed] receivers ${closedReceivers.closed ? "closed" : `open (${this.openCount} sites)`}\n`);
       for (const r of this.openReasons) process.stderr.write(`[closed]   ${r}\n`);
     }
     // TSAOT_DEBUG_ALL_UNSTABLE=1: every class dispatches dynamically (a
     // debugging mode that exercises the dynamic paths of a typed program)
-    if (process.env.TSAOT_DEBUG_ALL_UNSTABLE === "1") {
+    if (ENV.TSAOT_DEBUG_ALL_UNSTABLE === "1") {
       for (let id = 0; id < this.classes.length; id++) this.markUnstable(id, "debug-all-unstable");
     }
     // TSAOT_DEBUG_UNSTABLE_CLASSES=<regex>: the classes whose names match
     // dispatch dynamically (bisecting a defect of the dynamic paths)
-    if (process.env.TSAOT_DEBUG_UNSTABLE_CLASSES) {
-      const re = new RegExp(process.env.TSAOT_DEBUG_UNSTABLE_CLASSES);
+    if (ENV.TSAOT_DEBUG_UNSTABLE_CLASSES) {
+      const re = new RegExp(ENV.TSAOT_DEBUG_UNSTABLE_CLASSES);
       for (let id = 0; id < this.classes.length; id++) {
         if (re.test(this.classes[id].name ?? "")) this.markUnstable(id, "debug-unstable-classes");
       }

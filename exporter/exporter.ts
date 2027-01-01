@@ -16,6 +16,7 @@
  *
  * Usage: node exporter.js <input.ts> <program.json> <labels.json>
  */
+import "./plain_typescript";
 import * as ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
@@ -26,6 +27,7 @@ import { rewriteUsing } from "./using_rewrite";
 import { rewriteDefaultExportedBindings, rewriteReboundFunctions } from "./fn_rebind_rewrite";
 import { rewriteEscapedKeywordMembers } from "./escaped_keyword_rewrite";
 import { uniquePrivateNames, privateDisplayName, privateBrand, PRIVATE_MARK } from "./private_names";
+import { ENV } from "./plain_typescript";
 import { TypeProofs } from "./type_proofs";
 import { JSX_ENTITIES } from "./jsx_entities";
 /** A regexp literal's text split into its source and flags (`/src/flags`). */
@@ -234,6 +236,14 @@ const NODE_TYPES_FILE = /node_modules[\\/]@types[\\/]node[\\/]/;
  *  lib/node/fs.ts, so an imported name was the declaration, which has no code: every `node:` import of a project
  *  with `@types/node` was a ReferenceError. The program is checked against Node's types, as its author does, and
  *  lowered with the types of the modules that run. */
+/** TSAOT_PHASE_TIMINGS=1: what each part of the export took, in the form of the analyzer's (main.rs). */
+let phaseStarted = Date.now();
+function reportPhase(phase: string, more = ""): void {
+  if (ENV.TSAOT_PHASE_TIMINGS !== "1") return;
+  const now = Date.now();
+  console.error(`tsaot phase=${phase} milliseconds=${now - phaseStarted} heap=${Math.round(process.memoryUsage().heapUsed / 1048576)}MB${more}`);
+  phaseStarted = now;
+}
 function withoutNodeTypes(options: ts.CompilerOptions, host: ts.CompilerHost = ts.createCompilerHost(options)): ts.CompilerHost {
   return Object.assign({}, host, {
     getSourceFile: (fileName: string, languageVersion: ts.ScriptTarget, onError?: (m: string) => void, fresh?: boolean) =>
@@ -759,7 +769,7 @@ function rewriteBigIntPropertyNames(sf: ts.SourceFile): string | undefined {
 /** `static constructor() {}` (or its async, generator or accessor form) is a static method named "constructor", which
  *  TypeScript takes for a constructor (1089): written `static ["constructor"]() {}` before the program is built. */
 function rewriteStaticConstructorMethods(sf: ts.SourceFile): string | undefined {
-  if (!/\bstatic\b[\s\S]*\bconstructor\b/.test(sf.text)) return undefined;
+  if (!/\bstatic\b/.test(sf.text) || !/\bconstructor\b/.test(sf.text)) return undefined;
   const edits: { pos: number; end: number }[] = [];
   const visit = (n: ts.Node): void => {
     const isStatic = ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
@@ -780,8 +790,20 @@ function rewriteStaticConstructorMethods(sf: ts.SourceFile): string | undefined 
 }
 function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | undefined): ts.CompilerHost {
   const base = host ?? ts.createCompilerHost(options);
+  // (the program is made again for the workers' entries, for the prelude and for what each of them names: a file that has been
+  // read is the same file in all of them)
+  const read = new Map<string, ts.SourceFile | undefined>();
   return Object.assign({}, base, {
     getSourceFile(fileName: string, languageVersion: ts.ScriptTarget | ts.CreateSourceFileOptions, onError?: (m: string) => void, shouldCreate?: boolean) {
+      const version = typeof languageVersion === "object" ? `${languageVersion.languageVersion} ${languageVersion.impliedNodeFormat} ${languageVersion.jsDocParsingMode}` : `${languageVersion}`;
+      const key = `${version} ${fileName}`;
+      // (the prelude is written anew for what is named, under a name that says its parts only)
+      if (shouldCreate !== true && read.has(key) && !/node_prelude_[^\/]*\.ts$/.test(fileName)) return read.get(key);
+      const sf = this.readSourceFile(fileName, languageVersion, onError, shouldCreate);
+      if (sf !== undefined) read.set(key, sf);
+      return sf;
+    },
+    readSourceFile(fileName: string, languageVersion: ts.ScriptTarget | ts.CreateSourceFileOptions, onError?: (m: string) => void, shouldCreate?: boolean): ts.SourceFile | undefined {
       let sf = base.getSourceFile(fileName, languageVersion, onError, shouldCreate);
       if (sf && fileName.endsWith(".json")) return ts.createSourceFile(fileName, jsonModuleSource(sf.text), languageVersion, true, ts.ScriptKind.TS);
       if (sf && !sf.isDeclarationFile) {
@@ -791,10 +813,10 @@ function privateNameHost(options: ts.CompilerOptions, host: ts.CompilerHost | un
         const rewritten = rewriteUsing(sf);
         if (rewritten !== undefined) sf = ts.createSourceFile(fileName, rewritten, languageVersion, true);
         // a function declaration the unchecked program assigns: a hoisted `var f = function () {}` (fn_rebind_rewrite.ts)
-        const rebound = rewriteReboundFunctions(sf, process.env.TSAOT_UNTYPED === "1");
+        const rebound = rewriteReboundFunctions(sf, ENV.TSAOT_UNTYPED === "1");
         if (rebound !== undefined) sf = ts.createSourceFile(fileName, rebound, languageVersion, true);
         // `export default x` of a binding whose value can change after it: the value where it stands
-        const defaults = rewriteDefaultExportedBindings(sf, process.env.TSAOT_UNTYPED === "1");
+        const defaults = rewriteDefaultExportedBindings(sf, ENV.TSAOT_UNTYPED === "1");
         if (defaults !== undefined) sf = ts.createSourceFile(fileName, defaults, languageVersion, true);
         const bigintNames = rewriteBigIntPropertyNames(sf);
         if (bigintNames !== undefined) sf = ts.createSourceFile(fileName, bigintNames, languageVersion, true);
@@ -971,7 +993,7 @@ function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions
                                 sourceMode: SourceMode): ts.Program {
   nodePreludeFile = undefined;
   typedByNodeTypes = false;
-  if (sourceMode === "script" || process.env.TSAOT_NODE_PRELUDE === "0") return ts.createProgram(rootNames, options, host);
+  if (sourceMode === "script" || ENV.TSAOT_NODE_PRELUDE === "0") return ts.createProgram(rootNames, options, host);
   const libNode = path.join(__dirname, "..", "lib", "node");
   // node:worker_threads: the modules `new Worker(...)` names are compiled as entry functions
   // (programWithWorkerEntries); the host that serves the rewritten sources stays for the rounds below
@@ -1258,7 +1280,7 @@ interface FnCtx {
  *  number or a quoted string (no comma inside). */
 function parseDefines(): Map<string, boolean | number | string> {
   const out = new Map<string, boolean | number | string>();
-  const spec = process.env.TSAOT_DEFINE;
+  const spec = ENV.TSAOT_DEFINE;
   if (!spec) return out;
   for (const part of spec.split(",").map((p) => p.trim()).filter((p) => p.length > 0)) {
     const m = /^([A-Za-z_$][\w$]*)=(.*)$/.exec(part);
@@ -1311,6 +1333,23 @@ interface PrivateMember { classId: number; classNode?: ts.ClassLikeDeclaration; 
 /** A destructuring property's key: a name the program spells, or a local holding a computed key. */
 type PatternKey = { field: string } | { key: number };
 
+/** The checker, asked about each node once: the exporter's passes ask the same of the same nodes, and the checker finds the
+ *  place, the kind of place and the name anew each time. What it answers for a node does not change. */
+function rememberingChecker(of: ts.TypeChecker): ts.TypeChecker {
+  const checker = Object.create(of) as ts.TypeChecker, types = new Map<ts.Node, ts.Type>(), symbols = new Map<ts.Node, ts.Symbol | undefined>();
+  checker.getTypeAtLocation = (n) => {
+    let t = types.get(n);
+    if (t === undefined) types.set(n, t = of.getTypeAtLocation(n));
+    return t;
+  };
+  checker.getSymbolAtLocation = (n) => {
+    let s = symbols.get(n);
+    if (s === undefined && !symbols.has(n)) symbols.set(n, s = of.getSymbolAtLocation(n));
+    return s;
+  };
+  return checker;
+}
+
 class Exporter {
   checker: ts.TypeChecker;
   rawChecker: ts.TypeChecker;
@@ -1360,7 +1399,7 @@ class Exporter {
   // the escape hatch for ill-typed input: the checker's types are unsound under
   // type errors, so we simply stop trusting them rather than running dangerous
   // unboxing on false types.
-  untyped = process.env.TSAOT_UNTYPED === "1";
+  untyped = ENV.TSAOT_UNTYPED === "1";
   /** Where a class type is proved, for a program that comes with proofs (type_proofs.ts): everywhere else it is tested. */
   private readonly typeProofs = TypeProofs.fromEnv();
   funcSymbols = new Map<ts.Symbol, number>();
@@ -1562,12 +1601,12 @@ class Exporter {
   cellOnlySyms = new Set<ts.Symbol>();
   capturedByFns = new Map<ts.Symbol, FnLike[]>();
   valueBindings = new Set<ts.Symbol>();
-  valueCaptures = process.env.TSAOT_VALUE_CAPTURES !== "0";
+  valueCaptures = ENV.TSAOT_VALUE_CAPTURES !== "0";
   // Lazy closure values (docs/lazy_function_values_design.md): a nested
   // declaration used as a value gets its closure on first use per activation.
-  lazyFnValues = process.env.TSAOT_LAZY_FN_VALUES !== "0";
+  lazyFnValues = ENV.TSAOT_LAZY_FN_VALUES !== "0";
   // Splice fast paths (docs/splice_fast_paths_design.md).
-  spliceFast = process.env.TSAOT_SPLICE_FAST !== "0";
+  spliceFast = ENV.TSAOT_SPLICE_FAST !== "0";
   lazyFnValueSyms = new Set<ts.Symbol>();
   // Capture contexts (docs/capture_contexts_design.md): the scope record of each
   // owner function and the owner of every record-resident binding.
@@ -1583,9 +1622,9 @@ class Exporter {
   nestedFuncSymbols = new Set<ts.Symbol>();
   /** nested declaration fn ids whose lowering is deferred to the driver */
   pendingNestedFns = new Set<number>();
-  nestedDirect = process.env.TSAOT_NESTED_DIRECT !== "0";
+  nestedDirect = ENV.TSAOT_NESTED_DIRECT !== "0";
   /** TSAOT_COND_FLAGS=0: `&&` / `||` in condition position lower as values again (docs/static_micro_patterns_design.md, 4). */
-  condFlags = process.env.TSAOT_COND_FLAGS !== "0";
+  condFlags = ENV.TSAOT_COND_FLAGS !== "0";
   // Function declarations in the body of a value namespace registered as
   // direct-call targets (their free variables are module-scope bindings, so
   // calls thread the module cells like calls to top-level functions). A
@@ -1593,11 +1632,11 @@ class Exporter {
   // lowerModuleDeclaration binds. TSAOT_NAMESPACE_DIRECT=0 keeps every call
   // through the closure value.
   namespaceFuncSymbols = new Set<ts.Symbol>();
-  namespaceDirect = process.env.TSAOT_NAMESPACE_DIRECT !== "0";
+  namespaceDirect = ENV.TSAOT_NAMESPACE_DIRECT !== "0";
   // An interface that extends Array/ReadonlyArray (the compiler's
   // NodeArray<T>) denotes a runtime array; TSAOT_ARRAY_INTERFACES=0 keeps
   // such receivers dynamic (generic iteration, dynamic method dispatch).
-  arrayInterfaces = process.env.TSAOT_ARRAY_INTERFACES !== "0";
+  arrayInterfaces = ENV.TSAOT_ARRAY_INTERFACES !== "0";
   recordOfOwner = new Map<ts.Node, CaptureRecord>();
   recordOwnerOf = new Map<ts.Symbol, ts.Node>();
   moduleCtxGlobal: number | undefined = undefined;
@@ -1785,7 +1824,7 @@ class Exporter {
   unsupportedList: string[] = [];
 
   constructor(private program: ts.Program, private sourceMode: SourceMode = "module") {
-    this.rawChecker = program.getTypeChecker();
+    this.rawChecker = rememberingChecker(program.getTypeChecker());
     notePrototypeChanges(program);
     // Whoever asks the type of a number cast with nothing behind it, used in place, is told `any`: one answer
     // for the receiver tests, the operators, the kinds of locals. A `+` over one may be a concatenation.
@@ -2246,7 +2285,7 @@ class Exporter {
     return undefined;
   }
 
-  private typedTruthy = process.env.TSAOT_TYPED_TRUTHY !== "0";
+  private typedTruthy = ENV.TSAOT_TYPED_TRUTHY !== "0";
 
   /** At an identifier or property, only its declaration describes all uses of the local.
    * Assertions and non-null markers erase to their operand during lowering. */
@@ -3616,7 +3655,7 @@ class Exporter {
    *  under the strict type profile, an expression of a number type (number, a number literal, a union
    *  of them), whose value is a number. */
   templateNumberSubstitution(node: ts.Expression): boolean {
-    if (process.env.TSAOT_TEMPLATE_NUMBERS === "0" || !this.strictTypeOptimizationProfile().enabled) return false;
+    if (ENV.TSAOT_TEMPLATE_NUMBERS === "0" || !this.strictTypeOptimizationProfile().enabled) return false;
     let t: ts.Type;
     try { t = this.checker.getTypeAtLocation(node); } catch { return false; }
     const numeric = (m: ts.Type) => (m.flags & (ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral)) !== 0;
@@ -3870,7 +3909,7 @@ class Exporter {
           if (ts.isIdentifier(d.name)) {
             const s = this.symbolOf(d.name);
             if (s) this.moduleVars.add(s);
-            if (s && isConst && d.initializer && process.env.TSAOT_CONST_FN_DIRECT !== "0") {
+            if (s && isConst && d.initializer && ENV.TSAOT_CONST_FN_DIRECT !== "0") {
               const init = this.unwrapExpr(d.initializer);
               const fid = this.fnId.get(init);
               if (fid !== undefined && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) &&
@@ -3885,7 +3924,7 @@ class Exporter {
                 this.constFnSymbols.set(s, fid);
               }
             }
-            if (s && isConst && d.initializer && process.env.TSAOT_BUILTIN_ALIAS !== "0") {
+            if (s && isConst && d.initializer && ENV.TSAOT_BUILTIN_ALIAS !== "0") {
               // `const isArray = Array.isArray`, `const extend = Object.assign` (vue's shared helpers,
               // lodash's `nativeKeys = Object.keys`): a call through the binding is the builtin's static
               // call, as `NS.member(args)` lowers; `const hasOwnProperty = Object.prototype.hasOwnProperty`
@@ -4061,7 +4100,7 @@ class Exporter {
     // Converged: finalize every node computed in the region (their sets depend
     // only on this reachable region, so they are correct for future queries).
     for (const [k, v] of prev) this.freeCache.set(k, v);
-    if (process.env.TSAOT_DEBUG_FREEVARS) {
+    if (ENV.TSAOT_DEBUG_FREEVARS) {
       for (const [k, v] of prev) {
         const txt = k.pos >= 0 ? k.getText().slice(0, 50).replace(/\n/g, " ") : "<module init>";
         console.error(`[free] ${txt} => [${[...v].map((s) => (s as { name?: string }).name ?? "?").join(",")}]`);
@@ -4070,17 +4109,10 @@ class Exporter {
     return this.freeCache.get(F)!;
   }
 
-  /** One fixpoint round: finalized nodes come from freeCache, nodes already
-   *  computed this round from freePass, in-progress (cycle) nodes from the
-   *  PREVIOUS round (freePrev). */
-  freeVarsInner(F: FnLike): Set<ts.Symbol> {
-    const done = this.freeCache.get(F);
-    if (done) return done;
-    const thisRound = this.freePass.get(F);
-    if (thisRound) return thisRound;
-    if (this.freeInProgress.has(F)) return this.freePrev.get(F) ?? new Set();
-    this.freeInProgress.add(F);
-    const decl = this.declaredIn(F);
+  private scannedFns = new Map<FnLike, { direct: Set<ts.Symbol>; nested: FnLike[]; calledFns: FnLike[]; ctorRefs: ts.ConstructorDeclaration[] }>();
+  /** What the text of F says: the bindings of other functions that it names, the functions in it, the functions and the
+   *  constructors that it calls. */
+  private scanFunction(F: FnLike, decl: Set<ts.Symbol>): { direct: Set<ts.Symbol>; nested: FnLike[]; calledFns: FnLike[]; ctorRefs: ts.ConstructorDeclaration[] } {
     const res = new Set<ts.Symbol>();
     // a lazy module's function initializes the module's bindings, which __module_init holds
     if (this.lazyInitFns.has(F)) for (const s of this.declaredInBody(F)) if (this.moduleScopeSyms.has(s)) res.add(s);
@@ -4277,7 +4309,24 @@ class Exporter {
         }
       }
     }
-    this.directFreeVars.set(F, new Set(res));
+    this.directFreeVars.set(F, res);
+    return { direct: res, nested, calledFns, ctorRefs };
+  }
+  /** One fixpoint round: finalized nodes come from freeCache, nodes already
+   *  computed this round from freePass, in-progress (cycle) nodes from the
+   *  PREVIOUS round (freePrev). */
+  freeVarsInner(F: FnLike): Set<ts.Symbol> {
+    const done = this.freeCache.get(F);
+    if (done) return done;
+    const thisRound = this.freePass.get(F);
+    if (thisRound) return thisRound;
+    if (this.freeInProgress.has(F)) return this.freePrev.get(F) ?? new Set();
+    this.freeInProgress.add(F);
+    const decl = this.declaredIn(F);
+    // (what the body says itself is the same in every round)
+    let scanned = this.scannedFns.get(F);
+    if (scanned === undefined) this.scannedFns.set(F, scanned = this.scanFunction(F, decl));
+    const { nested, calledFns, ctorRefs } = scanned, res = new Set(scanned.direct);
     for (const g of nested) {
       for (const s of this.freeVarsInner(g)) {
         // A named function expression creates its own lexical self binding at
@@ -4515,7 +4564,7 @@ class Exporter {
   /** Variables of a union that took a cast of what is known to be no number (`unbackedHandleCast`). */
   handleSyms = new Set<ts.Symbol>();
   tdzBindings = new Set<ts.Symbol>();
-  private readonly elideClassTdz = process.env.TSAOT_CLASS_TDZ_ELIDE !== "0" && process.env.TSAOT_TDZ !== "0";
+  private readonly elideClassTdz = ENV.TSAOT_CLASS_TDZ_ELIDE !== "0" && ENV.TSAOT_TDZ !== "0";
   private analyzedClassBindings = new Set<ts.Symbol>();
   private classTdzBindings = new Set<ts.Symbol>();
   /** The `let`, `const` and `using` bindings an instance field's initializer reads from the function the class
@@ -4550,7 +4599,7 @@ class Exporter {
     for (const m of this.modules) classes(m);
   }
   private computeTdzBindings(): void {
-    if (process.env.TSAOT_TDZ === "0") return;
+    if (ENV.TSAOT_TDZ === "0") return;
     this.computeFieldInitReads();
     const scopes = (n: ts.Node): void => {
       if (ts.isSourceFile(n)) {
@@ -4868,7 +4917,7 @@ class Exporter {
    *  with sixty nested helpers hoisted them all on each of 275k calls).
    *  TSAOT_LAZY_FN_DECL=0 keeps the eager hoisting. */
   private computeFunctionValueUses(): void {
-    this.lazyFnDecls = process.env.TSAOT_LAZY_FN_DECL !== "0";
+    this.lazyFnDecls = ENV.TSAOT_LAZY_FN_DECL !== "0";
     if (!this.lazyFnDecls) return;
     const visit = (n: ts.Node) => {
       if (ts.isIdentifier(n) && this.isVarRef(n)) {
@@ -4887,7 +4936,7 @@ class Exporter {
       ts.forEachChild(n, visit);
     };
     for (const m of this.modules) visit(m);
-    if (process.env.TSAOT_DEBUG_FNVALUE) {
+    if (ENV.TSAOT_DEBUG_FNVALUE) {
       console.error(`[fnvalue] used-as-value: [${[...this.fnValueUsed].map((s) => (s as { name?: string }).name ?? "?").join(",")}]`);
       console.error(`[fnvalue] funcSymbols: [${[...this.funcSymbols.keys()].map((s) => (s as { name?: string }).name ?? "?").join(",")}]`);
     }
@@ -4896,7 +4945,7 @@ class Exporter {
    *  one synthetic class per owner (fields in binding-id order). Runs once the
    *  cell binding set is final and before any function is lowered. */
   private buildCaptureRecords(): void {
-    this.captureContexts = process.env.TSAOT_CAPTURE_CONTEXTS !== "0" && this.cellClassId !== undefined;
+    this.captureContexts = ENV.TSAOT_CAPTURE_CONTEXTS !== "0" && this.cellClassId !== undefined;
     if (!this.captureContexts) return;
     const byOwner = new Map<ts.Node, ts.Symbol[]>();
     for (const s of this.cellBindings) {
@@ -4934,7 +4983,7 @@ class Exporter {
       // collectUnsafeFieldStores) is an unboxed slot of the record, as a class
       // field of that type is. Only under the strict profile, like class
       // fields; TSAOT_TYPED_CTX_FIELDS=0 keeps the boxed cells.
-      if (this.strictTypeOptimizationsEnabled() && process.env.TSAOT_TYPED_CTX_FIELDS !== "0") {
+      if (this.strictTypeOptimizationsEnabled() && ENV.TSAOT_TYPED_CTX_FIELDS !== "0") {
         const m = new Map<string, Set<string>>();
         for (const sym of syms) {
           if (this.unsafeVarSyms.has(sym)) continue;
@@ -4950,7 +4999,7 @@ class Exporter {
       }
       const sentinel = { name: `<ctx ${ownerName}>`, flags: 0 } as unknown as ts.Symbol;
       this.recordOfOwner.set(owner, { classId, binding: this.bindingIdOf(sentinel), fields, syms });
-      if (process.env.TSAOT_DEBUG_RECORDS)
+      if (ENV.TSAOT_DEBUG_RECORDS)
         console.error(`[record] ${ownerName}: ${syms.map((sy) => `${(sy as { name?: string }).name ?? "?"}${this.assignedSyms.has(sy) ? "=" : ""}${this.cellOnlySyms.has(sy) ? "!" : ""}`).join(",")}`);
     }
     if (this.moduleInitNode && this.recordOfOwner.has(this.moduleInitNode)) {
@@ -5099,7 +5148,7 @@ class Exporter {
    *  loaded from its global: the exporter made the object, an instance of
    *  that class, in every profile (docs/receiver_class_hints_design.md). */
   private recordClassHint(classId: number): number | undefined {
-    return process.env.TSAOT_CLASS_HINTS === "0" ? undefined : classId + 1;
+    return ENV.TSAOT_CLASS_HINTS === "0" ? undefined : classId + 1;
   }
   /** The object that carries `sym` for a single-binding closure capture (the
    *  namespace export getter): record or cell, with the class and binding the
@@ -5193,7 +5242,7 @@ class Exporter {
       if (cell === undefined) return undefined;
       captures.push({ binding: slot.binding, cell });
     }
-    if (process.env.TSAOT_DEBUG_FNVALUE && sym) {
+    if (ENV.TSAOT_DEBUG_FNVALUE && sym) {
       const owner = this.recordOwnerOf.get(sym);
       console.error(`[fnvalue] ${ctx.name} creates ${(sym as { name?: string }).name}: cellBinding=${this.cellBindings.has(sym)} valueBinding=${this.valueBindings.has(sym)} recordOwner=${owner ? ((owner as { name?: { text?: string } }).name?.text ?? "fn") : "none"} recordLocal=${owner ? ctx.recordLocals?.get(owner) : "-"} recordAccess=${ctx.recordAccess?.has(sym)} cellAccess=${ctx.cellAccess.has(sym)}`);
     }
@@ -5215,7 +5264,7 @@ class Exporter {
     // Only top-level functions / __module_init participate in module-cell
     // threading. (Closures created via AllocClosure already carry their env.)
     const frees = this.sortedFreeVars(node as FnLike);
-    if (process.env.TSAOT_DEBUG_CELLS) {
+    if (ENV.TSAOT_DEBUG_CELLS) {
       const fname = (node as unknown as { name?: { text?: string } }).name?.text ?? `fn${func}`;
       console.error(`[cells] call->${fname}: frees=[${frees.map((s) => (s as { name?: string }).name ?? "?").join(",")}]`);
     }
@@ -5610,7 +5659,7 @@ class Exporter {
    *  read is the constant (TSAOT_MODULE_CONST_FOLD=0 keeps the cell read). */
   private moduleConstLiteral(sym: ts.Symbol | undefined):
     { kind: "Num"; value: number | string } | { kind: "NegZero" } | { kind: "Str"; value: string } | { kind: "Bool"; value: boolean } | undefined {
-    if (!sym || !this.moduleScopeSyms.has(sym) || process.env.TSAOT_MODULE_CONST_FOLD === "0" || this.tdzBindings.has(sym)) return undefined;
+    if (!sym || !this.moduleScopeSyms.has(sym) || ENV.TSAOT_MODULE_CONST_FOLD === "0" || this.tdzBindings.has(sym)) return undefined;
     const d = sym.valueDeclaration;
     if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !d.initializer) return undefined;
     const list = d.parent;
@@ -5671,7 +5720,7 @@ class Exporter {
       return undefined;
     }
     if (ts.isOptionalChain(node)) return undefined;
-    if (process.env.TSAOT_ENUM_FOLD !== "0") value = this.plainEnumMemberValue(node);
+    if (ENV.TSAOT_ENUM_FOLD !== "0") value = this.plainEnumMemberValue(node);
     if (typeof value === "string") return value;
     if (typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return value;
     return undefined;
@@ -5776,7 +5825,7 @@ class Exporter {
    *  reads fold via `constEnumMemberValue`; no runtime enum object is emitted unless
    *  `preserveConstEnums` or `TSAOT_PRESERVE_CONST_ENUMS=1` is set). */
   private isErasedConstEnum(stmt: ts.EnumDeclaration): boolean {
-    if (process.env.TSAOT_PRESERVE_CONST_ENUMS === "1") return false;
+    if (ENV.TSAOT_PRESERVE_CONST_ENUMS === "1") return false;
     if (this.program.getCompilerOptions().preserveConstEnums) return false;
     return (ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Const) !== 0;
   }
@@ -6580,7 +6629,7 @@ class Exporter {
     if (!t) return undefined;
     const schema = this.typedJsonSchema(t, node);
     if (schema === undefined) return undefined;
-    if (process.env.TSAOT_TYPED_JSON_LOG === "1") {
+    if (ENV.TSAOT_TYPED_JSON_LOG === "1") {
       const at = node.getSourceFile();
       const pos = at.getLineAndCharacterOfPosition(node.getStart());
       process.stderr.write(`[typed-json] ${path.basename(at.fileName)}:${pos.line + 1} ${this.checker.typeToString(t)} -> ${schema}\n`);
@@ -7276,7 +7325,7 @@ class Exporter {
    *  from then on (docs/closed_receivers_design.md, slice 2). */
   noteMethodEscape(ctx: FnCtx, node: ts.Node): void {
     // (TSAOT_METHOD_ESCAPES=0: the frozen emitter's IR, without the notes)
-    if (process.env.TSAOT_METHOD_ESCAPES === "0" || !this.classExtractor?.methodEscapes.has(node)) return;
+    if (ENV.TSAOT_METHOD_ESCAPES === "0" || !this.classExtractor?.methodEscapes.has(node)) return;
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "class.methodEscape", args: [] });
   }
   lowerExpr(ctx: FnCtx, node: ts.Expression, hint?: string): number {
@@ -7488,6 +7537,7 @@ class Exporter {
   }
   /** Where the program says of the numbers inside an object what nothing backs (docs/absent_numbers_design.md, "What is inside"):
    *  1, an array, a Map or a dictionary of numbers can hold anything; 2, an object's number property can. */
+  private comparedPairs = 0;
   looseContents(): number {
     if (this.untyped) return 0;
     const c = this.rawChecker, F = ts.TypeFlags;
@@ -7758,7 +7808,10 @@ class Exporter {
             if (c.isArrayType(f) || c.isTupleType(f) || f.symbol === m.symbol || (!isLib(f) && !isLib(m))) inF.forEach((e, k) => element(e, inM[Math.min(k, inM.length - 1)], keeps));
             else if ((inside(m) & 1) !== 0 && inF.some((e) => this.looseness(e) === 2)) found |= 1;
           }
-          for (const of of f.getCallSignatures()) for (const asked of m.getCallSignatures()) {
+          // (two of one declaration, `Handlers<A>` and `Handlers<B>`: each overload stands for its own. Each of fifty with each of
+          // fifty, for every method of a router, was 27 seconds and 4.7 GB of types made for it)
+          const [ours, asks] = [f.getCallSignatures(), m.getCallSignatures()], alike = ours.length > 1 && f.symbol === m.symbol && ours.length === asks.length;
+          for (const [k, of] of ours.entries()) for (const asked of alike ? [asks[k]] : asks) {
             // (what the program's function gets it may keep and change, whoever calls it)
             const theirs = of.declaration !== undefined && this.program.isSourceFileDefaultLibrary(of.declaration.getSourceFile());
             of.parameters.forEach((q, k) => { if (asked.parameters[k] !== undefined) passes(c.getTypeOfSymbol(asked.parameters[k]), c.getTypeOfSymbol(q), lend || !theirs, depth + 1); });
@@ -7939,7 +7992,7 @@ class Exporter {
       return this.looseness(c.getTypeAtLocation(f)) === 2 || c.getTypeAtLocation(f).symbol?.name === "Function" || (ts.isPropertyAccessExpression(f) && mutators.has(f.name.text));
     };
     // TSAOT_LOOSE_CONTENTS_LOG=1: what each place of the program adds to the answer
-    const log = process.env.TSAOT_LOOSE_CONTENTS_LOG === "1"; let names = 0;
+    const log = ENV.TSAOT_LOOSE_CONTENTS_LOG === "1"; let names = 0;
     type Said = [number, boolean, boolean, number, number, boolean, boolean, boolean];
     const said = (): Said => [found, wideView, wideStore, lentView, lentStore, namedStore, lentNames, dictionaryStore];
     const say = (s: Said): void => { [found, wideView, wideStore, lentView, lentStore, namedStore, lentNames, dictionaryStore] = s; };
@@ -8031,6 +8084,7 @@ class Exporter {
     if (wideNames.size > 0) for (const m of this.modules) if (!this.isGarnetFile(m)) spelled(m);
     const stored = (lentStore & 1) !== 0 || wideStore;
     if (log) console.error(`[loose] all: ${words(said())} | ${pairs} pairs | names=${[...unsure].map(([k, v]) => `${k}=${v}`).join(" ")}`);
+    this.comparedPairs = pairs;
     return found | ((wideView && stored) || ((lentView & 1) !== 0 && (stored || (lentNames && namedStore))) ? 1 : 0) | (lentView & lentStore & 2);
   }
   private mayHoldNumber(t: ts.Type): boolean {
@@ -8528,7 +8582,7 @@ class Exporter {
       let contiguous = true;
       for (const el of node.elements) if (ts.isSpreadElement(el)) contiguous = false;
       const holes = node.elements.some((el) => ts.isOmittedExpression(el));
-      if (contiguous && !holes && node.elements.length > 0 && process.env.TSAOT_ARRAY_LIT !== "0") {
+      if (contiguous && !holes && node.elements.length > 0 && ENV.TSAOT_ARRAY_LIT !== "0") {
         // The elements first (left to right, as before), then the array and its stores by index:
         // the emitter fuses `AllocArray; (Const i; StoreIndex)*` into one allocation filled from
         // the elements (emit_c.rs array_lits_for). Where the array is allocated is unobservable;
@@ -8825,7 +8879,7 @@ class Exporter {
           }
           return dst;
         }
-        if (process.env.TSAOT_LENGTH_LOG === "1") {
+        if (ENV.TSAOT_LENGTH_LOG === "1") {
           const sf = node.getSourceFile();
           const lc = sf.getLineAndCharacterOfPosition(node.getStart());
           let ty = "?";
@@ -10127,7 +10181,7 @@ class Exporter {
         // reading another binding of its module is called directly from a caller that holds the
         // module's record for other bindings (vue's `isIntegerKey` reading `isString`), where the
         // per-binding test made a closure at every call (docs/alloc_fast_path_design.md, "Calls to module-level const functions").
-        const unavailable = target && (process.env.TSAOT_SLOT_DIRECT === "0"
+        const unavailable = target && (ENV.TSAOT_SLOT_DIRECT === "0"
           ? this.sortedFreeVars(target as FnLike).some((s) =>
               !this.hasCaptured(ctx, s) && !this.moduleCellGlobal.has(s) &&
               !(this.valueBindings.has(s) && ctx.localOfSymbol.has(s)))
@@ -10311,7 +10365,7 @@ class Exporter {
         // obj's prototype chain (subclasses chain their protos to the parent).
         const obj = this.lowerExpr(ctx, node.left);
         const klass = this.lowerExpr(ctx, node.right);
-        if (this.sharedClassProto(rclass) && process.env.TSAOT_INSTANCEOF_CLASS !== "0") {
+        if (this.sharedClassProto(rclass) && ENV.TSAOT_INSTANCEOF_CLASS !== "0") {
           // A class declaration evaluated once has one prototype, the
           // registered one: no read of the class value's `prototype`.
           this.checkClassBindingInitialized(ctx, node.right, klass);
@@ -11350,7 +11404,7 @@ class Exporter {
    *  guards compare with it. TSAOT_SHARED_CLASS_PROTO=0 keeps the copies
    *  (the frozen emitter's IR). */
   sharedClassProto(classId: number): boolean {
-    return process.env.TSAOT_SHARED_CLASS_PROTO !== "0" && this.classEvaluatedOnce(classId);
+    return ENV.TSAOT_SHARED_CLASS_PROTO !== "0" && this.classEvaluatedOnce(classId);
   }
   /** A class whose declaration runs once (not inside a function, a loop or
    *  another class). */
@@ -11899,7 +11953,7 @@ class Exporter {
       if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer || p.name.text === "this") continue;
       if (!ts.isIdentifier(arg)) continue;
       const target = this.resolveCallbackTarget(this.symbolOf(arg), decl);
-      const dbg = process.env.TSAOT_SPECIALIZE_CALLBACKS_LOG === "2";
+      const dbg = ENV.TSAOT_SPECIALIZE_CALLBACKS_LOG === "2";
       if (!target) {
         if (dbg) {
           const s = this.symbolOf(arg);
@@ -11937,7 +11991,7 @@ class Exporter {
       this.callbackSubst = savedSubst;
       this.typeSubst = savedType;
     }
-    if (process.env.TSAOT_SPECIALIZE_CALLBACKS_LOG) console.error(`[cbspec] ${key} -> ${specId}`);
+    if (ENV.TSAOT_SPECIALIZE_CALLBACKS_LOG) console.error(`[cbspec] ${key} -> ${specId}`);
     return { func: specId, dropped };
   }
   /** The module-level function a callback argument names (through an active substitution). */
@@ -12034,7 +12088,7 @@ class Exporter {
     let callee: ts.Expression = node.expression;
     while (ts.isParenthesizedExpression(callee) || ts.isAsExpression(callee) || ts.isTypeAssertionExpression(callee) || ts.isNonNullExpression(callee)) callee = callee.expression;
     const fns = this.thisParamFunctions();
-    const dbg = process.env.TSAOT_NEW_GUARDS_LOG === "1";
+    const dbg = ENV.TSAOT_NEW_GUARDS_LOG === "1";
     if (fns.length === 0) { if (dbg) console.error(`[newguard] no this-param functions yet at ${node.getSourceFile().fileName}:${node.pos}`); return []; }
     if (ts.isIdentifier(callee)) {
       const s = this.symbolOf(callee);
@@ -12213,7 +12267,7 @@ class Exporter {
     for (const [, n] of top) covered += n;
     if (covered * 5 < have * 4) return 0;
     const slots = top.map((e) => e[0]);
-    if (process.env.TSAOT_STATIC_SLOTS_LOG === "1") {
+    if (ENV.TSAOT_STATIC_SLOTS_LOG === "1") {
       const k = `${key}@${slots.join(",")}`;
       this.staticSlotLog.set(k, (this.staticSlotLog.get(k) ?? 0) + 1);
     }
@@ -12367,7 +12421,7 @@ class Exporter {
     return out;
   }
   /** TSAOT_LITERAL_PRODUCERS=0: object literals are not producer layouts. */
-  private literalProducersEnabled = process.env.TSAOT_LITERAL_PRODUCERS !== "0";
+  private literalProducersEnabled = ENV.TSAOT_LITERAL_PRODUCERS !== "0";
   /** The key order of the object an object literal builds, when every property
    *  has a static name that is not an array index (no spread, computed key,
    *  accessor or `__proto__`): source order, a repeated key at its first
@@ -12660,14 +12714,14 @@ class Exporter {
     return found;
   }
   printStaticSlotLog(): void {
-    if (process.env.TSAOT_STATIC_SLOTS_LOG !== "1") return;
+    if (ENV.TSAOT_STATIC_SLOTS_LOG !== "1") return;
     const rows = [...this.staticSlotLog.entries()].sort((a, b) => b[1] - a[1]);
     let total = 0;
     for (const [, n] of rows) total += n;
     const producers = this.producerLayoutsCache ?? [];
     console.error(`[static-slots] ${total} hinted sites; ${producers.length} producers; constructors: ${(this.ctorLayouts ?? []).map((l) => `${l.sym.name}[${l.keys.join(",")}]`).join(" ")}`);
-    if (process.env.TSAOT_STATIC_SLOTS_LOG_PRODUCERS === "1") for (const p of producers) console.error(`[static-slots] producer ${p.name}: ${p.keys.join(",")}`);
-    const limit = Number(process.env.TSAOT_STATIC_SLOTS_LOG_ROWS ?? "60") || 60;
+    if (ENV.TSAOT_STATIC_SLOTS_LOG_PRODUCERS === "1") for (const p of producers) console.error(`[static-slots] producer ${p.name}: ${p.keys.join(",")}`);
+    const limit = Number(ENV.TSAOT_STATIC_SLOTS_LOG_ROWS ?? "60") || 60;
     for (const [k, n] of rows.slice(0, limit)) console.error(`[static-slots] ${n}\t${k}`);
   }
   /** The in-object capacity for the instances of a constructor function: the
@@ -12697,7 +12751,7 @@ class Exporter {
    *  producer layout, at most N in-object slots. Off by default: at 16 it cut the
    *  static misses but cost a tenth of the compiler's memory for no measurable
    *  time (the static probe reads external slots instead). */
-  ctorCapacityLimit = Math.max(0, Number(process.env.TSAOT_CTOR_CAPACITY ?? "0") || 0);
+  ctorCapacityLimit = Math.max(0, Number(ENV.TSAOT_CTOR_CAPACITY ?? "0") || 0);
   /** Attach a non-zero hint to a LoadField/StoreField. */
   private withSlots<T extends { kind: string }>(inst: T, slots: number): T {
     if (slots) (inst as unknown as { slots?: number }).slots = slots;
@@ -12764,7 +12818,7 @@ class Exporter {
       if (decls.length === 0) return;
       if (force || !rhs || valueUnsafe(rhs)) {
         for (const d of decls) this.unsafeFieldDecls.add(d);
-        if (process.env.TSAOT_DEBUG_FIELD_SAFETY) {
+        if (ENV.TSAOT_DEBUG_FIELD_SAFETY) {
           const sf = name.getSourceFile(); const pos = sf.getLineAndCharacterOfPosition(name.getStart());
           const owner = decls[0].parent && ts.isClassLike(decls[0].parent) ? (decls[0].parent.name?.text ?? "?") : (ts.isConstructorDeclaration(decls[0].parent) ? (decls[0].parent.parent as ts.ClassLikeDeclaration).name?.text ?? "?" : "?");
           console.error(`[field-safety] ${owner}.${name.getText()} unsafe at ${sf.fileName}:${pos.line + 1} ${force ? "(forced)" : rhs ? rhs.getText().slice(0, 60) : ""}`);
@@ -12778,7 +12832,7 @@ class Exporter {
       const d = classDeclOfType(t);
       if (d) {
         this.unsafeStoreClasses.add(d);
-        if (process.env.TSAOT_DEBUG_FIELD_SAFETY) console.error(`[field-safety] class ${(d as ts.ClassLikeDeclaration).name?.text ?? "?"} stored dynamically at ${obj.getSourceFile().fileName}:${obj.getSourceFile().getLineAndCharacterOfPosition(obj.getStart()).line + 1}`);
+        if (ENV.TSAOT_DEBUG_FIELD_SAFETY) console.error(`[field-safety] class ${(d as ts.ClassLikeDeclaration).name?.text ?? "?"} stored dynamically at ${obj.getSourceFile().fileName}:${obj.getSourceFile().getLineAndCharacterOfPosition(obj.getStart()).line + 1}`);
       }
     };
     const markVar = (name: ts.Identifier, force: boolean, rhs: ts.Expression | undefined) => {
@@ -12854,14 +12908,14 @@ class Exporter {
   /** Clones per original function (cap). */
   cbSpecCount = new Map<number, number>();
   maxCallbackSpecs = 16;
-  callbackSpecEnabled = process.env.TSAOT_SPECIALIZE_CALLBACKS !== "0";
+  callbackSpecEnabled = ENV.TSAOT_SPECIALIZE_CALLBACKS !== "0";
   /** Guarded direct construction (docs/guarded_construction_design.md): off
    *  under the oracle knob and in untyped mode (the candidates come from types). */
-  newGuardsEnabled = process.env.TSAOT_NEW_GUARDS !== "0" && process.env.TSAOT_UNTYPED !== "1";
+  newGuardsEnabled = ENV.TSAOT_NEW_GUARDS !== "0" && ENV.TSAOT_UNTYPED !== "1";
   thisParamFns: { sym: ts.Symbol; decl: ts.FunctionDeclaration; thisType: ts.Type; nparams: number }[] | undefined = undefined;
   /** Static slots (docs/static_slots_design.md): off under the oracle knob and
    *  in untyped mode (the predictions come from the receiver types). */
-  staticSlotsEnabled = process.env.TSAOT_STATIC_SLOTS !== "0" && process.env.TSAOT_UNTYPED !== "1";
+  staticSlotsEnabled = ENV.TSAOT_STATIC_SLOTS !== "0" && ENV.TSAOT_UNTYPED !== "1";
   ctorLayouts: { sym: ts.Symbol; thisType: ts.Type; keys: string[] }[] | undefined = undefined;
   ctorLayoutsStamp = -1;
   /** Receiver type id -> its candidate layouts (undefined: no prediction). */
@@ -15216,7 +15270,7 @@ class Exporter {
    *  ReadonlyArray. Classes are excluded (a class extending Array keeps the
    *  dynamic paths). */
   /** `TSAOT_MAP_INTERFACES=0`: interfaces extending Map/Set keep the dynamic dispatch. */
-  mapInterfaces = process.env.TSAOT_MAP_INTERFACES !== "0" && process.env.TSAOT_UNTYPED !== "1";
+  mapInterfaces = ENV.TSAOT_MAP_INTERFACES !== "0" && ENV.TSAOT_UNTYPED !== "1";
   /** A receiver typed as an interface whose base types reach Map/ReadonlyMap or
    *  Set/ReadonlySet (the compiler's `MultiMap<K, V> extends Map<K, V[]>`): its
    *  instances are Maps/Sets with extra typing, so a builtin member (`get`,
@@ -16784,7 +16838,7 @@ class Exporter {
    *  Shared by for-of and for-await. Uses fresh loop-var/result locals (nested-
    *  safe) and the "forof_gen" loop kind (continue advances in the cond). */
   /** `TSAOT_FOROF_CURSOR=0`: `for..of` over a Map/Set keeps the iterator protocol. */
-  forOfCursorEnabled = process.env.TSAOT_FOROF_CURSOR !== "0" && process.env.TSAOT_UNTYPED !== "1";
+  forOfCursorEnabled = ENV.TSAOT_FOROF_CURSOR !== "0" && ENV.TSAOT_UNTYPED !== "1";
   /** The collection a `for..of` can walk with a cursor: a Map (entries), a Set
    *  (values), or `keys()` / `values()` / `entries()` called on one with no
    *  arguments (docs/map_cursor_forof_design.md). */
@@ -16809,7 +16863,7 @@ class Exporter {
   /** `TSAOT_FOROF_DYNAMIC=0`: a `for..of` over a value of no known iterable
    *  type walks it as an array (the old lowering: 0 iterations for a Map, a
    *  Set, a generator, a string or a custom iterable held in an `any`). */
-  forOfDynamicEnabled = process.env.TSAOT_FOROF_DYNAMIC !== "0";
+  forOfDynamicEnabled = ENV.TSAOT_FOROF_DYNAMIC !== "0";
   /** `for..of` over a value whose iteration protocol is a run-time question
    *  (docs/array_iterators_design.md): `forof.open` gives an array (walked by
    *  index, no iterator object) or an iterator (GetIterator); `forof.next`
@@ -16894,7 +16948,7 @@ class Exporter {
   }
   /** `TSAOT_ARRAY_ITER_FOROF=0`: `for..of` over `arr.values()` / `keys()` /
    *  `entries()` iterates the builtin's result instead of the array itself. */
-  arrayIterForOfEnabled = process.env.TSAOT_ARRAY_ITER_FOROF !== "0" && process.env.TSAOT_UNTYPED !== "1";
+  arrayIterForOfEnabled = ENV.TSAOT_ARRAY_ITER_FOROF !== "0" && ENV.TSAOT_UNTYPED !== "1";
   /** The array a `for..of` walks for `values()` / `keys()` / `entries()` called
    *  with no arguments on a built-in array (docs/array_iterators_design.md). */
   arrayIteratorForOfTarget(expr: ts.Expression): { arr: ts.Expression; mode: "keys" | "values" | "entries" } | undefined {
@@ -17238,14 +17292,14 @@ class Exporter {
    *  the field at the class's struct offset; a receiver that is not an object
    *  takes the generic access (docs/receiver_class_hints_design.md). */
   private receiverClassHint(e: ts.Expression): number {
-    if (process.env.TSAOT_CLASS_HINTS === "0" || !this.strictTypeOptimizationProfile().enabled) return 0;
+    if (ENV.TSAOT_CLASS_HINTS === "0" || !this.strictTypeOptimizationProfile().enabled) return 0;
     let r = e;
     while (ts.isParenthesizedExpression(r)) r = r.expression;
     // A cast receiver (`(x as C).f`) is read as the cast's class: a wrong
     // downcast is caught by the emitted guard (a leaf's field tests the
     // prototype), and a reinterpretation across hierarchies (through `unknown`,
     // from an interface or an unrelated class) left the class unstable.
-    if ((ts.isAsExpression(r) || ts.isTypeAssertionExpression(r)) && process.env.TSAOT_CAST_HINTS === "0") return 0;
+    if ((ts.isAsExpression(r) || ts.isTypeAssertionExpression(r)) && ENV.TSAOT_CAST_HINTS === "0") return 0;
     try {
       let t = this.checker.getNonNullableType(this.checker.getTypeAtLocation(r));
       if (t.flags & ts.TypeFlags.TypeParameter) {
@@ -17288,7 +17342,7 @@ class Exporter {
    *  (e.g., `this` in a class field initializer or constructor parameter property). */
   private withKnownClassHint<T extends { kind: string }>(inst: T, classId: number | undefined): T {
     if (classId === undefined) return inst;
-    if (process.env.TSAOT_CLASS_HINTS === "0" || !this.strictTypeOptimizationProfile().enabled) return inst;
+    if (ENV.TSAOT_CLASS_HINTS === "0" || !this.strictTypeOptimizationProfile().enabled) return inst;
     const info = this.classInfos[classId];
     if (!info || !this.classNodeOfId.has(classId)) return inst;
     if (!info.stable && !this.classLayoutPreserved(classId)) return inst;
@@ -17299,7 +17353,7 @@ class Exporter {
   /** An unstable class whose instances keep the declared struct layout and prototype chain (the
    *  emitter's chain-preserving rule for class intervals): every reason is a static one. */
   private classLayoutPreserved(cid: number): boolean {
-    if (process.env.TSAOT_UNSTABLE_HINTS === "0") return false;
+    if (ENV.TSAOT_UNSTABLE_HINTS === "0") return false;
     const info = this.classInfos[cid];
     if (!info || !this.classNodeOfId.has(cid)) return false;
     return info.reasons.every((r) => r !== "prototype-assign" && !r.startsWith("extends-") && !r.startsWith("cyclic-extends"));
@@ -17313,7 +17367,7 @@ class Exporter {
    *  plain-object probe alone, which the typed compiler's sites need (the sized try on every inline
    *  miss cost it 1.3% of its instructions). `TSAOT_SIZED_SITES=0` marks no site. */
   private receiverAdmitsClassInstance(e: ts.Expression): boolean {
-    if (process.env.TSAOT_SIZED_SITES === "0" || !this.strictTypeOptimizationProfile().enabled) return false;
+    if (ENV.TSAOT_SIZED_SITES === "0" || !this.strictTypeOptimizationProfile().enabled) return false;
     let r = e;
     while (ts.isParenthesizedExpression(r)) r = r.expression;
     let t: ts.Type;
@@ -17330,7 +17384,7 @@ class Exporter {
    *  not assignable to an instantiation, and is simply not a candidate there).
    *  `TSAOT_SIZED_CANDS=0` records none. */
   private receiverCandidateClasses(e: ts.Expression): number[] {
-    if (process.env.TSAOT_SIZED_CANDS === "0") return [];
+    if (ENV.TSAOT_SIZED_CANDS === "0") return [];
     let r = e;
     while (ts.isParenthesizedExpression(r)) r = r.expression;
     let t: ts.Type;
@@ -17731,7 +17785,7 @@ class Exporter {
       if (sym && this.funcSymbols.has(sym) && !this.isScriptGlobalVarSymbol(sym, lhs.text)) {
         // Direct calls bind to the declaration; a rebinding would silently be
         // bypassed by them.
-        if (process.env.TSAOT_DEBUG_FNVALUE) {
+        if (ENV.TSAOT_DEBUG_FNVALUE) {
           console.error(`[fnvalue] assignment target '${lhs.text}' decls: ${(sym.declarations ?? []).map((d) => `${ts.SyntaxKind[d.kind]}@${d.getSourceFile().fileName}:${d.getSourceFile().getLineAndCharacterOfPosition(d.pos).line + 1}`).join(", ")}`);
         }
         this.unsupported(lhs, `assignment to the function declaration binding '${lhs.text}'`);
@@ -18886,7 +18940,7 @@ class Exporter {
     // missing cell and the body would read garbage.
     const methodLike = classId !== undefined;
     const frees = this.sortedFreeVars(node).filter((s) => !(methodLike && this.moduleCellGlobal.has(s)));
-    if (process.env.TSAOT_DEBUG_CELLS)
+    if (ENV.TSAOT_DEBUG_CELLS)
       console.error(`[closure] ${ctx.name}->${hint ?? fnId} self=${selfSym?.name}:${selfNeeded} captures=${frees.map((s) => `${s.name}:${s === selfSym}:${ctx.cellAccess.has(s)}`).join(",")}`);
     const captures = this.captureSlots(frees).map((slot) => {
       const cell = this.supplySlot(ctx, slot);
@@ -19437,7 +19491,7 @@ class Exporter {
       // else. No `matched`/`active` bookkeeping, so a 30-case dispatch costs
       // the compares up to its case instead of three passes over every clause.
       // TSAOT_SWITCH_CHAIN=0 keeps the matched/active form.
-      if (process.env.TSAOT_SWITCH_CHAIN !== "0") {
+      if (ENV.TSAOT_SWITCH_CHAIN !== "0") {
         type Group = { labels: ts.Expression[]; hasDefault: boolean; body: readonly ts.Statement[] };
         const groups: Group[] = [];
         let cur: Group = { labels: [], hasDefault: false, body: [] };
@@ -21142,7 +21196,7 @@ class Exporter {
     // class with a single struct field, so reads and writes of captured
     // variables compile to a direct field access instead of a cached property
     // lookup. TSAOT_TYPED_CELLS=0 keeps the plain-object cells (legacy IR).
-    if (process.env.TSAOT_TYPED_CELLS !== "0") {
+    if (ENV.TSAOT_TYPED_CELLS !== "0") {
       this.cellClassId = this.classInfos.length;
       this.classInfos.push({
         id: this.cellClassId, name: "__cell", ownMethods: [], ownFields: ["__value"], isInternalCtx: true,
@@ -21916,7 +21970,9 @@ class Exporter {
     this.sf = sf;
     for (const m of this.modules) this.preflightRuntimeSyntax(m);
     for (const m of this.modules) this.assignIds(m);
+    reportPhase("link");
     this.setupClasses(sf);
+    reportPhase("classes");
 
     // Bindings in module-level blocks and loop heads also belong to module
     // initialization. They can be captured even though they are not exports.
@@ -22197,10 +22253,13 @@ class Exporter {
     if (this.moduleInitNode) allFns.push(this.moduleInitNode as unknown as FnLike);
     for (const fn of this.lazyInitNodes.values()) allFns.push(fn as unknown as FnLike);
     this.computeAssignedBindings();
+    reportPhase("bindings");
     if (!this.untyped) this.computeForeignTypes();
+    reportPhase("foreign_types");
     this.contents = this.looseContents();
+    reportPhase("loose_contents", ` pairs=${this.comparedPairs}`);
     // (for a measurement, and for the test that the table of the ways sees one that is not looked for: scripts/fuzz/nan_routes.py)
-    if (process.env.TSAOT_LOOSE_CONTENTS === "0") { this.contents = 0; this.unsureProperties.clear(); }
+    if (ENV.TSAOT_LOOSE_CONTENTS === "0") { this.contents = 0; this.unsureProperties.clear(); }
     // can the program make a BigInt? It takes a literal or the name, in the program's own text
     const bigIntText = /\bBigInt|\bbigint\b|\b\d[\d_]*n\b|\b0[xXoObB][\da-fA-F_]+n\b/;
     this.usesBigInt = this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, bigIntText));
@@ -22255,7 +22314,7 @@ class Exporter {
     for (const s of [...this.cellBindings]) {
       if (this.valueCapturable(s)) { this.cellBindings.delete(s); this.valueBindings.add(s); }
     }
-    if (process.env.TSAOT_DEBUG_CELLS)
+    if (ENV.TSAOT_DEBUG_CELLS)
       console.error(`[cells] by value: [${[...this.valueBindings].map((s) => (s as { name?: string }).name ?? "?").join(",")}]`);
 
     // A NAMED (vtable) instance/static method or accessor that captures an
@@ -22370,6 +22429,7 @@ class Exporter {
     // and declare the scope record classes (the cell binding set is final here).
     this.buildCaptureRecords();
     this.computeFunctionValueUses();
+    reportPhase("captures");
 
     // lower top-level function declarations of EVERY module; nested ones lifted on demand
     for (const sf of this.modules) for (const stmt of sf.statements) {
@@ -22391,11 +22451,13 @@ class Exporter {
       this.lowerFunctionLike(this.functionValuesInitNode as unknown as FnLike, this.functionValuesInitId, false);
     }
 
+    reportPhase("functions");
     // Step C: lower __module_init (runs top-level statements; owns module cells).
     if (this.moduleInitNode && this.moduleInitId !== undefined) {
       this.lowerFunctionLike(this.moduleInitNode as unknown as FnLike, this.moduleInitId, false);
     }
     for (const fn of this.lazyInitNodes.values()) this.lowerFunctionLike(fn as unknown as FnLike, this.fnId.get(fn)!, false);
+    reportPhase("modules");
 
     // lift class method bodies. Static members (thisName === "") are lowered with a
     // plain-object `this` parameter (staticThis: the receiver "class object"/static
@@ -22416,6 +22478,7 @@ class Exporter {
       this.lowerStaticInit(si.classId, si.fnId, si.node);
     }
     this.drainPendingNested();
+    reportPhase("methods");
 
     this.buildClassesTable();
   }
@@ -22578,7 +22641,7 @@ class Exporter {
       libraryModules: this.modules.filter((m) => this.isGarnetFile(m)).map((m) => this.moduleId(m.fileName)),
       libraryInitLocals: this.libraryInitLocals,
       ...(this.typeProofs ? { classTypesProved: true } : {}),
-      closedReceivers: process.env.TSAOT_CLOSED_RECEIVERS === "0"
+      closedReceivers: ENV.TSAOT_CLOSED_RECEIVERS === "0"
         ? { closed: false, reasons: ["TSAOT_CLOSED_RECEIVERS=0"], count: 0 }
         : this.closedReceivers,
       // (present when the program calls Object.freeze: a program that does not is as it was)
@@ -22620,10 +22683,10 @@ function exportOne(program: ts.Program, input: string, progOut: string, labelOut
   ex.run(sf);
   const prog = ex.programJson();
   ex.printStaticSlotLog();
-  fs.writeFileSync(progOut, JSON.stringify(toWireProgram(prog), null, 2));
+  fs.writeFileSync(progOut, JSON.stringify(toWireProgram(prog)));
   fs.writeFileSync(labelOut, JSON.stringify(ex.labels, null, 2));
   const spansOut = labelOut.replace(/labels\.json$|\.json$/, "") + "sites.json";
-  fs.writeFileSync(spansOut, JSON.stringify(ex.siteSpans, null, 2));
+  fs.writeFileSync(spansOut, JSON.stringify(ex.siteSpans));
   return { ok: ex.unsupportedList.length === 0, nfns: prog.functions.length, unsupported: ex.unsupportedList };
 }
 
@@ -22640,7 +22703,7 @@ function batchMain(listPath: string, outDir: string, strictCompiler = false) {
   if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
   const opts: ts.CompilerOptions = baseCompilerOptions(strictCompiler);
   // (the library of the newest target: the batch's own has no `.at`, which is an `any` there)
-  if (process.env.TSAOT_BATCH_ESNEXT === "1") opts.target = ts.ScriptTarget.ESNext;
+  if (ENV.TSAOT_BATCH_ESNEXT === "1") opts.target = ts.ScriptTarget.ESNext;
   const libCache = new Map<string, ts.SourceFile | undefined>();
   const baseHost = ts.createCompilerHost(opts);
   const host: ts.CompilerHost = Object.assign({}, baseHost, {
@@ -22655,7 +22718,7 @@ function batchMain(listPath: string, outDir: string, strictCompiler = false) {
     try {
       let program = programWithJsxRuntime([e.input], opts, host, "module");
       if (typedByNodeTypes) program = programWithJsxRuntime([e.input], opts, withoutNodeTypes(opts, host), "module");
-      if (process.env.TSAOT_UNTYPED === "1") {
+      if (ENV.TSAOT_UNTYPED === "1") {
         // what the single-file path refuses in this mode: a syntax or an early error stops the compile
         const sf = program.getSourceFile(e.input);
         const early = sf ? [...program.getSyntacticDiagnostics(sf).filter(isSyntaxError), ...program.getSemanticDiagnostics(sf).filter(isEarlyError), ...declarationsInStatementPosition(sf)] : [];
@@ -22723,7 +22786,7 @@ function main() {
           fileName: input,   // a .tsx file parses JSX
           // test262's cases are JavaScript already: nothing to lower, nothing to drop. A fixture of what ES2020
           // output has no form for (private names, a field's define) asks for the same with `// @oracle esnext`.
-          compilerOptions: process.env.TSAOT_CONF_ORACLE_ESNEXT === "1" || src.startsWith("// @oracle esnext")
+          compilerOptions: ENV.TSAOT_CONF_ORACLE_ESNEXT === "1" || src.startsWith("// @oracle esnext")
             ? { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, verbatimModuleSyntax: true, useDefineForClassFields: true }
             : { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext, jsx: oracleJsxEmit(src) },
         }).outputText;
@@ -22814,7 +22877,8 @@ function main() {
   // NOT trust the unsound types — it compiles the whole program as `any` (all
   // type-driven optimization off, everything boxed), so it is safe to run even
   // when ill-typed (correct JS semantics, just slower).
-  const untyped = process.env.TSAOT_UNTYPED === "1";
+  const untyped = ENV.TSAOT_UNTYPED === "1";
+  reportPhase("parse");
   {
     const sources = (p: ts.Program) => p.getSourceFiles().filter((f) =>
       !f.isDeclarationFile &&
@@ -22874,19 +22938,22 @@ function main() {
       process.exit(2);
     }
   }
+  reportPhase("check");
   const ex = new Exporter(lowered, sourceMode);
   ex.run(sf);
   const prog = ex.programJson();
+  reportPhase("table");
   ex.printStaticSlotLog();
-  fs.writeFileSync(progOut ?? "program.json", JSON.stringify(toWireProgram(prog), null, 2));
+  fs.writeFileSync(progOut ?? "program.json", JSON.stringify(toWireProgram(prog)));
   fs.writeFileSync(labelOut ?? "labels.json", JSON.stringify(ex.labels, null, 2));
   const spansOut = (labelOut ?? "labels.json").replace(/labels\.json$|\.json$/, "") + "sites.json";
-  fs.writeFileSync(spansOut, JSON.stringify(ex.siteSpans, null, 2));
+  fs.writeFileSync(spansOut, JSON.stringify(ex.siteSpans));
+  reportPhase("write");
   console.error(`exported ${prog.functions.length} functions, ${ex.site} alloc sites, ${ex.bindingId.size} cell bindings`);
   if (ex.unsupportedList.length > 0) {
     console.error(`\n${ex.unsupportedList.length} UNSUPPORTED construct(s):`);
     for (const u of ex.unsupportedList) console.error(`  - ${u}`);
-    if (process.env.TSAOT_ALLOW_UNSUPPORTED !== "1") {
+    if (ENV.TSAOT_ALLOW_UNSUPPORTED !== "1") {
       console.error("\nRefusing to emit incomplete IR. Set TSAOT_ALLOW_UNSUPPORTED=1 to override.");
       process.exit(3);
     }

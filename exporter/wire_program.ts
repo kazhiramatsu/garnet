@@ -4,7 +4,9 @@ export function utf16Units(s: string): number[] {
   return units;
 }
 
+const wellFormed = (String.prototype as { isWellFormed?: (this: string) => boolean }).isWellFormed;
 export function hasUnpairedSurrogate(s: string): boolean {
+  if (wellFormed !== undefined) return !wellFormed.call(s);
   for (let i = 0; i < s.length; i++) {
     const cu = s.charCodeAt(i);
     if (cu >= 0xd800 && cu <= 0xdbff) {
@@ -22,17 +24,22 @@ export function hasUnpairedSurrogate(s: string): boolean {
 /** Normalize the plain IR tree without cloning unchanged arrays/objects. String
  * validation shares the conversion walk, so large programs need one traversal. */
 export function toWireProgram(prog: any): any {
-  const visit = (value: any, location: string): any => {
+  // (the keys on the way to the value that is looked at, for the message)
+  const at: (string | number)[] = [];
+  const visit = (value: any): any => {
     if (typeof value === "string") {
       if (hasUnpairedSurrogate(value))
-        throw new Error(`unpaired surrogate escaped Str16 conversion at ${location}`);
+        throw new Error(`unpaired surrogate escaped Str16 conversion at $${at.map((k) => (typeof k === "number" ? `[${k}]` : `.${k}`)).join("")}`);
       return value;
     }
     if (!value || typeof value !== "object") return value;
     if (Array.isArray(value)) {
       let out = value;
       for (let i = 0; i < value.length; i++) {
-        const item = visit(value[i], `${location}[${i}]`);
+        if (value[i] === null || (typeof value[i] !== "object" && typeof value[i] !== "string")) continue;
+        at.push(i);
+        const item = visit(value[i]);
+        at.pop();
         if (item !== value[i]) {
           if (out === value) out = value.slice();
           out[i] = item;
@@ -48,7 +55,10 @@ export function toWireProgram(prog: any): any {
       delete out.propName;
     }
     for (const key of Object.keys(out)) {
-      const item = visit(out[key], `${location}.${key}`);
+      if (out[key] === null || (typeof out[key] !== "object" && typeof out[key] !== "string")) continue;
+      at.push(key);
+      const item = visit(out[key]);
+      at.pop();
       if (item !== out[key]) {
         if (out === value) out = { ...value };
         out[key] = item;
@@ -64,5 +74,5 @@ export function toWireProgram(prog: any): any {
       fields[i] = { id: field.id, nameUnits: utf16Units(field.name), declaringType: field.declaringType };
     }
   }
-  return visit(fields === prog.fields ? prog : { ...prog, fields }, "$");
+  return visit(fields === prog.fields ? prog : { ...prog, fields });
 }
