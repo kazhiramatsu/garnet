@@ -107,22 +107,83 @@ impl Solver {
     fn captured_contents(&self, o: Obj) -> bool {
         phantoms_enabled() && matches!(o, Obj::ParamField(_, _) | Obj::ParamDeep(_, _))
     }
+    /// The least sets that satisfy the constraints. Every constraint only adds, so their order does not matter to the
+    /// result; the sweeps go through those whose inputs changed since they were last looked at (`seen`, `changed_at`).
     fn solve(&mut self, cs: &[C]) {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &c in cs {
-                match c {
-                    C::Addr(r, o) => changed |= self.pt.entry(r).or_default().insert(o),
-                    C::Copy(d, s) => {
-                        let s = self.pt_clone(s);
-                        changed |= union_into(self.pt.entry(d).or_default(), &s);
+        enum D {
+            Copy(usize, usize),
+            Load(usize, usize, usize),
+            Store(usize, usize, usize),
+            StoreObj(Obj, usize, usize),
+            StoreLit(usize, usize, Obj),
+        }
+        let (mut refs, mut keys) = (vec![Ref::Global], vec![FieldKey::Dynamic]);
+        for c in cs {
+            match *c {
+                C::Addr(r, _) => refs.push(r),
+                C::Copy(d, s) => refs.extend([d, s]),
+                C::Load(d, b, f) => { refs.extend([d, b]); keys.push(f) }
+                C::Store(b, f, s) => { refs.extend([b, s]); keys.push(f) }
+                C::StoreObj(_, f, s) => { refs.push(s); keys.push(f) }
+                C::StoreLit(b, f, _) => { refs.push(b); keys.push(f) }
+                C::AddrField(..) => {}
+            }
+        }
+        refs.sort_unstable();
+        refs.dedup();
+        keys.sort_unstable();
+        keys.dedup();
+        let at = |r: Ref| refs.binary_search(&r).unwrap();
+        let key = |f: FieldKey| keys.binary_search(&f).unwrap();
+        let (global, dynamic) = (at(Ref::Global), key(FieldKey::Dynamic));
+        let mut pt: Vec<BTreeSet<Obj>> = refs.iter().map(|r| self.pt.remove(r).unwrap_or_default()).collect();
+        let mut todo: Vec<(D, u32)> = Vec::with_capacity(cs.len());
+        for c in cs {
+            let d = match *c {
+                C::Addr(r, o) => { pt[at(r)].insert(o); continue }
+                C::AddrField(b, f, v) => { self.field.entry((b, f)).or_default().insert(v); continue }
+                C::Copy(d, s) => if d == s { continue } else { D::Copy(at(d), at(s)) },
+                C::Load(d, b, f) => D::Load(at(d), at(b), key(f)),
+                C::Store(b, f, s) => D::Store(at(b), key(f), at(s)),
+                C::StoreObj(o, f, s) => D::StoreObj(o, key(f), at(s)),
+                C::StoreLit(b, f, v) => D::StoreLit(at(b), key(f), v),
+            };
+            todo.push((d, 0));
+        }
+        let phantoms = phantoms_enabled();
+        // when a set, or what any object holds under a key, last grew; 0: it was empty and is
+        let mut clock: u32 = 1;
+        let mut pt_at: Vec<u32> = pt.iter().map(|s| u32::from(!s.is_empty())).collect();
+        let mut key_at: Vec<u32> = vec![1; keys.len()];
+        loop {
+            let before = clock;
+            for (c, seen) in &mut todo {
+                let input = match *c {
+                    D::Copy(_, s) | D::StoreObj(_, _, s) => pt_at[s],
+                    D::Load(_, b, f) => if pt_at[b] == 0 { 0 } else { pt_at[b].max(key_at[f]).max(key_at[dynamic]) },
+                    D::Store(b, _, s) => if pt_at[b] == 0 || pt_at[s] == 0 { 0 } else { pt_at[b].max(pt_at[s]) },
+                    D::StoreLit(b, _, _) => pt_at[b],
+                };
+                if input <= *seen {
+                    continue;
+                }
+                *seen = clock;
+                let mut grew = |at: &mut u32, grown: bool| {
+                    if grown {
+                        clock += 1;
+                        *at = clock;
                     }
-                    C::Load(d, b, f) => {
-                        let bases = self.pt_clone(b);
-                        let phantoms = phantoms_enabled();
+                };
+                match *c {
+                    D::Copy(d, s) => {
+                        let from = std::mem::take(&mut pt[s]);
+                        grew(&mut pt_at[d], union_into(&mut pt[d], &from));
+                        pt[s] = from;
+                    }
+                    D::Load(d, b, k) => {
+                        let f = keys[k];
                         let mut acc = BTreeSet::new();
-                        for o in &bases {
+                        for o in &pt[b] {
                             match *o {
                                 // Phantom param-field: loading a field of a parameter
                                 // object yields its caller-provided contents node.
@@ -150,39 +211,36 @@ impl Solver {
                                 }
                             }
                         }
-                        changed |= union_into(self.pt.entry(d).or_default(), &acc);
+                        grew(&mut pt_at[d], union_into(&mut pt[d], &acc));
                     }
-                    C::Store(b, f, s) => {
-                        let bases = self.pt_clone(b);
-                        let s = self.pt_clone(s);
+                    D::Store(b, k, s) => {
+                        let (bases, from) = (pt[b].clone(), pt[s].clone());
                         for o in &bases {
                             if self.captured_contents(*o) {
-                                changed |= union_into(self.pt.entry(Ref::Global).or_default(), &s);
-                                continue;
+                                grew(&mut pt_at[global], union_into(&mut pt[global], &from));
+                            } else {
+                                grew(&mut key_at[k], union_into(self.field.entry((*o, keys[k])).or_default(), &from));
                             }
-                            changed |= union_into(self.field.entry((*o, f)).or_default(), &s);
                         }
                     }
-                    C::StoreObj(o, f, s) => {
-                        let s = self.pt_clone(s);
-                        changed |= union_into(self.field.entry((o, f)).or_default(), &s);
-                    }
-                    C::StoreLit(b, f, v) => {
-                        let bases = self.pt_clone(b);
+                    D::StoreObj(o, k, s) => grew(&mut key_at[k], union_into(self.field.entry((o, keys[k])).or_default(), &pt[s])),
+                    D::StoreLit(b, k, v) => {
+                        let bases = pt[b].clone();
                         for o in &bases {
                             if self.captured_contents(*o) {
-                                changed |= self.pt.entry(Ref::Global).or_default().insert(v);
-                                continue;
+                                grew(&mut pt_at[global], pt[global].insert(v));
+                            } else {
+                                grew(&mut key_at[k], self.field.entry((*o, keys[k])).or_default().insert(v));
                             }
-                            changed |= self.field.entry((*o, f)).or_default().insert(v);
                         }
-                    }
-                    C::AddrField(b, f, v) => {
-                        changed |= self.field.entry((b, f)).or_default().insert(v);
                     }
                 }
             }
+            if clock == before {
+                break;
+            }
         }
+        self.pt.extend(refs.into_iter().zip(pt).filter(|(_, s)| !s.is_empty()));
     }
     /// The objects stored into any field of `o`. Fields are ordered by owner,
     /// then FieldKey: visit only this owner's adjacency list instead of
@@ -334,7 +392,7 @@ fn is_reflike(f: &Function, id: LocalId) -> bool {
 /// Recursively flatten Loop/If bodies into a flat instruction list so the
 /// flow-insensitive constraint builder sees every allocation/call. Pure codegen
 /// control-flow wrappers (Loop/If/Print) carry no escape constraints themselves.
-fn flatten_bodies(body: &[Inst], out: &mut Vec<Inst>) {
+fn flatten_bodies<'a>(body: &'a [Inst], out: &mut Vec<&'a Inst>) {
     for inst in body {
         match inst {
             Inst::Loop {
@@ -360,9 +418,9 @@ fn flatten_bodies(body: &[Inst], out: &mut Vec<Inst>) {
                 flatten_bodies(try_body, out);
                 flatten_bodies(catch_body, out);
                 flatten_bodies(finally_body, out);
-                out.push(inst.clone()); // keep the node so catch_var gets marked
+                out.push(inst); // keep the node so catch_var gets marked
             }
-            other => out.push(other.clone()),
+            other => out.push(other),
         }
     }
 }
@@ -487,9 +545,9 @@ fn build_constraints(f: &Function, summaries: &[Option<Summary>], facts: &Facts)
         }
     };
 
-    let mut flat: Vec<Inst> = Vec::new();
+    let mut flat: Vec<&Inst> = Vec::new();
     flatten_bodies(&f.body, &mut flat);
-    for inst in &flat {
+    for inst in flat {
         // Single-source SROA materialization escape (§3.4): operands that the
         // runtime reads as real heap objects must escape to the global sink.
         for m in op_forces_materialization(inst) {
@@ -969,7 +1027,7 @@ fn conservative_constraints(f: &Function, sites: &[SiteId]) -> Vec<C> {
         flatten_bodies(&f.body, &mut flat);
         flat
     } {
-        match inst {
+        match *inst {
             Inst::AllocObject { dst, site, .. }
             | Inst::AllocArray { dst, site, .. }
             | Inst::AllocClosure { dst, site, .. } => {
@@ -1168,6 +1226,12 @@ fn extract_summary(f: &Function, solver: &Solver, compact: bool) -> Summary {
         internal_global,
         compact,
     }
+}
+
+/// The sites that some container holds (the sets of the field map). Such an object can outlive an iteration though it does not
+/// escape the function: it gets no stack slot of an iteration's own.
+fn contained_sites(solver: &Solver) -> BTreeSet<u32> {
+    solver.field.values().flatten().filter_map(|o| if let Obj::Site(s) = o { Some(s.0) } else { None }).collect()
 }
 
 fn extract_escape(f: &Function, solver: &Solver, sites: &[SiteId]) -> Vec<SiteEscape> {
@@ -1421,7 +1485,8 @@ fn compact_nests() -> bool {
 }
 
 fn interproc_trace() -> bool {
-    std::env::var("TSAOT_INTERPROC_TRACE").map(|v| v == "1").unwrap_or(false)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TSAOT_INTERPROC_TRACE").is_ok_and(|v| v == "1"))
 }
 
 pub fn analyze_program(program: &Program) -> EscapeResult {
@@ -1450,12 +1515,20 @@ pub fn analyze_program(program: &Program) -> EscapeResult {
         .unwrap_or(0)
         .max(program.functions.len());
     let mut summaries: Vec<Option<Summary>> = vec![None; n];
+    // what the solve for a function's summary said of its sites: it stands where every summary that it read is the last one
+    let mut said: Vec<Option<(Vec<SiteEscape>, BTreeSet<u32>)>> = vec![None; n];
+    let mut settled = vec![false; n];
 
     for scc in &cg.order {
         if !cg.is_cyclic(scc) {
             let Some(&f) = by_id.get(&scc[0].0) else { continue };
-            let (solver, _) = solve(f, &summaries, &facts);
-            summaries[scc[0].0 as usize] = Some(extract_summary(f, &solver, false));
+            let id = scc[0].0 as usize;
+            let (solver, sites) = solve(f, &summaries, &facts);
+            summaries[id] = Some(extract_summary(f, &solver, false));
+            if cg.callees[id].iter().all(|g| settled[g.0 as usize] || !by_id.contains_key(&g.0)) {
+                said[id] = Some((extract_escape(f, &solver, &sites), contained_sites(&solver)));
+            }
+            settled[id] = true;
         } else if scc.len() > scc_summary_max_members() {
             // Already None; the constraint builder treats a callee without a
             // summary as unknown (every reference argument escapes), the
@@ -1464,6 +1537,9 @@ pub fn analyze_program(program: &Program) -> EscapeResult {
                 eprintln!("[interproc] nest of {} functions: skipped, no summaries", scc.len());
                 let ids: Vec<String> = scc.iter().map(|m| m.0.to_string()).collect();
                 eprintln!("[interproc] nest members: {}", ids.join(" "));
+            }
+            for m in scc {
+                settled[m.0 as usize] = true;
             }
         } else {
             for m in scc {
@@ -1575,6 +1651,9 @@ pub fn analyze_program(program: &Program) -> EscapeResult {
                     summaries[m.0 as usize] = None;
                 }
             }
+            for m in scc {
+                settled[m.0 as usize] = true;
+            }
             if interproc_trace() {
                 let mut hist: BTreeMap<usize, usize> = BTreeMap::new();
                 for v in solves_per.values() { *hist.entry(*v).or_default() += 1; }
@@ -1591,21 +1670,20 @@ pub fn analyze_program(program: &Program) -> EscapeResult {
         }
     }
 
-    let mut out = Vec::new();
-    let mut contained = std::collections::BTreeSet::new();
-    for f in &program.functions {
+    // the others once more, side by side: each reads the summaries and nothing of another's
+    let left: Vec<&Function> = program.functions.iter().filter(|f| said[f.id.0 as usize].is_none()).collect();
+    for (f, of) in left.iter().zip(crate::parallel::map(&left, |f| {
         let (solver, sites) = solve(f, &summaries, &facts);
-        // containment: field マップの値集合に現れる site は「何かのコンテナに
-        // 格納されて」いる。関数レベルでは NoEscape でも反復を跨いで生存し得る
-        // ため、codegen の per-iteration stack slot 判断から除外する材料になる。
-        for set in solver.field.values() {
-            for o in set {
-                if let Obj::Site(sid) = o {
-                    contained.insert(sid.0);
-                }
-            }
-        }
-        out.extend(extract_escape(f, &solver, &sites));
+        (extract_escape(f, &solver, &sites), contained_sites(&solver))
+    })) {
+        said[f.id.0 as usize] = Some(of);
+    }
+    let mut out = Vec::new();
+    let mut contained = BTreeSet::new();
+    for f in &program.functions {
+        let Some((sites, inside)) = said[f.id.0 as usize].take() else { continue };
+        out.extend(sites);
+        contained.extend(inside);
     }
     let pretenure_sites = pretenure_candidates(program, &out, &contained);
     EscapeResult {

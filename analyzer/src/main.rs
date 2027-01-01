@@ -16,6 +16,7 @@ mod devirt;
 mod emit_c;
 mod escape_ir;
 mod interproc;
+mod parallel;
 mod rx_native;
 mod soundness;
 mod sroa;
