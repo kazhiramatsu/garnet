@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Shared by native drivers so runtime and generated units use the same settings.
 . "$ROOT/scripts/lib/mimalloc_flags.sh" || return 1
+# Apple's clang splits cold code out of a function, and takes a whole function for cold when one unlikely test of it
+# leads straight to its return (`if (unlikely(!p)) return 0; return *p;`): 200 functions of the runtime, the collector's
+# and the allocation of an object among them, were compiled for size (docs/c_for_the_compiler_design.md).
+if [[ "$(uname -s)" == Darwin && "${TSAOT_SPLIT_COLD:-0}" != 1 && "$CC" != *split-cold-code* ]] &&
+   $CC -Xclang -fno-split-cold-code -x c -c /dev/null -o /dev/null 2>/dev/null; then
+  CC="$CC -Xclang -fno-split-cold-code"
+fi
 if [[ "${TSAOT_RT_OBJ_PTR:-1}" == 0 ]]; then
   CC="$CC -DTSAOT_RT_OBJ_PTR=0"
 fi

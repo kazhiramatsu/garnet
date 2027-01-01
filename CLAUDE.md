@@ -169,6 +169,12 @@ Rust in §315; selfhost is kept as a performance metric).
   line is `TS_RT_SLOW_CALL` (`preserve_most`: every declaration must carry it, the convention is part of
   the call); a guard's failing side is written `TS_RT_UNLIKELY`. A returning call left in a hot function,
   taken or not, puts its live values in callee-saved registers that every call of the function saves.
+- **Look at what the C compiler made of a hot runtime function, not only at its source.** Apple clang took 200 functions of
+  the runtime for cold, the collector and the allocation of objects among them, and compiled them for size
+  (Session 382, `docs/c_for_the_compiler_design.md` "Apple clang's cold functions"). `minsize` in its LLVM IR says so.
+- **A cache placed by bits of a shape's number depends on how many shapes were made before.** Two more properties on the
+  global object moved the numbers of a program's layouts, two of a site's four fell on one entry, and the site took 12.7%
+  more instructions (Session 382, `docs/property_pic_design.md`). Measure such a cache with the numbers shifted.
 - **The module initialization's frame is under everything.** A build in units cuts it into chunks
   (`docs/startup_design.md`); when the split gives up it stays one function compiled at `-O0`, whose
   30 K locals the conservative stack scan then walks at every collection of every process (tsc-ts: 2.4%

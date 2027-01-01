@@ -161,6 +161,15 @@ measurement of the same options, in Session 352 and again in the morning of this
 builds that shared a ThinLTO cache: the cache's key has no LLVM option in it, and the second build of
 each pair was handed the first one's objects. The script now names the cache by the options.)
 
+## Apple clang's cold functions
+
+Apple clang 21 splits cold code out of a function, and takes a whole function for cold when one unlikely test of it leads
+straight to its return (`if (TS_RT_UNLIKELY(!p)) return 0; return *p;`): it compiles all of it for size. Some 200
+functions of the runtime were, among them `ts_gc_collect`, `ts_new_object_impl` and `ts_array_len`. Since Session 382
+`scripts/lib/runtime_flags.sh` passes `-Xclang -fno-split-cold-code` where the compiler takes it
+(`-mllvm -hot-cold-split=false` changes nothing; `TSAOT_SPLIT_COLD=1` leaves the splitting on). Programs are 4 to 6%
+smaller and take 0.7 to 1.6% fewer instructions, `gc_churn_kernel` 5.8% fewer cycles. gcc on Linux does not do this.
+
 ## Tried and not kept
 
 - **Hot/cold splitting under ThinLTO** (`-Wl,-mllvm,-hot-cold-split=true`; Apple clang runs the pass
