@@ -21423,6 +21423,7 @@ struct FunctionMemo {
     base: usize,
     local_class: Vec<Option<BTreeMap<u32, u32>>>,
     unboxed: Vec<Vec<(BTreeMap<u32, u32>, BTreeSet<u32>)>>,
+    numbers: Vec<Option<std::rc::Rc<NumShape>>>,
 }
 thread_local! {
     static FUNCTION_MEMO: std::cell::RefCell<Option<FunctionMemo>> = const { std::cell::RefCell::new(None) };
@@ -21431,7 +21432,7 @@ struct FunctionMemoScope<'a>(std::marker::PhantomData<&'a Program>);
 impl<'a> FunctionMemoScope<'a> {
     fn of(program: &'a Program) -> Self {
         let n = program.functions.len();
-        let memo = FunctionMemo { base: program.functions.as_ptr() as usize, local_class: vec![None; n], unboxed: vec![Vec::new(); n] };
+        let memo = FunctionMemo { base: program.functions.as_ptr() as usize, local_class: vec![None; n], unboxed: vec![Vec::new(); n], numbers: vec![None; n] };
         FUNCTION_MEMO.with(|m| *m.borrow_mut() = Some(memo));
         FunctionMemoScope(std::marker::PhantomData)
     }
@@ -25649,39 +25650,74 @@ fn defined_outside(f: &Function) -> BTreeSet<u32> {
     out
 }
 
-fn infer_numeric_analysis(
-    f: &Function,
-    unboxed: &BTreeSet<u32>,
-    param_facts: &BTreeMap<u32, NumFact>,
-    return_facts: &BTreeMap<u32, NumFact>,
-    int32_loads: &BTreeMap<usize, u8>,
-) -> NumericAnalysis {
+/// What the numeric analysis reads off a function's instructions, whatever is known of its parameters, of the fields and of
+/// the functions that it calls: made once, and kept for the functions of the program that is being emitted (`FunctionMemo`).
+/// Its rounds ask the same functions dozens of times. A local is a small number here, its place in `ids`.
+struct NumShape {
+    ids: Vec<u32>,
+    /// the parameters and what a `catch` binds
+    outside: Vec<u32>,
+    /// the instructions that define a local, in the order of the body
+    ops: Vec<(u32, NumOp)>,
+    /// the operations that read a local, by local: `users[starts[x]..starts[x + 1]]`
+    starts: Vec<u32>,
+    users: Vec<u32>,
+    /// None: no instruction defines it; else whether each that does gives an int32 (or copies)
+    int32_def: Vec<Option<bool>>,
+    copies: BTreeMap<u32, Vec<u32>>,
+    /// what the uses of a product or of a negation ask for its negative zero not to be seen
+    negzero: BTreeMap<u32, NegZero>,
+}
+/// None: some use could see it. Else the locals that have to hold an int32 by definition.
+type NegZero = Option<Vec<u32>>;
+enum NumOp {
+    Fixed(NumFact),
+    Copy(u32),
+    Neg(u32),
+    Bin(NumBin, u32, u32),
+    /// a field's load, by the instruction's address (`int32_field_loads`)
+    Load(usize),
+    /// what it calls, what it gives
+    Call(Vec<u32>, Vec<u32>),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum NumBin {
+    And,
+    Or,
+    Shr,
+    Ushr,
+    Add,
+    Sub { holds: bool },
+    Mul,
+    Rem,
+}
+
+fn num_shape(f: &Function) -> std::rc::Rc<NumShape> {
+    memo_of(f, |m, i| m.numbers[i].clone(), || std::rc::Rc::new(num_shape_of(f)), |m, i, made| m.numbers[i] = Some(made.clone()))
+}
+fn num_shape_of(f: &Function) -> NumShape {
     let body = &f.body[..];
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(body, &mut flat);
     let outside = defined_outside(f);
-    // the functions that return an integer at every call (`INT_RETURNS`); in a wide body a call of a
-    // function with a wide entry enters that one, whose returns are what any argument gives
-    let proven_all = INT_RETURNS.read().unwrap();
-    let proven_wide: BTreeSet<u32>;
-    let proven_returns: &BTreeSet<u32> = if wide_body() {
-        let wide = wide_funcs();
-        proven_wide = proven_all.iter().copied().filter(|g| !wide.contains(g)).collect();
-        &proven_wide
-    } else {
-        &proven_all
-    };
-    let proven_i32_all = INT32_RETURNS.read().unwrap();
-    let proven_i32_wide: BTreeSet<u32>;
-    let proven_int32_returns: &BTreeSet<u32> = if wide_body() {
-        let wide = wide_funcs();
-        proven_i32_wide = proven_i32_all.iter().copied().filter(|g| !wide.contains(g)).collect();
-        &proven_i32_wide
-    } else {
-        &proven_i32_all
-    };
     let mut loop_nonneg_subs = BTreeSet::new();
     collect_loop_nonneg_subs(body, &mut loop_nonneg_subs);
+    let dead_undef = dead_undef_consts(body);
+    let mut ids: Vec<u32> = outside.iter().copied().collect();
+    for inst in &flat {
+        ids.extend(inst_def_local(inst));
+        match inst {
+            Inst::Copy { src, .. } => ids.push(src.0),
+            Inst::UnOp { operand, .. } => ids.push(operand.0),
+            Inst::BinOp { lhs, rhs, .. } => ids.extend([lhs.0, rhs.0]),
+            Inst::Call { recv, args, .. } => ids.extend(recv.iter().chain(args.iter()).map(|a| a.0)),
+            _ => {}
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let at = |id: u32| ids.binary_search(&id).unwrap() as u32;
+
     // the instructions defining each local (a local defined only by bitwise operators holds an
     // int32 and is never -0), for the negative-zero rule of `*`
     // a local is int32 by definition when each of its definitions is a bitwise operator, `~`,
@@ -25689,15 +25725,24 @@ fn infer_numeric_analysis(
     // copies: an accumulator `let isum = 0; ... isum = (isum + p) | 0` qualifies). One pass
     // over the definitions, then a worklist over the copy edges: a scan of the body per local
     // and round was quadratic, minutes on a module initializer of 70k instructions.
-    let mut def_ok: BTreeMap<u32, bool> = BTreeMap::new();
-    let mut copy_users: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut int32_def: Vec<Option<bool>> = vec![None; ids.len()];
+    let mut copies: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    // the integer constants of the body (operands of the rule below)
+    let mut int_consts: BTreeMap<u32, i64> = BTreeMap::new();
     for inst in &flat {
         let (x, ok) = match inst {
             Inst::BinOp { dst, op, .. } => (dst.0, is_bitwise_op(op)),
             Inst::UnOp { dst, op, .. } => (dst.0, op == "~"),
-            Inst::Const { dst, value } => (dst.0, matches!(value, ConstVal::Num { value } if value.fract() == 0.0 && *value >= -2147483648.0 && *value <= 2147483647.0)),
+            Inst::Const { dst, value } => {
+                if let ConstVal::Num { value } = value {
+                    if value.fract() == 0.0 && value.abs() < 9007199254740992.0 {
+                        int_consts.insert(dst.0, *value as i64);
+                    }
+                }
+                (dst.0, matches!(value, ConstVal::Num { value } if value.fract() == 0.0 && *value >= -2147483648.0 && *value <= 2147483647.0))
+            }
             Inst::Copy { dst, src } => {
-                copy_users.entry(src.0).or_default().push(dst.0);
+                copies.entry(src.0).or_default().push(dst.0);
                 (dst.0, true)
             }
             other => match inst_def_local(other) {
@@ -25705,227 +25750,391 @@ fn infer_numeric_analysis(
                 None => continue,
             },
         };
-        *def_ok.entry(x).or_insert(true) &= ok;
+        let d = &mut int32_def[at(x) as usize];
+        *d = Some(d.unwrap_or(true) && ok);
     }
-    for x in &outside {
-        let int32 = param_facts.get(x).and_then(range_of).map_or(false, |(min, max)| min >= i32::MIN as i64 && max <= i32::MAX as i64);
-        if !int32 {
-            def_ok.insert(*x, false);
-        }
-    }
-    let mut int32_by_definition: BTreeSet<u32> = def_ok.iter().filter(|(_, ok)| **ok).map(|(x, _)| *x).collect();
-    retain_proven_copies(&mut int32_by_definition, &copy_users);
+
     // Whether every use of `x` absorbs a negative zero: a bitwise operand (ToInt32(-0) is 0), a
     // comparison, or `x + c`, `c + x` and `c - x` with an int32-by-definition local or an integer
     // constant `c` (never -0 itself, so the result is +0 where both are zero). `x - c` is -0 for
     // x = -0 and c = 0: only a constant other than 0 absorbs there. A copy, a store, a return, a
     // call argument or any other use could observe the sign, so the value stays a double.
-    let negzero_absorbed = |x: u32, consts: &BTreeMap<u32, i64>| -> bool {
-        let mut any = false;
+    let asked: BTreeSet<u32> = flat
+        .iter()
+        .filter_map(|i| match i {
+            Inst::BinOp { dst, op, .. } if op == "*" => Some(dst.0),
+            Inst::UnOp { dst, op, .. } if op == "-" => Some(dst.0),
+            _ => None,
+        })
+        .collect();
+    let mut uses: BTreeMap<u32, NegZero> = BTreeMap::new();
+    if !asked.is_empty() {
         for inst in &flat {
             match inst {
-                Inst::BinOp { lhs, rhs, op, .. } if lhs.0 == x || rhs.0 == x => {
-                    any = true;
-                    let other = if lhs.0 == x { rhs.0 } else { lhs.0 };
-                    if is_bitwise_op(op) || matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==") {
-                        continue;
+                Inst::BinOp { lhs, rhs, op, .. } => {
+                    for x in if lhs == rhs { vec![lhs.0] } else { vec![lhs.0, rhs.0] } {
+                        if !asked.contains(&x) {
+                            continue;
+                        }
+                        let of = uses.entry(x).or_insert_with(|| Some(Vec::new()));
+                        let other = if lhs.0 == x { rhs.0 } else { lhs.0 };
+                        if is_bitwise_op(op) || matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==") {
+                            continue;
+                        }
+                        if op == "-" && int_consts.get(&other).is_some_and(|c| *c != 0) {
+                            continue;
+                        }
+                        if other != x && (op == "+" || (op == "-" && rhs.0 == x)) {
+                            if !int_consts.contains_key(&other) {
+                                if let Some(of) = of {
+                                    of.push(at(other));
+                                }
+                            }
+                            continue;
+                        }
+                        *of = None;
                     }
-                    if other != x && (op == "+" || (op == "-" && rhs.0 == x)) && (int32_by_definition.contains(&other) || consts.contains_key(&other)) {
-                        continue;
-                    }
-                    if op == "-" && consts.get(&other).map_or(false, |c| *c != 0) {
-                        continue;
-                    }
-                    return false;
                 }
-                Inst::UnOp { operand, op, .. } if operand.0 == x => { any = true; if op != "~" { return false; } }
+                Inst::UnOp { operand, op, .. } => {
+                    if asked.contains(&operand.0) {
+                        let of = uses.entry(operand.0).or_insert_with(|| Some(Vec::new()));
+                        if op != "~" {
+                            *of = None;
+                        }
+                    }
+                }
                 // the containers' children are in `flat` themselves
                 Inst::Loop { .. } | Inst::If { .. } | Inst::TryCatch { .. } => {}
                 other => {
-                    let one: BTreeSet<u32> = std::iter::once(x).collect();
-                    if inst_uses_any(other, &one) { return false; }
-                }
-            }
-        }
-        any
-    };
-    // the integer constants of the body (operands of the rule above)
-    let mut int_consts: BTreeMap<u32, i64> = BTreeMap::new();
-    for inst in &flat {
-        if let Inst::Const { dst, value: ConstVal::Num { value } } = inst {
-            if value.fract() == 0.0 && value.abs() < 9007199254740992.0 { int_consts.insert(dst.0, *value as i64); }
-        }
-    }
-
-    // a parameter without a fact, and what a `catch` binds, hold a value of which nothing is known: a definition in the
-    // body is one more value of theirs, not the only one (`if (x < 0) x = 0; return x + 1` was an integer's sum)
-    let mut facts: BTreeMap<u32, NumFact> = param_facts.clone();
-    for x in &outside {
-        facts.entry(*x).or_insert_with(NumFact::unknown);
-    }
-    let get = |facts: &BTreeMap<u32, NumFact>, id: u32| -> NumFact {
-        facts.get(&id).cloned().unwrap_or_else(NumFact::unknown)
-    };
-    let merge = |facts: &mut BTreeMap<u32, NumFact>, id: u32, nf: NumFact| -> bool {
-        let next = if let Some(old) = facts.get(&id) {
-            old.join(&nf)
-        } else {
-            nf
-        };
-        if facts.get(&id) != Some(&next) {
-            facts.insert(id, next);
-            true
-        } else {
-            false
-        }
-    };
-
-    // Keep the existing forward-sweep order, but revisit only definitions whose
-    // inputs changed. Range widening in a small loop can otherwise force every
-    // unrelated module initializer through thousands of full scans.
-    let mut users: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (index, inst) in flat.iter().enumerate() {
-        match inst {
-            Inst::Copy { src, .. } => users.entry(src.0).or_default().push(index),
-            Inst::UnOp { operand, .. } => users.entry(operand.0).or_default().push(index),
-            Inst::BinOp { lhs, rhs, .. } => {
-                users.entry(lhs.0).or_default().push(index);
-                if lhs != rhs {
-                    users.entry(rhs.0).or_default().push(index);
-                }
-            }
-            Inst::Call { dst: Some(_), recv, args, .. } => {
-                for a in recv.iter().chain(args.iter()) {
-                    users.entry(a.0).or_default().push(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    let dead_undef = dead_undef_consts(body);
-    let mut dirty = InstructionWorklist::new(flat.len(), true);
-    let mut next_sweep = InstructionWorklist::new(flat.len(), false);
-    // A loop's counter (`i = i + 1`) widens its range by a step a sweep, and ends where its width passes what is kept
-    // (`NUMFACT_RANGE_MAX_WIDTH`), 4,096 sweeps later: two fifths of what a large program's emission took. What still
-    // grows after this many sweeps goes there at once; its bucket is the one the steps would have come to.
-    const GROWING_SWEEPS: u32 = 32;
-    let mut sweep = 0u32;
-    while !dirty.is_empty() {
-        sweep += 1;
-        while let Some(index) = dirty.pop_first() {
-            let inst = flat[index];
-            let def: Option<(u32, NumFact)> = match inst {
-                Inst::Const { dst, value } => {
-                    if matches!(value, ConstVal::Undef)
-                        && dead_undef.contains(&(inst as *const Inst as usize))
-                    {
-                        None
-                    } else {
-                        let f = match value {
-                            ConstVal::Num { value } => safe_i64_num(*value)
-                                .map(NumFact::int_const)
-                                .unwrap_or_else(NumFact::unknown),
-                            ConstVal::Bool { value } => NumFact::int_const(if *value { 1 } else { 0 }),
-                            ConstVal::NegZero | ConstVal::NaN | ConstVal::PosInf | ConstVal::NegInf => {
-                                NumFact::unknown()
+                    if inst_uses_any(other, &asked) {
+                        for &x in &asked {
+                            if inst_uses_any(other, &std::iter::once(x).collect()) {
+                                uses.insert(x, None);
                             }
-                            _ => NumFact::unknown(),
-                        };
-                        Some((dst.0, f))
+                        }
                     }
                 }
-                Inst::Copy { dst, src } => Some((dst.0, get(&facts, src.0))),
-                Inst::UnOp { dst, op, operand } => {
-                    let a = get(&facts, operand.0);
-                    let f = match op.as_str() {
-                        "!" | "nullish" | "isundef" => NumFact::bool_value(),
-                        "~" => NumFact::int32_value(),
-                        "+" => a,
-                        "-" => {
-                            if let Some(c) = a.const_i64 {
-                                if c == 0 {
-                                    NumFact::unknown()
-                                } else {
-                                    checked_safe_i64(-(c as i128))
-                                        .map(NumFact::int_const)
-                                        .unwrap_or_else(NumFact::unknown)
-                                }
-                            } else if a.i64_safe && (!a.maybe_zero || negzero_absorbed(dst.0, &int_consts)) {
-                                let (min_i64, max_i64) = range_of(&a)
-                                    .and_then(|(min, max)| {
-                                        checked_range(-(max as i128), -(min as i128))
-                                    })
-                                    .map(|nf| (nf.min_i64, nf.max_i64))
-                                    .unwrap_or((None, None));
-                                NumFact {
-                                    i64_safe: true,
-                                    nonneg: false,
-                                    maybe_zero: a.maybe_zero,
-                                    const_i64: None,
-                                    min_i64,
-                                    max_i64,
-                                }
-                            } else {
-                                NumFact::unknown()
-                            }
-                        }
-                        _ => NumFact::unknown(),
-                    };
-                    Some((dst.0, f))
+            }
+        }
+    }
+    let negzero = uses.into_iter().map(|(x, of)| (at(x), of)).collect();
+
+    let mut ops: Vec<(u32, NumOp)> = Vec::new();
+    let mut reads: Vec<(u32, u32)> = Vec::new();
+    for inst in &flat {
+        let inst: &Inst = inst;
+        let n = ops.len() as u32;
+        let fixed = |f: NumFact| NumOp::Fixed(f);
+        let (dst, op) = match inst {
+            Inst::Const { dst, value } => {
+                if matches!(value, ConstVal::Undef) && dead_undef.contains(&(inst as *const Inst as usize)) {
+                    continue;
                 }
-                Inst::BinOp { dst, op, lhs, rhs } => {
-                    let l = get(&facts, lhs.0);
-                    let r = get(&facts, rhs.0);
-                    let f = match op.as_str() {
-                        "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" => {
-                            NumFact::bool_value()
-                        }
-                        // the bitwise operators give an int32; where the operator itself bounds
-                        // the result the range is kept (a product of two bounded values can then
-                        // stay an integer): `& c` with a non-negative constant mask is [0, c],
-                        // `>> k` is [-2^(31-k), 2^(31-k) - 1] and `>>> k` is [0, 2^(32-k) - 1] for
-                        // a constant shift in 1..31, and `x | 0` keeps a range of x that lies
-                        // within int32 (ToInt32 is the identity on it)
-                        // (every bitwise result is an int32: the range is explicit, so the int32
-                        // storage of locals (int32_narrow_locals) sees it)
-                        "&" => {
-                            let mask = l.const_i64.filter(|c| (0..=0x7fff_ffff).contains(c)).or_else(|| r.const_i64.filter(|c| (0..=0x7fff_ffff).contains(c)));
-                            match mask {
-                                Some(c) => NumFact::range(0, c),
-                                None => NumFact::range(-2147483648, 2147483647),
+                let f = match value {
+                    ConstVal::Num { value } => safe_i64_num(*value).map(NumFact::int_const).unwrap_or_else(NumFact::unknown),
+                    ConstVal::Bool { value } => NumFact::int_const(if *value { 1 } else { 0 }),
+                    _ => NumFact::unknown(),
+                };
+                (dst, fixed(f))
+            }
+            Inst::Copy { dst, src } => {
+                reads.push((at(src.0), n));
+                (dst, NumOp::Copy(at(src.0)))
+            }
+            Inst::UnOp { dst, op, operand } => (
+                dst,
+                match op.as_str() {
+                    "!" | "nullish" | "isundef" => fixed(NumFact::bool_value()),
+                    "~" => fixed(NumFact::int32_value()),
+                    "+" | "-" => {
+                        reads.push((at(operand.0), n));
+                        if op == "+" { NumOp::Copy(at(operand.0)) } else { NumOp::Neg(at(operand.0)) }
+                    }
+                    _ => fixed(NumFact::unknown()),
+                },
+            ),
+            Inst::BinOp { dst, op, lhs, rhs } => {
+                // (every bitwise result is an int32: the range is explicit, so the int32
+                // storage of locals (int32_narrow_locals) sees it)
+                let of = match op.as_str() {
+                    "&" => Ok(NumBin::And),
+                    "|" => Ok(NumBin::Or),
+                    ">>" => Ok(NumBin::Shr),
+                    ">>>" => Ok(NumBin::Ushr),
+                    "+" => Ok(NumBin::Add),
+                    "-" => Ok(NumBin::Sub { holds: loop_nonneg_subs.contains(&(inst as *const Inst as usize)) }),
+                    "*" => Ok(NumBin::Mul),
+                    "%" => Ok(NumBin::Rem),
+                    "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" => Err(NumFact::bool_value()),
+                    "^" | "<<" => Err(NumFact::range(-2147483648, 2147483647)),
+                    _ => Err(NumFact::unknown()),
+                };
+                (
+                    dst,
+                    match of {
+                        Ok(of) => {
+                            reads.push((at(lhs.0), n));
+                            if lhs != rhs {
+                                reads.push((at(rhs.0), n));
                             }
+                            NumOp::Bin(of, at(lhs.0), at(rhs.0))
                         }
-                        "|" => {
-                            let kept = if l.const_i64 == Some(0) { range_of(&r) } else if r.const_i64 == Some(0) { range_of(&l) } else { None };
-                            match kept {
-                                Some((lo, hi)) if lo >= -2147483648 && hi <= 2147483647 => NumFact::range(lo, hi),
-                                _ => NumFact::range(-2147483648, 2147483647),
-                            }
-                        }
-                        ">>" => match r.const_i64 {
-                            Some(k) if (1..=31).contains(&k) => NumFact::range(-(1i64 << (31 - k)), (1i64 << (31 - k)) - 1),
-                            _ => NumFact::range(-2147483648, 2147483647),
-                        },
-                        ">>>" => match r.const_i64 {
-                            Some(k) if (1..=31).contains(&k) => NumFact::range(0, (1i64 << (32 - k)) - 1),
-                            _ => NumFact::range(0, 4294967295),
-                        },
-                        "^" | "<<" => NumFact::range(-2147483648, 2147483647),
-                        "+" => {
-                            if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
-                                checked_safe_i64(a as i128 + b as i128)
+                        Err(f) => fixed(f),
+                    },
+                )
+            }
+            Inst::ArrayLen { dst, .. } | Inst::StringLen { dst, .. } | Inst::GenericLen { dst, .. } => (dst, fixed(NumFact::nonnegative_i64_value())),
+            Inst::LoadField { dst, .. } => (dst, NumOp::Load(inst as *const Inst as usize)),
+            Inst::LoadElem { dst, .. }
+            | Inst::LoadGlobal { dst, .. }
+            | Inst::LoadIndex { dst, .. }
+            | Inst::HasField { dst, .. }
+            | Inst::HasFieldDynamic { dst, .. }
+            | Inst::LoadFieldDynamic { dst, .. }
+            | Inst::DeleteField { dst: Some(dst), .. }
+            | Inst::ArraySlice { dst, .. }
+            | Inst::ObjectRest { dst, .. }
+            | Inst::ObjectCopyProps { dst, .. }
+            | Inst::ConstructResult { dst, .. }
+            | Inst::LoadClassProto { dst, .. }
+            | Inst::GetProto { dst, .. }
+            | Inst::NewMap { dst }
+            | Inst::NewSet { dst } => (dst, fixed(NumFact::unknown())),
+            // (`call_return_fact`: the `_i64` entry's fact where every argument is an integer, a
+            // function's proven integer return at every call)
+            Inst::Call { dst: Some(dst), callee, recv, args, .. } => {
+                let funcs = match callee {
+                    CalleeRef::Direct { func } => vec![func.0],
+                    CalleeRef::Set { funcs } => funcs.iter().map(|g| g.0).collect(),
+                    _ => Vec::new(),
+                };
+                if funcs.is_empty() {
+                    (dst, fixed(NumFact::unknown()))
+                } else {
+                    let given: Vec<u32> = recv.iter().chain(args.iter()).map(|a| at(a.0)).collect();
+                    reads.extend(given.iter().map(|a| (*a, n)));
+                    (dst, NumOp::Call(funcs, given))
+                }
+            }
+            Inst::CallBuiltin { dst: Some(dst), builtin, .. } => (
+                dst,
+                fixed(match builtin.as_str() {
+                    // An out-of-range index produces NaN, even when its
+                    // static TypeScript type is number.
+                    "string.charCodeAt" => NumFact::unknown(),
+                    "string.indexOf" | "string.lastIndexOf" => NumFact::i64_value(),
+                    b if is_raw_bool_builtin(b) => NumFact::range(0, 1),
+                    _ => NumFact::unknown(),
+                }),
+            ),
+            Inst::CallBuiltinStatic { dst: Some(dst), builtin, .. } => (
+                dst,
+                fixed(match builtin.as_str() {
+                    "json.num.len" | "json.string.len" => NumFact::nonnegative_i64_value(),
+                    "math.imul" if imul_inline_enabled() => NumFact::int32_value(),
+                    // an element of an integer array, as a number: within [-2^31, 2^32)
+                    // (a BigInt array's is no number, a float array is a TypeError)
+                    "atomics.load" | "atomics.add" | "atomics.sub" | "atomics.and" | "atomics.or" | "atomics.xor"
+                    | "atomics.exchange" | "atomics.compareExchange" => NumFact::i64_value(),
+                    b if is_raw_bool_static_builtin(b) => NumFact::range(0, 1),
+                    _ => NumFact::unknown(),
+                }),
+            ),
+            Inst::CallSpread { dst: Some(dst), .. }
+            | Inst::Yield { dst: Some(dst), .. }
+            | Inst::Await { dst: Some(dst), .. }
+            | Inst::SetProto { dst: Some(dst), .. } => (dst, fixed(NumFact::unknown())),
+            _ => continue,
+        };
+        ops.push((at(dst.0), op));
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    let mut starts = vec![0u32; ids.len() + 1];
+    for (x, _) in &reads {
+        starts[*x as usize + 1] += 1;
+    }
+    for i in 0..ids.len() {
+        starts[i + 1] += starts[i];
+    }
+    let users = reads.into_iter().map(|(_, n)| n).collect();
+    let outside = outside.into_iter().map(at).collect();
+    NumShape { outside, ops, starts, users, int32_def, copies, negzero, ids }
+}
+
+impl NumShape {
+    /// The locals that hold an int32 by definition, where these are the facts of the parameters.
+    fn int32_by_definition(&self, param_facts: &BTreeMap<u32, NumFact>) -> BTreeSet<u32> {
+        let mut def = self.int32_def.clone();
+        for &x in &self.outside {
+            let int32 = param_facts.get(&self.ids[x as usize]).and_then(range_of).is_some_and(|(min, max)| min >= i32::MIN as i64 && max <= i32::MAX as i64);
+            if !int32 {
+                def[x as usize] = Some(false);
+            }
+        }
+        let mut out: BTreeSet<u32> = def.iter().zip(&self.ids).filter(|(ok, _)| **ok == Some(true)).map(|(_, x)| *x).collect();
+        retain_proven_copies(&mut out, &self.copies);
+        out
+    }
+
+    /// What is known of each local's number, by its place in `ids`. None: nothing defines it.
+    fn facts(
+        &self,
+        param_facts: &BTreeMap<u32, NumFact>,
+        return_facts: &BTreeMap<u32, NumFact>,
+        int32_loads: &BTreeMap<usize, u8>,
+    ) -> Vec<Option<NumFact>> {
+        // the functions that return an integer at every call (`INT_RETURNS`); in a wide body a call of a
+        // function with a wide entry enters that one, whose returns are what any argument gives
+        let (proven_all, proven_i32_all) = (INT_RETURNS.read().unwrap(), INT32_RETURNS.read().unwrap());
+        let (proven_wide, proven_i32_wide): (BTreeSet<u32>, BTreeSet<u32>);
+        let (proven_returns, proven_int32_returns): (&BTreeSet<u32>, &BTreeSet<u32>) = if wide_body() {
+            let wide = wide_funcs();
+            proven_wide = proven_all.iter().copied().filter(|g| !wide.contains(g)).collect();
+            proven_i32_wide = proven_i32_all.iter().copied().filter(|g| !wide.contains(g)).collect();
+            (&proven_wide, &proven_i32_wide)
+        } else {
+            (&proven_all, &proven_i32_all)
+        };
+        let int32_defs = std::cell::OnceCell::new();
+        let negzero_absorbed = |x: u32| -> bool {
+            self.negzero.get(&x).is_some_and(|of| {
+                of.as_ref().is_some_and(|of| {
+                    of.iter().all(|o| int32_defs.get_or_init(|| self.int32_by_definition(param_facts)).contains(&self.ids[*o as usize]))
+                })
+            })
+        };
+        // a parameter without a fact, and what a `catch` binds, hold a value of which nothing is known: a definition in the
+        // body is one more value of theirs, not the only one (`if (x < 0) x = 0; return x + 1` was an integer's sum)
+        let mut facts: Vec<Option<NumFact>> = vec![None; self.ids.len()];
+        for (x, f) in param_facts {
+            if let Ok(x) = self.ids.binary_search(x) {
+                facts[x] = Some(f.clone());
+            }
+        }
+        for &x in &self.outside {
+            facts[x as usize].get_or_insert_with(NumFact::unknown);
+        }
+        // Keep the existing forward-sweep order, but revisit only definitions whose
+        // inputs changed. Range widening in a small loop can otherwise force every
+        // unrelated module initializer through thousands of full scans.
+        let mut dirty = InstructionWorklist::new(self.ops.len(), true);
+        let mut next_sweep = InstructionWorklist::new(self.ops.len(), false);
+        // A loop's counter (`i = i + 1`) widens its range by a step a sweep, and ends where its width passes what is kept
+        // (`NUMFACT_RANGE_MAX_WIDTH`), 4,096 sweeps later: two fifths of what a large program's emission took. What still
+        // grows after this many sweeps goes there at once; its bucket is the one the steps would have come to.
+        const GROWING_SWEEPS: u32 = 32;
+        let mut sweep = 0u32;
+        while !dirty.is_empty() {
+            sweep += 1;
+            while let Some(index) = dirty.pop_first() {
+                let (dst, op) = &self.ops[index];
+                let dst = *dst;
+                let get = |id: u32| facts[id as usize].clone().unwrap_or_else(NumFact::unknown);
+                let mut nf: NumFact = match op {
+                    NumOp::Fixed(f) => f.clone(),
+                    NumOp::Copy(src) => get(*src),
+                    NumOp::Neg(operand) => {
+                        let a = get(*operand);
+                        if let Some(c) = a.const_i64 {
+                            if c == 0 {
+                                NumFact::unknown()
+                            } else {
+                                checked_safe_i64(-(c as i128))
                                     .map(NumFact::int_const)
                                     .unwrap_or_else(NumFact::unknown)
-                            } else if l.i64_safe && r.i64_safe {
-                                if let (Some((lmin, lmax)), Some((rmin, rmax))) =
-                                    (range_of(&l), range_of(&r))
-                                {
-                                    checked_range_or_bucket(
-                                        lmin as i128 + rmin as i128,
-                                        lmax as i128 + rmax as i128,
-                                    )
-                                    .unwrap_or_else(|| {
-                                        if l.wide() || r.wide() { return NumFact::unknown(); }
+                            }
+                        } else if a.i64_safe && (!a.maybe_zero || negzero_absorbed(dst)) {
+                            let (min_i64, max_i64) = range_of(&a)
+                                .and_then(|(min, max)| {
+                                    checked_range(-(max as i128), -(min as i128))
+                                })
+                                .map(|nf| (nf.min_i64, nf.max_i64))
+                                .unwrap_or((None, None));
+                            NumFact {
+                                i64_safe: true,
+                                nonneg: false,
+                                maybe_zero: a.maybe_zero,
+                                const_i64: None,
+                                min_i64,
+                                max_i64,
+                            }
+                        } else {
+                            NumFact::unknown()
+                        }
+                    }
+                    NumOp::Load(at) => match int32_loads.get(at) {
+                        // an int32 slot (kind 2) or a store-proven integer slot (kind 3)
+                        Some(3) => NumFact::integer_value(),
+                        Some(_) => NumFact::int32_value(),
+                        None => NumFact::unknown(),
+                    },
+                    NumOp::Call(funcs, given) => {
+                        let args_int = given.iter().all(|a| facts[*a as usize].as_ref().is_some_and(|f| f.i64_safe));
+                        funcs
+                            .iter()
+                            .map(|g| call_return_fact(*g, args_int, return_facts, proven_returns, proven_int32_returns))
+                            .reduce(|a, b| a.join(&b))
+                            .unwrap_or_else(NumFact::unknown)
+                    }
+                    NumOp::Bin(op, l, r) => {
+                        let (l, r) = (get(*l), get(*r));
+                        match *op {
+                            // the bitwise operators give an int32; where the operator itself bounds
+                            // the result the range is kept (a product of two bounded values can then
+                            // stay an integer): `& c` with a non-negative constant mask is [0, c],
+                            // `>> k` is [-2^(31-k), 2^(31-k) - 1] and `>>> k` is [0, 2^(32-k) - 1] for
+                            // a constant shift in 1..31, and `x | 0` keeps a range of x that lies
+                            // within int32 (ToInt32 is the identity on it)
+                            NumBin::And => {
+                                let mask = l.const_i64.filter(|c| (0..=0x7fff_ffff).contains(c)).or_else(|| r.const_i64.filter(|c| (0..=0x7fff_ffff).contains(c)));
+                                match mask {
+                                    Some(c) => NumFact::range(0, c),
+                                    None => NumFact::range(-2147483648, 2147483647),
+                                }
+                            }
+                            NumBin::Or => {
+                                let kept = if l.const_i64 == Some(0) { range_of(&r) } else if r.const_i64 == Some(0) { range_of(&l) } else { None };
+                                match kept {
+                                    Some((lo, hi)) if lo >= -2147483648 && hi <= 2147483647 => NumFact::range(lo, hi),
+                                    _ => NumFact::range(-2147483648, 2147483647),
+                                }
+                            }
+                            NumBin::Shr => match r.const_i64 {
+                                Some(k) if (1..=31).contains(&k) => NumFact::range(-(1i64 << (31 - k)), (1i64 << (31 - k)) - 1),
+                                _ => NumFact::range(-2147483648, 2147483647),
+                            },
+                            NumBin::Ushr => match r.const_i64 {
+                                Some(k) if (1..=31).contains(&k) => NumFact::range(0, (1i64 << (32 - k)) - 1),
+                                _ => NumFact::range(0, 4294967295),
+                            },
+                            NumBin::Add => {
+                                if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
+                                    checked_safe_i64(a as i128 + b as i128)
+                                        .map(NumFact::int_const)
+                                        .unwrap_or_else(NumFact::unknown)
+                                } else if l.i64_safe && r.i64_safe {
+                                    if let (Some((lmin, lmax)), Some((rmin, rmax))) =
+                                        (range_of(&l), range_of(&r))
+                                    {
+                                        checked_range_or_bucket(
+                                            lmin as i128 + rmin as i128,
+                                            lmax as i128 + rmax as i128,
+                                        )
+                                        .unwrap_or_else(|| {
+                                            if l.wide() || r.wide() { return NumFact::unknown(); }
+                                            NumFact {
+                                                i64_safe: true,
+                                                nonneg: l.nonneg && r.nonneg,
+                                                maybe_zero: l.maybe_zero && r.maybe_zero,
+                                                const_i64: None,
+                                                min_i64: None,
+                                                max_i64: None,
+                                            }
+                                        })
+                                    } else if l.wide() || r.wide() {
+                                        NumFact::unknown()
+                                    } else {
                                         NumFact {
                                             i64_safe: true,
                                             nonneg: l.nonneg && r.nonneg,
@@ -25934,40 +26143,39 @@ fn infer_numeric_analysis(
                                             min_i64: None,
                                             max_i64: None,
                                         }
-                                    })
-                                } else if l.wide() || r.wide() {
-                                    NumFact::unknown()
-                                } else {
-                                    NumFact {
-                                        i64_safe: true,
-                                        nonneg: l.nonneg && r.nonneg,
-                                        maybe_zero: l.maybe_zero && r.maybe_zero,
-                                        const_i64: None,
-                                        min_i64: None,
-                                        max_i64: None,
                                     }
+                                } else {
+                                    NumFact::unknown()
                                 }
-                            } else {
-                                NumFact::unknown()
                             }
-                        }
-                        "-" => {
-                            let holds = loop_nonneg_subs.contains(&(inst as *const Inst as usize));
-                            if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
-                                checked_safe_i64(a as i128 - b as i128)
-                                    .map(NumFact::int_const)
-                                    .unwrap_or_else(NumFact::unknown)
-                            } else if l.i64_safe && r.i64_safe {
-                                if let (Some((lmin, lmax)), Some((rmin, rmax))) =
-                                    (range_of(&l), range_of(&r))
-                                {
-                                    // the loop's condition cuts the range at 0 (two ranges know nothing of each
-                                    // other: `n - i` of [0, n] each is [-n, n])
-                                    let max = lmax as i128 - rmin as i128;
-                                    let min = lmin as i128 - rmax as i128;
-                                    checked_range_or_bucket(if holds && max >= 0 { min.max(0) } else { min }, max)
-                                    .unwrap_or_else(|| {
-                                        if l.wide() || r.wide() { return NumFact::unknown(); }
+                            NumBin::Sub { holds } => {
+                                if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
+                                    checked_safe_i64(a as i128 - b as i128)
+                                        .map(NumFact::int_const)
+                                        .unwrap_or_else(NumFact::unknown)
+                                } else if l.i64_safe && r.i64_safe {
+                                    if let (Some((lmin, lmax)), Some((rmin, rmax))) =
+                                        (range_of(&l), range_of(&r))
+                                    {
+                                        // the loop's condition cuts the range at 0 (two ranges know nothing of each
+                                        // other: `n - i` of [0, n] each is [-n, n])
+                                        let max = lmax as i128 - rmin as i128;
+                                        let min = lmin as i128 - rmax as i128;
+                                        checked_range_or_bucket(if holds && max >= 0 { min.max(0) } else { min }, max)
+                                        .unwrap_or_else(|| {
+                                            if l.wide() || r.wide() { return NumFact::unknown(); }
+                                            NumFact {
+                                                i64_safe: true,
+                                                nonneg: holds,
+                                                maybe_zero: true,
+                                                const_i64: None,
+                                                min_i64: None,
+                                                max_i64: None,
+                                            }
+                                        })
+                                    } else if l.wide() || r.wide() {
+                                        NumFact::unknown()
+                                    } else {
                                         NumFact {
                                             i64_safe: true,
                                             nonneg: holds,
@@ -25976,222 +26184,113 @@ fn infer_numeric_analysis(
                                             min_i64: None,
                                             max_i64: None,
                                         }
-                                    })
-                                } else if l.wide() || r.wide() {
-                                    NumFact::unknown()
-                                } else {
-                                    NumFact {
-                                        i64_safe: true,
-                                        nonneg: holds,
-                                        maybe_zero: true,
-                                        const_i64: None,
-                                        min_i64: None,
-                                        max_i64: None,
                                     }
-                                }
-                            } else {
-                                NumFact::unknown()
-                            }
-                        }
-                        "*" => {
-                            if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
-                                if (a == 0 && b < 0) || (b == 0 && a < 0) {
-                                    NumFact::unknown()
                                 } else {
-                                    checked_safe_i64(a as i128 * b as i128)
-                                        .map(NumFact::int_const)
-                                        .unwrap_or_else(NumFact::unknown)
+                                    NumFact::unknown()
                                 }
-                            } else if l.i64_safe
-                                && r.i64_safe
-                                && (((!l.maybe_zero || r.nonneg) && (!r.maybe_zero || l.nonneg))
-                                    || negzero_absorbed(dst.0, &int_consts))
-                            {
-                                if let (Some((lmin, lmax)), Some((rmin, rmax))) =
-                                    (range_of(&l), range_of(&r))
+                            }
+                            NumBin::Mul => {
+                                if let (Some(a), Some(b)) = (l.const_i64, r.const_i64) {
+                                    if (a == 0 && b < 0) || (b == 0 && a < 0) {
+                                        NumFact::unknown()
+                                    } else {
+                                        checked_safe_i64(a as i128 * b as i128)
+                                            .map(NumFact::int_const)
+                                            .unwrap_or_else(NumFact::unknown)
+                                    }
+                                } else if l.i64_safe
+                                    && r.i64_safe
+                                    && (((!l.maybe_zero || r.nonneg) && (!r.maybe_zero || l.nonneg))
+                                        || negzero_absorbed(dst))
                                 {
-                                    let vals = [
-                                        lmin as i128 * rmin as i128,
-                                        lmin as i128 * rmax as i128,
-                                        lmax as i128 * rmin as i128,
-                                        lmax as i128 * rmax as i128,
-                                    ];
-                                    let min = *vals.iter().min().unwrap();
-                                    let max = *vals.iter().max().unwrap();
-                                    // Multiplication is i64-safe ONLY when the product
-                                    // provably stays within ±2^53. Unlike +/-, a product of
-                                    // two unbounded i64-safe values can reach ~2^106 and wrap
-                                    // a long long (2^63) into garbage — JS (double) would
-                                    // instead lose precision / go to Infinity. The width
-                                    // limit only governs how precisely we keep the range, NOT
-                                    // safety: a provably-±2^53 product stays i64 even when its
-                                    // range is too wide to track (e.g. `(i%1000)*((n-i)%1000)`
-                                    // → [0, 998001]), so hot integer kernels keep the fast
-                                    // path. Only an unprovable / >2^53 product drops to double.
-                                    if checked_safe_i64(min).is_some()
-                                        && checked_safe_i64(max).is_some()
+                                    if let (Some((lmin, lmax)), Some((rmin, rmax))) =
+                                        (range_of(&l), range_of(&r))
                                     {
-                                        checked_range(min, max).unwrap_or_else(|| NumFact {
-                                            i64_safe: true,
-                                            nonneg: l.nonneg && r.nonneg,
-                                            maybe_zero: l.maybe_zero || r.maybe_zero,
-                                            const_i64: None,
-                                            min_i64: None,
-                                            max_i64: None,
-                                        })
+                                        let vals = [
+                                            lmin as i128 * rmin as i128,
+                                            lmin as i128 * rmax as i128,
+                                            lmax as i128 * rmin as i128,
+                                            lmax as i128 * rmax as i128,
+                                        ];
+                                        let min = *vals.iter().min().unwrap();
+                                        let max = *vals.iter().max().unwrap();
+                                        // Multiplication is i64-safe ONLY when the product
+                                        // provably stays within ±2^53. Unlike +/-, a product of
+                                        // two unbounded i64-safe values can reach ~2^106 and wrap
+                                        // a long long (2^63) into garbage — JS (double) would
+                                        // instead lose precision / go to Infinity. The width
+                                        // limit only governs how precisely we keep the range, NOT
+                                        // safety: a provably-±2^53 product stays i64 even when its
+                                        // range is too wide to track (e.g. `(i%1000)*((n-i)%1000)`
+                                        // → [0, 998001]), so hot integer kernels keep the fast
+                                        // path. Only an unprovable / >2^53 product drops to double.
+                                        if checked_safe_i64(min).is_some()
+                                            && checked_safe_i64(max).is_some()
+                                        {
+                                            checked_range(min, max).unwrap_or_else(|| NumFact {
+                                                i64_safe: true,
+                                                nonneg: l.nonneg && r.nonneg,
+                                                maybe_zero: l.maybe_zero || r.maybe_zero,
+                                                const_i64: None,
+                                                min_i64: None,
+                                                max_i64: None,
+                                            })
+                                        } else {
+                                            NumFact::unknown()
+                                        }
                                     } else {
                                         NumFact::unknown()
                                     }
                                 } else {
                                     NumFact::unknown()
                                 }
-                            } else {
-                                NumFact::unknown()
                             }
-                        }
-                        "%" => {
-                            if let Some(b) = r.const_i64 {
-                                if b != 0 && l.i64_safe && l.nonneg {
-                                    if let Some(a) = l.const_i64 {
-                                        NumFact::int_const(a % b)
+                            NumBin::Rem => {
+                                if let Some(b) = r.const_i64 {
+                                    if b != 0 && l.i64_safe && l.nonneg {
+                                        if let Some(a) = l.const_i64 {
+                                            NumFact::int_const(a % b)
+                                        } else {
+                                            // a wide one in its bucket: `(h * 31 + c) % 1000007` stays an integer, its
+                                            // product being far below 2^53
+                                            let max = b.abs().saturating_sub(1);
+                                            checked_range_or_bucket(0, max as i128).unwrap_or_else(NumFact::nonnegative_i64_value)
+                                        }
                                     } else {
-                                        // a wide one in its bucket: `(h * 31 + c) % 1000007` stays an integer, its
-                                        // product being far below 2^53
-                                        let max = b.abs().saturating_sub(1);
-                                        checked_range_or_bucket(0, max as i128).unwrap_or_else(NumFact::nonnegative_i64_value)
+                                        NumFact::unknown()
                                     }
-                                } else {
-                                    NumFact::unknown()
-                                }
-                            } else if l.i64_safe && l.nonneg && r.i64_safe && !r.maybe_zero {
-                                if let Some((rmin, rmax)) = range_of(&r) {
-                                    let max_abs = (rmin as i128).abs().max((rmax as i128).abs());
-                                    checked_range(0, max_abs.saturating_sub(1)).unwrap_or_else(
-                                        || NumFact {
+                                } else if l.i64_safe && l.nonneg && r.i64_safe && !r.maybe_zero {
+                                    if let Some((rmin, rmax)) = range_of(&r) {
+                                        let max_abs = (rmin as i128).abs().max((rmax as i128).abs());
+                                        checked_range(0, max_abs.saturating_sub(1)).unwrap_or_else(
+                                            || NumFact {
+                                                i64_safe: true,
+                                                nonneg: true,
+                                                maybe_zero: true,
+                                                const_i64: None,
+                                                min_i64: None,
+                                                max_i64: None,
+                                            },
+                                        )
+                                    } else {
+                                        NumFact {
                                             i64_safe: true,
                                             nonneg: true,
                                             maybe_zero: true,
                                             const_i64: None,
                                             min_i64: None,
                                             max_i64: None,
-                                        },
-                                    )
-                                } else {
-                                    NumFact {
-                                        i64_safe: true,
-                                        nonneg: true,
-                                        maybe_zero: true,
-                                        const_i64: None,
-                                        min_i64: None,
-                                        max_i64: None,
+                                        }
                                     }
+                                } else {
+                                    NumFact::unknown()
                                 }
-                            } else {
-                                NumFact::unknown()
                             }
                         }
-                        _ => NumFact::unknown(),
-                    };
-                    Some((dst.0, f))
-                }
-                Inst::ArrayLen { dst, .. }
-                | Inst::StringLen { dst, .. }
-                | Inst::GenericLen { dst, .. } => Some((dst.0, NumFact::nonnegative_i64_value())),
-                Inst::LoadField { dst, .. } if int32_loads.contains_key(&(inst as *const Inst as usize)) => {
-                    // an int32 slot (kind 2) or a store-proven integer slot (kind 3)
-                    let kind = int32_loads[&(inst as *const Inst as usize)];
-                    Some((dst.0, if kind == 3 { NumFact::integer_value() } else { NumFact::int32_value() }))
-                }
-                Inst::LoadField { dst, .. }
-                | Inst::LoadElem { dst, .. }
-                | Inst::LoadGlobal { dst, .. }
-                | Inst::LoadIndex { dst, .. }
-                | Inst::HasField { dst, .. }
-                | Inst::HasFieldDynamic { dst, .. }
-                | Inst::LoadFieldDynamic { dst, .. }
-                | Inst::DeleteField { dst: Some(dst), .. }
-                | Inst::ArraySlice { dst, .. }
-                | Inst::ObjectRest { dst, .. }
-                | Inst::ObjectCopyProps { dst, .. }
-                | Inst::ConstructResult { dst, .. }
-                | Inst::LoadClassProto { dst, .. }
-                | Inst::GetProto { dst, .. }
-                | Inst::NewMap { dst }
-                | Inst::NewSet { dst } => Some((dst.0, NumFact::unknown())),
-                // (`call_return_fact`: the `_i64` entry's fact where every argument is an integer, a
-                // function's proven integer return at every call)
-                Inst::Call {
-                    dst: Some(d),
-                    callee: CalleeRef::Direct { func },
-                    recv,
-                    args,
-                    ..
-                } => {
-                    let args_int = recv.iter().chain(args.iter()).all(|a| get(&facts, a.0).i64_safe);
-                    Some((d.0, call_return_fact(func.0, args_int, return_facts, proven_returns, proven_int32_returns)))
-                }
-                Inst::Call {
-                    dst: Some(d),
-                    callee: CalleeRef::Set { funcs },
-                    recv,
-                    args,
-                    ..
-                } => {
-                    let args_int = recv.iter().chain(args.iter()).all(|a| get(&facts, a.0).i64_safe);
-                    let mut it = funcs.iter();
-                    let f = if let Some(first) = it.next() {
-                        let mut acc = call_return_fact(first.0, args_int, return_facts, proven_returns, proven_int32_returns);
-                        for func in it {
-                            acc = acc.join(&call_return_fact(func.0, args_int, return_facts, proven_returns, proven_int32_returns));
-                        }
-                        acc
-                    } else {
-                        NumFact::unknown()
-                    };
-                    Some((d.0, f))
-                }
-                Inst::CallBuiltin {
-                    dst: Some(d),
-                    builtin,
-                    ..
-                } => {
-                    let f = match builtin.as_str() {
-                        // An out-of-range index produces NaN, even when its
-                        // static TypeScript type is number.
-                        "string.charCodeAt" => NumFact::unknown(),
-                        "string.indexOf" | "string.lastIndexOf" => NumFact::i64_value(),
-                        b if is_raw_bool_builtin(b) => NumFact::range(0, 1),
-                        _ => NumFact::unknown(),
-                    };
-                    Some((d.0, f))
-                }
-                Inst::CallBuiltinStatic {
-                    dst: Some(d),
-                    builtin,
-                    ..
-                } => {
-                    let f = match builtin.as_str() {
-                        "json.num.len" | "json.string.len" => NumFact::nonnegative_i64_value(),
-                        "math.imul" if imul_inline_enabled() => NumFact::int32_value(),
-                        // an element of an integer array, as a number: within [-2^31, 2^32)
-                        // (a BigInt array's is no number, a float array is a TypeError)
-                        "atomics.load" | "atomics.add" | "atomics.sub" | "atomics.and" | "atomics.or" | "atomics.xor"
-                        | "atomics.exchange" | "atomics.compareExchange" => NumFact::i64_value(),
-                        b if is_raw_bool_static_builtin(b) => NumFact::range(0, 1),
-                        _ => NumFact::unknown(),
-                    };
-                    Some((d.0, f))
-                }
-                Inst::Call { dst: Some(d), .. }
-                | Inst::CallSpread { dst: Some(d), .. }
-                | Inst::Yield { dst: Some(d), .. }
-                | Inst::Await { dst: Some(d), .. }
-                | Inst::SetProto { dst: Some(d), .. } => Some((d.0, NumFact::unknown())),
-                _ => None,
-            };
-            if let Some((id, mut nf)) = def {
+                    }
+                };
                 if sweep > GROWING_SWEEPS {
-                    let was = facts.get(&id).and_then(range_of);
+                    let was = facts[dst as usize].as_ref().and_then(range_of);
                     if let (Some((lo, hi)), Some((min, max))) = (was, range_of(&nf)) {
                         if range_width_ok(lo.min(min), hi.max(max)) && (min < lo || max > hi) {
                             let past = NUMFACT_RANGE_MAX_WIDTH as i64 + 1;
@@ -26206,21 +26305,42 @@ fn infer_numeric_analysis(
                         }
                     }
                 }
-                if merge(&mut facts, id, nf) {
-                    if let Some(dependents) = users.get(&id) {
-                        for &user in dependents {
-                            if user > index {
-                                dirty.insert(user);
-                            } else {
-                                next_sweep.insert(user);
-                            }
+                let is = &mut facts[dst as usize];
+                let next = match is {
+                    Some(old) => old.join(&nf),
+                    None => nf,
+                };
+                if is.as_ref() != Some(&next) {
+                    *is = Some(next);
+                    for &user in &self.users[self.starts[dst as usize] as usize..self.starts[dst as usize + 1] as usize] {
+                        if user as usize > index {
+                            dirty.insert(user as usize);
+                        } else {
+                            next_sweep.insert(user as usize);
                         }
                     }
                 }
             }
+            std::mem::swap(&mut dirty, &mut next_sweep);
         }
-        std::mem::swap(&mut dirty, &mut next_sweep);
+        facts
     }
+}
+
+fn infer_numeric_analysis(
+    f: &Function,
+    unboxed: &BTreeSet<u32>,
+    param_facts: &BTreeMap<u32, NumFact>,
+    return_facts: &BTreeMap<u32, NumFact>,
+    int32_loads: &BTreeMap<usize, u8>,
+) -> NumericAnalysis {
+    let shape = num_shape(f);
+    let mut facts: BTreeMap<u32, NumFact> = param_facts.clone();
+    facts.extend(shape.ids.iter().zip(shape.facts(param_facts, return_facts, int32_loads)).filter_map(|(x, f)| f.map(|f| (*x, f))));
+    let int32_by_definition = shape.int32_by_definition(param_facts);
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let outside = defined_outside(f);
 
     let int_local: BTreeSet<u32> = facts
         .iter()
@@ -26746,19 +26866,13 @@ fn infer_program_param_facts(
     indirect: &BTreeSet<u32>,
 ) -> BTreeMap<u32, BTreeMap<u32, NumFact>> {
     let classes: BTreeMap<u32, &ClassDef> = program.classes.iter().map(|c| (c.id.0, c)).collect();
-    let mut by_func: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+    // Every parameter of the program has a place in one row: those of function `f` stand at `slots[f]`.
+    let mut slots: Vec<std::ops::Range<usize>> = vec![0..0; program.functions.iter().map(|f| f.id.0 as usize + 1).max().unwrap_or(0)];
+    let mut row = 0;
     for f in &program.functions {
-        let mut m = BTreeMap::new();
-        for p in &f.params {
-            m.insert(p.0, NumFact::unknown());
-        }
-        by_func.insert(f.id.0, m);
+        slots[f.id.0 as usize] = row..row + f.params.len();
+        row += f.params.len();
     }
-    let fn_params: BTreeMap<u32, Vec<u32>> = program
-        .functions
-        .iter()
-        .map(|f| (f.id.0, f.params.iter().map(|p| p.0).collect()))
-        .collect();
 
     // A parameter's fact is the join of the arguments of every call that can enter the function with
     // them (docs/param_facts_design.md): a call the program resolves (one function, a set), and a call
@@ -26781,12 +26895,7 @@ fn infer_program_param_facts(
     };
     // Only calls to non-indirect functions with parameters can
     // contribute a parameter fact. Avoid solving unrelated callers.
-    let eligible = |target: u32| {
-        !indirect.contains(&target)
-            && fn_params
-                .get(&target)
-                .is_some_and(|params| !params.is_empty())
-    };
+    let eligible = |target: u32| !indirect.contains(&target) && slots.get(target as usize).is_some_and(|s| !s.is_empty());
     let callers: Vec<&Function> = program
         .functions
         .iter()
@@ -26799,56 +26908,70 @@ fn infer_program_param_facts(
             })
         })
         .collect();
-    // A caller's contributions (target, parameter index, the argument's fact)
+    // A caller's contributions (a parameter's place, the argument's fact)
     // depend only on its own parameter facts and its integer field loads, so
     // they are cached across the iterations (and across the store-proven
     // field pass's rounds): an iteration re-analyzes only the callers whose
     // inputs changed.
-    thread_local! {
-        static PF_CACHE: std::cell::RefCell<BTreeMap<u32, (BTreeMap<u32, NumFact>, BTreeMap<usize, u8>, Vec<(u32, usize, NumFact)>, Vec<u32>)>> =
-            std::cell::RefCell::new(BTreeMap::new());
+    type Given = std::rc::Rc<Vec<(usize, NumFact)>>;
+    struct Kept {
+        params: Vec<NumFact>,
+        loads: BTreeMap<usize, u8>,
+        gives: Given,
+        relied: Vec<u32>,
     }
-    if std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1") {
+    thread_local! {
+        /// (the program's functions, the length of the row; by function)
+        static PF_CACHE: std::cell::RefCell<((usize, usize), BTreeMap<u32, Kept>)> = const { std::cell::RefCell::new(((0, 0), BTreeMap::new())) };
+    }
+    let whose = (program.functions.as_ptr() as usize, row);
+    PF_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != whose {
+            *c = (whose, BTreeMap::new());
+        }
+    });
+    let log = std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1");
+    if log {
         eprintln!("[param-facts] {} callers, indirect: {:?}", callers.len(), indirect);
     }
+    // what a caller's loads are, and whether what was kept of it in an earlier call stands: the same through this call
+    let mut of_caller: Vec<(BTreeMap<usize, u8>, bool)> = callers
+        .iter()
+        .map(|f| {
+            let loads = int32_field_loads(&f.body, &local_class_map(f), &classes);
+            let stands = PF_CACHE.with(|c| {
+                c.borrow().1.get(&f.id.0).is_some_and(|k| {
+                    k.loads == loads && {
+                        let proven = INT_RETURNS.read().unwrap();
+                        k.relied.iter().all(|g| proven.contains(g))
+                    }
+                })
+            });
+            (loads, stands)
+        })
+        .collect();
     // Phase 1: optimistic greatest fixpoint on `i64_safe` alone so mutually recursive
     // integer parameters (e.g. `Relater`'s `intersectionState`) converge instead of
     // sticking at `unknown` across call cycles.
-    let mut opt_by_func: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
+    let mut opt: Vec<NumFact> = vec![NumFact::unknown(); row];
     for f in &program.functions {
-        let mut m = BTreeMap::new();
-        let init = if indirect.contains(&f.id.0) {
-            NumFact::unknown()
-        } else {
-            NumFact::i64_value()
-        };
-        for p in &f.params {
-            m.insert(p.0, init.clone());
+        if !indirect.contains(&f.id.0) {
+            opt[slots[f.id.0 as usize].clone()].fill(NumFact::i64_value());
         }
-        opt_by_func.insert(f.id.0, m);
     }
-    let analyze_caller = |f: &Function, cur_by_func: &BTreeMap<u32, BTreeMap<u32, NumFact>>| -> Vec<(u32, usize, NumFact)> {
-        let param_facts = cur_by_func.get(&f.id.0).cloned().unwrap_or_default();
-        let local_class = local_class_map(f);
-        let loads = int32_field_loads(&f.body, &local_class, &classes);
-        let cached = PF_CACHE.with(|c| {
-            c.borrow()
-                .get(&f.id.0)
-                .filter(|(pf, ld, _, relied)| {
-                    *pf == param_facts && *ld == loads && {
-                        let proven = INT_RETURNS.read().unwrap();
-                        relied.iter().all(|g| proven.contains(g))
-                    }
-                })
-                .map(|(_, _, contrib, _)| contrib.clone())
-        });
-        if let Some(c) = cached {
-            return c;
+    let mut analyze_caller = |which: usize, cur: &[NumFact]| -> Given {
+        let f = callers[which];
+        let params = &cur[slots[f.id.0 as usize].clone()];
+        let (loads, stands) = &mut of_caller[which];
+        if *stands {
+            if let Some(gives) = PF_CACHE.with(|c| c.borrow().1.get(&f.id.0).filter(|k| k.params == params).map(|k| k.gives.clone())) {
+                return gives;
+            }
         }
-        let unboxed = unboxed_candidates(f, &local_class);
-        let empty_return_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
-        let pf_eff = merge_to_int32_facts(f.id.0, &param_facts);
-        let analysis = infer_numeric_analysis(f, &unboxed, &pf_eff, &empty_return_facts, &loads);
+        let param_facts: BTreeMap<u32, NumFact> = f.params.iter().map(|p| p.0).zip(params.iter().cloned()).collect();
+        let shape = num_shape(f);
+        let facts = shape.facts(&merge_to_int32_facts(f.id.0, &param_facts), &BTreeMap::new(), loads);
         let mut flat = Vec::new();
         flatten_inst(&f.body, &mut flat);
         // Boolean locals (ConstVal::Bool, comparisons, `!`, `nullish`, `isundef`) carry a [0, 1]
@@ -26885,18 +27008,13 @@ fn infer_program_param_facts(
                 break;
             }
         }
-        let mut out: Vec<(u32, usize, NumFact)> = Vec::new();
+        let mut out: Vec<(usize, NumFact)> = Vec::new();
         let mut relied: Vec<u32> = Vec::new();
         for inst in flat {
             if let Inst::CallSpread { callee, .. } = inst {
                 for target in targets_of(callee) {
-                    if indirect.contains(&target) {
-                        continue;
-                    }
-                    if let Some(params) = fn_params.get(&target) {
-                        for idx in 0..params.len() {
-                            out.push((target, idx, NumFact::unknown()));
-                        }
+                    if eligible(target) {
+                        out.extend(slots[target as usize].clone().map(|at| (at, NumFact::unknown())));
                     }
                 }
             }
@@ -26912,139 +27030,94 @@ fn infer_program_param_facts(
                         _ => {}
                     }
                 }
-                let mut argv: Vec<u32> = Vec::new();
-                if let Some(r) = recv {
-                    argv.push(r.0);
-                }
-                argv.extend(args.iter().map(|a| a.0));
+                let argv: Vec<u32> = recv.iter().chain(args.iter()).map(|a| a.0).collect();
                 for target in targets_of(callee) {
-                    if indirect.contains(&target) {
+                    if !eligible(target) {
                         continue;
                     }
-                    if let Some(params) = fn_params.get(&target) {
-                        for idx in 0..params.len() {
-                            let fact = argv
-                                .get(idx)
-                                .filter(|a| !non_num_arg.contains(a))
-                                .and_then(|a| analysis.facts.get(a))
-                                .cloned()
-                                .unwrap_or_else(NumFact::unknown);
-                            out.push((target, idx, fact));
-                        }
+                    for (idx, at) in slots[target as usize].clone().enumerate() {
+                        let fact = argv
+                            .get(idx)
+                            .filter(|a| !non_num_arg.contains(a))
+                            .and_then(|a| shape.ids.binary_search(a).ok())
+                            .and_then(|a| facts[a].clone())
+                            .unwrap_or_else(NumFact::unknown);
+                        out.push((at, fact));
                     }
                 }
             }
         }
-        if std::env::var("TSAOT_PARAM_FACTS_LOG").as_deref() == Ok("1") {
-            for (t, i, fact) in &out {
-                eprintln!("[param-facts] {} -> fn {} param {}: {:?}", cname(f), t, i, (fact.i64_safe, fact.const_i64));
+        if log {
+            for (at, fact) in &out {
+                let (t, place) = slots.iter().enumerate().find(|(_, s)| s.contains(at)).unwrap();
+                eprintln!("[param-facts] {} -> fn {} param {}: {:?}", cname(f), t, at - place.start, (fact.i64_safe, fact.const_i64));
             }
         }
+        let gives = std::rc::Rc::new(out);
         PF_CACHE.with(|c| {
-            c.borrow_mut().insert(f.id.0, (param_facts.clone(), loads.clone(), out.clone(), relied));
+            c.borrow_mut().1.insert(f.id.0, Kept { params: params.to_vec(), loads: loads.clone(), gives: gives.clone(), relied });
         });
-        out
+        *stands = true;
+        gives
     };
     let mut opt_converged = false;
     for _ in 0..32 {
-        let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
-        let mut failed: BTreeSet<(u32, usize)> = BTreeSet::new();
-        for f in &callers {
-            for (target, idx, fact) in analyze_caller(f, &opt_by_func) {
-                seen.insert((target, idx));
-                if !fact.i64_safe {
-                    failed.insert((target, idx));
-                }
+        // (what no call reaches is not known either)
+        let (mut seen, mut failed) = (vec![false; row], vec![false; row]);
+        for which in 0..callers.len() {
+            for (at, fact) in analyze_caller(which, &opt).iter() {
+                seen[*at] = true;
+                failed[*at] |= !fact.i64_safe;
             }
         }
-        let mut opt_next: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
-        for f in &program.functions {
-            let entry = opt_next.entry(f.id.0).or_default();
-            for (idx, p) in f.params.iter().enumerate() {
-                let prev_safe = opt_by_func
-                    .get(&f.id.0)
-                    .and_then(|m| m.get(&p.0))
-                    .is_some_and(|ft| ft.i64_safe);
-                if prev_safe && !indirect.contains(&f.id.0) && seen.contains(&(f.id.0, idx)) && !failed.contains(&(f.id.0, idx)) {
-                    entry.insert(p.0, NumFact::i64_value());
-                } else {
-                    entry.insert(p.0, NumFact::unknown());
-                }
-            }
-        }
-        if opt_next == opt_by_func {
+        let next: Vec<NumFact> = (0..row)
+            .map(|at| if opt[at].i64_safe && seen[at] && !failed[at] { NumFact::i64_value() } else { NumFact::unknown() })
+            .collect();
+        if next == opt {
             opt_converged = true;
             break;
         }
-        opt_by_func = opt_next;
+        opt = next;
     }
-    if opt_converged {
-        by_func = opt_by_func.clone();
-    }
+    let mut cur: Vec<NumFact> = if opt_converged { opt.clone() } else { vec![NumFact::unknown(); row] };
+    // what every caller gives, together, where these are the facts
+    let mut joined = |cur: &[NumFact]| -> Vec<NumFact> {
+        let mut next: Vec<Option<NumFact>> = vec![None; row];
+        for which in 0..callers.len() {
+            for (at, fact) in analyze_caller(which, cur).iter() {
+                let of = &mut next[*at];
+                *of = Some(match of {
+                    Some(old) => old.join(fact),
+                    None => fact.clone(),
+                });
+            }
+        }
+        next.into_iter().map(|f| f.unwrap_or_else(NumFact::unknown)).collect()
+    };
     // Phase 2: refine exact constants, signs, and ranges starting from the Phase-1 fixpoint.
     let mut converged = false;
     for _ in 0..8 {
-        let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
-        let mut next: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
-        for f in &callers {
-            for (target, idx, fact) in analyze_caller(f, &by_func) {
-                let p = fn_params[&target][idx];
-                seen.insert((target, idx));
-                let dst = next.entry(target).or_default();
-                let merged = if let Some(old) = dst.get(&p) {
-                    old.join(&fact)
-                } else {
-                    fact
-                };
-                dst.insert(p, merged);
-            }
-        }
-        for f in &program.functions {
-            let entry = next.entry(f.id.0).or_default();
-            for (idx, p) in f.params.iter().enumerate() {
-                if indirect.contains(&f.id.0) || !seen.contains(&(f.id.0, idx)) {
-                    entry.insert(p.0, NumFact::unknown());
-                }
-            }
-        }
-        if next == by_func {
+        let next = joined(&cur);
+        if next == cur {
             converged = true;
             break;
         }
-        by_func = next;
+        cur = next;
     }
     if !converged && opt_converged {
         // Sound fallback for any parameter whose range did not stabilize within 8 rounds.
-        let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
-        let mut check: BTreeMap<u32, BTreeMap<u32, NumFact>> = BTreeMap::new();
-        for f in &callers {
-            for (target, idx, fact) in analyze_caller(f, &by_func) {
-                let p = fn_params[&target][idx];
-                seen.insert((target, idx));
-                let dst = check.entry(target).or_default();
-                let merged = if let Some(old) = dst.get(&p) { old.join(&fact) } else { fact };
-                dst.insert(p, merged);
-            }
-        }
-        for f in &program.functions {
-            for (idx, p) in f.params.iter().enumerate() {
-                let cur = by_func.get(&f.id.0).and_then(|m| m.get(&p.0));
-                let nxt = if indirect.contains(&f.id.0) || !seen.contains(&(f.id.0, idx)) {
-                    None
-                } else {
-                    check.get(&f.id.0).and_then(|m| m.get(&p.0))
-                };
-                if cur != nxt {
-                    let safe_fallback = opt_by_func
-                        .get(&f.id.0)
-                        .and_then(|m| m.get(&p.0))
-                        .cloned()
-                        .unwrap_or_else(NumFact::unknown);
-                    by_func.entry(f.id.0).or_default().insert(p.0, safe_fallback);
-                }
+        let check = joined(&cur);
+        for (at, fact) in cur.iter_mut().enumerate() {
+            if *fact != check[at] {
+                *fact = opt[at].clone();
             }
         }
     }
+    let mut by_func: BTreeMap<u32, BTreeMap<u32, NumFact>> = program
+        .functions
+        .iter()
+        .map(|f| (f.id.0, f.params.iter().map(|p| p.0).zip(cur[slots[f.id.0 as usize].clone()].iter().cloned()).collect()))
+        .collect();
     // A fact is an integer's: what a generic entry can hold an argument to (`ts_param_i64_fits`).
     // Drop caller facts that add no precision beyond a parameter's `TO_INT32_PARAMS` truncation:
     // `merge_to_int32_facts` already supplies `[-2^31, 2^31-1]` inside the body, and `ParamKind::I32`
