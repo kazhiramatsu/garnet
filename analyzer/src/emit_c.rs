@@ -25734,7 +25734,13 @@ fn infer_numeric_analysis(
     let dead_undef = dead_undef_consts(body);
     let mut dirty = InstructionWorklist::new(flat.len(), true);
     let mut next_sweep = InstructionWorklist::new(flat.len(), false);
+    // A loop's counter (`i = i + 1`) widens its range by a step a sweep, and ends where its width passes what is kept
+    // (`NUMFACT_RANGE_MAX_WIDTH`), 4,096 sweeps later: two fifths of what a large program's emission took. What still
+    // grows after this many sweeps goes there at once; its bucket is the one the steps would have come to.
+    const GROWING_SWEEPS: u32 = 32;
+    let mut sweep = 0u32;
     while !dirty.is_empty() {
+        sweep += 1;
         while let Some(index) = dirty.pop_first() {
             let inst = flat[index];
             let def: Option<(u32, NumFact)> = match inst {
@@ -26112,7 +26118,23 @@ fn infer_numeric_analysis(
                 | Inst::SetProto { dst: Some(d), .. } => Some((d.0, NumFact::unknown())),
                 _ => None,
             };
-            if let Some((id, nf)) = def {
+            if let Some((id, mut nf)) = def {
+                if sweep > GROWING_SWEEPS {
+                    let was = facts.get(&id).and_then(range_of);
+                    if let (Some((lo, hi)), Some((min, max))) = (was, range_of(&nf)) {
+                        if range_width_ok(lo.min(min), hi.max(max)) && (min < lo || max > hi) {
+                            let past = NUMFACT_RANGE_MAX_WIDTH as i64 + 1;
+                            if min < lo {
+                                nf.min_i64 = Some(hi.max(max) - past);
+                            }
+                            if max > hi {
+                                nf.max_i64 = Some(lo.min(min) + past);
+                            }
+                            nf.nonneg = nf.nonneg && nf.min_i64 >= Some(0);
+                            nf.maybe_zero = nf.maybe_zero || (nf.min_i64 <= Some(0) && nf.max_i64 >= Some(0));
+                        }
+                    }
+                }
                 if merge(&mut facts, id, nf) {
                     if let Some(dependents) = users.get(&id) {
                         for &user in dependents {
