@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """kpi_compare.py MEASURED.tsv BASELINE.tsv: the KPIs of docs/kpi.md against the numbers main has.
 
-BASELINE.tsv has a line for each judged metric: name, value, unit, limit. The limit is how much worse a value may be: `2%`, or a
-number of its unit (`0`). Every metric is better when it is smaller, `lies.as_v8` and `lies.loud` apart, which only say where the
-rest went. A `bench.*` metric is judged one by one and all together (`bench.all`, the geometric mean of the ratios). Prints a
+BASELINE.tsv has a line for each judged metric: name, value, unit, limit. The limit is how much worse a value may be: `2%`, a
+number of its unit (`0`), or both (`1%+2000`). Every metric is better when it is smaller, `lies.as_v8` and `lies.loud` apart,
+which only say where the rest went. A `bench.*` metric is judged by its own work, what it takes beyond the empty program
+(`hello.instructions`, which most of them consist of), one by one and all together (`bench.all`, the geometric mean). Prints a
 Markdown table (into the job's summary too) and ends with status 1 when a limit is passed. Counts made by two compilers are not
-compared: the baseline names its own."""
+compared: the baseline names its own.
+
+Beside MEASURED.tsv and BASELINE.tsv lie the same by function (`*.functions.tsv`, kpi_functions.py): under the table stands which
+functions made a number better or worse, and, of a number that is within its limit, which function in it got worse by more than
+HIDDEN of the whole, with something else making up for it."""
 import math, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kpi_functions
+
+HIDDEN = 0.002
 
 def rows(p):
     return [l.rstrip("\n").split("\t") for l in open(p) if l.strip() and not l.startswith("#")]
@@ -18,19 +27,49 @@ def shown(v, unit):
     if unit == "bytes": return f"{v / 1024 / 1024:.2f} MB"
     return f"{v:g} {unit}"
 
-LIMITS = {"hello.memory": "5%", "tsc.memory": "3%", "tsc.instructions": "1%", "hello.instructions": "2%", "hello.size": "2%", "tsc.size": "2%",
-          "bench.wrong": "0", "lies.silent": "0", "tsc.wrong": "0"}
+LIMITS = {"hello.memory": "5%", "tsc.memory": "3%", "tsc.instructions": "0.5%", "hello.instructions": "0.5%", "hello.size": "0.5%", "tsc.size": "0.5%",
+          "compile.instructions": "1%", "compile.memory": "5%", "compile.export": "5%", "bench.wrong": "0", "lies.silent": "0", "tsc.wrong": "0"}
+BENCH_LIMIT, BENCH_ALL_LIMIT = "1%+2000", "0.3%"
+OWN = 20_000   # (a benchmark whose own work is a few instructions weighs little in the mean)
+
+def own(rows_, name):
+    """what a benchmark takes beyond what every program takes"""
+    return float(rows_[name][1]) - float(rows_["hello.instructions"][1])
+
+def allowed(was, limit):
+    return sum(was * float(part[:-1]) / 100 if part.endswith("%") else float(part) for part in limit.split("+"))
 
 def baseline(files):
     print("# What main has, taken on ubuntu-24.04-arm (docs/kpi.md; made by `scripts/kpi.sh baseline`): a metric, its value, its unit, its limit.")
-    print("bench.all\t1\tratio\t0.5%"); seen = set()
+    print(f"bench.all\t1\tratio\t{BENCH_ALL_LIMIT}"); seen = set()
     for f in files:
         for r in rows(f):
             if r[0] in seen or r[0].startswith("node.") or r[0] in ("lies.as_v8", "lies.loud"): continue
-            seen.add(r[0]); limit = LIMITS.get(r[0]) or ("-" if r[0] == "toolchain" else "2%" if r[0].startswith("bench.") else None)
+            seen.add(r[0]); limit = LIMITS.get(r[0]) or ("-" if r[0] == "toolchain" else BENCH_LIMIT if r[0].startswith("bench.") else None)
             if limit is None: sys.exit(f"no limit is known for {r[0]}")
             print("\t".join(r[:3] + [limit]))
     return 0
+
+def functions(measured, base, judged, most):
+    """the lines that say which function it was (`most`: the benchmarks that did most to the mean of all, where that is worse)"""
+    a, b = base[:-4] + ".functions.tsv", measured[:-4] + ".functions.tsv"
+    if not os.path.exists(a) or not os.path.exists(b): return [f"\nWhich function it was is not known: no {a if not os.path.exists(a) else b}."]
+    was, now = kpi_functions.read(a), kpi_functions.read(b); out, named = [], set(judged)
+    if "bench.all" in judged: named |= set(most)
+    if judged: out.append("\n## Which functions")
+    for m in now:
+        if m in named and m in was: out.append(kpi_functions.report(was, now, [m], top=25 if m in judged else 5))
+    hidden = []
+    for m in now:
+        if m in judged or m not in was: continue
+        d, (total, _) = kpi_functions.differences(was[m], now[m], m)
+        if m.startswith("bench."): total = max(total, OWN)
+        # (of a benchmark that does little: the same number of instructions that its limit gives)
+        least = max(HIDDEN * total, 1000 if m.startswith("bench.") else 0)
+        hidden += [f"| {m} | `{n}` | {x:,} | {y:,} | {c / total * 100:+.2f}% |" for c, n, x, y in d if c > least and not n.startswith("(")]
+    if hidden: out.append(f"\n## Worse inside a number that is within its limit\n\nMore than {HIDDEN:.1%} of the whole each.\n\n| metric | function | main | here | of all |\n|---|---|---:|---:|---:|\n" + "\n".join(hidden[:60]) +
+                          (f"\n\n(and {len(hidden) - 60} more)" if len(hidden) > 60 else ""))
+    return out
 
 def main():
     if sys.argv[1] == "--baseline": return baseline(sys.argv[2:])
@@ -45,26 +84,30 @@ def main():
     def judge(name, value, was, unit, limit):
         worse = value - was
         ratio = value / was if was else (1.0 if value == was else math.inf)
-        allowed = was * float(limit[:-1]) / 100 if limit.endswith("%") else float(limit)
+        most = allowed(was, limit)
         verdict = "ok"
-        if limit.endswith("%") and unit != "KB" and not same: verdict = "not judged: another compiler"
-        elif worse > allowed: verdict = "**WORSE**"; bad.append(name)
-        elif worse < 0 and -worse > allowed: verdict = "better"; better.append(name)
+        if "%" in limit and unit != "KB" and not same: verdict = "not judged: another compiler"
+        elif worse > most: verdict = "**WORSE**"; bad.append(name)
+        elif worse < 0 and -worse > most: verdict = "better"; better.append(name)
         return ratio, verdict
-    ratios = []
+    ratios, of_bench = [], {}
     for name, r in got.items():
         value, unit = float(r[1]), r[2]
         b = base.get(name)
         if not b:
             table.append((name, "", shown(value, unit), "", "reported")); continue
-        ratio, verdict = judge(name, value, float(b[1]), unit, b[3])
         if name.startswith("bench.") and unit == "instructions":
-            ratios.append(ratio)
-            if verdict in ("ok", "not judged: another compiler"): continue
+            mine, theirs = own(got, name), own(base, name)
+            _, verdict = judge(name, mine, max(theirs, 0), unit, b[3])
+            of_bench[name] = (max(mine, 0) + OWN) / (max(theirs, 0) + OWN); ratios.append(of_bench[name])
+            if verdict not in ("ok", "not judged: another compiler"):
+                table.append((f"{name}, its own work", f"{theirs:,.0f}", f"{mine:,.0f}", f"{(mine - theirs) / max(theirs, OWN) * 100:+.2f}%", verdict))
+            continue
+        ratio, verdict = judge(name, value, float(b[1]), unit, b[3])
         table.append((name, shown(b[1], unit), shown(value, unit), f"{(ratio - 1) * 100:+.2f}%" if unit in ("instructions", "KB", "bytes") else f"{value - float(b[1]):+g}", verdict))
     if ratios:
         g = math.exp(sum(map(math.log, ratios)) / len(ratios))
-        limit = base.get("bench.all", ["", "1", "", "0.5%"])[3]
+        limit = base.get("bench.all", ["", "1", "", BENCH_ALL_LIMIT])[3]
         _, verdict = judge("bench.all", g, 1.0, "ratio", limit)
         table.insert(0, (f"bench.all ({len(ratios)} programs)", "1", f"{g:.4f}", f"{(g - 1) * 100:+.2f}%", verdict))
     # a metric of this kind of run that is gone is a hole, not a pass
@@ -75,6 +118,7 @@ def main():
     out += ["| " + " | ".join(t) + " |" for t in table]
     if better: out.append("\nBetter by more than the limit: " + ", ".join(better) + ". Put the new values into the baseline, or the gain can be lost again unseen.")
     if bad: out.append("\nWorse than the limit: " + ", ".join(bad) + ". docs/kpi.md says what to do.")
+    out += functions(sys.argv[1], sys.argv[2], bad + better, sorted(of_bench, key=of_bench.get)[-8:] if "bench.all" in bad else [])
     text = "\n".join(out); print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"): open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(text + "\n")
     return 1 if bad else 0

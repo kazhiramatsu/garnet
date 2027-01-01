@@ -173,6 +173,6 @@ jobs:
         if: always() && startsWith(matrix.name, 'linux-kpi')
         with:
           name: ${{ matrix.name }}
-          path: build/kpi.tsv
+          path: build/kpi*.tsv
           retention-days: 90
           if-no-files-found: ignore

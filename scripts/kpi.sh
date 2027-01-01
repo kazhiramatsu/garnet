@@ -5,17 +5,22 @@
 #   scripts/kpi.sh base OUT.tsv      the benchmarks, the programs whose types lie, an empty program
 #   scripts/kpi.sh tsc OUT.tsv       tsc-ts, built and checking the TypeScript compiler (benchmarks/tsc_ts_native)
 #   scripts/kpi.sh baseline OUT.tsv...   the file below, made of the numbers of a run
+#   scripts/kpi.sh baseline-functions OUT.functions.tsv...   the same of what the numbers are made of
 #   scripts/kpi.sh compare OUT.tsv   against benchmarks/kpi/linux-arm64.tsv; exit status 1 when a limit is passed
 #
-# OUT.tsv: a metric, its value, its unit. TSAOT_CC names the compiler (scripts/ci_linux_setup.sh).
+# OUT.tsv: a metric, its value, its unit. OUT.functions.tsv, beside it: the bytes and the instructions of each function
+# (scripts/kpi_functions.py), by which `compare` says what made a number worse. TSAOT_CC names the compiler (scripts/ci_linux_setup.sh).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cmd="${1:-}"; OUT="${2:-}"
-[[ -n "$cmd" && -n "$OUT" ]] || { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ -n "$cmd" && -n "$OUT" ]] || { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ "$OUT" == /* ]] || OUT="$PWD/$OUT"
 cd "$ROOT"
 if [[ "$cmd" == baseline ]]; then cd "$OLDPWD"; shift; exec python3 "$ROOT/scripts/kpi_compare.py" --baseline "$@"; fi
+if [[ "$cmd" == baseline-functions ]]; then cd "$OLDPWD"; shift; exec python3 "$ROOT/scripts/kpi_functions.py" baseline "$@"; fi
 if [[ "$cmd" == compare ]]; then exec python3 scripts/kpi_compare.py "$OUT" benchmarks/kpi/linux-arm64.tsv; fi
+FUNCTIONS="${OUT%.tsv}.functions.tsv"
+command -v valgrind > /dev/null || { echo "[kpi] valgrind is not here: scripts/ci_linux_setup.sh kpi installs it" >&2; exit 2; }
 command -v perf > /dev/null || { echo "[kpi] perf is not here: the instruction counts are taken on Linux (docs/kpi.md)" >&2; exit 2; }
 perf stat -x, -e instructions:u -o /dev/null true || { echo "[kpi] perf counts no instructions on this machine" >&2; exit 2; }
 W="${TSAOT_KPI_WORK:-$ROOT/build/kpi}"; mkdir -p "$W"
@@ -37,9 +42,18 @@ count() { # <stdout> <command...>
   done
   echo "$best $m"
 }
+# what each function of a program executes: a count, the same in every run of the same program (with the same environment, which
+# a program's start reads)
+functions() { # <metric> <command...>
+  local m="$1"; shift
+  timeout 900 env -i PATH="$PATH" TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR="${TSC_TS_LIB_DIR:-}" valgrind --tool=callgrind --callgrind-out-file="$W/$m.callgrind" "$@" > /dev/null 2> "$W/$m.valgrind" || true
+  [[ -s "$W/$m.callgrind" ]] || { echo "[kpi] $m: not counted by function" >&2; tail -3 "$W/$m.valgrind" >&2; return 0; }
+  python3 scripts/kpi_functions.py counts "$m" "$W/$m.callgrind" > "$W/$m.functions"
+}
+total() { awk -F'\t' '{ n += $3 } END { printf "%d", n }' "$W/$1.functions"; }
 kpi_base() {
   . scripts/difftest.sh || exit 1
-  : > "$OUT"; put toolchain "$($CC --version | head -1)" text
+  : > "$OUT"; : > "$FUNCTIONS"; put toolchain "$($CC --version | head -1)" text
   # an empty program: what every program pays
   mkdir -p "$W/json"; echo 'console.log("hello");' > "$W/hello.ts"
   { printf 'hello\t%s\thello\t1\n' "$W/hello.ts"
@@ -60,14 +74,26 @@ kpi_base() {
   local wrong=0 i r a b t0 t1
   while IFS=$'\t' read -r n src expected rest; do
     if [[ ! -x "$W/$n/bin" ]]; then echo "[kpi] $n: not built"; tail -3 "$W/$n/log"; wrong=$((wrong + 1)); continue; fi
-    read -r i r <<< "$(count "$W/$n/out" "$W/$n/bin")"
+    "$W/$n/bin" > "$W/$n/out" 2> "$W/$n/out.err" || true
     if [[ "$(head -1 "$W/$n/out")" != "$expected" ]]; then echo "[kpi] $n: $(head -c 80 "$W/$n/out"), not $expected"; wrong=$((wrong + 1)); fi
     if [[ "$n" == hello ]]; then
-      put hello.instructions "$i" instructions; put hello.memory "$r" KB
+      read -r i r <<< "$(count "$W/$n/out" "$W/$n/bin")"; put hello.memory "$r" KB
       put hello.size "$(size "$W/hello/bin" | awk 'NR == 2 { print $1 + $2 }')" bytes   # (code and data: the file grows by 64 KB at a time)
-    else put "bench.$n" "$i" instructions; fi
+    fi
   done < "$W/list.tsv"
   put bench.wrong "$wrong" programs
+  python3 scripts/kpi_functions.py sizes hello.size "$W/hello/bin" >> "$FUNCTIONS"
+  while IFS=$'\t' read -r n src expected rest; do
+    while [[ "$(jobs -rp | wc -l)" -ge 4 ]]; do wait -n; done
+    if [[ "$n" == hello ]]; then functions hello.instructions "$W/hello/bin" & else functions "bench.$n" "$W/$n/bin" & fi
+  done < "$W/list.tsv"
+  wait
+  while IFS=$'\t' read -r n src expected rest; do
+    if [[ "$n" == hello ]]; then r=hello.instructions; else r="bench.$n"; fi
+    [[ ! -s "$W/$r.functions" ]] || put "$r" "$(total "$r")" instructions
+  done < "$W/list.tsv"
+  cat "$W/hello.instructions.functions" >> "$FUNCTIONS"
+  python3 scripts/kpi_functions.py beyond "$W/hello.instructions.functions" "$W"/bench.*.functions >> "$FUNCTIONS"
   # the programs whose types lie: V8's output, a loud refusal, or another value and no word
   local same=0 loud=0 silent=0 line
   export DT_EXPORT_FLAGS=--strict
@@ -115,7 +141,7 @@ print("[kpi] over Node's time: " + ", ".join(f"{n} {r:.2f}" for n, r in sorted(r
 PY
 }
 kpi_tsc() {
-  : > "$OUT"; put toolchain "$(${TSAOT_CC:-gcc} --version | head -1)" text
+  : > "$OUT"; : > "$FUNCTIONS"; put toolchain "$(${TSAOT_CC:-gcc} --version | head -1)" text
   local up=benchmarks/tsc_ts_native/upstream pin lib i r sum
   pin="$(sed -n 's/^commit=//p' $up/fork.pin)"
   [[ -d "$W/tsc-ts" ]] || { git clone -q "$(sed -n 's/^repository=//p' $up/fork.pin)" "$W/tsc-ts" && git -C "$W/tsc-ts" checkout -q "$pin"; } || exit 1
@@ -129,21 +155,32 @@ kpi_tsc() {
   local cc="${TSAOT_CC:-clang -O2} -fomit-frame-pointer"
   TSAOT_TSC_TS_ENTRY="$ROOT/$up" TSAOT_PGO=off TSAOT_UNITS_JOBS="$(nproc)" TSAOT_NATIVE_CC="$cc" TSAOT_HOST_CC="$cc" \
     bash scripts/build_tsc_ts_native.sh "$W/tsc-ts" "$W/tsc-build" > "$W/tsc-build.log" 2>&1 || { tail -30 "$W/tsc-build.log"; exit 1; }
+  # what the analyzer itself takes for a program of this size, the same work once more
+  mkdir -p "$W/units"
+  if perf stat -x, -e instructions:u -o "$W/emit.p" /usr/bin/time -f '%M' -o "$W/emit.t" analyzer/target/release/tsaot "$W/tsc-build/program.json" emit --units "$W/units" > /dev/null 2> "$W/emit.err"; then
+    put compile.instructions "$(awk -F, '/instructions/{print $1}' "$W/emit.p")" instructions; put compile.memory "$(tail -1 "$W/emit.t")" KB
+  else tail -3 "$W/emit.err"; fi
+  # and the exporter (Node's compiler threads make this count less exact than the others)
+  (cd "$W/tsc-build/source" && perf stat -x, -e instructions:u -o "$W/export.p" node --max-old-space-size=8192 "$ROOT/exporter/exporter.js" --project tsconfig.json garnet/main.ts "$W/again.json" "$W/again.labels.json" > /dev/null 2> "$W/export.err") &
+  local exporting=$!
   strip -o "$W/tsc.stripped" "$W/tsc-build/tsc-ts"; put tsc.size "$(stat -c %s "$W/tsc.stripped")" bytes
-  cd "$W/typescript"
+  python3 scripts/kpi_functions.py sizes tsc.size "$W/tsc-build/tsc-ts" >> "$FUNCTIONS"
   export TSAOT_CPUS=1 TSC_TS_CACHE=0 TSC_TS_LIB_DIR="$lib"
-  read -r i r <<< "$(count "$W/tsc.out" "$W/tsc-build/tsc-ts" -p src/compiler/tsconfig.json --singleThreaded --noEmit --composite false --incremental false \
-    --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false)"
+  local check=("$W/tsc-build/tsc-ts" -p "$W/typescript/src/compiler/tsconfig.json" --singleThreaded --noEmit --composite false --incremental false
+    --declaration false --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false)
+  functions tsc.instructions "${check[@]}" & local counting=$!   # (beside the rest: the counts do not see each other)
+  read -r i r <<< "$(count "$W/tsc.out" "${check[@]}")"
   put tsc.instructions "$i" instructions; put tsc.memory "$r" KB
   # what it says of a project whose types are right (nothing) and of one with a wrong line (that line)
   local wrong=0
-  "$W/tsc-build/tsc-ts" -p src/compiler/tsconfig.json --singleThreaded --noEmit --composite false --incremental false --declaration false \
-    --declarationMap false --emitDeclarationOnly false --isolatedDeclarations false --sourceMap false --pretty false > "$W/right.out" 2>&1 || wrong=$((wrong + 1))
+  "${check[@]}" > "$W/right.out" 2>&1 || wrong=$((wrong + 1))
   [[ ! -s "$W/right.out" ]] || { wrong=$((wrong + 1)); head -5 "$W/right.out"; }
   mkdir -p "$W/bad"; printf 'export const a: number = "x";\n' > "$W/bad/a.ts"; echo '{"compilerOptions":{"strict":true,"noEmit":true,"types":[],"target":"es2022"},"files":["a.ts"]}' > "$W/bad/tsconfig.json"
   "$W/tsc-build/tsc-ts" -p "$W/bad" --singleThreaded --pretty false > "$W/bad.out" 2>&1; [[ $? -ne 0 ]] || wrong=$((wrong + 1))
   [[ "$(grep -c 'error TS' "$W/bad.out")" == 1 && "$(cat "$W/bad.out")" == *"a.ts(1,14): error TS2322"* ]] || { wrong=$((wrong + 1)); head -5 "$W/bad.out"; }
   put tsc.wrong "$wrong" answers
+  wait "$exporting" && put compile.export "$(awk -F, '/instructions/{print $1}' "$W/export.p")" instructions || tail -3 "$W/export.err"
+  wait "$counting"; [[ ! -s "$W/tsc.instructions.functions" ]] || cat "$W/tsc.instructions.functions" >> "$FUNCTIONS"
 }
 case "$cmd" in base) kpi_base ;; tsc) kpi_tsc ;; *) echo "[kpi] unknown: $cmd" >&2; exit 2 ;; esac
 echo "[kpi] $(wc -l < "$OUT") rows in $OUT"
