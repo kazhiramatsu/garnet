@@ -1,0 +1,45 @@
+# tsc-ts compiled by garnet and by other ahead-of-time compilers (docs/aot_compare.md). By hand: the others change when their
+# version in benchmarks/aot_compare/versions.sh does.
+name: aot_compare
+on:
+  workflow_dispatch:
+    inputs:
+      rounds: { description: "How many times each program runs", default: "11" }
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        who: [node, garnet, garnet-plain, bun, bun-jit, perry]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version-file: .node-version }
+      - if: startsWith(matrix.who, 'garnet')
+        run: (cd exporter && npm ci --no-audit --no-fund && npm run build) && (cd analyzer && cargo build --release 2>&1 | tail -1)
+      - run: bash scripts/ci_linux_setup.sh kpi
+      - run: bash scripts/aot_compare.sh build ${{ matrix.who }} work
+      # (an archive, for an artifact does not keep what may be executed; without what the build alone needed)
+      - run: tar czf "$RUNNER_TEMP/${{ matrix.who }}.tgz" -C work --exclude='*/tool' --exclude='*/work' --exclude='*/stripped' "${{ matrix.who }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "program-${{ matrix.who }}", path: "${{ runner.temp }}/${{ matrix.who }}.tgz", retention-days: 7 }
+  run:
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version-file: .node-version }
+      - run: bash scripts/ci_linux_setup.sh kpi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: "program-*", path: got, merge-multiple: true }
+      - run: mkdir -p work && for f in got/*.tgz; do tar xzf "$f" -C work; done && bash scripts/aot_compare.sh run work ${{ inputs.rounds || 11 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: aot_compare, path: "work/results.tsv", retention-days: 90 }
