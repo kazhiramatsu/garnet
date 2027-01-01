@@ -1,0 +1,23 @@
+// Every way to read a Map or an array of numbers that holds a text: none of them gives NaN.
+const m = new Map<string, number>([["a", 8]]);
+const o: any = { a: "5" }; for (const k of Object.keys(o)) m.set(k, o[k]);
+const r1 = (): string => { const v = m.get("a"); if (v === undefined) return "no"; return `${v + 1}`; };
+const r2 = (): string => { const v = m.get("a")!; return `${v + 1}`; };
+const r3 = (): string => `${m.get("a")! + 1}`;
+const r4 = (): string => `${(m.get("a") ?? 0) + 1}`;
+const r5 = (): string => { const v = m.get("a") ?? 0; return `${v + 1}`; };
+const r6 = (): string => { const v = m.get("a") || 0; return `${v + 1}`; };
+const r7 = (): string => { let s = ""; for (const [k, v] of m) s += `${k}${v + 1}`; return s; };
+const r8 = (): string => { let s = ""; for (const v of m.values()) s += `${v + 1}`; return s; };
+const r9 = (): string => { let s = ""; m.forEach((v) => { s += `${v + 1}`; }); return s; };
+const r10 = (): string => { const v = m.get("a"); return v === undefined ? "no" : `${v + 1}`; };
+const r11 = (): string => { const v = m.get("a"); return v ? `${v + 1}` : "no"; };
+const r12 = (): string => { const v = m.get("a"); if (typeof v === "number") return "number"; return `${v}`; };
+console.log(r1(), r2(), r3(), r4(), r5(), r6(), r7(), r8(), r9(), r10(), r11(), r12());
+const xs: number[] = [8]; xs[0] = o.a;
+const q1 = (): string => { const v = xs[0]; if (v === undefined) return "no"; return `${v + 1}`; };
+const q2 = (): string => { const v = xs.at(0); if (v === undefined) return "no"; return `${v + 1}`; };
+const q3 = (): string => { const v = xs.find((x) => x !== 0); if (v === undefined) return "no"; return `${v + 1}`; };
+const q4 = (): string => { const v = xs.pop(); if (v === undefined) return "no"; return `${v + 1}`; };
+console.log(q1(), q2(), q3(), q4());
+export {};

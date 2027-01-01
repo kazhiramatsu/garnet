@@ -8,7 +8,7 @@ def split(src):
     for line in src.splitlines():
         if line.startswith(("function ", "class ")):
             cur = [line]
-            if line.rstrip().endswith("}") and line.startswith("function "):
+            if "{" in line and line.count("{") == line.count("}"):   # whole on its line, whatever follows it there
                 parts.append("\n".join(cur)); cur = []
         elif cur:
             cur.append(line)

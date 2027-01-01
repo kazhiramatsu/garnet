@@ -212,6 +212,9 @@ case "$cmd" in
                 bash "$S/fuzz/nan_table.sh" 0 20 4 || rc=1
                 TSAOT_CHECKED_NUMBERS=1 bash "$S/fuzz/nan_table.sh" 10 20 4 || rc=1
                 bash "$S/fuzz/nan_table.sh" single 600 1 4 || rc=1
+                bash "$S/fuzz/nan_table.sh" routes 0 1 4 || rc=1
+                TSAOT_CHECKED_NUMBERS=1 bash "$S/fuzz/nan_table.sh" routes 1 4 4 || rc=1
+                TSAOT_LOOSE_CONTENTS=0 bash "$S/fuzz/nan_table.sh" routes 2 4 4 || rc=1   # (the ways are seen when nobody looks for them)
                 exit $rc ;;
   unit)         rc=0
                 bash "$S/run_runtime_tests.sh" || rc=1

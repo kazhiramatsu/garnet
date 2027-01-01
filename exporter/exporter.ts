@@ -1145,6 +1145,8 @@ type IterDriver = {
 type IterPatternElement = { node: ts.Node; omitted: boolean; rest: boolean; bind: (value: number) => void; risky?: boolean; pre?: () => void };
 
 /** The library's containers, which no static class of the program extends (docs/dynamic_classes_design.md). */
+/** What the library declares whose functions look into what they get, and neither keep it nor hand it to the program's. */
+const LOOKS_ONLY = new Set(["Console", "JSON", "Math", "StringConstructor", "NumberConstructor", "BooleanConstructor", "BigIntConstructor", "SymbolConstructor", "DateConstructor", "RegExpConstructor", "String", "Number", "Date", "RegExp"]);
 const LIBRARY_CONTAINERS = new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "WeakMap", "WeakSet", "ArrayBuffer", "DataView",
   "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array"]);
 interface Local {
@@ -1321,11 +1323,11 @@ class Exporter {
   private hasForeign = false;
   /** The program can make a BigInt: the arithmetic over what is not known to be a number looks at run time
    *  (docs/bigint_design.md). Any other program's operators are untouched. */
-  private usesBigInt = false;
-  /** The program carries lib/node/web/regexp_protocol.ts: `exec`, `test` and the string methods that take a
   /** the program can give a class or a built-in constructor a `Symbol.hasInstance` outside of its declaration: every
    *  `instanceof` asks the constructor's value */
   private hasInstanceGiven = false;
+  private usesBigInt = false;
+  /** The program carries lib/node/web/regexp_protocol.ts: `exec`, `test` and the string methods that take a
    *  matcher are dynamic calls (docs/well_known_symbols_design.md). */
   private regexpProtocol = false;
   private dynamicReceivers = new Set<ts.Node>();
@@ -7373,8 +7375,16 @@ class Exporter {
   private libraryArgument(e: ts.Expression): boolean {
     const p = e.parent;
     if ((!ts.isCallExpression(p) && !ts.isNewExpression(p)) || p.expression === e) return false;
-    const of = this.rawChecker.getResolvedSignature(p)?.declaration;
-    return of !== undefined && this.program.isSourceFileDefaultLibrary(of.getSourceFile());
+    const of = this.rawChecker.getResolvedSignature(p)?.declaration as ts.SignatureDeclaration | undefined;
+    if (of === undefined || !this.program.isSourceFileDefaultLibrary(of.getSourceFile())) return false;
+    // (`f.call(m)`, `box.push(m)`, `Reflect.apply(f, m, [])` hand it on, or keep it)
+    const name = of.name !== undefined && ts.isIdentifier(of.name) ? of.name.text : "", at = of.parent;
+    const owner = ts.isInterfaceDeclaration(at) ? at.name.text : ts.isModuleBlock(at) ? at.parent.name.text : "";
+    if (LOOKS_ONLY.has(owner) || owner.endsWith("ErrorConstructor")) return true;
+    if (owner === "ObjectConstructor") return !name.startsWith("defineProp") && name !== "groupBy";
+    if (owner === "Reflect") return !["apply", "construct", "set", "defineProperty"].includes(name);
+    if (owner === "ArrayConstructor") return name === "isArray";
+    return owner === "" || ["has", "get", "delete", "includes", "indexOf", "lastIndexOf", "hasOwnProperty", "isPrototypeOf"].includes(name);
   }
   /** `looseContents`, and the parameters that say number of functions that are handed on as functions of an `any` (`data.map(twice)`). */
   private contents = 0;
@@ -7462,7 +7472,11 @@ class Exporter {
   looseContents(): number {
     if (this.untyped) return 0;
     const c = this.rawChecker, F = ts.TypeFlags;
-    let found = 0, wideView = false, wideStore = false, lentView = false, lentStore = false;
+    // (`lentView`: what holds numbers is an `any` too, or an object of any kind, with the bits of `found`; `wideView`: an array of more than numbers. Who
+    // writes something else through such a view: `lentStore`, `wideStore`, and `namedStore` by a name, which a dictionary has)
+    let found = 0, wideView = false, wideStore = false, lentView = 0, lentStore = 0, namedStore = false, lentNames = false, dictionaryStore = false;
+    // (the number properties that a type sees as more than numbers)
+    const wideNames = new Set<string>();
     const nothing = F.Undefined | F.Null | F.Void;
     const parts = (t: ts.Type): ts.Type[] => (t.isUnion() ? t.types : [t]).filter((m) => (m.flags & nothing) === 0);
     // (`Record`, `Partial`, `Pick` are the library's names for what the program makes of its own types)
@@ -7472,9 +7486,17 @@ class Exporter {
       if ((t.flags & F.Object) === 0) return [];
       if (c.isArrayType(t) || c.isTupleType(t) || isLib(t)) return ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 ? c.getTypeArguments(t as ts.TypeReference) : [];
       const index = c.getIndexInfoOfType(t, ts.IndexKind.String) ?? c.getIndexInfoOfType(t, ts.IndexKind.Number);
-      return index === undefined ? [] : [index.type];
+      if (index !== undefined) return [index.type];
+      // (a class that extends Map or Set)
+      return ["keys", "values"].flatMap((of) => {
+        const method = t.getProperty(of);
+        const result = method === undefined || !this.isDefaultLibSymbol(method) ? undefined : c.getTypeOfSymbol(method).getCallSignatures()[0]?.getReturnType();
+        return result === undefined || !isLib(result) ? [] : c.getTypeArguments(result as ts.TypeReference).slice(0, 1);
+      });
     };
-    // 1: its elements are numbers; 2: they can be something else, a number too; 4: what is `any` there
+    // (a type that grows at every level, `interface Box<T> { next: Box<T[]> }`, is left where it has said what it has to say)
+    const DEEP = 400;
+    // 1: its elements are numbers; 2: they can be something else, a number too; 4: what is `any` there; 8: they are no numbers
     const contents = new Map<ts.Type, number>();
     const content = (t: ts.Type): number => {
       let known = contents.get(t);
@@ -7484,18 +7506,20 @@ class Exporter {
           if (this.onlyNumbers(e, true)) known |= 1;
           else if (this.looseness(e) === 2) known |= 6;
           else if (this.mayHoldNumber(e)) known |= 2;
+          else if ((e.flags & F.Never) === 0) known |= 8;
         }
         contents.set(t, known);
       }
       return known;
     };
+    // 1: numbers as elements; 2: number properties; 4: a dictionary of numbers, whose elements are properties too
     const insides = new Map<ts.Type, number>();
-    const inside = (t: ts.Type): number => {
+    const held = (t: ts.Type): number => {
       let known = insides.get(t);
       if (known !== undefined) return known;
       known = 0;
       const seen = new Set<ts.Type>(), work = [t];
-      while (work.length > 0 && known !== 3) {
+      while (work.length > 0 && known !== 7 && seen.size < DEEP) {
         const at = work.pop()!;
         for (const m of parts(at)) {
           if (seen.has(m)) continue;
@@ -7503,7 +7527,7 @@ class Exporter {
           if (m.isIntersection()) { work.push(...m.types); continue; }
           if (m.flags & F.Instantiable) { const k = c.getBaseConstraintOfType(m); if (k !== undefined) work.push(k); continue; }
           if ((m.flags & F.Object) === 0) continue;
-          if ((content(m) & 1) !== 0) known |= 1;
+          if ((content(m) & 1) !== 0) known |= isLib(m) || c.isTupleType(m) ? 1 : 5;
           work.push(...elements(m));
           if (isLib(m)) continue;
           for (const p of c.getPropertiesOfType(m)) {
@@ -7516,6 +7540,7 @@ class Exporter {
       insides.set(t, known);
       return known;
     };
+    const inside = (t: ts.Type): number => held(t) & 3;
     const unwrap = (e: ts.Expression): ts.Expression => {
       while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) e = e.expression;
       return e;
@@ -7524,8 +7549,8 @@ class Exporter {
     const note = (name: string, how: number): void => { if (how > (unsure.get(name) ?? 0)) unsure.set(name, how); };
     // every number property inside a type
     const name = (t: ts.Type, how: number): void => {
-      const work = [t], seen = named[how];
-      while (work.length > 0) {
+      const work = [t], seen = named[how], most = seen.size + DEEP;
+      while (work.length > 0 && seen.size < most) {
         for (const m of parts(work.pop()!)) {
           if (seen.has(m)) continue;
           seen.add(m);
@@ -7617,12 +7642,89 @@ class Exporter {
       return last !== undefined && ts.isParameter(last) && last.dotDotDotToken !== undefined && !this.program.isSourceFileDefaultLibrary(last.getSourceFile()) &&
         p.arguments !== undefined && p.arguments.indexOf(e) >= last.parent.parameters.filter((q) => q.name.getText() !== "this").length - 1;
     };
+    // (anything can be put into what is seen as one)
+    const open = (t: ts.Type): boolean => (t.flags & (F.Any | F.Unknown | F.NonPrimitive)) !== 0 ||
+      ((t.flags & F.Object) !== 0 && !c.isArrayType(t) && this.looseness(t) === 1 && c.getIndexInfoOfType(t, ts.IndexKind.String) === undefined);
+    const readOnly = (t: ts.Type): boolean => t.symbol !== undefined && /^Readonly|^Iter|^Promise|Generator|^Async/.test(t.symbol.name);
+    const isNumber = (t: ts.Type): boolean => this.onlyNumbers(t, true);
+    const propertiesOf = (t: ts.Type): ts.Symbol[] => (isLib(t) ? [] : c.getPropertiesOfType(t).filter((p) => (p.flags & ts.SymbolFlags.Property) !== 0));
+    // what of the numbers inside `from` is seen as something else behind `to` (where the callee keeps it: `lend`), and what else
+    // becomes a number there
+    const related = [new Map<ts.Type, Set<ts.Type>>(), new Map<ts.Type, Set<ts.Type>>()];
+    // (an `any` that comes to stand for something with numbers in it, on its way through a function's type or inside an object)
+    const passes = (from: ts.Type, to: ts.Type, lend: boolean, depth: number): void => {
+      if (this.looseness(from) === 2 && this.looseness(to) !== 2) { found |= inside(to); name(to, 1); }
+      relate(from, to, lend, depth);
+    };
+    const thisOf = (s: ts.Signature): ts.Type | undefined => { const p = (s as { thisParameter?: ts.Symbol }).thisParameter; return p === undefined ? undefined : c.getTypeOfSymbol(p); };
+    const relate = (from: ts.Type, to: ts.Type, lend: boolean, depth = 0): void => {
+      if (from === to || depth > 12) return;
+      const memo = related[lend ? 1 : 0];
+      let done = memo.get(from);
+      if (done === undefined) memo.set(from, done = new Set());
+      if (done.has(to)) return;
+      done.add(to);
+      if (open(to)) {
+        if (lend) { lentView |= inside(from); lentNames ||= (held(from) & 4) !== 0; }
+        return;
+      }
+      if (open(from)) {
+        // (what was seen as an `any` is an array of strings now: an ordinary store through that one is a store of no number)
+        if (lend) for (const m of parts(to)) if ((content(m) & 14) !== 0 && !readOnly(m)) { lentStore |= 3; namedStore = true; }
+        return;
+      }
+      // (an element, a value of a dictionary)
+      const element = (was: ts.Type, is: ts.Type, keeps: boolean): void => {
+        if (isNumber(is)) { if (!isNumber(was) && (was.flags & (F.Never | nothing)) === 0) found |= 1; return; }
+        if (this.looseness(was) === 2) { found |= inside(is); return; }
+        if (isNumber(was) && keeps) { if (this.mayHoldNumber(is) || this.looseness(is) !== 0) wideView = true; else if ((is.flags & F.Never) === 0) found |= 1; }
+        relate(was, is, lend, depth + 1);
+      };
+      for (const m of parts(to)) {
+        if ((m.flags & F.Object) === 0) continue;
+        for (const f of parts(from)) {
+          if ((f.flags & F.Object) === 0 || f === m) continue;
+          const [inF, inM] = [elements(f), elements(m)], keeps = lend && !readOnly(m);
+          if (inF.length > 0 && inM.length > 0) {
+            if (c.isArrayType(f) || c.isTupleType(f) || f.symbol === m.symbol || (!isLib(f) && !isLib(m))) inF.forEach((e, k) => element(e, inM[Math.min(k, inM.length - 1)], keeps));
+            else if ((inside(m) & 1) !== 0 && inF.some((e) => this.looseness(e) === 2)) found |= 1;
+          }
+          for (const of of f.getCallSignatures()) for (const asked of m.getCallSignatures()) {
+            // (what the program's function gets it may keep and change, whoever calls it)
+            const theirs = of.declaration !== undefined && this.program.isSourceFileDefaultLibrary(of.declaration.getSourceFile());
+            of.parameters.forEach((q, k) => { if (asked.parameters[k] !== undefined) passes(c.getTypeOfSymbol(asked.parameters[k]), c.getTypeOfSymbol(q), lend || !theirs, depth + 1); });
+            passes(of.getReturnType(), asked.getReturnType(), lend || !theirs, depth + 1);
+            const [its, given] = [thisOf(of), thisOf(asked)];
+            if (its !== undefined && given !== undefined) passes(given, its, lend || !theirs, depth + 1);
+          }
+          // (an object behind a dictionary's type, and back)
+          const index = isLib(m) ? undefined : c.getIndexInfoOfType(m, ts.IndexKind.String);
+          if (index !== undefined && c.getIndexInfoOfType(f, ts.IndexKind.String) === undefined) {
+            for (const p of propertiesOf(f)) {
+              const was = c.getTypeOfSymbol(p);
+              if (isNumber(was) && !isNumber(index.type) && lend && !index.isReadonly) { wideNames.add(p.name); wideNames.add("*"); } else element(was, index.type, false);
+            }
+            continue;
+          }
+          for (const p of propertiesOf(m)) {
+            const q = f.getProperty(p.name);
+            if (q === undefined || (q.flags & ts.SymbolFlags.Property) === 0) continue;
+            const was = c.getTypeOfSymbol(q), is = c.getTypeOfSymbol(p);
+            if (isNumber(was) && !isNumber(is) && lend) wideNames.add(p.name);
+            if (isNumber(is) && this.looseness(was) === 2) note(p.name, 2);
+            passes(was, is, lend, depth + 1);
+          }
+        }
+      }
+    };
     const convert = (e: ts.Expression, from: ts.Type, to: ts.Type): void => {
-      if (this.looseness(to) === 2) lentView ||= (content(from) & 1) !== 0 && !this.libraryArgument(e);
+      if (from !== to && !fresh(e) && !(this.looseness(from) === 2 && this.foreignSource(e))) relate(from, to, !this.libraryArgument(e));
       if (from === to || this.looseness(to) === 2) return;
       if (this.looseness(from) === 2) {
+        // (a text's own array or dictionary of numbers; what lies deeper is a type of the program's, `markForeign`)
+        if (this.foreignSource(e) && parts(to).some((m) => (content(m) & 1) !== 0)) found |= 1;
         if (fresh(e) || this.foreignSource(e)) return;
-        if ((inserts(e) || restArgument(e)) && this.onlyNumbers(to, true)) found |= 1;
+        if ((inserts(e) || restArgument(e) || elementArgument(e)) && this.onlyNumbers(to, true)) found |= 1;
         found |= inside(to);
         name(to, 1);
         return;
@@ -7635,17 +7737,127 @@ class Exporter {
             if (t.parameters[k] !== undefined && this.looseness(c.getTypeOfSymbol(t.parameters[k])) === 2) this.givenParameters.add(p);
         });
       }
-      const a = content(from), b = content(to);
-      if ((a & 2) !== 0 && (b & 1) !== 0 && !fresh(e)) found |= 1;
-      if ((a & 1) !== 0 && (b & 2) !== 0 && !parts(to).every((m) => m.symbol !== undefined && /^Readonly|^Iter/.test(m.symbol.name))) wideView = true;
+    };
+    // `Array.of<number>(x)`: what the library declares as an element, and hands back in an array
+    const elementArgument = (e: ts.Expression): boolean => {
+      while (ts.isParenthesizedExpression(e.parent) || ts.isAsExpression(e.parent) || ts.isNonNullExpression(e.parent)) e = e.parent;
+      const p = e.parent;
+      if (!(ts.isCallExpression(p) || ts.isNewExpression(p)) || p.expression === e || (content(c.getTypeAtLocation(p)) & 1) === 0) return false;
+      const takes = c.getResolvedSignature(p)?.declaration?.parameters, k = p.arguments?.indexOf(e) ?? -1;
+      const q = takes?.[Math.min(k, takes.length - 1)];
+      if (k < 0 || q === undefined || !ts.isParameter(q) || q.type === undefined || !this.program.isSourceFileDefaultLibrary(q.getSourceFile())) return false;
+      const t = q.dotDotDotToken !== undefined && ts.isArrayTypeNode(q.type) ? q.type.elementType : q.type;
+      return (c.getTypeFromTypeNode(t).flags & F.TypeParameter) !== 0;
+    };
+    const mutators = new Set(["push", "unshift", "fill", "splice", "set", "add", "append"]);
+    const noNumber = (e: ts.Expression): boolean => {
+      const t = c.getTypeAtLocation(ts.isSpreadElement(e) ? e.expression : e);
+      return !this.onlyNumbers(t, true) && !(ts.isSpreadElement(e) && content(t) === 1);
+    };
+    // What a value brings where nobody looks: 1, no number, or an array of something else; 2, an object.
+    const brings = (t: ts.Type): number => (open(t) ? 3 : (isNumber(t) ? 0 : 1) | (parts(t).some((m) => (m.flags & F.Object) !== 0 && m.getCallSignatures().length === 0) ? 2 : 0));
+    // A value that is no number goes into what `of[...]`, `of.name` or a method of `of` writes.
+    const stores = (of: ts.Expression, named: boolean, what: number): void => {
+      const t = c.getTypeAtLocation(of);
+      dictionaryStore ||= !open(t) && parts(t).some((m) => !isLib(m) && c.getIndexInfoOfType(m, ts.IndexKind.String) !== undefined);
+      if (open(t)) { if (named) { namedStore = true; if ((what & 2) !== 0) lentStore |= what; } else { lentStore |= what; namedStore = true; } }
+      else if ((content(t) & 6) !== 0 || parts(t).flatMap((m) => elements(m)).some((m) => (m.flags & F.Instantiable) !== 0) || (t.flags & F.Instantiable) !== 0) wideStore = true;
+    };
+    const keyed = (e: ts.Expression): string | undefined => (ts.isStringLiteralLike(e) || ts.isNumericLiteral(e) ? e.text : undefined);
+    // Where a `t` is said to stand nobody knows what does: none of the numbers inside is one for sure.
+    const replaced = (t: ts.Type): void => { if (!isNumber(t)) { found |= inside(t) & 1; name(t, 2); } };
+    // `name` of what `t` stands for holds something else; any of its properties where the program does not spell it
+    const spoils = (t: ts.Type, property: string | undefined): void => {
+      if (property !== undefined) note(property, 2);
+      else if (open(t)) { found |= 2; return; }
+      for (const m of parts(t)) {
+        for (const p of propertiesOf(m)) {
+          if (property !== undefined && p.name !== property) continue;
+          const of = c.getTypeOfSymbol(p);
+          if (isNumber(of)) note(p.name, 2); else replaced(of);
+        }
+        elements(m).forEach(replaced);
+      }
+    };
+    // (`value` is what a plain assignment stores; of a pattern and a loop it is not known, `untold` where an `any` is in it)
+    const assigned = (target: ts.Expression, value: ts.Expression | undefined, untold: boolean): void => {
+      target = unwrap(target);
+      while (ts.isAsExpression(target) || ts.isTypeAssertionExpression(target)) target = unwrap(target.expression);
+      if (ts.isArrayLiteralExpression(target)) { for (const e of target.elements) if (!ts.isOmittedExpression(e)) assigned(ts.isSpreadElement(e) ? e.expression : e, undefined, untold); return; }
+      if (ts.isObjectLiteralExpression(target)) {
+        for (const q of target.properties) {
+          if (ts.isPropertyAssignment(q)) assigned(q.initializer, undefined, untold);
+          else if (ts.isSpreadAssignment(q)) assigned(q.expression, undefined, untold);
+        }
+        return;
+      }
+      if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) { assigned(target.left, undefined, untold); return; }
+      if (value === undefined && untold) replaced(c.getTypeAtLocation(target));
+      if (!ts.isElementAccessExpression(target) && !ts.isPropertyAccessExpression(target)) return;
+      if (value !== undefined && !noNumber(value)) return;
+      const property = ts.isPropertyAccessExpression(target) ? target.name.text : keyed(target.argumentExpression), t = c.getTypeAtLocation(target.expression);
+      stores(target.expression, ts.isPropertyAccessExpression(target) || ts.isStringLiteralLike(target.argumentExpression), value === undefined ? 3 : brings(c.getTypeAtLocation(value)));
+      const plain = value !== undefined && ts.isBinaryExpression(value.parent) && value.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+      if (!plain && (untold || open(t)) && property !== undefined) note(property, 2);
+      if (value === undefined && untold && (content(t) & 1) !== 0) found |= 1;
+    };
+    const untold = (t: ts.Type, depth = 0): boolean => this.looseness(t) === 2 || (depth < 4 && parts(t).some((m) => (m.flags & F.Object) !== 0 &&
+      (elements(m).some((e) => untold(e, depth + 1)) || propertiesOf(m).some((q) => untold(c.getTypeOfSymbol(q), depth + 1)))));
+    // `Object.assign(xs, v)`, `Reflect.set(xs, 0, v)`, `Array.prototype.push.call(xs, v)`: the library writes into what it is given
+    const written = (n: ts.CallExpression): void => {
+      if (!ts.isPropertyAccessExpression(n.expression) && !ts.isElementAccessExpression(n.expression)) return;
+      const of = n.expression.expression, name = ts.isPropertyAccessExpression(n.expression) ? n.expression.name.text : keyed(n.expression.argumentExpression);
+      const typeOf = (e: ts.Expression): ts.Type => c.getTypeAtLocation(ts.isSpreadElement(e) ? e.expression : e);
+      const into = (e: ts.Expression | undefined, values: readonly ts.Expression[]): void => {
+        if (e === undefined || values.length === 0) return;
+        if ((content(typeOf(e)) & 1) !== 0) found |= 1;
+        if (!ts.isSpreadElement(e)) stores(e, false, 3);
+      };
+      const args = n.arguments;
+      if (ts.isIdentifier(of) && (of.text === "Object" || of.text === "Reflect") && args.length > 1) {
+        const at = typeOf(args[0]);
+        // (the properties of `from` that are no numbers, by what `value` says of each)
+        const copied = (from: ts.Expression, value: (t: ts.Type) => boolean): void => {
+          const t = typeOf(from), index = open(t) ? undefined : c.getIndexInfoOfType(t, ts.IndexKind.String);
+          if (open(t) || index !== undefined || elements(t).length > 0) { if (open(t) || elements(t).some(value)) { into(args[0], [from]); if (!isLib(t)) spoils(at, undefined); else parts(at).forEach((m) => elements(m).forEach(replaced)); } return; }
+          for (const p of parts(t).flatMap((m) => propertiesOf(m))) if (value(c.getTypeOfSymbolAtLocation(p, from))) { into(args[0], [from]); spoils(at, p.name); }
+        };
+        // (a descriptor: `{ value: 1 }` is a number's)
+        const other = (t: ts.Type): boolean => { const v = open(t) ? undefined : t.getProperty("value"); return v === undefined || !isNumber(c.getTypeOfSymbolAtLocation(v, n)); };
+        if (name === "assign") args.slice(1).forEach((v) => copied(v, (t) => !isNumber(t)));
+        else if (name === "set") { if (args.length > 2 && noNumber(args[2])) { into(args[0], [args[2]]); spoils(at, keyed(args[1])); } }
+        else if (name === "defineProperty") { if (args.length > 2 && other(typeOf(args[2]))) { into(args[0], [args[2]]); spoils(at, keyed(args[1])); } }
+        else if (name === "defineProperties") copied(args[1], other);
+        else if (name === "setPrototypeOf") copied(args[1], (t) => !isNumber(t));
+        else if (name === "apply" && writer(args[0])) into(args[1], args.slice(2));
+        return;
+      }
+      // (`f.call(m)`: the library's type of it has m's own type, and f what it makes of that)
+      if ((name === "call" || name === "apply" || name === "bind") && typeOf(of).getCallSignatures().length > 0) {
+        const signature = c.getResolvedSignature(n), called = signature === undefined ? undefined : thisOf(signature);
+        if (called !== undefined) relate(typeOf(of), called, true);
+      }
+      // (a tuple's places have types of their own, and these methods give one the value of another)
+      if (name !== undefined && (mutators.has(name) || ["reverse", "sort", "copyWithin", "shift"].includes(name)) && c.isTupleType(typeOf(of)) && (content(typeOf(of)) & 1) !== 0 && content(typeOf(of)) !== 1) found |= 1;
+      if ((name === "call" || name === "apply" || name === "bind") && writer(of)) into(args[0], name === "bind" ? args : args.slice(1).filter((v) => name === "apply" || noNumber(v)));
+      else if (name === undefined ? this.looseness(typeOf(of)) === 2 : mutators.has(name)) for (const v of args) if (noNumber(v)) stores(of, false, brings(typeOf(v)));
+    };
+    // (one of the library's methods that write, or a function that nobody knows)
+    const writer = (f: ts.Expression | undefined): boolean => {
+      if (f === undefined) return false;
+      f = unwrap(f);
+      while (ts.isAsExpression(f)) f = unwrap(f.expression);
+      return this.looseness(c.getTypeAtLocation(f)) === 2 || c.getTypeAtLocation(f).symbol?.name === "Function" || (ts.isPropertyAccessExpression(f) && mutators.has(f.name.text));
     };
     const visit = (n: ts.Node): void => {
-      // (a value that is no number put into an array behind an `any`)
-      if (!lentStore) {
-        const into = ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(n.left) ? n.left.expression
-          : ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ["push", "unshift", "fill", "splice"].includes(n.expression.name.text) ? n.expression.expression : undefined;
-        const values = into === undefined ? [] : ts.isCallExpression(n) ? n.arguments : [(n as ts.BinaryExpression).right];
-        lentStore = values.some((v) => !this.onlyNumbers(c.getTypeAtLocation(v), true)) && this.looseness(c.getTypeAtLocation(into!)) === 2;
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assigned(n.left, n.right, untold(c.getTypeAtLocation(n.right)));
+      else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) assigned(n.initializer, undefined, ts.isForInStatement(n) || untold(c.getTypeAtLocation(n.expression)));
+      else if (ts.isCallExpression(n)) written(n);
+      // (`f(...[m])`)
+      if ((ts.isCallExpression(n) || ts.isNewExpression(n)) && n.arguments?.some(ts.isSpreadElement)) {
+        const takes = c.getResolvedSignature(n)?.parameters ?? [], from = n.arguments.findIndex(ts.isSpreadElement);
+        const typed = takes.slice(from).map((q) => { const t = c.getTypeOfSymbolAtLocation(q, n); return q.valueDeclaration !== undefined && ts.isParameter(q.valueDeclaration) && q.valueDeclaration.dotDotDotToken !== undefined ? elements(t)[0] ?? t : t; });
+        for (const a of n.arguments) if (ts.isSpreadElement(a)) for (const e of parts(c.getTypeAtLocation(a.expression)).flatMap((m) => elements(m))) for (const t of typed) passes(e, t, true, 0);
       }
       if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) {
         if (!ts.isConstTypeReference(n.type)) {
@@ -7674,16 +7886,14 @@ class Exporter {
         const given = (ts.isCallExpression(p) || ts.isNewExpression(p)) ? p.expression !== n && !ts.isTypeNode(n)
           : ts.isBinaryExpression(p) ? p.right === n && p.operatorToken.kind === ts.SyntaxKind.EqualsToken
           : ts.isVariableDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isParameter(p) || ts.isPropertyAssignment(p) ? p.initializer === n
+          : ts.isShorthandPropertyAssignment(p) ? p.name === n
           : ts.isReturnStatement(p) || ts.isArrayLiteralExpression(p) || ts.isYieldExpression(p) || (ts.isArrowFunction(p) && p.body === n);
         if (given && !(ts.isVariableDeclaration(p) && p.type === undefined)) {
           const from = c.getTypeAtLocation(n);
-          const insert = !wideStore && inserts(n) && !this.onlyNumbers(from, true);
-          if (insert || this.looseness(from) === 2 || content(from) !== 0 || from.getCallSignatures().length > 0) {
-            const to = c.getContextualType(n);
-            if (to !== undefined) {
-              if (insert && (this.looseness(to) === 2 || (this.mayHoldNumber(to) && !this.onlyNumbers(to, true)))) wideStore = true;
-              convert(n, from, to);
-            }
+          if (this.looseness(from) !== 0 || (from.flags & (F.Object | F.Union | F.Intersection)) !== 0) {
+            const called = ts.isCallExpression(p) && this.looseness(c.getTypeAtLocation(p.expression)) === 2 ? c.getTypeAtLocation(p.expression) : undefined;
+            const to = called ?? c.getContextualType(n);
+            if (to !== undefined) convert(n, from, to);
           }
         }
       }
@@ -7697,7 +7907,20 @@ class Exporter {
     };
     if (throughParameter) for (const m of this.modules) if (!this.isGarnetFile(m)) asked(m);
     found |= this.siblingContents(inside);
-    return found | ((wideView && wideStore) || (lentView && lentStore) ? 1 : 0);
+    // (a property that a type sees as more than a number, and something else by that name)
+    const spelled = (n: ts.Node): void => {
+      const key = ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n) || ts.isPropertyDeclaration(n) ? n.name
+        : ts.isPropertyAccessExpression(n) && ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment ? n.name : undefined;
+      if (key !== undefined && (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) && wideNames.has(key.text)) {
+        const value = ts.isPropertyAssignment(n) ? n.initializer : ts.isPropertyAccessExpression(n) ? (n.parent as ts.BinaryExpression).right : n;
+        if (!isNumber(c.getTypeAtLocation(value))) note(key.text, 2);
+      }
+      ts.forEachChild(n, spelled);
+    };
+    if (wideNames.delete("*") && (wideStore || namedStore || lentStore !== 0 || dictionaryStore)) for (const key of wideNames) note(key, 2);
+    if (wideNames.size > 0) for (const m of this.modules) if (!this.isGarnetFile(m)) spelled(m);
+    const stored = (lentStore & 1) !== 0 || wideStore;
+    return found | ((wideView && stored) || ((lentView & 1) !== 0 && (stored || (lentNames && namedStore))) ? 1 : 0) | (lentView & lentStore & 2);
   }
   private mayHoldNumber(t: ts.Type): boolean {
     return (t.isUnion() ? t.types : [t]).some((m) => (m.flags & ts.TypeFlags.NumberLike) !== 0);
@@ -9954,6 +10177,7 @@ class Exporter {
       // (only along stable classes: a program that relinks a class prototype,
       // `Object.setPrototypeOf(C.prototype, X)`, changes the answer)
       let staticallyTrue = false;
+      if (this.hasInstanceGiven) rclass = undefined;
       if (lclass !== undefined && rclass !== undefined && !this.exprMayBePolyInstance(node.left)) {
         let cur: number | undefined = lclass;
         while (cur !== undefined) {
@@ -10177,7 +10401,6 @@ class Exporter {
       } else if (kind === ts.SyntaxKind.BarBarToken) {
         // || : res starts as lhs; if lhs falsy, overwrite with rhs
         ctx.body.push({ kind: "If", cond: lhs, thenBody: [], elseBody: rhsBody });
-      if (this.hasInstanceGiven) rclass = undefined;
       } else {
         // ?? : overwrite with rhs ONLY if lhs is null/undefined (not merely falsy,
         // so 0 ?? x === 0). Test via a dedicated nullish UnOp (keeps lhs boxed).
@@ -11057,6 +11280,11 @@ class Exporter {
     return undefined;
   }
 
+  parentClassValue(ctx: FnCtx, parentId: number): number | undefined {
+    const sym = this.classSymbolOfId(parentId);
+    return sym && this.loadBoundClassValue(ctx, sym, this.classInfos[parentId]?.name);
+  }
+
   linkClassValuePrototypeParent(ctx: FnCtx, classValue: number, classId: number) {
     const parentId = this.parentIdOf(classId);
     const parentValue = parentId === undefined ? undefined : this.parentClassValue(ctx, parentId);
@@ -11277,11 +11505,6 @@ class Exporter {
   genericInferencePattern(typeNode: ts.TypeNode | undefined, names: Set<string>): GenericInferencePattern | undefined {
     const direct = this.directTypeParameterName(typeNode, names);
     if (direct) return { kind: "direct", tpName: direct };
-  parentClassValue(ctx: FnCtx, parentId: number): number | undefined {
-    const sym = this.classSymbolOfId(parentId);
-    return sym && this.loadBoundClassValue(ctx, sym, this.classInfos[parentId]?.name);
-  }
-
     const arrayElement = this.arrayElementTypeParameterName(typeNode, names);
     if (arrayElement) return { kind: "arrayElement", tpName: arrayElement };
     return undefined;
@@ -12912,6 +13135,37 @@ class Exporter {
     return e !== undefined && this.wellKnownSymbolId(e) === 3;
   }
 
+  /** Whether module `m` can give a constructor `Symbol.hasInstance` by another way than a class's own member. A property
+   *  given to a function or an object literal of the program does not count (their `instanceof` is the runtime's already). */
+  givesHasInstance(m: ts.SourceFile): boolean {
+    const ownThing = (e: ts.Expression): boolean => {
+      if (!ts.isIdentifier(e)) return false;
+      const d = this.checker.getSymbolAtLocation(e)?.valueDeclaration;
+      if (d === undefined) return false;
+      if (ts.isFunctionDeclaration(d)) return true;
+      const init = ts.isVariableDeclaration(d) && (ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const) !== 0 ? d.initializer : undefined;
+      return init !== undefined && (ts.isFunctionExpression(init) || ts.isArrowFunction(init) || ts.isObjectLiteralExpression(init));
+    };
+    const harmless = (n: ts.Node): boolean => {
+      const use = n.parent;
+      if (!ts.isPropertyAccessExpression(use) || use.name !== n || !ts.isIdentifier(use.expression) || use.expression.text !== "Symbol") return false;
+      const p = use.parent;
+      if (ts.isComputedPropertyName(p)) return !ts.isObjectLiteralExpression(p.parent.parent) || !/\bsetPrototypeOf\b|\b__proto__\b|\bassign\b/.test(m.text);
+      if (ts.isElementAccessExpression(p)) return p.argumentExpression === use;   // (Function.prototype's is read-only: no assignment makes one)
+      if (ts.isBinaryExpression(p)) return p.operatorToken.kind === ts.SyntaxKind.InKeyword;
+      return ts.isCallExpression(p) && p.arguments[1] === use && ts.isPropertyAccessExpression(p.expression) &&
+        p.expression.name.text === "defineProperty" && ownThing(p.arguments[0]!);
+    };
+    let gives = false;
+    const walk = (n: ts.Node): void => {
+      if (gives) return;
+      if ((ts.isIdentifier(n) || ts.isStringLiteralLike(n)) && n.text === "hasInstance" && !harmless(n)) { gives = true; return; }
+      ts.forEachChild(n, walk);
+    };
+    walk(m);
+    return gives;
+  }
+
   /** True if `classId` or an ancestor defines a `static [Symbol.hasInstance]`
    *  member. The hook is inherited via the proto-linked static container chain,
    *  so `x instanceof Sub` consults a base class's hook. */
@@ -13135,37 +13389,6 @@ class Exporter {
    *  `const K = C` becomes a proper ts_func class value (not a static-container
    *  object / undefined). The body runs the same implicit construction (field inits
    *  + parent chain) as a static `new C()`, with `this` = args[0]. Memoized per
-  /** Whether module `m` can give a constructor `Symbol.hasInstance` by another way than a class's own member. A property
-   *  given to a function or an object literal of the program does not count (their `instanceof` is the runtime's already). */
-  givesHasInstance(m: ts.SourceFile): boolean {
-    const ownThing = (e: ts.Expression): boolean => {
-      if (!ts.isIdentifier(e)) return false;
-      const d = this.checker.getSymbolAtLocation(e)?.valueDeclaration;
-      if (d === undefined) return false;
-      if (ts.isFunctionDeclaration(d)) return true;
-      const init = ts.isVariableDeclaration(d) && (ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const) !== 0 ? d.initializer : undefined;
-      return init !== undefined && (ts.isFunctionExpression(init) || ts.isArrowFunction(init) || ts.isObjectLiteralExpression(init));
-    };
-    const harmless = (n: ts.Node): boolean => {
-      const use = n.parent;
-      if (!ts.isPropertyAccessExpression(use) || use.name !== n || !ts.isIdentifier(use.expression) || use.expression.text !== "Symbol") return false;
-      const p = use.parent;
-      if (ts.isComputedPropertyName(p)) return !ts.isObjectLiteralExpression(p.parent.parent) || !/\bsetPrototypeOf\b|\b__proto__\b|\bassign\b/.test(m.text);
-      if (ts.isElementAccessExpression(p)) return p.argumentExpression === use;   // (Function.prototype's is read-only: no assignment makes one)
-      if (ts.isBinaryExpression(p)) return p.operatorToken.kind === ts.SyntaxKind.InKeyword;
-      return ts.isCallExpression(p) && p.arguments[1] === use && ts.isPropertyAccessExpression(p.expression) &&
-        p.expression.name.text === "defineProperty" && ownThing(p.arguments[0]!);
-    };
-    let gives = false;
-    const walk = (n: ts.Node): void => {
-      if (gives) return;
-      if ((ts.isIdentifier(n) || ts.isStringLiteralLike(n)) && n.text === "hasInstance" && !harmless(n)) { gives = true; return; }
-      ts.forEachChild(n, walk);
-    };
-    walk(m);
-    return gives;
-  }
-
    *  class. Returns undefined when synthesis is impossible — a field initializer
    *  captures an enclosing function local, which a top-level synthetic function
    *  can't see (the caller then falls back to the container representation).
@@ -16324,7 +16547,7 @@ class Exporter {
           ctx.body.push({ kind: "ArrayPush", arr: bound, src: varLocal });
         }
         if (decl) this.lowerBindingPattern(ctx, decl.name, bound);
-        else this.lowerAssignTarget(ctx, init as ts.Expression, bound);
+        else this.assignLoopTarget(ctx, init as ts.Expression, bound);
       }
       this.emitPerIterationBodyCells(ctx, statement);
       this.lowerStmt(ctx, statement);
@@ -16458,7 +16681,7 @@ class Exporter {
         ctx.body.push({ kind: "AllocObject", dst: c.cell, typeId: 0, site: c.perSite, classId: this.cellClassId });
       }
       if (decl) this.lowerBindingPattern(ctx, decl.name, elem);
-      else this.lowerAssignTarget(ctx, init as ts.Expression, elem);
+      else this.assignLoopTarget(ctx, init as ts.Expression, elem);
       this.emitPerIterationBodyCells(ctx, statement);
       this.lowerStmt(ctx, statement);
     }, guarded ? undefined : it);
@@ -16569,7 +16792,7 @@ class Exporter {
         const builtin = target.mode === "keys" ? "map.cursorKey" : target.mode === "values" ? "map.cursorVal" : "map.cursorPair";
         ctx.body.push({ kind: "CallBuiltinStatic", dst: value, builtin, args: [coll, idx] });
         if (decl0) this.lowerBindingPattern(ctx, decl0.name, value);
-        else this.lowerAssignTarget(ctx, init as ts.Expression, value);
+        else this.assignLoopTarget(ctx, init as ts.Expression, value);
       }
       this.emitPerIterationBodyCells(ctx, body);
       this.lowerStmt(ctx, body);
@@ -16626,7 +16849,7 @@ class Exporter {
           ctx.body.push({ kind: "AllocObject", dst: c.cell, typeId: 0, site: c.perSite, classId: this.cellClassId });
         }
         if (decl0) this.lowerBindingPattern(ctx, decl0.name, loopVar);
-        else this.lowerAssignTarget(ctx, init as ts.Expression, loopVar);
+        else this.assignLoopTarget(ctx, init as ts.Expression, loopVar);
         this.emitPerIterationBodyCells(ctx, body);
         this.lowerStmt(ctx, body);
       });
@@ -17269,6 +17492,16 @@ class Exporter {
     }
     ctx.body.push(this.withViewElem({ kind: "LoadIndex", dst, arr: pre.obj!, index: pre.key! }, lea.expression));
     return dst;
+  }
+  /** A loop over a variable that is there already, `for (m of values)`: what an `any` gives it is no more sure than an `any`
+   *  (`Local.loose`), and a `for..in` gives strings. */
+  private assignLoopTarget(ctx: FnCtx, target: ts.Expression, value: number): void {
+    const loop = target.parent as ts.ForInOrOfStatement;
+    if (!this.untyped && ctx.locals[value].refKind !== "primitive") {
+      const of = this.rawChecker.getTypeAtLocation(loop.expression);
+      if (ts.isForInStatement(loop) || this.looseness(of) === 2 || this.typeArgumentsOf(of).some((t) => this.looseness(t) === 2)) ctx.locals[value].loose = 2;
+    }
+    this.lowerAssignTarget(ctx, target, value);
   }
 
   lowerAssignTarget(ctx: FnCtx, lhs: ts.Expression, rhs: number, pre?: { obj?: number; key?: number }) {
@@ -21779,6 +22012,8 @@ class Exporter {
     this.computeAssignedBindings();
     if (!this.untyped) this.computeForeignTypes();
     this.contents = this.looseContents();
+    // (for a measurement, and for the test that the table of the ways sees one that is not looked for: scripts/fuzz/nan_routes.py)
+    if (process.env.TSAOT_LOOSE_CONTENTS === "0") { this.contents = 0; this.unsureProperties.clear(); }
     // can the program make a BigInt? It takes a literal or the name, in the program's own text
     const bigIntText = /\bBigInt|\bbigint\b|\b\d[\d_]*n\b|\b0[xXoObB][\da-fA-F_]+n\b/;
     this.usesBigInt = this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, bigIntText));
@@ -21792,6 +22027,7 @@ class Exporter {
     }
     if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\btoStringTag\b/))) this.internField("__garnet_builtin_tags");
     if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\bhasInstance\b/))) this.internField("__garnet_has_instance");
+    this.hasInstanceGiven = this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\bhasInstance\b/) && this.givesHasInstance(m));
     if (this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\.caller\b|["']caller["']|ThrowTypeError/))) this.internField("__garnet_function_poison");
     if (this.modules.some((m) => /web[\/\\]species\.ts$/.test(m.fileName))) this.internField(SPECIES_TRIGGER);
     for (const f of allFns) for (const s of this.freeVars(f)) {
@@ -22027,7 +22263,6 @@ class Exporter {
       ["reduce","ts_arrproto_reduce"],["reduceRight","ts_arrproto_reduceRight"],["copyWithin","ts_arrproto_copyWithin"],["find","ts_arrproto_find"],["findIndex","ts_arrproto_findIndex"],
       ["findLast","ts_arrproto_findLast"],["findLastIndex","ts_arrproto_findLastIndex"],
       ["some","ts_arrproto_some"],["every","ts_arrproto_every"],["flatMap","ts_arrproto_flatMap"],
-    this.hasInstanceGiven = this.modules.some((m) => !/\/lib\/(node|garnet)\/|node_prelude/.test(m.fileName) && inCode(m, /\bhasInstance\b/) && this.givesHasInstance(m));
       ["keys","ts_arrproto_keys"],["values","ts_arrproto_values"],["entries","ts_arrproto_entries"],
       ["toSorted","ts_arrproto_toSorted"],["toReversed","ts_arrproto_toReversed"],["with","ts_arrproto_with"],["toSpliced","ts_arrproto_toSpliced"],
     ];

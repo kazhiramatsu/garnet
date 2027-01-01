@@ -1,0 +1,43 @@
+// Something that is no number comes to a place typed number (`made`) by one way alone (`function_parameter`), and is read in every way:
+// one of the programs of scripts/fuzz/nan_routes.py. None of the answers is NaN where V8 has none.
+function half(a: number, b: number): number { return a > 0 ? a : b; }
+let said = "";
+let m: number[] = [8]; const f: (q: any) => void = (q: number[]) => { m = q; }; f(["5"]);
+const given = (): number => m[0]!;
+const read_tested = (): string => { const v = m[0]; if (v === undefined) return "none"; return `${v + 1}`; };
+const read_direct = (): string => { return `${m[0]! + 1}`; };
+const read_variable = (): string => { let v = m[0]!; v += 1; return `${v}`; };
+const read_increment = (): string => { let v = m[0]!; v++; return `${v}`; };
+const read_type = (): string => { return typeof m[0]; };
+const read_equal = (): string => { const v = m[0]; return v === 5 ? "number" : v === 6 ? "six" : "other"; };
+const read_argument = (): string => { return `${half(m[0]!, -1)}`; };
+const read_result = (): string => { return `${given() + 1}`; };
+const read_array = (): string => { return [1].concat([m[0]!]).join("+"); };
+const read_literal = (): string => { const o = { v: m[0]! }; return `${o.v + 1}`; };
+const read_text = (): string => { return JSON.stringify({ v: m[0] }); };
+const read_switch = (): string => { switch (m[0]) { case 5: return "number"; case undefined: return "none"; default: return "other"; } };
+const read_negative = (): string => { return `${-m[0]!}`; };
+const read_method = (): string => { return m[0]!.toFixed(1); };
+const read_condition = (): string => { const v = m[0]; return v ? `${v + 1}` : "nothing"; };
+const read_maximum = (): string => { return `${Math.max(m[0]!, 2)}`; };
+const read_nullish = (): string => { const v = m[0] ?? 0; return `${v + 1}`; };
+const read_sum = (): string => { let s = 0; for (const v of [m[0]!, m[0]!]) s += v; return `${s}`; };
+try { said = read_tested(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter tested", said);
+try { said = read_direct(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter direct", said);
+try { said = read_variable(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter variable", said);
+try { said = read_increment(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter increment", said);
+try { said = read_type(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter type", said);
+try { said = read_equal(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter equal", said);
+try { said = read_argument(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter argument", said);
+try { said = read_result(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter result", said);
+try { said = read_array(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter array", said);
+try { said = read_literal(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter literal", said);
+try { said = read_text(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter text", said);
+try { said = read_switch(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter switch", said);
+try { said = read_negative(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter negative", said);
+try { said = read_method(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter method", said);
+try { said = read_condition(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter condition", said);
+try { said = read_maximum(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter maximum", said);
+try { said = read_nullish(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter nullish", said);
+try { said = read_sum(); } catch (e) { said = `${(e as Error).name}: ${(e as Error).message.split(".").pop()}`; } console.log("made function_parameter sum", said);
+export {};

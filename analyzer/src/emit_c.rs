@@ -1009,13 +1009,13 @@ fn emit_program_with_string_plans(
         }
         s.push_str("}\n\n");
         s.push_str("static tsv ts_regexpproto_test(tsv* args, int nargs){\n");
-        s.push_str("  if(nargs < 1 || !ts_regexp_is_object(args[0])) { ts_throw_type_error_msg(\"RegExp.prototype.test called on incompatible receiver\"); return TS_UNDEFINED; }\n");
+        s.push_str("  if(nargs < 1 || !ts_regexp_is_object(args[0])) ts_throw_incompatible(nargs > 0 && ts_object_like(args[0]) ? \"RegExp.prototype.exec\" : \"RegExp.prototype.test\", nargs ? args[0] : TS_UNDEFINED);\n");
         s.push_str("  tsv input = nargs > 1 ? args[1] : TS_UNDEFINED;\n");
         s.push_str("  tsv s = ts_to_string_template(input);\n");
         s.push_str("  return ts_regexp_adapter_object_test_tsv(args[0], s);\n");
         s.push_str("}\n");
         s.push_str("static tsv ts_regexpproto_exec(tsv* args, int nargs){\n");
-        s.push_str("  if(nargs < 1 || !ts_regexp_is_object(args[0])) { ts_throw_type_error_msg(\"RegExp.prototype.exec called on incompatible receiver\"); return TS_UNDEFINED; }\n");
+        s.push_str("  if(nargs < 1 || !ts_regexp_is_object(args[0])) ts_throw_incompatible(\"RegExp.prototype.exec\", nargs ? args[0] : TS_UNDEFINED);\n");
         s.push_str("  tsv input = nargs > 1 ? args[1] : TS_UNDEFINED;\n");
         s.push_str("  tsv s = ts_to_string_template(input);\n");
         s.push_str("  return ts_regexp_adapter_object_exec_tsv(args[0], s);\n");
@@ -22020,7 +22020,7 @@ fn takes_element(builtin: &str) -> bool {
 /// (`value`: whether a field has that name, an iterator's result)
 fn loaded_element(inst: &Inst, f: &Function, value: &dyn Fn(u32) -> bool) -> Option<u32> {
     match inst {
-        Inst::LoadIndex { dst, .. } | Inst::LoadFieldDynamic { dst, .. } | Inst::LoadElem { dst, .. } => Some(dst.0),
+        Inst::LoadIndex { dst, .. } | Inst::LoadFieldDynamic { dst, .. } | Inst::LoadElem { dst, .. } | Inst::Await { dst: Some(dst), .. } => Some(dst.0),
         Inst::LoadField { dst, field, .. } => f.locals.iter().any(|l| l.id.0 == dst.0 && (l.nullable_numeric || (value(field.0) && !matches!(l.ref_kind, RefKind::Primitive)))).then_some(dst.0),
         Inst::CallBuiltin { dst: Some(dst), builtin, .. } | Inst::CallBuiltinStatic { dst: Some(dst), builtin, .. } => {
             let boxed = f.locals.iter().any(|l| l.id.0 == dst.0 && !matches!(l.ref_kind, RefKind::Primitive));
@@ -22143,6 +22143,14 @@ fn expect_numbers(
                         Inst::Loop { cond_body, body, .. } => { self.body(cond_body); self.body(body); }
                         Inst::If { then_body, else_body, .. } => { self.body(then_body); self.body(else_body); }
                         Inst::TryCatch { try_body, catch_body, finally_body, .. } => { self.body(try_body); self.body(catch_body); self.body(finally_body); }
+                        // (`xs.pop()! + 1` is a number's sum: a text there would be joined with the 1)
+                        Inst::BinOp { dst, op, lhs, rhs } if op == "+" && self.numbers.contains(&dst.0) && !self.other.contains(&dst.0) => {
+                            for v in [lhs, rhs] {
+                                if self.stray.contains(&v.0) {
+                                    self.expect(v, "an element", body);
+                                }
+                            }
+                        }
                         Inst::StoreField { obj, field, src, cls, .. } if self.stray.contains(&src.0) => {
                             if let Some(place) = (self.slot)(obj.0, *cls, field.0) {
                                 self.expect(src, &place, body);
@@ -22740,6 +22748,21 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
             let f = &program.functions[i];
             let mut flat: Vec<&Inst> = Vec::new();
             flatten_inst(&f.body, &mut flat);
+            // (a variable that holds such an element as it is, `const v = m.get(k)`, is as untested as the element)
+            while checked {
+                let copies: Vec<u32> = flat
+                    .iter()
+                    .filter_map(|inst| match inst {
+                        Inst::Copy { dst, src } if capped[i].contains(&src.0) && !numbers[i].contains(&src.0) && !numbers[i].contains(&dst.0) && !capped[i].contains(&dst.0) => Some(dst.0),
+                        _ => None,
+                    })
+                    .filter(|d| !f.locals.iter().any(|l| l.id.0 == *d && l.narrowed))
+                    .collect();
+                if copies.is_empty() {
+                    break;
+                }
+                capped[i].extend(copies);
+            }
             let mut unsure = maybe_undef_numeric_locals(f);
             unsure.extend(&unassigned[i]);
             unsure.extend(f.locals.iter().filter(|l| !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0));
@@ -22966,9 +22989,10 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     let mut wild_numbers = 0;
     for (f, given) in program.functions.iter_mut().zip(&anything) {
         let other = anything_locals(f, given);
-        for l in f.locals.iter_mut().filter(|l| other.contains(&l.id.0) && matches!(l.ref_kind, RefKind::Primitive)) {
+        // (`v + 1` behind `v !== undefined` reads a copy of v that the frontend calls a number)
+        for l in f.locals.iter_mut().filter(|l| other.contains(&l.id.0) && (matches!(l.ref_kind, RefKind::Primitive) || l.narrowed || l.nullable_numeric)) {
             l.ref_kind = RefKind::Unknown;
-            l.nullable_numeric = false;
+            (l.nullable_numeric, l.narrowed) = (false, false);
             l.loose = ANYTHING;
             wild_numbers += 1;
         }
@@ -45856,7 +45880,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 }
                 "asyncgen.next" => (
                     format!(
-                        "ts_asyncgen_next({}, {})",
+                        "ts_asyncgen_call_site({}, {}, 0)",
                         r,
                         if args.is_empty() {
                             "TS_UNDEFINED".to_string()
@@ -45868,7 +45892,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 ),
                 "generator.throw" => (
                     format!(
-                        "ts_gen_throw({}, {})",
+                        "ts_gen_throw_site({}, {})",
                         r,
                         if args.is_empty() {
                             "TS_UNDEFINED".to_string()
@@ -45880,7 +45904,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 ),
                 "generator.return" => (
                     format!(
-                        "ts_gen_return({}, {})",
+                        "ts_gen_return_site({}, {})",
                         r,
                         if args.is_empty() {
                             "TS_UNDEFINED".to_string()
@@ -45892,7 +45916,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 ),
                 "asyncgen.throw" => (
                     format!(
-                        "ts_asyncgen_throw({}, {})",
+                        "ts_asyncgen_call_site({}, {}, 1)",
                         r,
                         if args.is_empty() {
                             "TS_UNDEFINED".to_string()
@@ -45904,7 +45928,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 ),
                 "asyncgen.return" => (
                     format!(
-                        "ts_asyncgen_return({}, {})",
+                        "ts_asyncgen_call_site({}, {}, 2)",
                         r,
                         if args.is_empty() {
                             "TS_UNDEFINED".to_string()

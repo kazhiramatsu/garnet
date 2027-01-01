@@ -134,8 +134,7 @@ changes; 16 of the 102 programs in `benchmarks/` do, by a dozen lines.
 - a read of a method by such a key (`o[k]`): its parameters are a closure's, given anything or nothing;
 - a generic class's value where another instance of the class can stand (`Box<string>` behind `Box<number>` by way of an `any`);
 - the elements of arrays, Maps and dictionaries of numbers, and the number properties of literals: what is in them nobody sees, so
-  the exporter says for the program whether one can hold something else (`looseContents`: `as any` on the container, an insert of an
-  `any`, a view of it by a wider type that is stored through).
+  the exporter says for the program whether one can hold something else (`looseContents`, the next section).
 
 A local of level 2 is no number to the code generator: it becomes a local of type `any` before the scalar replacement, and its
 operators are the dynamic ones. What an operator makes of it is known again (`x - 1` is a number or a BigInt, `x + 1` is not
@@ -147,6 +146,28 @@ A sum of a loop over such values would be a boxed value at every step. It is hel
 (`property_pic_kernel`: 4% fewer instructions than when the types' word was taken.)
 
 garnet's own library (`libraryModules`, `libraryInitLocals`) is no source of unknown keys: `proto[name] = f` is how it is written.
+
+### How something else gets into an array of numbers
+
+An element is one boxed word, and a read takes its type's word for what it is. Testing every element costs (`benchmarks`: an array's sum is
+all reads), so the exporter asks once for the whole program whether an element typed number can be something else at all, and
+names the properties of which the same is true (`unsureProperties`, by name). There are two halves of it, and the answer is yes where both are there:
+
+- **who sees the numbers as more than numbers**: an assignment, an argument, a result, a cast from a type with numbers in it to one that has an
+  `any`, a union or nothing known in that place. The two types are walked side by side (`relate`), through objects, unions, the
+  parameters and results of functions, a method's `this`; a place by a property's name is noted by that name. What a library function only
+  looks at is no such view (`LOOKS_ONLY`, `libraryArgument`: `console.log(xs)`); what it keeps or hands to the program's own function
+  is (`box.push(m)`, `f.call(m)`, `Reflect.apply`).
+- **who writes what is no number**: a store, an insert, a pattern, a `for (m.q of values)`, a `+=`, by a type that is wider, or by a key the
+  program does not spell.
+
+Some ways need one half only, for the value and its place come together: a cast of a value made elsewhere (`JSON.parse(text) as number[]`), an
+`any` that comes to stand for a type with numbers inside, `Object.assign`, `defineProperty` and `Reflect.set` on an object that has numbers
+deeper inside (`replaced`, `spoils`), a method of a tuple that moves one place's value to another's (`reverse`).
+
+With the answer yes an element is of level 2 wherever it is read: `[i]`, `.at`, `.pop`, `find`, `reduce`, `get`, a `for..of`, a pattern, an
+`await`. In a large program it is tested where a number takes it, and the test follows a copy (`const v = m.get(k); if (v === undefined)
+return; v + 1`: the copy was not tested, and was NaN).
 
 ### The other types
 
@@ -180,3 +201,19 @@ string"). It is loud where a small program does as V8 does. `tests/checked_numbe
 `TSAOT_VALUE_ENTRIES=0` makes no clones: for measurements. `TSAOT_UNSURE_NUMBERS_LOG=1` prints the counts and, for each
 field, the first store that can give it such a value. Fixtures: `tests/conformance/exhaustive/numbers/{absent,lie}_*.ts`; random
 programs: `scripts/fuzz/run.sh absent` and `scripts/fuzz/run.sh lies`.
+
+## Checking it
+
+`scripts/fuzz/nan_table.py` lays out every kind of number that is none, every place it goes through and every way it is looked at, a
+program each row, against Node. It passed while 46 of the 81 ways by which something gets into an array were not known: what the exporter asks is a
+fact of the whole program, and every one of the table's programs had several ways in it, one of which was known. So
+`scripts/fuzz/nan_routes.py` writes one program for one way (628 of them: 23 places, each with the ways that lead there) and reads the place in 18
+ways before and after. **Two things can make such a table blind**, and both did:
+
+- the table itself switches the fact on. Readers that were handed on as function values, or gave `unknown`, made every element an
+  unsure one. They are called by name and give strings.
+- something else holds the value. `TSAOT_LOOSE_CONTENTS=0` takes the answer no for every program, and with it most of the table has to be
+  wrong (`--blind`: 57%). What is right all the same is held by the analyzer: a store by the property's name through an `any`, a variable that a function
+  shares.
+
+`scripts/gate.sh nan` runs the table and the routes as a small and as a large program, and the routes blind.

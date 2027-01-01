@@ -2,13 +2,14 @@
 # The table of numbers that are none (nan_table.py) against Node.
 #   bash scripts/fuzz/nan_table.sh [SHARD SHARDS [JOBS]]     the programs of a shard
 #   bash scripts/fuzz/nan_table.sh single N SEED [JOBS]      N cases drawn at random, each a program of its own
+#   bash scripts/fuzz/nan_table.sh routes [SHARD SHARDS [JOBS]]   every way to such a place in a program of its own (nan_routes.py)
 # TSAOT_NUMBER_CHECK=FILE: the places that read something else as a number (docs/absent_numbers_design.md, "Checking it").
 # The programs are exported in batches, as the conformance suite's are, with the strict profile (the driver's default).
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; T="$ROOT/scripts/fuzz/nan_table.py"; export PYTHONDONTWRITEBYTECODE=1
-if [ "${1:-}" = single ]; then name="single$3"; jobs=${4:-3}; else name="table${1:-0}"; jobs=${3:-3}; fi
+if [ "${1:-}" = single ]; then name="single$3"; jobs=${4:-3}; elif [ "${1:-}" = routes ]; then name="routes${2:-0}"; jobs=${4:-3}; T="$ROOT/scripts/fuzz/nan_routes.py"; else name="table${1:-0}"; jobs=${3:-3}; fi
 W="$ROOT/build/fuzz/$name"; export ROOT W; mkdir -p "$W/json" "$W/v8"; rm -f "$W"/*.ts "$W"/*.v8 "$W"/*.aot
-if [ "${1:-}" = single ]; then python3 "$T" --single "$W" "$2" "$3"; else python3 "$T" --write "$W" "${1:-0}" "${2:-1}"; fi
+if [ "${1:-}" = single ]; then python3 "$T" --single "$W" "$2" "$3"; elif [ "${1:-}" = routes ]; then python3 "$T" --write "$W" "${2:-0}" "${3:-1}"; else python3 "$T" --write "$W" "${1:-0}" "${2:-1}"; fi
 export CC="${TSAOT_CC:-cc -O1 -w}" TSAOT_LDLIBS="${TSAOT_LDLIBS:-}"
 . "$ROOT/scripts/lib/runtime_flags.sh" && . "$ROOT/scripts/lib/regexp_link_flags.sh" || exit 1
 export CC TSAOT_LDLIBS; RT="$ROOT/runtime"; $CC -O2 -c "$RT/ts_rt.c" -I"$RT" -o "$W/ts_rt.o" || exit 1
@@ -31,6 +32,6 @@ batch() {
   one "$1"
 }
 export -f one batch
-rm -f "$W"/part.*; split -l 60 "$W/list.tsv" "$W/part."; for f in "$W"/part.*; do mv "$f" "$f.tsv"; done
-ls "$W"/part.*.tsv | sed 's/\.tsv$//' | xargs -P "$jobs" -I {} bash -c 'batch {}'
-python3 "$T" --compare "$W"
+rm -f "$W"/part.*.tsv; split -l 60 "$W/list.tsv" "$W/part."; for f in "$W"/part.??; do mv "$f" "$f.tsv"; done
+ls "$W"/part.??.tsv | sed 's/\.tsv$//' | xargs -P "$jobs" -I {} bash -c 'batch {}'
+if [ "${1:-}" = routes ] && [ "${TSAOT_LOOSE_CONTENTS:-}" = 0 ]; then python3 "$T" --blind "$W"; else python3 "$T" --compare "$W"; fi
