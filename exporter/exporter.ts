@@ -8841,7 +8841,7 @@ class Exporter {
       // name has no getter (a setter alone, a method), which an instance behind the type may have: a read by name
       const gClass = this.classOfExpr(node.expression);
       if (gClass !== undefined && this.hasGetter(gClass, node.name.text) && !this.getterShadowedBelow(gClass, node.name.text) &&
-          !this.ownPropertyDefinedBelow(gClass) && !this.classExtractor.memberShadowed(gClass, node.name.text) && this.accessorProven(node)) {
+          !this.ownPropertyDefinedBelow(gClass) && !this.classExtractor.memberShadowed(gClass, node.name.text) && this.accessorProven(node, gClass)) {
         const recv = this.lowerExpr(ctx, node.expression);
         const dst = this.newLocal(ctx, this.refKindOf(node));
         ctx.body.push({
@@ -14751,7 +14751,7 @@ class Exporter {
         else if (nm === "enumerable") enumAttr = v;
         else if (nm === "writable") writeAttr = v;
         else confAttr = v;
-      }
+      } else dynamicForm = true;   // (`{ value() {} }`, a name that is none of a descriptor's: its value is evaluated all the same)
     }
     const isAccessor = getProp !== undefined || setProp !== undefined;
     // the sides the static form lifts; a side that is any other expression (`set: undefined`, a variable),
@@ -17615,7 +17615,7 @@ class Exporter {
     const dst = this.newLocal(ctx, this.refKindOf(lhs));
     if (ts.isPropertyAccessExpression(lhs)) {
       const getter = this.classOfExpr(lhs.expression);
-      if (getter !== undefined && this.hasGetter(getter, lhs.name.text) && !this.classExtractor.memberShadowed(getter, lhs.name.text) && this.accessorProven(lhs)) {
+      if (getter !== undefined && this.hasGetter(getter, lhs.name.text) && !this.classExtractor.memberShadowed(getter, lhs.name.text) && this.accessorProven(lhs, getter)) {
         ctx.body.push({ kind: "Call", dst, recv: pre.obj!, args: [],
           callee: { kind: "Method", recvClass: getter, method: this.internName(`get ${lhs.name.text}`),
                     recvStable: this.recvStable(lhs.expression, `.${lhs.name.text}`) } });
@@ -17847,7 +17847,7 @@ class Exporter {
       }
       // setter: obj.x = v where x is an accessor -> a method call passing v
       const sClass = this.classOfExpr(lhs.expression);
-      if (sClass !== undefined && this.hasSetter(sClass, lhs.name.text) && !this.classExtractor.memberShadowed(sClass, lhs.name.text) && this.accessorProven(lhs, " =")) {
+      if (sClass !== undefined && this.hasSetter(sClass, lhs.name.text) && !this.classExtractor.memberShadowed(sClass, lhs.name.text) && this.accessorProven(lhs, sClass, " =")) {
         const recv = pre?.obj ?? this.lowerExpr(ctx, lhs.expression);
         ctx.body.push({
           kind: "Call", recv, args: [rhs],
@@ -18289,10 +18289,10 @@ class Exporter {
   private recvStable(recv: ts.Expression, member: string): boolean {
     return this.classExtractor.recvStableAt(recv) && (!this.typeProofs || this.typeProofs.receiver(recv, member));
   }
-  /** In a program that comes with proofs: does the object have the accessor that its type tells of? If that is open it may have
+  /** Is the class's accessor the one that is read or stored through: no prototype it is found on changes? In a program that comes with proofs: does the object have the accessor that its type tells of? If that is open it may have
    *  something else by that name, or nothing, and the property is read or stored by name. */
-  private accessorProven(e: ts.PropertyAccessExpression, how = ""): boolean {
-    return !this.typeProofs || this.typeProofs.receiver(e.expression, `.${e.name.text}${how}`);
+  private accessorProven(e: ts.PropertyAccessExpression, cls: number, how = ""): boolean {
+    return !this.classExtractor.changedPrototypes.has(cls) && (!this.typeProofs || this.typeProofs.receiver(e.expression, `.${e.name.text}${how}`));
   }
   /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as a class that extends none is,
    *  and one that the proofs the program comes with tell of; `this` in the class's own code too, unless the program has foreign
@@ -21039,10 +21039,13 @@ class Exporter {
     const csym = this.classSymbolOfId(cid);
     if (!csym) return undefined;
     const classValue = this.loadBoundClassValue(ctx, csym, this.classInfos[cid]?.name);
-    if (classValue === undefined) return undefined;
-    const home = this.loadClassValuePrototype(ctx, classValue);
-    const proto = this.newLocal(ctx, "reference");
-    ctx.body.push({ kind: "GetProto", dst: proto, obj: home });
+    let proto: number | undefined;
+    if (classValue !== undefined) {
+      const home = this.loadClassValuePrototype(ctx, classValue);
+      proto = this.newLocal(ctx, "reference");
+      ctx.body.push({ kind: "GetProto", dst: proto, obj: home });
+    } else proto = this.superBase(ctx);   // (a class in a block, whose methods do not hold it)
+    if (proto === undefined) return undefined;
     const own = this.newLocal(ctx, "reference");
     ctx.body.push({ kind: "LoadField", dst: own, obj: proto, field: this.internField(name) });
     const ty = this.newLocal(ctx, "reference");

@@ -752,7 +752,7 @@ export class ClassExtractor {
           // case: (C.prototype).m = ...
           if (ts.isPropertyAccessExpression(base) && base.name.text === "prototype" && ts.isIdentifier(this.unwrap(base.expression))) {
             const id = this.idOfClassSymbol(this.sym(this.unwrap(base.expression)));
-            if (id !== undefined) this.markUnstable(id, "prototype-mutation");
+            if (id !== undefined) { this.markUnstable(id, "prototype-mutation"); this.changedPrototypes.add(id); }
           }
           // case: C.prototype = ...
           if (lhs.name.text === "prototype" && ts.isIdentifier(this.unwrap(lhs.expression))) {
@@ -815,7 +815,7 @@ export class ClassExtractor {
             else for (const name of defined) this.shadowBehind(t, name, `Object.${meth}`);
             if (ts.isPropertyAccessExpression(tgt) && tgt.name.text === "prototype" && ts.isIdentifier(this.unwrap(tgt.expression))) {
               const cid = this.idOfClassSymbol(this.sym(this.unwrap(tgt.expression)));
-              if (cid !== undefined) this.markUnstable(cid, `Object.${meth}-on-prototype`);
+              if (cid !== undefined) { this.markUnstable(cid, `Object.${meth}-on-prototype`); this.changedPrototypes.add(cid); }
             }
           }
         }
@@ -1254,6 +1254,7 @@ export class ClassExtractor {
             const c = this.classIdOfInstanceType(checker.getTypeAtLocation(n));
             if (c !== undefined) {
               this.seedFlow(c, `the prototype object as a value${this.flowSite(n)}`);
+              this.changedPrototypes.add(c);
               // and whoever is given it can put it behind an object that is no instance (`Old.prototype =
               // C.prototype; new Old()`), whose methods then run with a `this` that has no layout: the
               // receivers are open (docs/closed_receivers_design.md)
@@ -1436,6 +1437,17 @@ export class ClassExtractor {
         work.push(d);
       }
     }
+    // (what is changed on a prototype, or can be where it goes as a value, a subclass's instance inherits)
+    const changed = this.changedPrototypes;
+    for (let grew = changed.size > 0; grew;) {
+      grew = false;
+      for (const c of this.classes) {
+        if (c.parentId === undefined || changed.has(c.id) || !changed.has(c.parentId)) continue;
+        changed.add(c.id);
+        this.markUnstable(c.id, `the prototype of ${this.classes[c.parentId].name}`);
+        grew = true;
+      }
+    }
     if (process.env.TSAOT_STRUCTURAL_LOG === "1") {
       for (const c of done) process.stderr.write(`[structural] ${this.classes[c].name}: ${this.flowSeed.get(c)}${this.partial.has(c) ? " (can lack a member)" : ""}\n`);
     }
@@ -1451,6 +1463,9 @@ export class ClassExtractor {
   // source reaches none of them, by name or by any dynamic route, has closed
   // receivers: the flag stays down for the whole run, so its test can go.
   private openReasons: string[] = [];
+  /** The classes whose prototype the program changes, or hands on as a value, and their subclasses: an accessor of such a
+   *  class is read and stored by its name (its method's key finds the one the class declared). */
+  readonly changedPrototypes = new Set<number>();
   /** `C.prototype` used as a value: the exporter tells the runtime where one is read. */
   readonly prototypeValues = new Set<ts.Node>();
   private openCount = 0;
