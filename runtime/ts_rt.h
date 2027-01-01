@@ -1291,6 +1291,8 @@ static inline uint32_t ts_obj_integrity_plain(const ts_object* o){ return ts_sha
    their declared fields writable, as in JS. */
 #define TS_OBJ_FROZEN_BIT 0x20000000u
 static inline int ts_store_frozen(tsv v){ return (ts_shape_frozen(((const ts_object*)ts_obj_ptr(v)))) != 0; }
+/* The same of a private field, which Object.freeze does not close: only what another heap may read refuses it. */
+static inline int ts_store_frozen_private(tsv v){ return ts_store_frozen(v) && (((const ts_object*)ts_obj_ptr(v))->h.flags & TS_HDR_PUBLISHED) != 0; }
 static inline void ts_obj_set_shape(ts_object* o, uint32_t shape){
   ts_shape_set_id(o, shape);
 }
@@ -1407,6 +1409,9 @@ static inline int ts_typed_slow(tsv v){
    interval. Anything else is what the generated code would read through the class's layout: the place and the
    two classes on stderr, then an abort (TSAOT_PROOF_CHECK=report in the environment: once a place, and on). */
 void ts_proof_check_class(tsv v, uint32_t lo, uint32_t span, const char* fn, int param, const char* cls);
+/* A word that the generated code reads as a number untested (the analyzer's TSAOT_NUMBER_CHECK=1). */
+double ts_proof_number_failed(tsv v, const char* place);
+static inline double ts_proof_number(tsv v, const char* place){ return ts_is_num(v) ? ts_to_num(v) : ts_proof_number_failed(v, place); }
 /* The same build's assertion of an array fact (emit_c.rs, "Array fields"): what a field's read or a call
    handed over is an array (level 2), or an array, undefined or null (level 1). */
 void ts_proof_check_array(tsv v, int level, const char* fn, int local);
@@ -1679,6 +1684,7 @@ ts_strview ts_str_view_typed_slow(tsv s);
    the type's claim is checked where the test is free, the typed reads' short-or-heap dispatch, so
    the read is the TypeError V8 throws and not a fault. */
 TS_RT_NORETURN void ts_throw_receiver(tsv s);
+TS_RT_NORETURN void ts_throw_length_receiver(tsv s);
 static inline tsv ts_recv_coercible(tsv s){
   if (TS_RT_UNLIKELY(s == TS_UNDEFINED || s == TS_NULL)) ts_throw_receiver(s);
   return s;
@@ -1728,7 +1734,7 @@ static inline uint32_t ts_str_len_fast(tsv s){
 static inline uint32_t ts_str_len_typed(tsv s){
   if (TS_RT_LIKELY(ts_is_heap_str(s))) return ts_str_ptr_typed(s)->len;
   if (TS_RT_LIKELY(ts_is_short_str(s))) return ts_short_str_len(s);
-  ts_throw_receiver(s);
+  ts_throw_length_receiver(s);
 }
 static inline long long ts_i64_decimal_len_nonneg(long long x){
   if (x < 10LL) return 1;
@@ -2267,11 +2273,16 @@ TS_RT_ALWAYS_INLINE int ts_truthy_fast(tsv v){
 }
 static inline int ts_is_nullish_fast(tsv v){ return ts_is_null(v) || ts_is_undef(v); }
 /* The truthiness of a value whose type is an object's, string or boolean. The type may not be true (`const b: boolean = row.flag`
-   with a 1 in it): what is none of the type's values is asked what it is, out of line. (0n is a cell, and true behind an object's
-   type: to ask for it is a read of every object.) */
+   with a 1 in it): what is none of the type's values is asked what it is, out of line. (0n is a cell: only a program that has
+   BigInts reads the kind of an object here.) */
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int ts_truthy_other(tsv v);
 static inline int ts_truthy_ref(tsv v){
-  if (ts_object_like(v)) return 1;   /* (one shift with the next test: the selectors stand in pairs) */
+  if (ts_object_like(v)){   /* (one shift with the next test: the selectors stand in pairs) */
+#ifdef TS_PROGRAM_BIGINT
+    if (TS_RT_UNLIKELY(g_has_bigint_any) && ts_is_obj(v) && ts_is_prim_cell(v)) return ts_truthy_other(v);
+#endif
+    return 1;
+  }
   return TS_RT_LIKELY(ts_is_nullish_fast(v)) ? 0 : ts_truthy_other(v);
 }
 static inline int ts_truthy_str(tsv v){
@@ -2280,7 +2291,8 @@ static inline int ts_truthy_str(tsv v){
   return TS_RT_LIKELY(ts_is_nullish_fast(v)) ? 0 : ts_truthy_other(v);
 }
 static inline int ts_truthy_bool(tsv v){
-  return TS_RT_LIKELY(ts_is_bool_or_nullish(v)) ? (int)(v & 1u) : ts_truthy_other(v);
+  if (v & 1u) return 1;   /* (true; no false value's word is odd: a number's is not, nor the empty string's) */
+  return TS_RT_LIKELY(ts_is_bool_or_nullish(v)) ? 0 : ts_truthy_other(v);
 }
 /* `typeof x === "lit"` as a tag test (the emitter fuses the compare); each
    predicate mirrors ts_typeof's classification order exactly. */
@@ -2388,6 +2400,7 @@ typedef struct ts_func {
   /* 1 while the own `prototype` holds undefined (`fn.prototype = undefined`): prototype_prop's TS_UNDEFINED
      otherwise means the function has none. Same byte as ctor_pending. */
   uint8_t proto_undef : 1;
+  uint8_t proto_readonly : 1;   /* `prototype` was defined not writable */
   uint8_t proto_lazy : 1; /* 1 while the function owns a `.prototype` whose
                             object has not been created yet (prototype_prop is
                             still TS_UNDEFINED). Created, together with its
@@ -2738,6 +2751,11 @@ TS_RT_COLD_CALL tsv ts_forof_array_source_slow(tsv v);
 static inline tsv ts_forof_array_source(tsv v){
   if (TS_RT_LIKELY(ts_is_indexed_array_fast(v))) return v;
   return ts_forof_array_source_slow(v);
+}
+/* The array that an array pattern of n elements reads by index (-1: it has a rest element). */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) tsv ts_pattern_array_slow(tsv v, int n);
+static inline tsv ts_pattern_array(tsv v, int n){
+  return TS_RT_LIKELY(ts_is_indexed_array_fast(v)) ? v : ts_pattern_array_slow(v, n);
 }
 tsv ts_mapset_cursor_source(tsv coll, int is_map);
 
@@ -3139,7 +3157,6 @@ int ts_native_new_take(void);   /* a built-in constructor's value: was this call
 tsv ts_ctor_date(tsv* a, int n);
 tsv ts_regexp_ctor_value(ts_code adapter);
 tsv ts_ctor_collection(int kind, tsv* a, int n);
-double ts_date_parse_chars(const char* s, uint32_t len);
 double ts_date_parse_value(tsv v);        /* Date.parse */
 double ts_date_utc(double y, double mo, double d, double h, double mi, double s, double ms);   /* Date.UTC */
 tsv ts_date_to_utc_string(double ms);
@@ -3295,9 +3312,12 @@ void   ts_object_copy_props(tsv dst, tsv src);
 int    ts_delete_prop(tsv obj, ts_key key);
 int    ts_delete_prop_strict(tsv obj, ts_key key);
 tsv    ts_delete_dynamic_strict(tsv obj, tsv key, const uint32_t* method_pairs, uint32_t count);
+tsv    ts_reflect_delete_dynamic(tsv obj, tsv key, const uint32_t* method_pairs, uint32_t count);
+void   ts_delete_method_twin(tsv obj, ts_key method);
 int    ts_has_prop_dyn(tsv obj, tsv keyv);
 int    ts_has_own(tsv obj, ts_key key);
 int    ts_has_own_dyn(tsv obj, tsv keyv);
+int    ts_has_own_called(tsv obj, tsv keyv);   /* `obj.hasOwnProperty(key)`, where the program's text defines no method so */
 tsv    ts_object_rest(tsv src, const uint32_t* excl, int nexcl);
 tsv    ts_object_rest_keys(tsv src, const tsv* keys, int n);
 tsv    ts_get_dyn(tsv obj, tsv keyv);
@@ -3326,6 +3346,11 @@ TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_arg_num_slow(tsv v, const char* fn, i
 static inline double ts_arg_num(tsv v, const char* fn, int index){
   return TS_RT_LIKELY(ts_is_num(v)) ? ts_to_num(v) : ts_arg_num_slow(v, fn, index);
 }
+/* one that is an index: `[1, 2][null]` is no element, where null is 0 in a sum */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_arg_index_slow(tsv v, const char* fn, int index);
+static inline double ts_arg_index(tsv v, const char* fn, int index){
+  return TS_RT_LIKELY(ts_is_num(v)) ? ts_to_num(v) : ts_arg_index_slow(v, fn, index);
+}
 /* a plain object's property typed number, in a program that stores an `any` by a computed key (docs/absent_numbers_design.md) */
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_loaded_number(tsv v, uint32_t key);
 static inline tsv ts_loaded_number(tsv v, uint32_t key){
@@ -3335,6 +3360,14 @@ static inline tsv ts_loaded_number(tsv v, uint32_t key){
 static inline double ts_loaded_double(tsv v, uint32_t key){
   double d = ts_to_num(v);
   if (TS_RT_UNLIKELY(d != d)) ts_check_loaded_number(v, key);
+  return d;
+}
+/* a number that an object of the library has (`byteLength`, `lastIndex`, a function's `length`): a value of another kind behind the type
+   has none */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_builtin_number(tsv v, uint32_t key);
+static inline double ts_builtin_double(tsv v, uint32_t key){
+  double d = ts_to_num(v);
+  if (TS_RT_UNLIKELY(d != d)) ts_check_builtin_number(v, key);
   return d;
 }
 /* a value of type any in a place typed number, in a program too large to follow it there (docs/absent_numbers_design.md) */
@@ -3347,7 +3380,7 @@ static inline double ts_cast_to_num(tsv v){ return TS_RT_UNLIKELY(ts_is_null(v))
 /* a property of data out of JSON, typed number, flowing into a number slot: nothing else fits there */
 TS_RT_NORETURN void   ts_throw_foreign_number(tsv v, const char* name);
 static inline tsv ts_cast_foreign_number(tsv v, const char* name){
-  if (TS_RT_UNLIKELY(!ts_is_num(v))) ts_throw_foreign_number(v, name);
+  if (TS_RT_UNLIKELY(!ts_is_num(v) && !ts_is_undef(v))) ts_throw_foreign_number(v, name);
   return v;
 }
 tsv    ts_cast_number_array(tsv v);   /* `JSON.parse(s) as number[]`: every element is a number */
@@ -3393,16 +3426,17 @@ tsv ts_object_freeze(tsv v);
 tsv ts_to_object(tsv v);
 tsv ts_property_key_value(tsv v);
 tsv ts_fn_key_name(tsv key);
-void ts_private_check(tsv obj, ts_key key);
+/* `how`: "read" or "write" of a field, otherwise what the receiver of a method or an accessor must be (for the error). */
+void ts_private_check(tsv obj, ts_key key, const char* how);
 #if TSAOT_COLD_PATHS
-TS_RT_COLD_CALL void ts_private_check_cold(tsv obj, ts_key key);
+TS_RT_COLD_CALL void ts_private_check_cold(tsv obj, ts_key key, const char* how);
 #else
 #define ts_private_check_cold ts_private_check
 #endif
 void ts_private_add(tsv obj, ts_key key, const char* cls);
 int ts_private_has(tsv obj, ts_key key);
 tsv ts_private_eval_suffix(void);
-void ts_private_check_dyn(tsv obj, tsv keyv);
+void ts_private_check_dyn(tsv obj, tsv keyv, const char* how);
 void ts_private_add_dyn(tsv obj, tsv keyv, const char* cls);
 int ts_private_has_dyn(tsv obj, tsv keyv);
 tsv ts_fn_name_from_key(tsv fn, tsv key, const char* prefix);
@@ -3788,6 +3822,11 @@ __attribute__((cold)) tsv ts_outside_get(tsv recv, const char* name);
 __attribute__((cold)) tsv ts_outside_set(tsv recv, const char* name, tsv v);
 __attribute__((cold)) tsv ts_outside_result(tsv v, int level, const char* name);
 TS_RT_NORETURN void ts_throw_not_a_function(const char* name); /* throws TypeError: <name>/value is not a function */
+/* What a value typed as a Date holds for its time: nothing where it is none, and then it has no method of a Date's either. */
+static inline double ts_date_time(tsv held, const char* method){
+  if (TS_RT_UNLIKELY(!ts_is_num(held))) ts_throw_not_a_function(method);
+  return ts_to_num(held);
+}
 /* diagnostic per-site allocation counters (TSAOT_SITE_STATS=1 builds only) */
 void ts_site_note(uint32_t site, uint32_t func);
 void ts_site_stats_init(const char** fn_names, uint32_t nfn);

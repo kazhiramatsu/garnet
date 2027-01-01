@@ -82,6 +82,10 @@ pub struct Program {
     /// numbers can hold anything; 2, an object's number property can.
     #[serde(default, rename = "looseContents")]
     pub loose_contents: u8,
+    /// The number properties, by the field's id, that an object can lack or hold anything by whatever its type says: 1, an object
+    /// behind a cast, a type predicate or a generic result can lack it; 2, it can be anything (a Proxy).
+    #[serde(default, rename = "unsureProperties")]
+    pub unsure_properties: Vec<(u32, u8)>,
     /// Those of `modules` that are garnet's own library: what they do by way of an `any` is no reason to doubt the program's numbers.
     #[serde(default, rename = "libraryModules")]
     pub library_modules: Vec<u32>,

@@ -1,0 +1,16 @@
+// A typed `for..of` over a Proxy without a `get` trap, or over one that hands out the methods of the Map or Set behind it,
+// walks the thing itself: what the body adds is visited (it walked a copy, silently). Session 382.
+const t = (n: string, f: () => unknown): void => { try { console.log(n, f()); } catch (e) { console.log(n, (e as Error).name, (e as Error).message); } };
+t("grows", () => { const a = [1, 2]; const p: number[] = new Proxy(a, {}); const s: number[] = []; for (const x of p) { s.push(x); if (a.length < 5) a.push(x + 2); } return s.join(); });
+t("shrinks", () => { const a = [1, 2, 3, 4]; const p: number[] = new Proxy(a, {}); let n = 0; for (const x of p) { n += x; a.pop(); } return n; });
+t("text out of it", () => { const p: number[] = new Proxy([1, 2], { get(o, k, r) { return k === "1" ? "text" : Reflect.get(o, k, r); } }); let s = 0; const seen: unknown[] = []; for (const x of p) { seen.push(x, x + 1); s += x; } return seen.join() + "|" + s; });
+t("length lies", () => { const p: number[] = new Proxy([1, 2], { get(o, k, r) { return k === "length" ? 4 : Reflect.get(o, k, r); } }); const seen: unknown[] = []; for (const x of p) seen.push(x); return seen.length + ":" + seen.join(); });
+t("length strange", () => { const p: number[] = new Proxy([1, 2], { get(o, k, r) { return k === "length" ? "2" : Reflect.get(o, k, r); } }); const seen: unknown[] = []; for (const x of p) seen.push(x); return seen.length + ":" + seen.join(); });
+t("length negative", () => { const p: number[] = new Proxy([1, 2], { get(o, k, r) { return k === "length" ? -3 : Reflect.get(o, k, r); } }); const seen: unknown[] = []; for (const x of p) seen.push(x); return seen.length; });
+t("nested proxy", () => { const a = [1, 2]; const p: number[] = new Proxy(new Proxy(a, {}), {}); const s: number[] = []; for (const x of p) { s.push(x); if (a.length < 4) a.push(x * 10); } return s.join(); });
+t("accessor elements", () => { const a = [1, 2, 3]; let n = 0; Object.defineProperty(a, 1, { get: () => ++n * 10, configurable: true, enumerable: true }); const s: number[] = []; for (const x of a) { s.push(x); if (x === 1) a.push(4); } return s.join(); });
+t("map", () => { const m = new Map([[1, 1]]); const p: Map<number, number> = new Proxy(m, { get(o, k) { const v = Reflect.get(o, k, o); return typeof v === "function" ? v.bind(o) : v; } }); const s: number[] = []; for (const [k, v] of p) { s.push(k, v); if (m.size < 4) m.set(k + 1, k * 2); } return s.join(); });
+t("set", () => { const m = new Set([1]); const p: Set<number> = new Proxy(m, { get(o, k) { const v = Reflect.get(o, k, o); return typeof v === "function" ? v.bind(o) : v; } }); const s: number[] = []; for (const k of p) { s.push(k); if (m.size < 4) m.add(k + 1); } return s.join(); });
+t("entries", () => { const a = ["x", "y"]; const p: string[] = new Proxy(a, {}); const s: unknown[] = []; for (const [i, v] of p.entries()) { s.push(i, v); if (a.length < 4) a.push(v + v); } return s.join(); });
+t("generator", () => { const log: string[] = []; function* g(): Generator<number> { try { yield 1; yield 2; } finally { log.push("end"); } } const xs = g() as unknown as number[]; for (const x of xs) log.push("x" + x); return log.join(); });
+export {};

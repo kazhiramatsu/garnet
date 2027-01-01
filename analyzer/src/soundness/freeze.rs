@@ -7599,6 +7599,7 @@ fn is_pure_primitive_builtin(b: &str) -> bool {
                 | "weakset.has"
                 | "weakset.delete"
                 | "object.hasOwn"
+                | "object.hasOwnCalled"
                 | "object.is"
                 | "object.isExtensible"
                 | "object.isFrozen"
@@ -7768,7 +7769,6 @@ fn builtin_has_no_callback_arg(b: &str) -> bool {
                 | "symbol.get"
                 | "symbol.set"
                 | "class.ownStatics"
-                | "forof.arraySource"
                 | "forof.open"
                 | "forof.next"
                 | "forof.skip"
@@ -7778,6 +7778,7 @@ fn builtin_has_no_callback_arg(b: &str) -> bool {
                 | "iter.checkResult"
                 | "iter.invoke"
         )
+        || crate::emit_c::is_array_source(b)
         || b.starts_with("forof.open:")
         || b.starts_with("forof.method:")
         || b.starts_with("forof.close:")
@@ -8932,7 +8933,7 @@ fn wire_builtin<F>(
             }
         }
         "iter.acquiredSync" | "iter.checkResult" | "forof.skip" => {}
-        "forof.arraySource" => {
+        b if crate::emit_c::is_array_source(b) => {
             if let (Some(&it), Some(d)) = (arg_nodes.first().or(recv.as_ref()), dst) {
                 g.val_edge(it, d);
             }
@@ -12312,7 +12313,7 @@ where
                     let (dst_l, src_l) = match inst {
                         Inst::Copy { dst, src } => (dst.0, src.0),
                         Inst::CallBuiltinStatic { dst: Some(dst), builtin, args }
-                            if builtin == "forof.arraySource" && args.len() == 1 =>
+                            if crate::emit_c::is_array_source(builtin) && args.len() == 1 =>
                         {
                             (dst.0, args[0].0)
                         }
@@ -12336,10 +12337,10 @@ where
                     match inst {
                         Inst::AllocArray { .. } => {}
                         Inst::CallBuiltinStatic { builtin, args, .. }
-                            if (builtin == "object.keys" || builtin == "forof.arraySource")
+                            if (builtin == "object.keys" || crate::emit_c::is_array_source(builtin))
                                 && args.len() == 1 =>
                         {
-                            if builtin == "forof.arraySource" {
+                            if crate::emit_c::is_array_source(builtin) {
                                 if let Some(&o) = arr_origin.get(&args[0].0) {
                                     let dst_ok = crate::soundness::world::inst_def_local(inst)
                                         .and_then(|d| arr_origin.get(&d))

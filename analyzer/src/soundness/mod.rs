@@ -35,7 +35,7 @@ mod tests {
             version: 3,
             strict_type_optimizations: StrictTypeOptimizations::default(),
             closed_receivers: ClosedReceivers { closed: true, reasons: vec![], count: 0 },
-            loose_contents: 0,
+            loose_contents: 0, unsure_properties: Vec::new(),
             library_modules: Vec::new(), library_init_locals: Vec::new(), class_types_proved: false,
             freeze_args: None,
             types: vec![],

@@ -184,49 +184,144 @@ fn borrowed_this_enabled() -> bool {
     !matches!(std::env::var("TSAOT_BORROWED_THIS").as_deref(), Ok("0") | Ok("false") | Ok("no") | Ok("off"))
 }
 
-/// The class of the first call on `this` (`recv`) that the table resolves to one function, if any.
-fn direct_this_call_class(body: &[Inst], this: u32, table: &ClassTable, use_rta: bool) -> Option<ClassId> {
-    for inst in body {
-        let found = match inst {
-            Inst::Call { callee: CalleeRef::Method { recv_class, method, recv_stable, .. }, recv: Some(r), .. } if r.0 == this => {
-                let direct = match table.devirtualize(*recv_class, *method, *recv_stable, use_rta) {
-                    Dispatch::Direct(_) => true,
-                    Dispatch::Virtual { .. } => table.impls(*recv_class, *method, use_rta).len() == 1,
-                    Dispatch::Dynamic => false,
-                };
-                if direct { Some(*recv_class) } else { None }
-            }
-            Inst::Loop { cond_body, body, .. } => direct_this_call_class(cond_body, this, table, use_rta).or_else(|| direct_this_call_class(body, this, table, use_rta)),
-            Inst::If { then_body, else_body, .. } => direct_this_call_class(then_body, this, table, use_rta).or_else(|| direct_this_call_class(else_body, this, table, use_rta)),
-            Inst::TryCatch { try_body, catch_body, finally_body, .. } => direct_this_call_class(try_body, this, table, use_rta)
-                .or_else(|| direct_this_call_class(catch_body, this, table, use_rta))
-                .or_else(|| direct_this_call_class(finally_body, this, table, use_rta)),
-            _ => None,
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
+/// What holds the receiver of a method in one function: locals, and the cells through which the functions written inside
+/// it see it.
+#[derive(Clone, Default)]
+struct ThisHolders {
+    locals: BTreeSet<u32>,
+    cells: BTreeSet<u32>,
 }
 
-/// Every call on `this` dispatches by name: the clone's calls are the ones a foreign `this` must take.
-fn this_calls_by_name(body: &mut [Inst], this: u32) {
+/// The locals and cells of `f` that hold the receiver and nothing else, `from` the ones known at its entry.
+fn this_holders(f: &Function, from: ThisHolders, value: Option<u32>) -> ThisHolders {
+    let mut flat = Vec::new();
+    flatten_insts(&f.body, &mut flat);
+    let params: BTreeSet<u32> = f.params.iter().map(|p| p.0).collect();
+    let mut defs: BTreeMap<u32, Vec<&Inst>> = BTreeMap::new();
+    let mut stores: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for inst in &flat {
+        if let Some(d) = crate::string_plan::inst_def_local(inst) {
+            defs.entry(d).or_default().push(inst);
+        }
+        if let Inst::StoreField { obj, field, src, .. } = inst {
+            if Some(field.0) == value {
+                stores.entry(obj.0).or_default().push(src.0);
+            }
+        }
+    }
+    let mut held = from;
+    loop {
+        let before = held.locals.len() + held.cells.len();
+        for (d, made) in &defs {
+            if params.contains(d) {
+                continue;
+            }
+            if made.iter().all(|i| match i {
+                Inst::Copy { src, .. } => held.locals.contains(&src.0),
+                Inst::LoadField { obj, field, .. } => Some(field.0) == value && held.cells.contains(&obj.0),
+                _ => false,
+            }) {
+                held.locals.insert(*d);
+            }
+            if matches!(made.as_slice(), [Inst::AllocObject { .. }])
+                && stores.get(d).is_some_and(|v| v.iter().all(|x| held.locals.contains(x)))
+            {
+                held.cells.insert(*d);
+            }
+        }
+        if before == held.locals.len() + held.cells.len() {
+            return held;
+        }
+    }
+}
+
+/// The functions made while a method with a foreign receiver runs: the method's clone and the clones of the functions
+/// written inside it that call the receiver's methods.
+struct ForeignClones<'a> {
+    program: &'a Program,
+    table: &'a ClassTable,
+    use_rta: bool,
+    value: Option<u32>,
+    clones: Vec<Function>,
+    made: BTreeMap<(u32, Vec<u32>), Option<(u32, u32)>>,
+}
+
+impl ForeignClones<'_> {
+    /// The clone of `f` whose calls on the receiver dispatch by name, and the class they were resolved from. None where
+    /// neither `f` nor a function inside it has such a call.
+    fn of(&mut self, f: &Function, from: ThisHolders) -> Option<(u32, u32)> {
+        let key = (f.id.0, from.locals.iter().chain(from.cells.iter()).copied().collect::<Vec<u32>>());
+        if let Some(done) = self.made.get(&key) {
+            return *done;
+        }
+        self.made.insert(key.clone(), None);
+        let held = this_holders(f, from, self.value);
+        let mut flat = Vec::new();
+        flatten_insts(&f.body, &mut flat);
+        let mut class = flat.iter().find_map(|inst| self.direct_class(inst, &held));
+        let mut inner: BTreeMap<u32, u32> = BTreeMap::new();
+        for inst in &flat {
+            let Inst::AllocClosure { dst, func, captures, .. } = inst else { continue };
+            let Some(g) = self.program.functions.get(func.0 as usize) else { continue };
+            let cells: BTreeSet<u32> =
+                captures.iter().zip(&g.params).filter(|(c, _)| held.cells.contains(&c.cell.0)).map(|(_, p)| p.0).collect();
+            if cells.is_empty() {
+                continue;
+            }
+            if let Some((clone, of)) = self.of(g, ThisHolders { locals: BTreeSet::new(), cells }) {
+                inner.insert(dst.0, clone);
+                class = class.or(Some(of));
+            }
+        }
+        let class = class?;
+        // function ids are the indices of the functions: a clone takes the next one
+        let id = (self.program.functions.len() + self.clones.len()) as u32;
+        let mut g = f.clone();
+        g.id = FunctionId(id);
+        g.is_exported = false;
+        receiver_by_name(&mut g.body, &held, &inner);
+        self.clones.push(g);
+        self.made.insert(key, Some((id, class)));
+        Some((id, class))
+    }
+
+    /// The class of a call on the receiver that the table resolves to one function.
+    fn direct_class(&self, inst: &Inst, held: &ThisHolders) -> Option<u32> {
+        let Inst::Call { callee: CalleeRef::Method { recv_class, method, recv_stable, .. }, recv: Some(r), .. } = inst else { return None };
+        if !held.locals.contains(&r.0) {
+            return None;
+        }
+        let direct = match self.table.devirtualize(*recv_class, *method, *recv_stable, self.use_rta) {
+            Dispatch::Direct(_) => true,
+            Dispatch::Virtual { .. } => self.table.impls(*recv_class, *method, self.use_rta).len() == 1,
+            Dispatch::Dynamic => false,
+        };
+        direct.then_some(recv_class.0)
+    }
+}
+
+/// Every call on the receiver dispatches by name, and the functions inside are their own clones.
+fn receiver_by_name(body: &mut [Inst], held: &ThisHolders, inner: &BTreeMap<u32, u32>) {
     for inst in body {
         match inst {
-            Inst::Call { callee: CalleeRef::Method { recv_stable, .. }, recv: Some(r), .. } if r.0 == this => *recv_stable = false,
+            Inst::Call { callee: CalleeRef::Method { recv_stable, .. }, recv: Some(r), .. } if held.locals.contains(&r.0) => *recv_stable = false,
+            Inst::AllocClosure { dst, func, .. } => {
+                if let Some(clone) = inner.get(&dst.0) {
+                    *func = FunctionId(*clone);
+                }
+            }
             Inst::Loop { cond_body, body, .. } => {
-                this_calls_by_name(cond_body, this);
-                this_calls_by_name(body, this);
+                receiver_by_name(cond_body, held, inner);
+                receiver_by_name(body, held, inner);
             }
             Inst::If { then_body, else_body, .. } => {
-                this_calls_by_name(then_body, this);
-                this_calls_by_name(else_body, this);
+                receiver_by_name(then_body, held, inner);
+                receiver_by_name(else_body, held, inner);
             }
             Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
-                this_calls_by_name(try_body, this);
-                this_calls_by_name(catch_body, this);
-                this_calls_by_name(finally_body, this);
+                receiver_by_name(try_body, held, inner);
+                receiver_by_name(catch_body, held, inner);
+                receiver_by_name(finally_body, held, inner);
             }
             _ => {}
         }
@@ -236,33 +331,33 @@ fn this_calls_by_name(body: &mut [Inst], this: u32) {
 /// A method run with a `this` of another class or of none (`D.prototype.d.call(x)`, a method value, a graft) must not take
 /// the calls on `this` this pass resolves from its own class's hierarchy (docs/foreign_receivers_design.md, "Direct calls
 /// on a borrowed `this`"). In a program that can borrow (an open one, docs/closed_receivers_design.md), each method with
-/// such a call gets a clone whose calls on `this` dispatch by name; the emitter's generic entry of the method, the one a
-/// borrow reaches, sends a foreign `this` there. The method itself is left as it is: its direct calls stay direct and
-/// inlinable, nothing is added inside it. A coroutine keeps its frame layout and is left out. TSAOT_BORROWED_THIS=0: none.
+/// such a call, in it or in a function written inside it, gets a clone whose calls on `this` dispatch by name; the
+/// emitter's generic entry of the method, the one a borrow reaches, sends a foreign `this` there. The method itself is left
+/// as it is: its direct calls stay direct and inlinable, nothing is added inside it. TSAOT_BORROWED_THIS=0: none.
 fn clone_borrowable_methods(program: &mut Program, table: &ClassTable, use_rta: bool) -> Vec<(u32, u32, u32)> {
     let mut records = Vec::new();
     if program.closed_receivers.closed || !borrowed_this_enabled() {
         return records;
     }
-    // function ids are the indices of the functions (the emitter's FN_TABLE): a clone takes the next one
+    // function ids are the indices of the functions (the emitter's FN_TABLE)
     if program.functions.iter().enumerate().any(|(i, f)| f.id.0 as usize != i) {
         return records;
     }
-    let mut clones = Vec::new();
-    let mut next = program.functions.len() as u32;
+    let value = program.fields.iter().find(|f| f.name.as_deref() == Some("__value")).map(|f| f.id.0);
+    let mut foreign = ForeignClones { program, table, use_rta, value, clones: Vec::new(), made: BTreeMap::new() };
     for f in &program.functions {
-        if !f.takes_this || f.is_async || f.is_generator {
-            continue;
+        let Some(this) = f.params.get(f.capture_count as usize).filter(|_| f.takes_this) else { continue };
+        if let Some((clone, class)) = foreign.of(f, ThisHolders { locals: BTreeSet::from([this.0]), cells: BTreeSet::new() }) {
+            records.push((f.id.0, clone, class));
         }
-        let Some(this) = f.params.first().map(|p| p.0) else { continue };
-        let Some(class) = direct_this_call_class(&f.body, this, table, use_rta) else { continue };
-        let mut g = f.clone();
-        g.id = FunctionId(next);
-        g.is_exported = false;
-        this_calls_by_name(&mut g.body, this);
-        records.push((f.id.0, next, class.0));
-        clones.push(g);
-        next += 1;
+    }
+    let clones = foreign.clones;
+    // (an inner function's clone belongs to the module of the function it was made from, as every clone does)
+    let of: BTreeMap<u32, u32> = foreign.made.iter().filter_map(|((f, _), made)| made.map(|(clone, _)| (clone, *f))).collect();
+    for (clone, f) in of {
+        if let Some(module) = program.function_modules.get(&f).copied() {
+            program.function_modules.insert(clone, module);
+        }
     }
     program.functions.extend(clones);
     records

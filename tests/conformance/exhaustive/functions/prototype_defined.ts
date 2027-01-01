@@ -1,0 +1,12 @@
+// Object.defineProperty(F, "prototype", ...): what `new F()` links, and what a definition of it is refused.
+const t = (n: string, f: () => unknown): void => { try { console.log(n, f()); } catch (e) { console.log(n, (e as Error).name, (e as Error).message); } };
+const d = (o: any): string => JSON.stringify(Object.getOwnPropertyDescriptor(o, "prototype"), (k, v) => k === "value" ? typeof v : v);
+function F(this: any): void {} function G(this: any): void {} function H(this: any): void {} class C { m(): number { return 1; } } class Base { b(): string { return "base"; } }
+t("value", () => { Object.defineProperty(F, "prototype", { value: { hi() { return "hi"; } } }); const o = new (F as any)(); return [o instanceof F, o.hi(), Object.getPrototypeOf(o) === F.prototype, d(F)].join(); });
+t("instance of a class", () => { Object.defineProperty(G, "prototype", { value: new Base() }); const o = new (G as any)(); return [o instanceof Base, o instanceof G, o.b()].join(); });
+t("not writable", () => { Object.defineProperty(H, "prototype", { writable: false }); return d(H); }); t("assign after", () => { try { H.prototype = {}; } catch (e) { return (e as Error).name; } return d(H); }); t("define after", () => { Object.defineProperty(H, "prototype", { value: {} }); return "no"; }); t("same after", () => { Object.defineProperty(H, "prototype", { value: H.prototype }); return "same"; });
+t("accessor", () => { Object.defineProperty(G, "prototype", { get() { return 1; } }); return "no"; }); t("configurable", () => { Object.defineProperty(G, "prototype", { configurable: true }); return "no"; }); t("enumerable", () => { Object.defineProperty(G, "prototype", { enumerable: true }); return "no"; });
+t("class", () => { Object.defineProperty(C, "prototype", { value: {} }); return "no"; }); t("class same", () => { Object.defineProperty(C, "prototype", { value: C.prototype, writable: false }); return d(C) + new C().m(); }); t("reflect", () => [Reflect.defineProperty(C, "prototype", { value: {} }), Reflect.defineProperty(H, "prototype", { writable: true })].join());
+t("primitive", () => { function P(this: any): void {} Object.defineProperty(P, "prototype", { value: 1 }); return Object.getPrototypeOf(new (P as any)()) === Object.prototype; });
+t("arrow", () => { const a = (): void => {}; Object.defineProperty(a, "prototype", { value: 5, enumerable: true }); return (a as any).prototype + Object.keys(a).join(); });
+export {};

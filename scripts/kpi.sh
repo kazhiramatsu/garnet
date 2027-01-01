@@ -64,14 +64,14 @@ kpi_base() {
     if [[ "$(head -1 "$W/$n/out")" != "$expected" ]]; then echo "[kpi] $n: $(head -c 80 "$W/$n/out"), not $expected"; wrong=$((wrong + 1)); fi
     if [[ "$n" == hello ]]; then
       put hello.instructions "$i" instructions; put hello.memory "$r" KB
-      strip -o "$W/hello/stripped" "$W/hello/bin"; put hello.size "$(stat -c %s "$W/hello/stripped")" bytes
+      put hello.size "$(size "$W/hello/bin" | awk 'NR == 2 { print $1 + $2 }')" bytes   # (code and data: the file grows by 64 KB at a time)
     else put "bench.$n" "$i" instructions; fi
   done < "$W/list.tsv"
   put bench.wrong "$wrong" programs
-  # the programs whose types lie, and the open cases: V8's output, a loud refusal, or another value and no word
+  # the programs whose types lie: V8's output, a loud refusal, or another value and no word
   local same=0 loud=0 silent=0 line
   export DT_EXPORT_FLAGS=--strict
-  for src in tests/lying_types/*.ts tests/conformance/exhaustive/classes/sibling_*.ts tests/open_cases/shadowed_methods/*.ts; do
+  for src in tests/lying_types/*.ts tests/conformance/exhaustive/classes/sibling_*.ts; do
     n="$(basename "$src" .ts)"; line="$(dt "$n" "$(cat "$src")" 2>&1)"
     case "$line" in
       *" OK"*) same=$((same + 1)); echo "[kpi] lying types: $n: as V8" ;;

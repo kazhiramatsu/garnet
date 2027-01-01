@@ -23,7 +23,9 @@ function toIndex(v: any, what: string): number {
 }
 const host = (globalThis as any).__garnet;
 
+let isDataView: (v: any) => boolean;
 export class DataView {
+  static { isDataView = (v) => typeof v === "object" && v !== null && #buffer in v; }
   #buffer: any;
   #bytes: Uint8Array;
   #offset: number;
@@ -185,4 +187,7 @@ export class DataView {
     else for (let k = 0; k < size; k++) b[i + k] = scratchBytes[size - 1 - k];
   }
 }
+// the runtime's own answers for the typed arrays alone
+const isTypedArray = ArrayBuffer.isView;
+Object.defineProperty(ArrayBuffer, "isView", { value: { isView(v: any): boolean { return isTypedArray(v) || isDataView(v); } }.isView, writable: true, enumerable: false, configurable: true });
 Object.defineProperty(DataView.prototype, Symbol.toStringTag, { value: "DataView", writable: false, enumerable: false, configurable: true });

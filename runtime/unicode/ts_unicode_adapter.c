@@ -32,7 +32,7 @@ static int ts_unicode_normalization_form(tsv form, UnicodeNormalizationEnum* out
     *out = UNICODE_NFC;
     return 1;
   }
-  tsv s = ts_to_string_v(form);
+  tsv s = ts_to_string_template(form);
   if (ts_unicode_string_equals_ascii(s, "NFC")){
     *out = UNICODE_NFC;
     return 1;
@@ -271,7 +271,7 @@ tsv ts_unicode_normalize_tsv(tsv input, tsv form){
   UnicodeNormalizationEnum ntype;
   if (!ts_unicode_normalization_form(form, &ntype)){
     ts_gc_unroot(1);
-    ts_throw_range_error_msg("The normalization form should be one of NFC, NFD, NFKC, NFKD");
+    ts_throw_range_error_msg("The normalization form should be one of NFC, NFD, NFKC, NFKD.");
     return TS_UNDEFINED;
   }
   uint32_t src_len = 0;

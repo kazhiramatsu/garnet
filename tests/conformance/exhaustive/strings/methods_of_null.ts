@@ -1,0 +1,14 @@
+// A string method called on null or undefined names the method that it could not read.
+const t = (n: string, f: () => unknown): void => { try { console.log(n, f()); } catch (e) { console.log(n, (e as Error).name, (e as Error).message); } };
+const words = ["a,b", "cc"]; let at = 9; const n1 = () => 1;
+for (const v of [null, undefined, "ab"]) {
+  const s = v as unknown as string; at = v === "ab" ? 0 : 9; const w = (): string => words[at];
+  t("slice", () => s.slice(1, 2)); t("slice2", () => s.slice(n1())); t("substring", () => s.substring(1)); t("substr", () => s.substr(1)); t("indexOf", () => s.indexOf("b")); t("indexOf2", () => s.indexOf("b", n1())); t("indexOf>", () => s.indexOf("b") >= 0); t("lastIndexOf", () => s.lastIndexOf("b")); t("includes", () => s.includes("b")); t("includes2", () => s.includes("b", 1));
+  t("charAt", () => s.charAt(1)); t("charAt==", () => s.charAt(1) === "b"); t("codePointAt", () => s.codePointAt(0)); t("charCodeAt", () => s.charCodeAt(1)); t("trim", () => s.trim()); t("trimStart", () => s.trimStart()); t("trimEnd", () => s.trimEnd());
+  t("split", () => s.split(",")); t("split e", () => s.split("")); t("split 2", () => s.split(",", 1)); t("split len", () => s.split(",").length); t("split[0]", () => s.split(",")[0]); t("split join", () => s.split("a").join("b")); t("split map", () => s.split(",").map((x) => x.trim())); t("split of", () => { let r = ""; for (const p of s.split(",")) r += p; return r; });
+  t("startsWith", () => s.startsWith("a")); t("startsWith2", () => s.startsWith("b", 1)); t("endsWith", () => s.endsWith("b")); t("padStart", () => s.padStart(4)); t("padEnd", () => s.padEnd(4, "-")); t("at", () => s.at(-1)); t("replace", () => s.replace("a", "b")); t("replace f", () => s.replace("a", (m) => m + m)); t("replaceAll", () => s.replaceAll("a", "b")); t("replaceAll f", () => s.replaceAll("a", () => "z"));
+  t("repeat", () => s.repeat(2)); t("concat", () => s.concat("x", "y")); t("concat1", () => s.concat("x")); t("concat0", () => s.concat()); t("localeCompare", () => s.localeCompare("b")); t("wf", () => s.isWellFormed()); t("twf", () => s.toWellFormed()); t("toString", () => s.toString()); t("valueOf", () => s.valueOf());
+  t("w charAt", () => w().charAt(0)); t("w sub idx", () => w().substring(1).indexOf("b")); t("w replace len", () => w().replace("a", "zz").length); t("w replace cc", () => w().replace("a", "zz").charCodeAt(1)); t("w trim sw", () => w().trim().startsWith("a"));
+  t("chain", () => w().split(",").join("-").length); t("iter", () => { let k = 0; for (let i = 0; i < 2; i++) k += s.charCodeAt(i); return k; }); t("iter2", () => { let k = ""; for (let i = 0; i < 2; i++) k += s[i]; return k; }); t("iter3", () => { let k = 0; for (let i = 0; i < 2; i++) if (s.charAt(i) === "b") k++; return k; });
+}
+export {};

@@ -344,6 +344,7 @@ typedef struct ts_iso_full {
   ts_prop_absent_entry prop_absent_cache[TS_PROP_ABSENT_CACHE_SIZE];
   ts_trap_cache_entry trap_cache[TS_PROXY_TRAPS];
   uint32_t for_in_changes;
+  int for_in_asks;
   int proto_tracking;
   int has_wrappers;
   int has_arguments_objects;
@@ -630,6 +631,7 @@ typedef struct ts_iso_full {
 #define g_prop_absent_cache (ISO()->prop_absent_cache)
 #define g_trap_cache (ISO()->trap_cache)
 #define g_for_in_changes (ISO()->for_in_changes)
+#define g_for_in_asks (ISO()->for_in_asks)
 #define g_proto_tracking (ISO()->proto_tracking)
 #define g_has_wrappers (ISO()->has_wrappers)
 #define g_has_arguments_objects (ISO()->has_arguments_objects)

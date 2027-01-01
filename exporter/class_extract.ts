@@ -344,6 +344,130 @@ export class ClassExtractor {
       return cur;
     }
   }
+  /** By the root class of a hierarchy: the members that an instance can have a property of its own for, in the class's place
+   *  (`this.h = this.h.bind(this)`, a mock `(svc as any).fetch = f`). A call of one goes by name: it finds the instance's first. */
+  private shadowed = new Map<number, Set<string>>();
+  private rootOf(id: number): number {
+    let root = id;
+    for (let p = this.classes[id].parentId; p !== undefined; p = this.classes[p].parentId) root = p;
+    return root;
+  }
+  private shadow(id: number, name: string, how: string): void {
+    const root = this.rootOf(id), names = this.shadowed.get(root) ?? new Set<string>();
+    if (names.has(name)) return;
+    this.shadowed.set(root, names.add(name));
+    if (process.env.TSAOT_STRUCTURAL_LOG === "1") console.error(`[shadowed] ${this.classes[id].name}.${name}: ${how}`);
+  }
+  /** Is the member that this names (`o.m`, `C.s`) one that something else can stand in the place of? */
+  accessShadowed(e: ts.PropertyAccessExpression): boolean {
+    if (this.shadowed.size === 0) return false;
+    const t = this.checker.getTypeAtLocation(e.expression), made = this.classValue(t), id = this.idOfClassSymbol(t.getSymbol());
+    return made !== undefined ? this.staticShadowed(made, e.name.text) : id !== undefined && this.memberShadowed(id, e.name.text);
+  }
+  get anyShadowed(): boolean { return this.shadowed.size > 0; }
+  memberShadowed(id: number, name: string): boolean {
+    return this.shadowed.size > 0 && (this.shadowed.get(this.rootOf(id))?.has(name) ?? false);
+  }
+  /** The same of the class itself: its static method `name` is replaced (`(C as any).now = f`). */
+  private shadowStatic(id: number, name: string, how: string): void {
+    for (let c: number | undefined = id; c !== undefined; c = this.classes[c].parentId) if (this.staticMethods(c).has(name)) { this.shadow(id, `static ${name}`, how); return; }
+  }
+  staticShadowed(id: number, name: string): boolean { return this.memberShadowed(id, `static ${name}`); }
+  private staticNames = new Map<number, Set<string>>();
+  private staticMethods(id: number): Set<string> {
+    let names = this.staticNames.get(id);
+    if (names === undefined) {
+      const of = this.declOfId[id].members.filter((m) => !ts.isPropertyDeclaration(m) && m.name !== undefined && ts.canHaveModifiers(m) && (ts.getModifiers(m) ?? []).some((k) => k.kind === ts.SyntaxKind.StaticKeyword));
+      this.staticNames.set(id, names = new Set(of.map((m) => memberKeyName(m.name!)).filter((n): n is string => n !== undefined)));
+    }
+    return names;
+  }
+  /** The class that a value of this type is, not an instance of it. */
+  private classValue(t: ts.Type): number | undefined {
+    return t.symbol !== undefined && (t.symbol.flags & ts.SymbolFlags.Class) !== 0 && t.getConstructSignatures().length > 0 ? this.idOfClassSymbol(t.symbol) : undefined;
+  }
+  private memberOwners: Map<string, number[]> | undefined;
+  /** The file that is being read is one of garnet's own: what it stores by way of `any` goes into what it made, and would make
+   *  every `length` and `name` of the program's classes a read by name. */
+  private inLibrary = false;
+  /** A property `name` is stored in an object whose type names no class: each class with such a member whose instance can be the object. */
+  private shadowBehind(t: ts.Type, name: string, how: string): void {
+    if (this.inLibrary) return;
+    if (this.memberOwners === undefined) {
+      this.memberOwners = new Map();
+      for (const c of this.classes) for (const m of c.ownMethods) this.memberOwners.set(m.name, [...(this.memberOwners.get(m.name) ?? []), c.id]);
+    }
+    for (const c of this.classes) if ((t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 && this.staticMethods(c.id).has(name)) this.shadowStatic(c.id, name, how);
+    for (const id of this.memberOwners.get(name) ?? []) {
+      if ((t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(this.declOfId[id]), this.checker.getBaseConstraintOfType(t) ?? t)) this.shadow(id, name, how);
+    }
+  }
+  /** A property is taken away, `name` or one that is not known: a class's static method, or a member of its prototype. (From an
+   *  instance that has none of its own it takes nothing. By a key that is not known, out of an object that may be anything: a class
+   *  whose prototype is such an object in some other place of the program.) */
+  private removeMember(of: ts.Expression, name: string | undefined): void {
+    const object = this.writeReceiver(of), t = this.checker.getTypeAtLocation(object), id = this.idOfClassSymbol(t.getSymbol()), made = this.classValue(t);
+    const how = "a delete", any = (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+    if (made !== undefined) for (const m of name !== undefined ? [name] : this.staticMethods(made)) this.shadowStatic(made, m, how);
+    else if (name !== undefined) {
+      if (id === undefined) this.shadowBehind(t, name, how);
+      else for (const kind of ["method", "getter", "setter"] as const) if (this.classMemberKindNames(id, kind).has(name)) this.shadow(id, name, how);
+    } else if (id !== undefined) for (const kind of ["method", "getter", "setter"] as const) for (const m of this.classMemberKindNames(id, kind)) this.shadow(id, m, how);
+    else if (any && !this.inLibrary) this.removesAny = true;
+  }
+  private removesAny = false;
+  /** Where an object that may be anything loses a property by a key that is not known: the classes whose prototype the program reads as a value. */
+  private shadowRemoved(sfs: readonly ts.SourceFile[]): void {
+    if (!this.removesAny) return;
+    const visit = (n: ts.Node): void => {
+      const of = ts.isPropertyAccessExpression(n) && n.name.text === "prototype" ? this.classValue(this.checker.getTypeAtLocation(n.expression)) : undefined;
+      if (of !== undefined && !(ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n)) {
+        for (const kind of ["method", "getter", "setter"] as const) for (const m of this.classMemberKindNames(of, kind)) this.shadow(of, m, "a delete by a key that is not known");
+      }
+      n.forEachChild(visit);
+    };
+    for (const sf of sfs) if (!sf.isDeclarationFile) visit(sf);
+  }
+  /** Something that can be called, or nobody says what it is. */
+  private maybeFunction(e: ts.Expression): boolean {
+    const t = this.checker.getTypeAtLocation(e);
+    return (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) !== 0 || (t.isUnion() ? t.types : [t]).some((m) => m.getCallSignatures().length > 0);
+  }
+  /** The functions that store a function into a parameter's object by a key (`o[k] = f`: a spy), with the places of the object and
+   *  of the key. Their calls say whose members are replaced. */
+  private keyedStores = new Map<ts.Node, { object: number; key: number }>();
+  private noteKeyedStore(lhs: ts.ElementAccessExpression): void {
+    const object = this.unwrap(lhs.expression), key = this.unwrap(lhs.argumentExpression);
+    const declared = ts.isIdentifier(object) ? this.sym(object)?.valueDeclaration : undefined;
+    if (declared === undefined || !ts.isParameter(declared)) return;
+    const of = ts.isIdentifier(key) ? this.sym(key)?.valueDeclaration : undefined;
+    this.keyedStores.set(declared.parent, { object: declared.parent.parameters.indexOf(declared), key: of !== undefined && ts.isParameter(of) && of.parent === declared.parent ? of.parent.parameters.indexOf(of) : -1 });
+  }
+  private shadowByCalls(sf: ts.SourceFile): void {
+    const visit = (n: ts.Node): void => {
+      if (ts.isCallExpression(n)) {
+        let to: ts.Node | undefined = this.checker.getResolvedSignature(n)?.declaration;
+        if (to === undefined || !this.keyedStores.has(to)) {
+          const called = ts.isIdentifier(n.expression) ? this.sym(n.expression)?.valueDeclaration : undefined;
+          to = called !== undefined && ts.isVariableDeclaration(called) && called.initializer !== undefined ? this.unwrap(called.initializer) : to;
+        }
+        const store = to === undefined ? undefined : this.keyedStores.get(to);
+        const given = store === undefined ? undefined : n.arguments[store.object];
+        if (given !== undefined) {
+          const key = store!.key < 0 ? undefined : n.arguments[store!.key];
+          const t = this.checker.getTypeAtLocation(this.writeReceiver(given)), id = this.idOfClassSymbol(t.getSymbol()), made = this.classValue(t);
+          if (made !== undefined) for (const m of key !== undefined && ts.isStringLiteralLike(key) ? [key.text] : this.staticMethods(made)) this.shadowStatic(made, m, "a store by key in a function that is given it");
+          if (key !== undefined && ts.isStringLiteralLike(key)) {
+            if (id === undefined) this.shadowBehind(t, key.text, "a store by key in a function that is given it");
+            else if (this.classMemberKindNames(id, "method").has(key.text)) this.shadow(id, key.text, "a store by key in a function that is given it");
+          } else if (id !== undefined) for (const m of this.classMemberKindNames(id, "method")) this.shadow(id, m, "a store by a key that is not known");
+        }
+      }
+      n.forEachChild(visit);
+    };
+    this.inLibrary = /[\\/]lib[\\/](node|garnet)[\\/]/.test(sf.fileName);
+    if (this.keyedStores.size > 0) visit(sf);
+  }
   private markUnstable(id: number, reason: string) {
     const c = this.classes[id];
     if (c.stable) c.stable = false;
@@ -485,13 +609,15 @@ export class ClassExtractor {
   }
 
   /** `this.w = v` in a constructor with an accessor `w` on the class or an ancestor runs the setter: no
-   *  field, no own key. Runs once every class is declared, the parents resolved. */
+   *  field, no own key. Where a method is so named the class has no field of it either: the object reads the method until the
+   *  store (`this.h = this.h.bind(this)`), and has a property of its own from there. Runs once every class is declared, the parents resolved. */
   private dropAccessorStores(): void {
     for (const info of this.classes) {
       if (!info.ctorAssigned) continue;
       const accessor = (f: string): boolean => {
         for (let c: ClassInfo | undefined = info; c; c = c.parentId !== undefined ? this.classes[c.parentId] : undefined) {
-          if (c.ownMethods.some((m) => m.name === f && (m.kind === "getter" || m.kind === "setter"))) return true;
+          if (c.ownMethods.some((m) => m.name === f)) return true;
+          if (c !== info && c.ownFields.includes(f)) return false;
         }
         return false;
       };
@@ -502,6 +628,7 @@ export class ClassExtractor {
 
   // ----- pass 2: whole-program stability scan -----
   private scanStability(sf: ts.SourceFile) {
+    this.inLibrary = /[\\/]lib[\\/](node|garnet)[\\/]/.test(sf.fileName);
     const declaredFields = (id: number): Set<string> => {
       const s = new Set<string>();
       let cur: number | undefined = id;
@@ -564,10 +691,16 @@ export class ClassExtractor {
           // receiver is read as the cast says (`(node as Identifier).flowNode
           // = f` writes Identifier's field), except through `any` / `unknown`
           // (`(o as any).extra = v` adds a property to o's class instance).
-          if (base.kind !== ts.SyntaxKind.ThisKeyword) {
+          if (base.kind === ts.SyntaxKind.ThisKeyword) {
+            const id = classOfType(this.checker.getTypeAtLocation(base));
+            if (id !== undefined && this.classMemberKindNames(id, "method").has(lhs.name.text)) this.shadow(id, lhs.name.text, "this");
+          } else {
             const t = this.checker.getTypeAtLocation(this.writeReceiver(lhs.expression));
-            const id = classOfType(t);
-            if (id !== undefined) {
+            const id = classOfType(t), made = this.classValue(t);
+            if (made !== undefined) this.shadowStatic(made, lhs.name.text, "a store");   // (a static field says nothing of the instances)
+            else if (id === undefined) {
+              if (this.maybeFunction(n.right)) this.shadowBehind(t, lhs.name.text, "a store through another type");
+            } else {
               const prop = lhs.name.text;
               const isPlainMethod = this.classMemberKindNames(id, "method").has(prop);
               const isAccessor = this.classMemberKindNames(id, "getter").has(prop) ||
@@ -578,7 +711,7 @@ export class ClassExtractor {
               } else if (isAccessor) {
                 /* assigning through a setter / reading a getter is legitimate */
               } else if (isPlainMethod) {
-                this.markUnstable(id, `method-reassign:${prop}`);
+                this.shadow(id, prop, "a store");
               } else if (!declared.has(prop)) {
                 this.markUnstable(id, `dynamic-prop-write:${prop}`);
               }
@@ -590,6 +723,7 @@ export class ClassExtractor {
             const t = this.checker.getTypeAtLocation(base);
             const id = classOfType(t);
             if (id !== undefined) this.markUnstable(id, "dynamic-elem-write");
+            else if (this.maybeFunction(n.right)) this.noteKeyedStore(lhs);
           }
         }
       }
@@ -602,8 +736,11 @@ export class ClassExtractor {
           const tgt = n.arguments[0] ? this.unwrap(n.arguments[0]) : undefined;
           if (tgt) {
             const t = this.checker.getTypeAtLocation(tgt);
-            const id = classOfType(t);
+            const id = classOfType(t), key = n.arguments[1], made = this.classValue(t);
+            const defined = key === undefined || meth === "setPrototypeOf" ? [] : meth === "defineProperties" ? this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(key)).map((p) => p.name) : ts.isStringLiteralLike(key) ? [key.text] : [];
+            if (made !== undefined) for (const name of defined) this.shadowStatic(made, name, `Object.${meth}`);
             if (id !== undefined) this.markUnstable(id, `Object.${meth}`);
+            else for (const name of defined) this.shadowBehind(t, name, `Object.${meth}`);
             if (ts.isPropertyAccessExpression(tgt) && tgt.name.text === "prototype" && ts.isIdentifier(this.unwrap(tgt.expression))) {
               const cid = this.idOfClassSymbol(this.sym(this.unwrap(tgt.expression)));
               if (cid !== undefined) this.markUnstable(cid, `Object.${meth}-on-prototype`);
@@ -612,15 +749,27 @@ export class ClassExtractor {
         }
       }
 
-      // delete o.x  /  delete (o as any).x
+      // Object.assign(o, { m: f })
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ts.isIdentifier(n.expression.expression) &&
+          n.expression.expression.text === "Object" && n.expression.name.text === "assign" && n.arguments.length > 1 && !ts.isSpreadElement(n.arguments[0])) {
+        const t = this.checker.getTypeAtLocation(this.writeReceiver(n.arguments[0])), id = classOfType(t), made = this.classValue(t);
+        for (const from of n.arguments.slice(1)) for (const p of ts.isSpreadElement(from) ? [] : this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(from))) {
+          if (made !== undefined) this.shadowStatic(made, p.name, "Object.assign"); else if (id === undefined) this.shadowBehind(t, p.name, "Object.assign"); else if (this.classMemberKindNames(id, "method").has(p.name)) this.shadow(id, p.name, "Object.assign");
+        }
+      }
+
+      // delete o.x, delete (o as any).x, delete o[k], Reflect.deleteProperty(o, k)
       if (ts.isDeleteExpression(n)) {
         const inner = this.unwrap(n.expression);
         if (ts.isPropertyAccessExpression(inner)) {
           const t = this.checker.getTypeAtLocation(this.unwrap(inner.expression));
           const id = classOfType(t);
           if (id !== undefined) this.markUnstable(id, "delete-member");
-        }
-      }
+          this.removeMember(inner.expression, inner.name.text);
+        } else if (ts.isElementAccessExpression(inner)) this.removeMember(inner.expression, ts.isStringLiteralLike(inner.argumentExpression) ? inner.argumentExpression.text : undefined);
+      } else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ts.isIdentifier(n.expression.expression) &&
+          n.expression.expression.text === "Reflect" && n.expression.name.text === "deleteProperty" && n.arguments.length > 1 && !n.arguments.some(ts.isSpreadElement))
+        this.removeMember(n.arguments[0], ts.isStringLiteralLike(n.arguments[1]) ? n.arguments[1].text : undefined);
 
       n.forEachChild(visit);
     };
@@ -1757,6 +1906,8 @@ export class ClassExtractor {
     this.dropAbstractAccessors();
     this.dropAccessorStores();
     for (const sf of sfs) this.scanStability(sf);
+    for (const sf of sfs) this.shadowByCalls(sf);
+    this.shadowRemoved(sfs);
     for (const sf of sfs) this.scanStructuralFlows(sf);
     this.closeStructuralFlows();
     for (const sf of sfs) if (!this.protocolLibrary(sf)) this.scanClosedReceivers(sf);

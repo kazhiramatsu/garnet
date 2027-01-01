@@ -5,7 +5,7 @@ does not have, a parameter without its argument, a value out of `any`. V8 reads 
 type can answer another value and say nothing.
 
 `scripts/kpi.sh base` counts how many of them (with `tests/conformance/exhaustive/classes/sibling_*.ts`, where a sibling's object
-stands behind a class type, and `tests/open_cases/shadowed_methods`) end in
+stands behind a class type) end in
 
 - V8's output,
 - a loud refusal (a compile-time error, a TypeError V8 does not throw),

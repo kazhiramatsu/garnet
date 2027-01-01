@@ -41,14 +41,14 @@ function clone(v: any, memory: Map<any, any>): any {
   if (v instanceof Date) { const out = new Date(v.getTime()); memory.set(v, out); return out; }
   if (v instanceof RegExp) { const out = new RegExp(v.source, v.flags); memory.set(v, out); return out; }
   if (host.isArrayBuffer(v)) return cloneBuffer(v, memory);
-  if (ArrayBuffer.isView(v)) {
-    const buffer = clone(v.buffer, memory);
-    const out = new (v.constructor as any)(buffer, v.byteOffset, (v as any).length);
+  if (typeof DataView === "function" && v instanceof DataView) {
+    const out = new DataView(clone(v.buffer, memory), v.byteOffset, v.byteLength);
     memory.set(v, out);
     return out;
   }
-  if (typeof DataView === "function" && v instanceof DataView) {
-    const out = new DataView(clone(v.buffer, memory), v.byteOffset, v.byteLength);
+  if (ArrayBuffer.isView(v)) {
+    const buffer = clone(v.buffer, memory);
+    const out = new (v.constructor as any)(buffer, v.byteOffset, (v as any).length);
     memory.set(v, out);
     return out;
   }

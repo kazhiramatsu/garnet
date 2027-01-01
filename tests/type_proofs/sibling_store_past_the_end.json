@@ -1,4 +1,4 @@
-[{"format":"touchstone check 1","file":"sibling_store_past_the_end.ts","status":"open","gaps":[],"causes":6,"library":false,"tested":false,"classes":false,"files":[{"file":"sibling_store_past_the_end.ts","bytes":1328,"sha256":"dd4c181d4e138894f77595070f782f957b4151d5667d7660a79511439877fe97"}],"goals":[
+[{"format":"touchstone check 1","file":"sibling_store_past_the_end.ts","status":"open","gaps":[],"causes":5,"library":false,"tested":false,"classes":false,"files":[{"file":"sibling_store_past_the_end.ts","bytes":1316,"sha256":"4dfa669d52991fde342d245dedc7ad237d313e84f9977ae39d26692c8d99a5eb"}],"goals":[
 {"at":"4:1","kind":"this","name":"this","verdict":"proved"},
 {"at":"6:3","kind":"this","name":"this","verdict":"proved"},
 {"at":"6:28","kind":"receiver","name":".items","verdict":"proved"},
@@ -21,13 +21,13 @@
 {"at":"23:18","kind":"receiver","name":".push()","verdict":"proved"},
 {"at":"24:9","kind":"receiver","name":"[...]","verdict":"proved"},
 {"at":"24:14","kind":"receiver","name":".length","verdict":"proved"},
-{"at":"25:9","kind":"variable","name":"victim","verdict":"open"},
+{"at":"25:9","kind":"variable","name":"victim","verdict":"proved"},
 {"at":"25:18","kind":"receiver","name":"[...]","verdict":"proved"},
 {"at":"25:23","kind":"receiver","name":".length","verdict":"proved"},
-{"at":"26:23","kind":"receiver","name":".count()","verdict":"open"},
+{"at":"26:23","kind":"receiver","name":".count()","verdict":"proved"},
 {"at":"26:61","kind":"receiver","name":".constructor","verdict":"open"},
 {"at":"26:61","kind":"receiver","name":".name","verdict":"open"},
-{"at":"28:23","kind":"receiver","name":".first()","verdict":"open"},
+{"at":"28:23","kind":"receiver","name":".first()","verdict":"proved"},
 {"at":"28:61","kind":"receiver","name":".constructor","verdict":"open"},
 {"at":"28:61","kind":"receiver","name":".name","verdict":"open"}
 ]}]

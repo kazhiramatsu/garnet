@@ -10,6 +10,25 @@ const objectToString = Object.prototype.toString;
 const toStr = (v: any): string => `${v}`;
 const host = (globalThis as any).__garnet;
 
+/** The receivers whose join or toLocaleString is running: one that comes up inside itself is an empty string there, as an array is. */
+const joining: any[] = [];
+const joined = (O: any, len: number, separator: string, text: (element: any) => string): string => {
+  for (let i = 0; i < joining.length; i++) if (joining[i] === O) return "";
+  const depth = joining.length;
+  joining.push(O);
+  try {
+    let R = "";
+    for (let k = 0; k < len; k++) {
+      if (k > 0) R += separator;
+      const element = O[k];
+      if (element !== undefined && element !== null) R += text(element);
+    }
+    return R;
+  } finally {
+    joining.length = depth;
+  }
+};
+
 const generic: any = {
   map: arrayMethods.map, filter: arrayMethods.filter, slice: arrayMethods.slice, splice: arrayMethods.splice,
   concat: arrayMethods.concat, flat: arrayMethods.flat, flatMap: arrayMethods.flatMap,
@@ -140,14 +159,7 @@ const generic: any = {
   join(this: any, separator: any): string {
     const O = toObject(this);
     const len = lengthOf(O);
-    const sep = separator === undefined ? "," : toStr(separator);
-    let R = "";
-    for (let k = 0; k < len; k++) {
-      if (k > 0) R += sep;
-      const element = O[k];
-      if (element !== undefined && element !== null) R += toStr(element);
-    }
-    return R;
+    return joined(O, len, separator === undefined ? "," : toStr(separator), toStr);
   },
   toString(this: any): string {
     const O = toObject(this);
@@ -156,14 +168,7 @@ const generic: any = {
   },
   toLocaleString(this: any): string {
     const O = toObject(this);
-    const len = lengthOf(O);
-    let R = "";
-    for (let k = 0; k < len; k++) {
-      if (k > 0) R += ",";
-      const element = O[k];
-      if (element !== undefined && element !== null) R += toStr(element.toLocaleString());
-    }
-    return R;
+    return joined(O, lengthOf(O), ",", (element) => toStr(element.toLocaleString()));
   },
   pop(this: any): any {
     const O = toObject(this);
@@ -229,8 +234,8 @@ const generic: any = {
     for (let lower = 0; lower !== middle; lower++) {
       const upper = len - lower - 1;
       const lowerExists = lower in O;
-      const upperExists = upper in O;
       const lowerValue = lowerExists ? O[lower] : undefined;
+      const upperExists = upper in O;
       const upperValue = upperExists ? O[upper] : undefined;
       if (lowerExists && upperExists) {
         O[lower] = upperValue;

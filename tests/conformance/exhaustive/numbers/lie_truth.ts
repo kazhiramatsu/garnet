@@ -8,5 +8,6 @@ for (const k of ["n", "s", "e", "z", "o", "a", "t", "y", "zero", "f", "u"]) {
 class C { on: boolean = false; } const c = new C(); for (const k of ["n", "s", "e", "z", "u", "y"]) { (c as any).on = w[k]; t(k + " field", () => c.on ? 1 : 2); t(k + " field val", () => c.on); while (c.on) { t(k, () => "loop"); break; } }
 const bs: boolean[] = [true]; (bs as any[]).push("x", 0, null, 5); for (const b of bs) t("elem", () => b ? 1 : 2); t("filter", () => bs.filter((b) => b).length); t("every", () => bs.every((b) => b)); t("some", () => bs.some((b) => !b));
 for (const k of ["n", "zero", "t", "e", "y"]) { const s: string = w[k]; t(k + " string", () => s ? 1 : 2); const o: { a: number } = w[k]; t(k + " object", () => o ? 1 : 2); t(k + " !object", () => !o); t(k + " !!", () => !!s && !!o); }
-for (const big of [0n, 1n] as any[]) { const b: boolean = big, s: string = big; t("bigint", () => [b ? 1 : 2, s ? 1 : 2].join()); }
+interface HasX { x: number }
+for (const big of [0n, 1n] as any[]) { const b: boolean = big, s: string = big, o: HasX = big, u: HasX | undefined = big; t("bigint", () => [b ? 1 : 2, s ? 1 : 2, o ? 1 : 2, !o, u ? 1 : 2, u && 3, o || 4].join()); }
 export {};

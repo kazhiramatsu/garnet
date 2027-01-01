@@ -472,7 +472,7 @@ static tsv build_result(tsv s, const int32_t* caps, rx_program* p){
 }
 
 /* ---- the literal entry points (no RegExp object) ---- */
-static tsv to_str(tsv v){ return ts_is_str(v) ? v : ts_to_string_v(v); }
+static tsv to_str(tsv v){ return ts_is_str(v) ? v : ts_to_string_template(v); }   /* (a Symbol is a TypeError) */
 tsv ts_regexp_adapter_test_tsv(tsv pattern, uint32_t flags, tsv input, rx_native_fn n8, rx_native_fn n16){
   if (ts_is_str(input)){
     rx_program* p = compile_pattern(pattern, flags, n8, n16);

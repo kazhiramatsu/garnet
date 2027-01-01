@@ -132,7 +132,7 @@ export const types = {
   isWeakSet(v: unknown): v is WeakSet<object> { return v instanceof WeakSet; },
   isArrayBuffer(v: unknown): v is ArrayBuffer { return v instanceof ArrayBuffer; },
   isAnyArrayBuffer(v: unknown): v is ArrayBuffer { return v instanceof ArrayBuffer || v instanceof SharedArrayBuffer; },
-  isTypedArray(v: unknown): boolean { return ArrayBuffer.isView(v); },   // garnet has no DataView
+  isTypedArray(v: unknown): boolean { return ArrayBuffer.isView(v) && Object.prototype.toString.call(v) !== "[object DataView]"; },
   isUint8Array(v: unknown): v is Uint8Array { return v instanceof Uint8Array; },
   isArrayBufferView(v: unknown): boolean { return ArrayBuffer.isView(v); },
   isNativeError(v: unknown): v is Error { return v instanceof Error; },

@@ -999,6 +999,9 @@ fn find_array_sroa_targets(
                 }
                 disqualify_array_roots_in_inst(inst, &targets, &alias, &mut disq);
                 invalidate_array_tracking_defs(inst, &mut alias, &mut const_indices);
+                // (a variable that was this constant before can hold another one after: `let i = 1; if (c) i = 0; [a, b][i]`. The
+                // rewrite forgets them here as well)
+                const_indices.clear();
             }
             other => {
                 disqualify_array_roots_in_inst(other, &targets, &alias, &mut disq);
@@ -1217,8 +1220,15 @@ fn find_sroa_targets(
                         }
                     }
                 }
-                Inst::StoreField { src, .. } => {
+                // (a store of a name that the class declares no field for has no scalar to go to: a new property, or an accessor's)
+                Inst::StoreField { obj, field, src, .. } => {
                     dq(src.0, alias, disq);
+                    let robj = resolve(obj.0, alias);
+                    if let Some(cls) = alloc_class.get(&robj) {
+                        if !class_fields.get(cls).is_some_and(|fields| fields.iter().any(|f| *f == field.0)) {
+                            dq(robj, alias, disq);
+                        }
+                    }
                 }
                 Inst::StoreGlobal { src, .. } => {
                     dq(src.0, alias, disq);
