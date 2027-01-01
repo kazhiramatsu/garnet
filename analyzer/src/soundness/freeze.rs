@@ -7660,7 +7660,6 @@ fn is_pure_primitive_builtin(b: &str) -> bool {
                 | "symbol.toString"
                 | "key.normalize"
                 | "function.prototype"
-                | "abortcontroller.new"
                 | "forof.isDone"
                 | "performance.now"
                 | "dynclass.active"

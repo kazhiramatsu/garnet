@@ -1756,6 +1756,37 @@ static tsv nh_at_exit(tsv* a, int n){
   ts_root_static_once(&nh_exit_hook, &rooted);
   return TS_UNDEFINED;
 }
+/* onUncaught(hook): what nothing caught is asked of it (uncaught_exception) */
+static tsv nh_on_uncaught(tsv* a, int n){
+  static int rooted = 0;
+  nh_uncaught_hook = nh_arg(a, n, 0);
+  ts_root_static_once(&nh_uncaught_hook, &rooted);
+  return TS_UNDEFINED;
+}
+/* the rejections that were reported and have a reaction now: told at the end of the turn */
+#if !TS_ISO_MODE
+static tsv nh_late_handled = TS_UNDEFINED;
+#endif
+static void nh_rejection_handled(tsv promise){
+  static int rooted = 0;
+  if (g_is_worker || !ts_is_func(nh_uncaught_hook)) return;
+  ts_gc_root(&promise);
+  if (ts_is_undef(nh_late_handled)){ nh_late_handled = ts_new_array(0); ts_root_static_once(&nh_late_handled, &rooted); }
+  ts_array_push(nh_late_handled, promise);
+  ts_gc_unroot(1);
+}
+static void nh_rejections_handled(void){
+  if (ts_is_undef(nh_late_handled)) return;
+  tsv list = nh_late_handled;
+  nh_late_handled = TS_UNDEFINED;
+  ts_gc_root(&list);
+  for (uint32_t i = 0; i < (uint32_t)ts_array_len(list); i++){
+    int threw = 0;
+    tsv e = uncaught_ask(UNCAUGHT_HANDLED_LATE, TS_UNDEFINED, ts_array_get(list, i), &threw);
+    if (threw) uncaught_exception(e, TS_UNDEFINED, UNCAUGHT_THROW);
+  }
+  ts_gc_unroot(1);
+}
 /* phase 0: 'beforeExit' (the hook may schedule more work; the loop then goes on);
    phase 1: 'exit' (`status` is the runtime's, 0 or 13; the hook's number is the program's; the hook runs once) */
 static int nh_run_exit_hook_phase(int phase, int status){
@@ -1810,6 +1841,7 @@ static uint32_t g_nh_next_id = 1;
 static int g_nh_refed_timers = 0;
 static nh_immediate* g_nh_imm_head = NULL;
 static nh_immediate* g_nh_imm_tail = NULL;
+static nh_immediate* g_nh_imm_phase = NULL;   /* what the phase that runs has left */
 static int g_nh_refed_immediates = 0;
 static nh_tick* g_nh_tick_head = NULL;
 static nh_tick* g_nh_tick_tail = NULL;
@@ -1888,12 +1920,9 @@ static void nh_timers_run_due(void){
     unhandled_report();
   }
 }
-static void nh_immediates_run(void){
-  /* the immediates queued before this phase; ones queued by them run next turn */
-  nh_immediate* list = g_nh_imm_head;
-  g_nh_imm_head = g_nh_imm_tail = NULL;
-  while (list){
-    nh_immediate* im = list; list = im->next;
+static void nh_immediates_finish(void){
+  while (g_nh_imm_phase){
+    nh_immediate* im = g_nh_imm_phase; g_nh_imm_phase = im->next;
     if (im->active){
       if (im->refed) g_nh_refed_immediates--;
       im->active = 0;
@@ -1904,6 +1933,13 @@ static void nh_immediates_run(void){
       unhandled_report();
     } else free(im);
   }
+}
+static void nh_immediates_run(void){
+  /* the immediates queued before this phase; ones queued by them run next turn. They are roots while they wait for the ones
+     before them (they were in a local list: a collection in the first callback took the closures of the rest) */
+  g_nh_imm_phase = g_nh_imm_head;
+  g_nh_imm_head = g_nh_imm_tail = NULL;
+  nh_immediates_finish();
 }
 static int nh_io_alive(void);
 static void nh_mark_io_roots(gc_mark_mode mode);
@@ -1924,6 +1960,7 @@ static void nh_sleep_ms(int ms){ if (ms > 0) poll(NULL, 0, ms); }
 static void nh_mark_loop_roots(gc_mark_mode mode){
   nh_mark_io_roots(mode);
   for (nh_timer* t = g_nh_timers; t; t = t->next){ gc_visit_slot(&t->cb, mode, 0, 1); gc_visit_slot(&t->args, mode, 0, 1); gc_visit_slot(&t->ctx, mode, 0, 1); }
+  for (nh_immediate* im = g_nh_imm_phase; im; im = im->next){ gc_visit_slot(&im->cb, mode, 0, 1); gc_visit_slot(&im->args, mode, 0, 1); gc_visit_slot(&im->ctx, mode, 0, 1); }
   for (nh_immediate* im = g_nh_imm_head; im; im = im->next){ gc_visit_slot(&im->cb, mode, 0, 1); gc_visit_slot(&im->args, mode, 0, 1); gc_visit_slot(&im->ctx, mode, 0, 1); }
   for (nh_tick* t = g_nh_tick_head; t; t = t->next){ gc_visit_slot(&t->cb, mode, 0, 1); gc_visit_slot(&t->args, mode, 0, 1); gc_visit_slot(&t->ctx, mode, 0, 1); }
 }
@@ -1981,7 +2018,11 @@ static tsv nh_immediate_add(tsv* a, int n){
   g_nh_imm_tail = im;
   return ts_num((double)im->id);
 }
-static nh_immediate* nh_immediate_find(uint32_t id){ for (nh_immediate* im = g_nh_imm_head; im; im = im->next) if (im->id == id && im->active) return im; return NULL; }
+static nh_immediate* nh_immediate_find(uint32_t id){
+  for (nh_immediate* im = g_nh_imm_phase; im; im = im->next) if (im->id == id && im->active) return im;
+  for (nh_immediate* im = g_nh_imm_head; im; im = im->next) if (im->id == id && im->active) return im;
+  return NULL;
+}
 static tsv nh_immediate_clear(tsv* a, int n){
   nh_immediate* im = nh_immediate_find((uint32_t)nh_num(a, n, 0, 0));
   if (im){ if (im->refed) g_nh_refed_immediates--; im->active = 0; im->cb = TS_UNDEFINED; im->args = TS_UNDEFINED; }
@@ -2844,6 +2885,7 @@ static void ts_garnet_node_global_init(tsv global){
   nh_method(host, "relink", nh_relink, 2);
   nh_method(host, "inspect", nh_inspect, 1);
   nh_method(host, "atExit", nh_at_exit, 1);
+  nh_method(host, "onUncaught", nh_on_uncaught, 1);
   nh_method(host, "timerAdd", nh_timer_add, 4);
   nh_method(host, "timerClear", nh_timer_clear, 1);
   nh_method(host, "timerRef", nh_timer_ref, 2);

@@ -89,7 +89,7 @@ Typed arrays (docs/typed_arrays_design.md): ArrayBuffer (byteLength, slice)
         filter, reduce, every, some, find, findIndex, keys, values, entries,
         iteration, JSON output; Atomics on integer views.
 Fetch/Web subset: optional libcurl-backed fetch, Response.text/json/status/ok/
-        headers, simplified Headers, AbortController/AbortSignal.timeout.
+        headers, Headers, AbortController, AbortSignal, EventTarget, CustomEvent.
 (plus .length for string/array, .size for Map/Set.)
 
 Math single-arg functions are emitted inline as double calls: sqrt/fabs/floor/ceil

@@ -1492,6 +1492,7 @@ fn emit_program_with_string_plans(
         if let Some(ff) = fn_values_init {
             emit_entry_call(&mut s, ff);
         }
+        s.push_str("  TS_ENTRY_BEGIN\n");
         if !has_module_init {
             for f in program.functions.iter() {
                 if let Some(n) = f.name.as_deref() {
@@ -1504,6 +1505,7 @@ fn emit_program_with_string_plans(
         if let Some(mf) = entry_fn {
             emit_entry_call_noting(&mut s, mf);
         }
+        s.push_str("  TS_ENTRY_END\n");
         s.push_str("}\n");
         s.push_str("int main(void){\n");
         if classes.values().any(|c| !c.compact_fields.is_empty()) {
@@ -1589,6 +1591,7 @@ fn emit_program_with_string_plans(
         // initializers observe earlier module bindings). Only when there is NO
         // __module_init (no top-level statements at all) do we call them here, in
         // function order, as a fallback.
+        s.push_str("  TS_ENTRY_BEGIN\n");
         if !has_module_init {
             for f in program.functions.iter() {
                 if let Some(n) = f.name.as_deref() {
@@ -1601,6 +1604,7 @@ fn emit_program_with_string_plans(
         if let Some(mf) = entry_fn {
             emit_entry_call_noting(&mut s, mf);
         }
+        s.push_str("  TS_ENTRY_END\n");
         // Drive the microtask/I/O event loop so async work (promises, fetch, awaits)
         // completes before the program exits, like a JS runtime.
         s.push_str("  ts_run_event_loop();\n");
@@ -4748,7 +4752,7 @@ fn inst_never_freezes(inst: &Inst, env: &NfEnv<'_>) -> bool {
                                         | "timeOrigin" | "rss" | "cpuUsage" | "hostname" | "homedir" | "tmpdir" | "cpus"
                                         | "totalmem" | "freemem" | "loadavg" | "uptime" | "uname" | "userInfo"
                                         | "utf8Length" | "randomBytes" | "hash" | "createObject" | "writeString"
-                                        | "relink" | "atExit" | "timerAdd" | "timerClear" | "timerRef" | "timerHasRef"
+                                        | "relink" | "atExit" | "onUncaught" | "timerAdd" | "timerClear" | "timerRef" | "timerHasRef"
                                         | "timerRefresh" | "immediate" | "immediateClear" | "immediateRef"
                                         | "immediateHasRef" | "nextTick" | "asyncContext" | "setAsyncContext"
                                         | "queueMicrotask" | "spawnSync" | "spawn" | "onChildExit" | "watchFd"
@@ -4895,7 +4899,7 @@ fn inst_never_freezes(inst: &Inst, env: &NfEnv<'_>) -> bool {
                     | "object.is" | "performance.now" | "date.now" | "date.link" | "date.value_ms"
                     | "date.component" | "boolean.coerce" | "function.prototype"
                     | "class.proto" | "class.ownStatics" | "textdecoder.new" | "textencoder.new"
-                    | "object.markNamespace" | "abortcontroller.new" | "symbol.toString"
+                    | "object.markNamespace" | "symbol.toString"
                     | "iter.acquiredSync"
             ) || b.starts_with("binding.check:")
                 || b.starts_with("cast.")
@@ -18625,7 +18629,6 @@ fn compute_callable_flow(
                             || b.starts_with("atomics.")
                             || b.starts_with("textdecoder.")
                             || b.starts_with("textencoder.")
-                            || b.starts_with("abortcontroller.")
                             || matches!(
                                 b,
                                 "object.is" | "object.keys" | "object.create" | "object.markNamespace"
@@ -34699,9 +34702,6 @@ fn fnval_adapter_body(builtin: &str) -> Option<String> {
         "bigint.asUintN" => Some("return ts_bigint_as_uint_n(a, n);".to_string()),
         "global.fetch" => hv(format!("ts_fetch({}, {})", val(0), val(1))),
         "global.Headers" => hv(format!("ts_headers_new({})", val(0))),
-        "global.AbortController" => Some("return ts_abort_controller_new();".to_string()),
-        "global.AbortSignal" => Some("return ts_abort_signal_new(0);".to_string()),
-        "abortsignal.timeout" => hv(format!("ts_abort_signal_timeout({})", val(0))),
         "global.Array" => Some(format!(
             "if(n==1 && ts_is_num({})) return ts_array_new_length(ts_to_num({})); return ts_array_of(a, n);",
             val(0), val(0)
@@ -34935,9 +34935,6 @@ fn global_fn_value_builtins() -> &'static [&'static str] {
         "global.Object",
         "global.Promise",
         "global.Headers",
-        "global.AbortController",
-        "global.AbortSignal",
-        "abortsignal.timeout",
         "global.Map",
         "global.Set",
         "global.WeakMap",
@@ -35250,36 +35247,6 @@ fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_global
     set_val(s, "_Headers", "prototype", "ts_headers_proto()");
     set_val(s, "ts_headers_proto()", "constructor", "_Headers");
     global_set_rooted(s, "Headers", "_Headers");
-
-    s.push_str("  tsv _AbortController = ts_make_global_fn(ts_fnval_global_AbortController, 0u, \"AbortController\", 0);\n");
-    root_local(s, "_AbortController");
-    set_val(
-        s,
-        "_AbortController",
-        "prototype",
-        "ts_abort_controller_proto()",
-    );
-    set_val(
-        s,
-        "ts_abort_controller_proto()",
-        "constructor",
-        "_AbortController",
-    );
-    global_set_rooted(s, "AbortController", "_AbortController");
-
-    s.push_str("  tsv _AbortSignal = ts_make_global_fn(ts_fnval_global_AbortSignal, 0u, \"AbortSignal\", 0);\n");
-    root_local(s, "_AbortSignal");
-    set_val(s, "_AbortSignal", "prototype", "ts_abort_signal_proto()");
-    set_val(s, "ts_abort_signal_proto()", "constructor", "_AbortSignal");
-    set_fn(
-        s,
-        "_AbortSignal",
-        "timeout",
-        "abortsignal.timeout",
-        1,
-        "timeout",
-    );
-    global_set_rooted(s, "AbortSignal", "_AbortSignal");
 
     s.push_str("  tsv _Map = ts_make_global_fn(ts_fnval_global_Map, 0u, \"Map\", 0);\n");
     root_local(s, "_Map");
@@ -44847,8 +44814,6 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 // Host I/O primitive (self-hosting): __read_stdin() — all of
                 // stdin as one string.
                 "global.readStdin" => ("ts_read_stdin()".to_string(), false),
-                "abortcontroller.new" => ("ts_abort_controller_new()".to_string(), false),
-                "abortsignal.timeout" => (format!("ts_abort_signal_timeout({})", v(0)), false),
                 // Date static
                 "date.now" => ("ts_to_num(ts_date_now_ms())".to_string(), true),
                 "date.value_ms" => (format!("ts_date_value_ms({})", v(0)), true),

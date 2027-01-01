@@ -67,7 +67,7 @@ call goes to the prelude's function through the global object.
 - **Request**: `input` a string or URL (parsed with the WHATWG URL class; a failure is a TypeError
   "Failed to parse URL from ..."), or a Request (copied; a used body is a TypeError); the method
   is a token, the standard six upper-cased; a GET or HEAD with a body is a TypeError; `headers`
-  from the init or the input; `signal` (the runtime's AbortSignal; a fresh one when absent);
+  from the init or the input; `signal` (a signal of its own that follows the given one, `AbortSignal.any([signal])`);
   `cache` `default`, `credentials` `same-origin`, `mode` `cors`, `redirect` `follow`, `referrer`
   `about:client`, `referrerPolicy` "", `integrity` "", `keepalive` false, `duplex` `half`,
   `destination` ""; `clone`.
@@ -100,8 +100,7 @@ over a request mix under both engines (`build/real/hono_app` is a link to the ho
 
 - The six fixtures agree with Node in both profiles; the hono application driver
   (`benchmarks/real/hono_app`) runs its 17 request kinds with output identical to Node's.
-- `Request.signal` is the init's signal itself; Node's is a fresh signal that follows it (an
-  `AbortController` / `AbortSignal` in TypeScript is the later slice). A Request made from a
+- A Request made from a
   Request shares the body as Node's pipe does: the source is locked and reports `bodyUsed` at once;
   a Response made from another's `body` locks the source until the new one is read.
 - A class's private field (`#x`) was enumerable: `JSON.stringify`, `Object.keys`, `for..in`, the
@@ -125,5 +124,12 @@ over a request mix under both engines (`build/real/hono_app` is a link to the ho
 ## Not in this slice
 
 Streams (`ReadableStream`, `WritableStream`, `TransformStream`, a streaming body), `Blob` and
-`File`, `AbortController` / `AbortSignal` as TypeScript classes with events (the runtime's
-simplified ones stay), the JSX automatic runtime hono's JSX needs (the next slice), an HTTP server.
+`File`, the JSX automatic runtime hono's JSX needs (the next slice), an HTTP server.
+
+## Events (Session 382)
+
+`lib/node/web/events.ts` has `Event`, `CustomEvent`, `EventTarget`, `AbortSignal` and `AbortController`, written after Node's
+own (`internal/event_target`, `internal/abort_controller`): the order of the listeners, `once`, `passive`, `signal` and
+`handleEvent`, a listener that throws (an uncaught exception, the others run), `dispatchEvent` of an event in flight, and what
+`console.log` shows of them. A program that names one of them gets the part. Node's `NodeEventTarget` (`on`, `once` of a
+MessagePort) is not there. Fixtures `web/event_target.ts`, `web/abort_signal.ts`.

@@ -2538,15 +2538,11 @@ tsv  ts_set_proto_obj(void);
 tsv  ts_weakmap_proto(void);
 tsv  ts_weakset_proto_obj(void);
 tsv  ts_headers_proto(void);
-tsv  ts_abort_controller_proto(void);
-tsv  ts_abort_signal_proto(void);
 void ts_map_proto_init(void);
 void ts_set_proto_init(void);
 void ts_weakmap_proto_init(void);
 void ts_weakset_proto_init(void);
 void ts_headers_proto_init(void);
-void ts_abort_controller_proto_init(void);
-void ts_abort_signal_proto_init(void);
 void ts_map_proto_register(ts_key method_key, const char* name, ts_code fn);
 void ts_set_proto_register(ts_key method_key, const char* name, ts_code fn);
 void ts_weakmap_proto_register(ts_key method_key, const char* name, ts_code fn);
@@ -6258,6 +6254,11 @@ typedef struct ts_handler {
   uint64_t sc_act; /* the activation that pushed it (docs/stack_check_design.md) */
 #endif
 } ts_handler;
+/* around the entry module's evaluation: what it throws is reported by the loop, after the jobs it queued (ts_entry_close) */
+ts_handler* ts_entry_open(void);
+void ts_entry_close(ts_handler* h, int threw);
+#define TS_ENTRY_BEGIN { ts_handler* _entry = ts_entry_open(); if (!_entry || ts_setjmp(_entry->buf) == 0) {
+#define TS_ENTRY_END ts_entry_close(_entry, 0); } else ts_entry_close(_entry, 1); }
 #ifdef TSAOT_STACK_CHECK
 /* Stack check: Stack objects in a quarantine, dead after their activation. */
 typedef struct { uint64_t id, prev; } ts_sc_act;
@@ -6423,14 +6424,8 @@ tsv ts_headers_entries(tsv headers);
 tsv ts_headers_append(tsv headers, tsv namev, tsv valuev);
 tsv ts_headers_set(tsv headers, tsv namev, tsv valuev);
 tsv ts_headers_delete(tsv headers, tsv namev);
-tsv ts_abort_controller_new(void);
-tsv ts_abort_signal_new(int aborted);
-tsv ts_abort_signal_timeout(tsv msv);
 int ts_abort_signal_is_aborted(tsv signal);
 tsv ts_abort_signal_reason(tsv signal);
-tsv ts_abort_controller_abort(tsv controller);
-tsv ts_abort_controller_abort_reason(tsv controller, tsv reason);
-tsv ts_abortcontrollerproto_abort(tsv* a, int n);
 
 /* generators */
 tsv ts_gen_new_v(tsv cv);

@@ -68,14 +68,11 @@ fetch(url, options) now supports the Web-standard options object:
   CURLOPT_TIMEOUT_MS. Non-positive/non-number values keep the existing 30000ms
   default. This remains as a TSAOT-specific escape hatch alongside
   `AbortSignal.timeout(ms)`.
-- signal: a simplified AbortSignal. `fetch()` checks `signal.aborted`
+- signal: an AbortSignal (`lib/node/web/events.ts`). `fetch()` checks `signal.aborted`
   synchronously; if it is already true, the returned Promise rejects before a
   curl easy handle is queued. The I/O task also keeps the signal rooted and
   rechecks it before queued start and before active curl polling; an aborted
-  active handle is removed from curl_multi and rejected. Signals created by
-  `AbortSignal.timeout(ms)` also feed the fetch timeout; if that timeout wins,
-  the Promise rejects with the signal's `TimeoutError` reason rather than a
-  transport TypeError.
+  active handle is removed from curl_multi and rejected with `signal.reason`.
 The options are read SYNCHRONOUSLY in ts_fetch and snapshotted into plain C
 strings owned by the I/O task (the options object is live then; deferring the
 read to the worker would risk GC/mutation). The worker frees them after the
@@ -147,41 +144,20 @@ The rejection reason follows the runtime's existing Error representation:
 `try { await fetch(...) } catch (e) { e.name; e.message; }` work without adding
 a distinct Error class runtime object.
 
-## AbortSignal cancellation (DONE)
-`AbortController` / `AbortSignal` are modeled as simplified runtime globals.
-`new AbortController()` creates a controller with a `signal` object whose
-`aborted` property starts as false and whose `reason` starts as `undefined`.
-`controller.abort(reason?)` flips `aborted` to true once and stores `reason`;
-when omitted, the runtime stores `{ name: "AbortError", message: "fetch aborted" }`.
-Repeated abort calls are idempotent and do not replace the original reason.
-`fetch(url, { signal })` checks `signal.aborted` at call time; if it is already
-true, the fetch Promise rejects with `signal.reason` without starting libcurl
-I/O.
+## AbortSignal cancellation
+`AbortController` and `AbortSignal` are classes of `lib/node/web/events.ts`, written after Node's: EventTargets with the
+`abort` event, `onabort`, `reason` (a DOMException `AbortError` when none is given), `throwIfAborted`, and the statics
+`abort`, `timeout` (an unreferenced timer, a `TimeoutError`) and `any`. The runtime had simplified ones without events until
+Session 382; it reads two properties of a signal now, `aborted` and `reason` (`ts_abort_signal_is_aborted`,
+`ts_abort_signal_reason`).
 
-If the signal is aborted after `fetch()` has queued the I/O task but before
-start, `fetch_io_start` rejects with `signal.reason` without initializing a
-curl easy handle. If the signal is aborted while the task is active, the event
-loop snapshots active signals before curl polling, removes the easy handle from
-curl_multi, and rejects with `signal.reason`. Completed transfers that have already
-been drained settle normally; otherwise abort can win while the Promise is still
-pending.
+If the signal is aborted after `fetch()` has queued the I/O task but before start, `fetch_io_start` rejects with
+`signal.reason` without initializing a curl easy handle. If it is aborted while the task is active, the event loop looks at
+the active signals before curl polling, removes the easy handle from curl_multi, and rejects with `signal.reason`. Completed
+transfers that have already been drained settle normally; otherwise an abort can win while the Promise is still pending.
 
-`AbortSignal.timeout(ms)` creates a signal with `aborted === false`, stores a
-non-enumerable timeout marker, and registers a small runtime timer. Due timers
-are fired at event-loop boundaries and before curl polling; while fetch I/O is
-active, curl's poll timeout is capped to the next AbortSignal deadline. A
-timeout signal that expires before queued start follows the same signal-reason
-rejection path as a manually aborted signal. A timeout signal that reaches libcurl's
-`CURLOPT_TIMEOUT_MS` path is converted to the timeout signal's
-`{ name: "TimeoutError", message: "signal timed out" }` reason and flips
-`signal.aborted` to true.
-
-This simplified model does not implement `abort` events or real DOMException
-objects. Abort/timeout default reasons are plain tagged objects with `name` and
-`message`. `timeoutMs` remains available as a TSAOT extension; if both
-`timeoutMs` and `AbortSignal.timeout(ms)` are supplied, the smaller timeout
-drives the curl timeout, and only signal-derived timeout wins are reported as a
-signal reason rather than a transport TypeError.
+`timeoutMs` remains as an extension beside `AbortSignal.timeout(ms)`: it is curl's own limit, and its failure is the
+transport's TypeError.
 
 ## Limitations / future
 - One curl_easy handle per request is still used, but handles are driven through

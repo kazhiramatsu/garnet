@@ -5,6 +5,7 @@
 // Byte streams (`type: "bytes"`, BYOB readers) are not provided. The prelude installs the classes as
 // the globals when the program names them; under the V8 oracle they are Node's own, whose
 // behaviour and error messages these follow.
+import { AbortController, AbortSignal } from "./events";
 
 interface Deferred<T> { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void; settled: boolean }
 function deferred<T>(): Deferred<T> {

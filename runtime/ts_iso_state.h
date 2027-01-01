@@ -158,7 +158,6 @@ struct ts_class_reg;
 struct ts_handler;
 struct ts_io;
 struct ts_watch;
-struct ts_abort_timer;
 struct gen_slot;
 struct nh_timer;
 struct nh_immediate;
@@ -257,8 +256,6 @@ typedef struct ts_iso_full {
   tsv weakmap_proto_v;
   tsv weakset_proto_v;
   tsv headers_proto_v;
-  tsv abort_controller_proto_v;
-  tsv abort_signal_proto_v;
   tsv string_proto_v;
   tsv regexp_proto_v;
   tsv number_proto_v;
@@ -274,6 +271,7 @@ typedef struct ts_iso_full {
   tsv array_iterator_proto;
   tsv date_proto_v;
   tsv error_protos[TS_ISO_ERR_KINDS];
+  tsv error_stack_accessor_v;
   int error_protos_init;
   tsv error_ctor_values[TS_ISO_ERR_KINDS];
   tsv regexp_ctor_v;
@@ -307,6 +305,8 @@ typedef struct ts_iso_full {
   tsv bigint_proto_v;
   tsv iterator_proto, iterator_ctor, iter_helper_proto, wrap_iter_proto;
   tsv nh_exit_hook_v;
+  tsv nh_uncaught_hook_v;
+  tsv nh_late_handled_v;
   tsv array_species_library_array;
 
   /* ---- Per-Isolate Class Registry, Protos & Inline Caches ---- */
@@ -401,14 +401,15 @@ typedef struct ts_iso_full {
   uint32_t json_like[64];
   uint32_t json_plain_epoch, json_plain_shapes[2];
   int open_loops_n, open_loops_cap;
-  tsv* unhandled;
+  void* unhandled;
+  void* loop_handler;
+  int mq_draining;
   int unhandled_len, unhandled_cap;
   tsv* microq;
   int mq_head, mq_len, mq_cap;
   void* io_head;
   void* io_tail;
   void* io_active;
-  void* abort_timers;
   void* curl_multi;
 
   /* ---- Host (node_host.c) ---- */
@@ -419,6 +420,7 @@ typedef struct ts_iso_full {
   int nh_refed_timers;
   void* nh_imm_head;
   void* nh_imm_tail;
+  void* nh_imm_phase;
   int nh_refed_immediates;
   void* nh_tick_head;
   void* nh_tick_tail;
@@ -442,6 +444,7 @@ typedef struct ts_iso_full {
   pthread_mutex_t inbox_mu;
   pthread_cond_t inbox_cv;
   ts_wmsg* inbox_head;
+  void* inbox_batch;
   ts_wmsg* inbox_tail;
   int inbox_wake_pipe[2];
   int inbox_inited;
@@ -550,8 +553,6 @@ typedef struct ts_iso_full {
 #define g_weakmap_proto_v (ISO()->weakmap_proto_v)
 #define g_weakset_proto_v (ISO()->weakset_proto_v)
 #define g_headers_proto_v (ISO()->headers_proto_v)
-#define g_abort_controller_proto_v (ISO()->abort_controller_proto_v)
-#define g_abort_signal_proto_v (ISO()->abort_signal_proto_v)
 #define g_string_proto_v (ISO()->string_proto_v)
 #define g_regexp_proto_v (ISO()->regexp_proto_v)
 #define g_number_proto_v (ISO()->number_proto_v)
@@ -567,6 +568,7 @@ typedef struct ts_iso_full {
 #define g_array_iterator_proto (ISO()->array_iterator_proto)
 #define g_date_proto_v (ISO()->date_proto_v)
 #define g_error_protos (ISO()->error_protos)
+#define g_error_stack_accessor (ISO()->error_stack_accessor_v)
 #define g_error_protos_init (ISO()->error_protos_init)
 #define g_error_ctor_values (ISO()->error_ctor_values)
 #define g_ta_proto (ISO()->ta_proto)
@@ -614,6 +616,8 @@ typedef struct ts_iso_full {
 #define g_iter_helper_proto (ISO()->iter_helper_proto)
 #define g_wrap_iter_proto (ISO()->wrap_iter_proto)
 #define nh_exit_hook (ISO()->nh_exit_hook_v)
+#define nh_uncaught_hook (ISO()->nh_uncaught_hook_v)
+#define nh_late_handled (ISO()->nh_late_handled_v)
 
 #define g_class_regs (*(ts_class_reg**)&ISO()->class_regs)
 #define g_class_reg_len (ISO()->class_reg_len)
@@ -700,7 +704,9 @@ typedef struct ts_iso_full {
 #define g_json_plain_epoch (ISO()->json_plain_epoch)
 #define g_json_plain_shapes (ISO()->json_plain_shapes)
 #define g_open_loops_cap (ISO()->open_loops_cap)
-#define g_unhandled (ISO()->unhandled)
+#define g_unhandled (*(ts_rejection**)&ISO()->unhandled)
+#define g_loop_handler (*(ts_handler**)&ISO()->loop_handler)
+#define g_mq_draining (ISO()->mq_draining)
 #define g_unhandled_len (ISO()->unhandled_len)
 #define g_unhandled_cap (ISO()->unhandled_cap)
 #define g_microq (ISO()->microq)
@@ -710,7 +716,6 @@ typedef struct ts_iso_full {
 #define g_io_head (*(ts_io**)&ISO()->io_head)
 #define g_io_tail (*(ts_io**)&ISO()->io_tail)
 #define g_io_active (*(ts_io**)&ISO()->io_active)
-#define g_abort_timers (*(ts_abort_timer**)&ISO()->abort_timers)
 #define g_curl_multi (*(CURLM**)&ISO()->curl_multi)
 
 #define nh_last_errno (ISO()->nh_last_errno)
@@ -720,6 +725,7 @@ typedef struct ts_iso_full {
 #define g_nh_refed_timers (ISO()->nh_refed_timers)
 #define g_nh_imm_head (*(nh_immediate**)&ISO()->nh_imm_head)
 #define g_nh_imm_tail (*(nh_immediate**)&ISO()->nh_imm_tail)
+#define g_nh_imm_phase (*(nh_immediate**)&ISO()->nh_imm_phase)
 #define g_nh_refed_immediates (ISO()->nh_refed_immediates)
 #define g_nh_tick_head (*(nh_tick**)&ISO()->nh_tick_head)
 #define g_nh_tick_tail (*(nh_tick**)&ISO()->nh_tick_tail)

@@ -3090,8 +3090,6 @@ static tsv g_set_proto_v = TS_NULL;     /* unified model: Set.prototype */
 static tsv g_weakmap_proto_v = TS_NULL; /* unified model: WeakMap.prototype */
 static tsv g_weakset_proto_v = TS_NULL; /* unified model: WeakSet.prototype */
 static tsv g_headers_proto_v = TS_NULL; /* simplified Headers.prototype */
-static tsv g_abort_controller_proto_v = TS_NULL; /* simplified AbortController.prototype */
-static tsv g_abort_signal_proto_v = TS_NULL;     /* simplified AbortSignal.prototype */
 /* Function.prototype is itself a callable no-op FUNCTION in JS (typeof "function",
    length 0, name ""), so it is a real ts_func (not a plain object). Every function's
    proto points at it. A GC-root holder keeps it alive even with zero live functions. */
@@ -7082,6 +7080,9 @@ static void nh_timers_run_due(void);
 static void nh_immediates_run(void);
 static int nh_loop_alive(void);
 static int nh_immediates_pending(void);
+static void nh_immediates_finish(void);
+static void nh_rejection_handled(tsv promise);
+static void nh_rejections_handled(void);
 static int nh_next_timer_timeout_ms(int limit);
 static void nh_sleep_ms(int ms);
 static void nh_mark_loop_roots(gc_mark_mode mode);
@@ -17387,17 +17388,56 @@ static tsv error_stack_text(tsv e){
   ts_gc_unroot(2);
   return r;
 }
-static int objproto_tostring_is_error(tsv v);
+/* `stack` is an own property of every error, an accessor whose two functions all errors share, as V8 has it. What was
+   assigned is kept under a hidden name of its own, on the error that the receiver is or inherits from. */
+static ts_key error_mark_key(void);
+#if !TS_ISO_MODE
+static tsv g_error_stack_accessor = TS_UNDEFINED;
+#endif
+static ts_key error_stack_key(void){
+  static ts_key k;
+#if TS_ISO_MODE
+  return ts_cached_key_at(&k, "__stack", 7, 0u);
+#else
+  if (!k) k = ts_intern_field("__stack", 7);
+  return k;
+#endif
+}
+static ts_object* error_stack_holder(tsv v){
+  if (!ts_is_obj(v) || ts_is_prim_cell(v) || (TS_RT_UNLIKELY(g_has_proxies) && ts_is_proxy(v))) return NULL;
+  for (ts_object* o = (ts_object*)ts_ptr(v); o; o = ts_next_proto(o))
+    if (find_slot(o, error_stack_key(), 0) || find_slot(o, error_mark_key(), 0)) return o;
+  return NULL;
+}
 static tsv error_stack_get(tsv* a, int n){
-  tsv e = n > 0 ? a[0] : TS_UNDEFINED;
-  if (!ts_is_obj(e) || !objproto_tostring_is_error(e)) return TS_UNDEFINED;
-  for (int i = 0; i < TS_ERR_KINDS; i++) if (e == g_error_protos[i]) return TS_UNDEFINED;
-  return error_stack_text(e);
+  ts_object* o = error_stack_holder(n > 0 ? a[0] : TS_UNDEFINED);
+  if (!o) return TS_UNDEFINED;
+  tsv* set = find_slot(o, error_stack_key(), 0);
+  return set ? *set : error_stack_text(ts_obj(o));
 }
 static tsv error_stack_set(tsv* a, int n){
   tsv e = n > 0 ? a[0] : TS_UNDEFINED;
-  if (ts_is_obj(e) || ts_is_func(e)) ts_define_data(e, ts_intern_field("stack", 5), n > 1 ? a[1] : TS_UNDEFINED, 0, 1, 1);
+  ts_object* o = error_stack_holder(e);
+  if (o) e = ts_obj(o);
+  if (ts_is_obj(e) && !ts_is_prim_cell(e)) ts_define_data(e, error_stack_key(), n > 1 ? a[1] : TS_UNDEFINED, 0, 1, 1);
   return TS_UNDEFINED;
+}
+static void error_own_stack(tsv e){
+  ts_object* o = (ts_object*)ts_ptr(e);
+  ts_key k = ts_intern_field("stack", 5);
+  if (TS_RT_UNLIKELY(ts_obj_is_sized(o)) && class_has_field(o, k)) return;   /* (a subclass declares the field: its own) */
+  ts_gc_root(&e);
+  ts_pref p = props_define(o, k, TS_PROP_ACCESSOR | TS_PROP_CONFIGURABLE);
+  *pref_valp(p) = g_error_stack_accessor;
+  ts_write_barrier(e, g_error_stack_accessor);
+  ts_gc_unroot(1);
+}
+/* what every instance of an Error has before its message: the mark that Error.isError asks for, and `stack` */
+static void error_mark(tsv e){
+  ts_gc_root(&e);
+  ts_define_data(e, error_mark_key(), ts_bool(1), 0, 0, 0);
+  error_own_stack(e);
+  ts_gc_unroot(1);
 }
 /* Error.captureStackTrace(target[, constructorOpt]) */
 static tsv error_capture_stack_trace(tsv* a, int n){
@@ -17405,18 +17445,18 @@ static tsv error_capture_stack_trace(tsv* a, int n){
   if ((!ts_is_obj(t) && !ts_is_func(t)) || ts_is_prim_cell(t)) ts_throw_type_error_msg("Invalid argument");
   ts_gc_root(&t);
   tsv s = error_stack_text(t);
-  ts_define_data(t, ts_intern_field("stack", 5), s, 0, 1, 1);
+  if (!ts_is_obj(t)) ts_define_data(t, ts_intern_field("stack", 5), s, 0, 1, 1);
+  else { ts_gc_root(&s); ts_define_data(t, error_stack_key(), s, 0, 1, 1); error_own_stack(t); ts_gc_unroot(1); }
   ts_gc_unroot(1);
   return TS_UNDEFINED;
 }
-static ts_key error_mark_key(void);
 void ts_setup_error_protos(void){
   if (g_error_protos_init) return;
   g_error_protos_init = 1;
   /* The mark of an Error instance is a name of its own, interned with the prototypes rather than by the first
      Error: a shared worker cannot intern a name (ts_intern_field), and the first Error of a run may be one a
      worker makes and catches (a parse thread of tsc-ts given files on the command line died of it). */
-  (void)error_mark_key();
+  (void)error_mark_key(); (void)error_stack_key(); (void)ts_intern_field("stack", 5);
   tsv objproto = ts_object_proto();
   static int rooted[TS_ERR_KINDS];
   for (int i = 0; i < TS_ERR_KINDS; i++){
@@ -17440,7 +17480,11 @@ void ts_setup_error_protos(void){
     ts_proto_register_method(g_error_protos[TS_ERR_ERROR], g_tostring_key, "toString", ts_error_proto_tostring);
   tsv get = ts_make_fn_t(error_stack_get, NULL, 0, 1); ts_gc_root(&get);
   tsv set = ts_make_fn_t(error_stack_set, NULL, 0, 1); ts_gc_root(&set);
-  ts_define_accessor_attr(g_error_protos[TS_ERR_ERROR], ts_intern_field("stack", 5), get, set, 1, 1, 0, 1);
+  static int rooted_accessor;
+  ts_accessor* ac = gc_alloc(sizeof(ts_accessor), TS_KIND_ACCESSOR);
+  ac->getter = get; ac->setter = set; ac->g_this = ac->s_this = 1;
+  g_error_stack_accessor = ts_obj(ac);
+  ts_root_static_once(&g_error_stack_accessor, &rooted_accessor);
   ts_gc_unroot(2);
 }
 tsv ts_error_proto(int kind){
@@ -17508,9 +17552,7 @@ tsv ts_new_error(int kind, tsv msg){
   tsv e = ts_new_object();
   ((ts_object*)ts_ptr(e))->proto = g_error_protos[kind];
   ts_write_barrier(e, g_error_protos[kind]);
-  ts_gc_root(&e);
-  ts_define_data(e, error_mark_key(), ts_bool(1), 0, 0, 0);
-  ts_gc_unroot(1);
+  error_mark(e);
   if (!ts_is_undef(msg)){
     ts_gc_root(&e);
     /* `message` is an own data property but NON-enumerable (JS semantics): it must
@@ -17660,6 +17702,7 @@ void ts_error_init(tsv e, int kind, tsv* args, int n){
   tsv msg = n > agg ? args[agg] : TS_UNDEFINED;
   tsv opts = n > agg + 1 ? args[agg + 1] : TS_UNDEFINED;
   ts_gc_root(&e); ts_gc_root(&errors); ts_gc_root(&msg); ts_gc_root(&opts);
+  if (ts_is_obj(e) && !find_slot((ts_object*)ts_ptr(e), error_mark_key(), 0)) error_mark(e);   /* (a subclass's instance) */
   /* ToString: a Symbol message is a TypeError (String(sym) would describe it) */
   if (!ts_is_undef(msg)) ts_define_data(e, ts_intern_field("message", 7), ts_to_string_template(msg), 0, 1, 1);
   if (ts_is_obj(opts) || ts_is_func(opts)){
@@ -17722,7 +17765,7 @@ static int uri_unreserved(uint16_t c){
 static int uri_reserved(uint16_t c){
   return c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == ',' || c == '#';
 }
-static void uri_throw(void* buf){
+TS_RT_NORETURN static void uri_throw(void* buf){
   free(buf);
   ts_throw(ts_new_error(TS_ERR_URI, ts_new_string("URI malformed", 13)));
 }
@@ -18123,7 +18166,7 @@ static uint8_t* g_field_hidden = NULL;
 static int field_name_is_internal(const char* n, uint32_t len){
   static const char* const names[] = {
     "__value", "__date_ms", "__views", "__coro", "__timeoutMs", "__body", "__garnet", "__garnet_json",
-    "__garnet_node", "__garnet_metal", "__garnet_species", "__is_error", "__raw_json", "__arguments", "__primitive", "__promise_resolver_done", "__generator_return_tag",
+    "__garnet_node", "__garnet_metal", "__garnet_species", "__is_error", "__stack", "__raw_json", "__arguments", "__primitive", "__promise_resolver_done", "__generator_return_tag",
     "__generator_return_value", "__text_encoder", "__text_decoder_encoding", "__text_decoder_fatal",
     "__text_decoder_ignore_bom", "__array_iterator_source", "__array_iterator_index",
     "__array_iterator_kind", "__map_iterator_source", "__map_iterator_last", "__map_iterator_kind",
@@ -25823,8 +25866,6 @@ tsv ts_set_proto_obj(void){ return ts_proto_ref(g_set_proto_v) ? g_set_proto_v :
 tsv ts_weakmap_proto(void){ return ts_proto_ref(g_weakmap_proto_v) ? g_weakmap_proto_v : TS_NULL; }
 tsv ts_weakset_proto_obj(void){ return ts_proto_ref(g_weakset_proto_v) ? g_weakset_proto_v : TS_NULL; }
 tsv ts_headers_proto(void){ return ts_proto_ref(g_headers_proto_v) ? g_headers_proto_v : TS_NULL; }
-tsv ts_abort_controller_proto(void){ if (!ts_proto_ref(g_abort_controller_proto_v)) ts_abort_controller_proto_init(); return ts_proto_ref(g_abort_controller_proto_v) ? g_abort_controller_proto_v : TS_NULL; }
-tsv ts_abort_signal_proto(void){ if (!ts_proto_ref(g_abort_signal_proto_v)) ts_abort_signal_proto_init(); return ts_proto_ref(g_abort_signal_proto_v) ? g_abort_signal_proto_v : TS_NULL; }
 void ts_map_proto_init(void){
   if (ts_proto_ref(g_map_proto_v)) return;
   static int rooted = 0;
@@ -26023,24 +26064,6 @@ void ts_headers_proto_init(void){
   g_headers_proto_v = ts_new_proto();
   ts_root_static_once(&g_headers_proto_v, &rooted);
   ((ts_object*)ts_ptr(g_headers_proto_v))->proto = g_object_proto_v;
-}
-void ts_abort_signal_proto_init(void){
-  if (ts_proto_ref(g_abort_signal_proto_v)) return;
-  static int rooted = 0;
-  g_abort_signal_proto_v = ts_new_proto();
-  ts_root_static_once(&g_abort_signal_proto_v, &rooted);
-  ((ts_object*)ts_ptr(g_abort_signal_proto_v))->proto = g_object_proto_v;
-}
-void ts_abort_controller_proto_init(void){
-  if (ts_proto_ref(g_abort_controller_proto_v)) return;
-  static int rooted = 0;
-  g_abort_controller_proto_v = ts_new_proto();
-  ts_root_static_once(&g_abort_controller_proto_v, &rooted);
-  ((ts_object*)ts_ptr(g_abort_controller_proto_v))->proto = g_object_proto_v;
-  tsv fn = ts_make_fn_t(ts_abortcontrollerproto_abort, 0, 0, 1);
-  ts_gc_root(&fn);
-  ts_set(g_abort_controller_proto_v, ts_intern_field("abort", 5), fn);
-  ts_gc_unroot(1);
 }
 void ts_map_proto_register(ts_key method_key, const char* name, ts_code fn){
   if (!ts_proto_ref(g_map_proto_v)) ts_map_proto_init();
@@ -30231,27 +30254,69 @@ static __attribute__((noinline)) void open_loops_abandon(tsv* exc, int keep){
   }
   ts_gc_unroot(1);
 }
+/* What nothing caught (docs/node_compat_design.md, "What nothing caught"). The process object's hook asks the program's
+   listeners (lib/node/process.ts, _uncaught): below zero, one of them took it and the loop goes on; else the status the
+   program ends with, its 'exit' event emitted. A program without the process object has no hook. A worker's is its
+   parent's 'error', which the worker's own handler posts. */
+enum { UNCAUGHT_THROW, UNCAUGHT_ENTRY, UNCAUGHT_REJECTION, UNCAUGHT_REJECTION_LEFT, UNCAUGHT_HANDLED_LATE };
+#if !TS_ISO_MODE
+static tsv nh_uncaught_hook = TS_UNDEFINED;
+#endif
+static tsv ts_call_catching(tsv fn, tsv* args, int n, int* threw);
+static tsv uncaught_ask(int how, tsv v, tsv promise, int* threw){
+  tsv args[3] = { ts_num((double)how), v, promise };
+  return ts_call_catching(nh_uncaught_hook, args, 3, threw);
+}
+/* returns when a listener took it; 1: an 'unhandledRejection' listener threw (Node forgets the turn's other rejections) */
+static int uncaught_exception(tsv v, tsv promise, int how){
+  int status = 1, threw = 0;
+  ts_gc_root(&v);
+  if (!g_is_worker && ts_is_func(nh_uncaught_hook)){
+    tsv answer = uncaught_ask(how, v, promise, &threw);
+    if (how == UNCAUGHT_REJECTION){
+      if (threw){ ts_gc_unroot(1); uncaught_exception(answer, TS_UNDEFINED, UNCAUGHT_THROW); return 1; }
+      if (ts_is_num(answer) && ts_to_num(answer) < 0){ ts_gc_unroot(1); return 0; }
+      answer = uncaught_ask(UNCAUGHT_REJECTION_LEFT, v, promise, &threw);
+    }
+    if (threw){ v = answer; how = UNCAUGHT_THROW; status = 7; }   /* Node's status for a listener that threw */
+    else if (ts_is_num(answer)){
+      status = (int)ts_to_num(answer);
+      if (status < 0){ ts_gc_unroot(1); return 0; }
+    }
+  }
+  fflush(stdout);
+  if (how != UNCAUGHT_REJECTION || objproto_tostring_is_error(v)){   /* "TypeError: message" (inspect printed "TypeError {}") */
+    tsv text = ts_to_string_v(v);
+    uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
+    fprintf(stderr, "tsaot: %s: %.*s\n", how == UNCAUGHT_REJECTION ? "Unhandled promise rejection" : "Uncaught exception", (int)n, u);
+    free(u);
+  } else {
+    fputs("tsaot: Unhandled promise rejection: ", stderr);
+    int color = g_inspect_color; g_inspect_color = 0;
+    ts_print_to(stderr, v);   /* any other value as console.log shows it */
+    g_inspect_color = color;
+    fputc('\n', stderr);
+  }
+  fflush(stderr);
+  /* Node's status for an uncaught exception (abort() made it 134 and a crash report); a forked
+     worker leaves as its normal end does, without the parent's exit handlers */
+#if TS_ISO_MODE
+  if (g_is_worker) ts_worker_exit(1);
+#else
+  if (g_is_worker) _exit(1);
+#endif
+  exit(status);
+}
 void ts_throw(tsv v){
   g_native_new = 0;      /* (a constructor that threw before it had read it: the next plain call of one was taken for a `new`) */
   int keep = g_handlers ? g_handlers->open_loops : 0;
   if (TS_RT_UNLIKELY(g_open_loops_n > keep)) open_loops_abandon(&v, keep);
   struct json_out* writing = g_handlers ? g_handlers->json_out : NULL;
   if (TS_RT_UNLIKELY(g_json_out != writing)) json_abandon(writing);
-  if (!g_handlers){
-    fflush(stdout);
-    tsv s = ts_to_string_v(v);
-    uint32_t n=0; char* u=ts_string_cstr_copy(s, &n);
-    fprintf(stderr, "tsaot: Uncaught exception: %.*s\n", (int)n, u);
-    free(u);
-    fflush(stderr);
-    /* Node's status for an uncaught exception (abort() made it 134 and a crash report); a forked
-       worker leaves as its normal end does, without the parent's exit handlers */
-#if TS_ISO_MODE
-    if (g_is_worker) ts_worker_exit(1);
-#else
-    if (g_is_worker) _exit(1);
-#endif
-    exit(1);
+  if (!g_handlers){      /* (under the loop and the entry module there is a handler, ts_run_event_loop and ts_entry_open) */
+    uncaught_exception(v, TS_UNDEFINED, UNCAUGHT_THROW);
+    ts_run_event_loop();
+    exit(0);
   }
   g_exception = v;
   ts_handler* h = g_handlers;        /* longjmp target; catch-side pops it */
@@ -30320,7 +30385,17 @@ static inline void coro_deliver_v(tsv cv, tsv value, int rejected){
    (Node's default --unhandled-rejections=throw). */
 static int promise_state_value_v(tsv pv, tsv* out);
 #if !TS_ISO_MODE
-static tsv* g_unhandled = NULL;
+static tsv g_async_ctx = TS_UNDEFINED;
+static int g_async_ctx_used = 0;
+/* the contexts saved around a switch (a resume, a timer's callback), a stack the collector marks:
+   a saved context held in a C local would go stale when a collection moves it */
+static tsv* g_ctx_saves = NULL; static int g_ctx_saves_len = 0, g_ctx_saves_cap = 0;
+#endif
+static void ctx_switch_to(tsv ctx);
+static void ctx_switch_back(void);
+typedef struct { tsv promise, ctx; } ts_rejection;
+#if !TS_ISO_MODE
+static ts_rejection* g_unhandled = NULL;
 static int g_unhandled_len = 0, g_unhandled_cap = 0;
 #endif
 static void unhandled_add(tsv pv){
@@ -30328,35 +30403,71 @@ static void unhandled_add(tsv pv){
   if (!p || p->unhandled_slot) return;
   if (g_unhandled_len == g_unhandled_cap){
     g_unhandled_cap = g_unhandled_cap ? g_unhandled_cap * 2 : 8;
-    g_unhandled = (tsv*)realloc(g_unhandled, sizeof(tsv) * (size_t)g_unhandled_cap);
+    g_unhandled = (ts_rejection*)realloc(g_unhandled, sizeof(ts_rejection) * (size_t)g_unhandled_cap);
     if (!g_unhandled) ts_abort_msg("out of memory recording a rejection");
   }
-  g_unhandled[g_unhandled_len++] = pv;
+  g_unhandled[g_unhandled_len++] = (ts_rejection){ pv, g_async_ctx_used ? g_async_ctx : TS_UNDEFINED };
   p->unhandled_slot = g_unhandled_len;
 }
-/* constant time: the promise's slot, the last entry moved into it (40,000 outstanding rejections
-   handled together took 366 ms with the scans, Node 30) */
+/* constant time: the promise's slot (40,000 outstanding rejections handled together took 366 ms with the scans, Node 30).
+   The place stays empty until the ones behind it have left, so what is reported is in the order of the rejections. A slot
+   below zero: reported already, and now handled after all ('rejectionHandled'). */
 static void unhandled_remove(tsv pv){
   ts_promise* p = ts_promise_ptr(pv);
   if (!p || !p->unhandled_slot) return;
   int i = p->unhandled_slot - 1;
   p->unhandled_slot = 0;
-  tsv last = g_unhandled[--g_unhandled_len];
-  if (i < g_unhandled_len){ g_unhandled[i] = last; ts_promise_ptr(last)->unhandled_slot = i + 1; }
+  if (i < 0){ nh_rejection_handled(pv); return; }
+  g_unhandled[i].promise = TS_UNDEFINED;
+  while (g_unhandled_len > 0 && ts_is_undef(g_unhandled[g_unhandled_len - 1].promise)) g_unhandled_len--;
 }
-/* The entry module's evaluation promise (a top-level await): its rejection is the program's failure, reported whatever
-   the unhandled-rejection mode, as a module that threw is. */
+/* The entry module's evaluation. What it throws, or its promise's rejection (a top-level await), is the program's failure,
+   whatever the unhandled-rejection mode. As in Node it is reported from a job: the jobs queued before it run, and the ones
+   those queue, `hops` deep. */
 #if !TS_ISO_MODE
 static tsv g_entry_promise = TS_UNDEFINED;
 #endif
+#define ENTRY_AWAIT_HOPS 4
+typedef struct { ts_coro c; int hops; } ts_entry_job;
+static void microq_push_v(tsv cv);
+static void promise_attach_waiter_v(tsv pv, tsv cv);
+static tsv ts_coro_alloc_adapter_vn(size_t size, tsv (*resume)(tsv), int nvals);
+static tsv entry_job_resume(tsv cv){
+  ts_entry_job* w = (ts_entry_job*)ts_ptr(cv);
+  if (!w->c.rejected) return TS_UNDEFINED;
+  if (w->hops-- > 0){ microq_push_v(cv); return TS_UNDEFINED; }
+  uncaught_exception(w->c.result, TS_UNDEFINED, UNCAUGHT_ENTRY);
+  return TS_UNDEFINED;
+}
+static tsv entry_job_new(int hops){
+  tsv wv = ts_coro_alloc_adapter_vn(sizeof(ts_entry_job), entry_job_resume, 0);
+  ((ts_entry_job*)ts_ptr(wv))->hops = hops;
+  return wv;
+}
 static tsv import_entry_awaits(tsv body);
 void ts_entry_result(tsv r){
   static int rooted;
   if (!ts_is_promise(r)) return;
   g_entry_promise = import_entry_awaits(r);
   ts_root_static_once(&g_entry_promise, &rooted);
+  promise_attach_waiter_v(g_entry_promise, entry_job_new(ENTRY_AWAIT_HOPS));
 }
+ts_handler* ts_entry_open(void){ return g_is_worker ? NULL : ts_eh_push(); }
+void ts_entry_close(ts_handler* h, int threw){
+  if (!h) return;
+  if (threw){ ts_gc_set_root_depth(h->gc_root_len); ts_frame_restore(h->frame_top); }
+  ts_eh_pop();
+  if (!threw) return;
+  tsv exc = ts_current_exception();
+  ts_gc_root(&exc);
+  tsv wv = entry_job_new(3);
+  coro_deliver_v(wv, exc, 1);
+  microq_push_v(wv);
+  ts_gc_unroot(1);
+}
+/* the rejections that nothing has handled when the jobs of a turn are done */
 static void unhandled_report(void){
+  nh_rejections_handled();
   if (g_unhandled_len == 0) return;
   /* TSAOT_UNHANDLED_REJECTIONS=none: Node's --unhandled-rejections=none, a rejection nothing handles is no failure (the
      test262 runner's mode, where a case that leaves a promise rejected has not thrown) */
@@ -30368,39 +30479,37 @@ static void unhandled_report(void){
   if (silent_s < 0){ const char* e = getenv("TSAOT_UNHANDLED_REJECTIONS"); silent_s = e != NULL && strcmp(e, "none") == 0; }
   int silent = silent_s;
 #endif
-  int entry = -1;
-  if (silent){
-    for (int i = 0; i < g_unhandled_len; i++) if (g_unhandled[i] == g_entry_promise) entry = i;
-    if (entry < 0){
-      for (int i = 0; i < g_unhandled_len; i++){ ts_promise* p = ts_promise_ptr(g_unhandled[i]); if (p) p->unhandled_slot = 0; }
-      g_unhandled_len = 0;
-      return;
+  /* (a listener may reject more of them: those wait for the next turn, as Node's do) */
+  for (int i = 0, n = g_unhandled_len; i < n && i < g_unhandled_len; i++){
+    tsv pv = g_unhandled[i].promise, ctx = g_unhandled[i].ctx;
+    if (!ts_is_promise(pv)) continue;
+    ts_promise_ptr(pv)->unhandled_slot = silent ? 0 : -1;
+    g_unhandled[i].promise = TS_UNDEFINED;
+    if (silent) continue;
+    tsv value = TS_UNDEFINED;
+    (void)promise_state_value_v(pv, &value);
+    ts_gc_root(&pv); ts_gc_root(&value);
+#if TS_ISO_MODE
+    if (g_is_worker){ g_unhandled_len = 0; ts_throw(value); }
+#endif
+    int in_ctx = g_async_ctx_used;
+    if (in_ctx) ctx_switch_to(ctx);
+    int forget = uncaught_exception(value, pv, UNCAUGHT_REJECTION);
+    if (in_ctx) ctx_switch_back();
+    ts_gc_unroot(2);
+    if (forget){
+      for (int k = i + 1; k < n && k < g_unhandled_len; k++) if (ts_is_promise(g_unhandled[k].promise)){ ts_promise_ptr(g_unhandled[k].promise)->unhandled_slot = 0; g_unhandled[k].promise = TS_UNDEFINED; }
+      break;
     }
   }
-  tsv pv = g_unhandled[entry < 0 ? 0 : entry];
-  tsv value = TS_UNDEFINED;
-  (void)promise_state_value_v(pv, &value);
-#if TS_ISO_MODE
-  if (g_is_worker){
-    g_unhandled_len = 0;
-    ts_throw(value);
+  int kept = 0;
+  for (int i = 0; i < g_unhandled_len; i++){
+    tsv pv = g_unhandled[i].promise;
+    if (!ts_is_promise(pv)) continue;
+    g_unhandled[kept++] = g_unhandled[i];
+    ts_promise_ptr(pv)->unhandled_slot = kept;
   }
-#endif
-  fflush(stdout);
-  fputs("tsaot: Unhandled promise rejection: ", stderr);
-  if (objproto_tostring_is_error(value)){   /* "TypeError: message", as an uncaught exception prints (inspect printed "TypeError {}") */
-    tsv text = ts_to_string_v(value);
-    uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
-    fwrite(u, 1, n, stderr);
-    free(u);
-  } else {
-    int color = g_inspect_color; g_inspect_color = 0;
-    ts_print_to(stderr, value);   /* any other value as console.log shows it */
-    g_inspect_color = color;
-  }
-  fputc('\n', stderr);
-  fflush(stderr);
-  exit(1);
+  g_unhandled_len = kept;
 }
 static int promise_begin_settle_v(tsv pv, tsv v, int rejected, int* nwait){
   ts_promise* p = ts_promise_ptr(pv);
@@ -30492,13 +30601,6 @@ static inline int microq_pending(void){ return g_mq_len > g_mq_head; }
    AsyncLocalStorage keeps, carried by every continuation registered while it is set (a
    coroutine's slot, a timer's, an immediate's, a tick's). Nothing until the first
    setAsyncContext: the capture and restore sites are one predictable branch each. */
-#if !TS_ISO_MODE
-static tsv g_async_ctx = TS_UNDEFINED;
-static int g_async_ctx_used = 0;
-/* the contexts saved around a switch (a resume, a timer's callback), a stack the collector marks:
-   a saved context held in a C local would go stale when a collection moves it */
-static tsv* g_ctx_saves = NULL; static int g_ctx_saves_len = 0, g_ctx_saves_cap = 0;
-#endif
 static void ctx_switch_to(tsv ctx){
   if (g_ctx_saves_len == g_ctx_saves_cap){
     g_ctx_saves_cap = g_ctx_saves_cap ? g_ctx_saves_cap * 2 : 16;
@@ -30509,6 +30611,11 @@ static void ctx_switch_to(tsv ctx){
   g_async_ctx = ctx;
 }
 static void ctx_switch_back(void){ g_async_ctx = g_ctx_saves[--g_ctx_saves_len]; }
+#if !TS_ISO_MODE
+static int g_mq_draining;             /* a job of the queue runs: what it throws leaves the jobs behind it to run first */
+static ts_handler* g_loop_handler;    /* the event loop's own (ts_run_event_loop) */
+#endif
+static void ctx_switch_to_base(void){ if (g_ctx_saves_len > 0){ g_async_ctx = g_ctx_saves[0]; g_ctx_saves_len = 0; } }   /* a callback threw out of its context */
 static void microq_push_v(tsv cv){
   if (!ts_is_coro_value(cv)) return;
   if (g_mq_len==g_mq_cap){
@@ -31856,7 +31963,7 @@ void ts_coro_resume_v(tsv cv){
     ts_gc_set_root_depth(h->gc_root_len);
     ts_frame_restore(h->frame_top);
     ts_eh_pop_until(h);
-    if (switched) ctx_switch_back();
+    if (switched && !(g_handlers && g_handlers == g_loop_handler)) ctx_switch_back();   /* (the loop asks the listeners in the job's context) */
     cv = exc;  /* keep the exception rooted while rethrowing past this cleanup frame */
     ts_throw(exc);
   }
@@ -31916,16 +32023,15 @@ static void ts_io_start_queued(void){
   }
 }
 static int ts_io_poll_active(void);
-static void ts_abort_timers_fire_due(void);
-static int ts_abort_timer_poll_timeout_ms(int default_ms);
-static void gc_mark_abort_timer_roots(gc_mark_mode mode);
 
 static void drain_microtasks(void){
+  g_mq_draining = 1;
   while (g_mq_head<g_mq_len){
     tsv cv=g_microq[g_mq_head++];
     ts_coro_resume_v(cv);  /* may push more microtasks (a push may slide the queue: the head is re-read) */
   }
   g_mq_head=g_mq_len=0;
+  g_mq_draining = 0;
 }
 
 
@@ -33708,6 +33814,7 @@ static int ts_iso_inbox_drain(void){
       pp = &w->next;
     }
 
+    if (!iso->inbox_batch){   /* (left by a handler that threw: those come first) */
     pthread_mutex_lock(&iso->inbox_mu);
     if (iso->inbox_wake_pipe[0] >= 0){
       char drain_buf[64];
@@ -33733,10 +33840,12 @@ static int ts_iso_inbox_drain(void){
     iso->inbox_tail = prev_kept;
     pthread_mutex_unlock(&iso->inbox_mu);
     if (!batch_head) break;
+    iso->inbox_batch = batch_head;
+    }
 
-    ts_wmsg* m = batch_head;
-    while (m){
+    for (ts_wmsg* m; (m = (ts_wmsg*)iso->inbox_batch) != NULL; ){
       ts_wmsg* nxt = m->next;
+      iso->inbox_batch = nxt;
       m->next = NULL;
       delivered++;
       if (m->kind == TS_WMSG_TERMINATE){
@@ -33788,7 +33897,6 @@ static int ts_iso_inbox_drain(void){
       } else {
         ts_wmsg_free(m);
       }
-      m = nxt;
     }
   }
   return delivered;
@@ -33857,8 +33965,6 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
   iso->weakmap_proto_v = TS_NULL;
   iso->weakset_proto_v = TS_NULL;
   iso->headers_proto_v = TS_NULL;
-  iso->abort_controller_proto_v = TS_NULL;
-  iso->abort_signal_proto_v = TS_NULL;
   iso->string_proto_v = TS_NULL;
   iso->regexp_proto_v = TS_NULL;
   iso->number_proto_v = TS_NULL;
@@ -33871,6 +33977,7 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
   iso->set_iterator_proto = TS_NULL;
   iso->array_iterator_proto = TS_NULL;
   iso->date_proto_v = TS_NULL;
+  iso->error_stack_accessor_v = TS_UNDEFINED;
   for (int i = 0; i < TS_ISO_ERR_KINDS; i++){
     iso->error_protos[i] = TS_NULL;
     iso->error_ctor_values[i] = TS_UNDEFINED;
@@ -33916,6 +34023,8 @@ static void ts_iso_init_runtime(ts_iso_full* iso, int shared, uint32_t young_mb,
   iso->iter_helper_proto = TS_NULL;
   iso->wrap_iter_proto = TS_NULL;
   iso->nh_exit_hook_v = TS_UNDEFINED;
+  iso->nh_uncaught_hook_v = TS_UNDEFINED;
+  iso->nh_late_handled_v = TS_UNDEFINED;
   iso->array_species_library_array = TS_UNDEFINED;
   iso->exception = TS_UNDEFINED;
   iso->worker_data = TS_UNDEFINED;
@@ -34990,15 +35099,26 @@ void ts_workers_start_together(int n, tsv* entries, tsv* datas, const int* share
 #endif /* TS_ISO_MODE */
 
 /* The event loop (docs/node_compat_design.md): nextTick and microtasks, then
-   the timers whose time came, the abort timers, the I/O tasks (fetch), the
+   the timers whose time came, the I/O tasks (fetch), the
    workers' pipes, then the immediates; each callback is followed by the
    nextTick/microtask drain. The loop ends when nothing keeps it alive: no
    referenced timer or immediate, no tick, no I/O, no watched pipe. Then the
    'beforeExit' hook may schedule more, and the 'exit' hook runs last. */
 void ts_run_event_loop(void){
+  /* The handler under every callback: what one throws is an uncaught exception, and the loop goes on when a listener took
+     it, with what the turn had left. It stays where it is (a throw does not take it off). A worker has its own. */
+  ts_handler* base = g_is_worker ? NULL : ts_eh_push();
+  if (base) g_loop_handler = base;
+  g_mq_draining = 1;
+  if (base && ts_setjmp(base->buf) != 0){
+    ts_gc_set_root_depth(base->gc_root_len);
+    ts_frame_restore(base->frame_top);
+    uncaught_exception(ts_current_exception(), TS_UNDEFINED, UNCAUGHT_THROW);   /* (in the callback's context) */
+    ctx_switch_to_base();
+  }
   /* the program's top level ran as a module: as in Node, its promise reactions
-     run before the ticks it queued (the module body is itself a promise job) */
-  drain_microtasks();
+     run before the ticks it queued (the module body is itself a promise job); the jobs behind one that threw, likewise */
+  if (g_mq_draining) drain_microtasks();
   for (;;){
 #if TS_ISO_MODE
     if (g_is_worker && ISO()->self_worker && __atomic_load_n(&ISO()->self_worker->terminated, __ATOMIC_ACQUIRE))
@@ -35007,17 +35127,16 @@ void ts_run_event_loop(void){
 #endif
     nh_drain_ticks_and_microtasks();
     unhandled_report();
+    nh_immediates_finish();
     nh_timers_run_due();
-    ts_abort_timers_fire_due();
     ts_io_start_queued();
     if (g_io_active) (void)ts_io_poll_active();  /* completes ready I/O tasks */
     nh_immediates_run();
     int io_pending = g_io_head || g_io_active;
     if (nh_loop_alive() || io_pending || ts_watches_refd() || g_parent_watching || microq_pending() || nh_immediates_pending()){
       if (microq_pending() || nh_immediates_pending()) continue;   /* runnable work: no waiting */
-      /* wait for the next event: the earliest timer, else the watches' or the abort timers' turn */
+      /* wait for the next event: the earliest timer, else the watches' turn */
       int timeout = nh_next_timer_timeout_ms(io_pending ? 0 : 1000);
-      timeout = ts_abort_timer_poll_timeout_ms(timeout);
       nh_wait(io_pending ? 0 : timeout);   /* the workers' pipes, the watched fds, the children, or a sleep */
       continue;
     }
@@ -35027,6 +35146,7 @@ void ts_run_event_loop(void){
     nh_run_exit_hook(ts_is_promise(g_entry_promise) && ts_promise_ptr(g_entry_promise)->state == 0);
     break;
   }
+  if (base){ ts_eh_pop(); g_loop_handler = NULL; }
 }
 
 /* mark hook for Promise / coroutine frames (defined after their structs) */
@@ -35083,13 +35203,12 @@ static void gc_mark_async_roots(gc_mark_mode mode){
   for (int i=g_mq_head;i<g_mq_len;i++) gc_visit_slot(&g_microq[i], mode, 0, 1);   /* the pending entries only */
   for (int i=0;i<g_open_loops_n;i++) gc_visit_slot(&g_open_loops[i].it, mode, 0, 1);
   for (uint32_t i=0;i<g_json_vals_n;i++) gc_visit_slot(&g_json_vals[i], mode, 0, 1);   /* (json_read.c) */
-  for (int i=0;i<g_unhandled_len;i++) gc_visit_slot(&g_unhandled[i], mode, 0, 1);
+  for (int i=0;i<g_unhandled_len;i++){ gc_visit_slot(&g_unhandled[i].promise, mode, 0, 1); gc_visit_slot(&g_unhandled[i].ctx, mode, 0, 1); }
   gc_visit_slot(&g_async_ctx, mode, 0, 1);
   for (int i=0;i<g_ctx_saves_len;i++) gc_visit_slot(&g_ctx_saves[i], mode, 0, 1);
   nh_mark_loop_roots(mode);
   for (ts_io* t=g_io_head;t;t=t->next){ gc_visit_slot(&t->p, mode, 0, 1); gc_visit_slot(&t->signal, mode, 0, 1); }
   for (ts_io* t=g_io_active;t;t=t->next){ gc_visit_slot(&t->p, mode, 0, 1); gc_visit_slot(&t->signal, mode, 0, 1); }
-  gc_mark_abort_timer_roots(mode);
 #if TS_ISO_MODE
   for (size_t i = 0; i < ISO()->published_keep_len; i++){
     ts_gc_header* kh = ISO()->published_keep[i];
@@ -35200,7 +35319,6 @@ struct ts_fetch_io {
   int nresp_headers;
   int capresp_headers;
   int aborted;
-  int timeout_from_signal;
 };
 
 static void fetch_clear_response_headers(ts_fetch_io* fio){
@@ -35246,219 +35364,13 @@ static void fetch_add_response_header(ts_fetch_io* fio, const char* name, size_t
 }
 #endif
 
-/* Simplified AbortController / AbortSignal. This models the observable pieces
-   fetch currently uses: controller.signal, signal.aborted, signal.reason,
-   abort(reason?), and AbortSignal.timeout(ms) as a fetch-integrated timeout
-   signal. */
-static uint32_t F_abort_signal=0, F_abort_aborted=0, F_abort_reason=0, F_abort_timeout_ms=0;
-typedef struct ts_abort_timer {
-  tsv signal;
-  double deadline_ms;
-  struct ts_abort_timer* next;
-} ts_abort_timer;
-#if !TS_ISO_MODE
-static ts_abort_timer* g_abort_timers = NULL;
-#endif
-
-static double ts_now_ms_raw(void){
-  struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-  return (double)ts.tv_sec*1000.0 + (double)ts.tv_nsec/1.0e6;
-}
-
-#if TS_ISO_MODE
-static pthread_once_t g_abort_fields_once = PTHREAD_ONCE_INIT;
-static void ensure_abort_fields_once(void){
-  F_abort_signal=ts_intern_field("signal",6);
-  F_abort_aborted=ts_intern_field("aborted",7);
-  F_abort_reason=ts_intern_field("reason",6);
-  F_abort_timeout_ms=ts_intern_field("__timeoutMs",11);
-}
-static void ensure_abort_fields(void){ pthread_once(&g_abort_fields_once, ensure_abort_fields_once); }
-#else
-static void ensure_abort_fields(void){
-  if (!F_abort_signal){
-    F_abort_signal=ts_intern_field("signal",6);
-    F_abort_aborted=ts_intern_field("aborted",7);
-    F_abort_reason=ts_intern_field("reason",6);
-    F_abort_timeout_ms=ts_intern_field("__timeoutMs",11);
-  }
-}
-#endif
-
-static tsv abort_reason_object(const char* name, const char* message){
-  tsv e = ts_new_object();
-  ts_gc_root(&e);
-  ts_set(e, ts_intern_field("message", 7), ts_new_string(message, (uint32_t)strlen(message)));
-  ts_set(e, ts_intern_field("name", 4), ts_new_string(name, (uint32_t)strlen(name)));
-  ts_gc_unroot(1);
-  return e;
-}
-
-static tsv abort_default_reason(void){
-  return abort_reason_object("AbortError", "fetch aborted");
-}
-
-static tsv abort_timeout_reason(void){
-  return abort_reason_object("TimeoutError", "signal timed out");
-}
-
-static void ts_abort_signal_abort_with_reason(tsv signal, tsv reason){
-  if (!ts_is_obj(signal)) return;
-  ensure_abort_fields();
-  ts_gc_root(&signal);
-  tsv aborted = ts_get(signal, F_abort_aborted);
-  if (ts_truthy(aborted)){ ts_gc_unroot(1); return; }
-  if (reason == TS_UNDEFINED) reason = abort_default_reason();
-  ts_gc_root(&reason);
-  ts_set(signal, F_abort_aborted, ts_bool(1));
-  ts_set(signal, F_abort_reason, reason);
-  ts_gc_unroot(2);
-}
-
-static void ts_abort_signal_abort_timeout(tsv signal){
-  tsv reason = abort_timeout_reason();
-  ts_gc_root(&reason);
-  ts_abort_signal_abort_with_reason(signal, reason);
-  ts_gc_unroot(1);
-}
-
-static void ts_abort_timer_register(tsv signal, long timeout_ms){
-  if (!ts_is_obj(signal)) return;
-  ts_abort_timer* t=(ts_abort_timer*)calloc(1, sizeof(ts_abort_timer));
-  if (!t) ts_abort_msg("out of memory creating AbortSignal timeout");
-  t->signal = signal;
-  t->deadline_ms = ts_now_ms_raw() + (double)timeout_ms;
-  t->next = g_abort_timers;
-  g_abort_timers = t;
-}
-
-static long ts_abort_signal_timeout_ms(tsv signal){
-  if (!ts_is_obj(signal)) return -1;
-  ensure_abort_fields();
-  ts_gc_root(&signal);
-  tsv v = ts_get(signal, F_abort_timeout_ms);
-  if (!ts_is_num(v)){ ts_gc_unroot(1); return -1; }
-  double d = ts_to_num(v);
-  ts_gc_unroot(1);
-  if (!isfinite(d) || d < 0.0 || d > (double)LONG_MAX) return -1;
-  return (long)d;
-}
-
-static void ts_abort_timers_fire_due(void){
-  if (!g_abort_timers) return;
-  double now = ts_now_ms_raw();
-  ts_abort_timer** pp = &g_abort_timers;
-  while (*pp){
-    ts_abort_timer* t = *pp;
-    if (ts_abort_signal_is_aborted(t->signal) || now >= t->deadline_ms){
-      if (!ts_abort_signal_is_aborted(t->signal)) ts_abort_signal_abort_timeout(t->signal);
-      *pp = t->next;
-      free(t);
-    } else {
-      pp = &t->next;
-    }
-  }
-}
-
-static int ts_abort_timer_poll_timeout_ms(int default_ms){
-  if (!g_abort_timers) return default_ms;
-  double now = ts_now_ms_raw();
-  double best = (double)default_ms;
-  int found = 0;
-  for (ts_abort_timer* t=g_abort_timers;t;t=t->next){
-    if (ts_abort_signal_is_aborted(t->signal)) continue;
-    double remain = t->deadline_ms - now;
-    if (remain < 0.0) remain = 0.0;
-    if (!found || remain < best){ best = remain; found = 1; }
-  }
-  if (!found) return default_ms;
-  if (best <= 0.0) return 0;
-  if (best > (double)default_ms) return default_ms;
-  return (int)ceil(best);
-}
-
-static void gc_mark_abort_timer_roots(gc_mark_mode mode){
-  for (ts_abort_timer* t=g_abort_timers;t;t=t->next) gc_visit_slot(&t->signal, mode, 0, 1);
-}
-
-tsv ts_abort_signal_new(int aborted){
-  ensure_abort_fields();
-  ts_abort_signal_proto_init();
-  tsv signal = ts_new_object();
-  ts_gc_root(&signal);
-  obj_link_fresh_proto(signal, ts_abort_signal_proto());
-  ts_set(signal, F_abort_aborted, ts_bool(0));
-  ts_set(signal, F_abort_reason, TS_UNDEFINED);
-  if (aborted) ts_abort_signal_abort_with_reason(signal, TS_UNDEFINED);
-  ts_gc_unroot(1);
-  return signal;
-}
-
-tsv ts_abort_signal_timeout(tsv msv){
-  ensure_abort_fields();
-  double d = ts_number_coerce(msv);
-  if (!isfinite(d) || d < 0.0) d = 0.0;
-  d = floor(d);
-  if (d > (double)LONG_MAX) d = (double)LONG_MAX;
-  long timeout_ms = (long)d;
-  tsv signal = ts_abort_signal_new(0);
-  ts_gc_root(&signal);
-  ts_define_data(signal, F_abort_timeout_ms, ts_num((double)timeout_ms), 0, 0, 0);
-  ts_abort_timer_register(signal, timeout_ms);
-  ts_gc_unroot(1);
-  return signal;
-}
-
-tsv ts_abort_controller_new(void){
-  ensure_abort_fields();
-  ts_abort_controller_proto_init();
-  tsv controller = ts_new_object();
-  ts_gc_root(&controller);
-  tsv signal = ts_abort_signal_new(0);
-  ts_gc_root(&signal);
-  obj_link_fresh_proto(controller, ts_abort_controller_proto());
-  ts_set(controller, F_abort_signal, signal);
-  ts_gc_unroot(2);
-  return controller;
-}
-
+/* What fetch asks of an AbortSignal (lib/node/web/events.ts makes them): is it aborted, and why. */
 int ts_abort_signal_is_aborted(tsv signal){
   if (!ts_is_obj(signal)) return 0;
-  ensure_abort_fields();
-  ts_gc_root(&signal);
-  tsv v = ts_get(signal, F_abort_aborted);
-  int aborted = ts_truthy(v);
-  ts_gc_unroot(1);
-  return aborted;
+  return ts_truthy(ts_get(signal, ts_intern_field("aborted", 7)));
 }
-
 tsv ts_abort_signal_reason(tsv signal){
-  if (!ts_is_obj(signal)) return TS_UNDEFINED;
-  ensure_abort_fields();
-  ts_gc_root(&signal);
-  tsv reason = ts_get(signal, F_abort_reason);
-  int aborted = ts_abort_signal_is_aborted(signal);
-  ts_gc_unroot(1);
-  if (reason == TS_UNDEFINED && aborted) return abort_default_reason();
-  return reason;
-}
-
-tsv ts_abort_controller_abort_reason(tsv controller, tsv reason){
-  if (!ts_is_obj(controller)) return TS_UNDEFINED;
-  ensure_abort_fields();
-  ts_gc_root(&controller);
-  tsv signal = ts_get(controller, F_abort_signal);
-  if (ts_is_obj(signal)) ts_abort_signal_abort_with_reason(signal, reason);
-  ts_gc_unroot(1);
-  return TS_UNDEFINED;
-}
-
-tsv ts_abort_controller_abort(tsv controller){
-  return ts_abort_controller_abort_reason(controller, TS_UNDEFINED);
-}
-
-tsv ts_abortcontrollerproto_abort(tsv* a, int n){
-  return ts_abort_controller_abort_reason(n>0?a[0]:TS_UNDEFINED, n>1?a[1]:TS_UNDEFINED);
+  return ts_is_obj(signal) ? ts_get(signal, ts_intern_field("reason", 6)) : TS_UNDEFINED;
 }
 
 /* Response object field ids are interned lazily via the runtime field table. */
@@ -35499,25 +35411,12 @@ static tsv fetch_error_object(ts_fetch_io* fio){
   return e;
 }
 
-static tsv fetch_abort_reason(tsv signal){
-  tsv reason = ts_abort_signal_reason(signal);
-  return reason == TS_UNDEFINED ? abort_default_reason() : reason;
-}
-
 static void fetch_io_finish(ts_io* io){
   ts_fetch_io* fio=(ts_fetch_io*)io;
   tsv pv = io->p;
   ts_gc_root(&pv);
   if (fio->aborted){
-    tsv err = fetch_abort_reason(io->signal);
-    ts_gc_root(&err);
-    ts_promise_reject_v(pv, err);
-    ts_gc_unroot(2);
-    return;
-  }
-  if (fio->timeout_from_signal && fio->result == CURLE_OPERATION_TIMEDOUT){
-    ts_abort_signal_abort_timeout(io->signal);
-    tsv err = fetch_abort_reason(io->signal);
+    tsv err = ts_abort_signal_reason(io->signal);
     ts_gc_root(&err);
     ts_promise_reject_v(pv, err);
     ts_gc_unroot(2);
@@ -35686,7 +35585,6 @@ static int fetch_fail_all_active(const char* reason){
 
 static int ts_io_poll_active(void){
   if (!g_io_active) return 0;
-  ts_abort_timers_fire_due();
   int aborted = fetch_cancel_aborted_active();
   if (aborted || !g_io_active) return aborted;
   CURLM* m = ensure_curl_multi();
@@ -35696,13 +35594,11 @@ static int ts_io_poll_active(void){
   if (mc != CURLM_OK) return fetch_fail_all_active(curl_multi_strerror(mc));
   int completed = fetch_drain_completed();
   if (completed || !g_io_active) return completed;
-  ts_abort_timers_fire_due();
   aborted = fetch_cancel_aborted_active();
   if (aborted || !g_io_active) return aborted;
   int nfds = 0;
-  mc = curl_multi_poll(m, NULL, 0, ts_abort_timer_poll_timeout_ms(nh_next_timer_timeout_ms(1000)), &nfds);
+  mc = curl_multi_poll(m, NULL, 0, nh_next_timer_timeout_ms(1000), &nfds);
   if (mc != CURLM_OK) return fetch_fail_all_active(curl_multi_strerror(mc));
-  ts_abort_timers_fire_due();
   aborted = fetch_cancel_aborted_active();
   if (aborted || !g_io_active) return aborted;
   mc = curl_multi_perform(m, &running);
@@ -35762,7 +35658,7 @@ tsv ts_fetch(tsv urlv, tsv opts){
   tsv signal = fetch_opt_signal(opts);
   ts_gc_root(&signal);
   if (ts_abort_signal_is_aborted(signal)){
-    tsv err = fetch_abort_reason(signal);
+    tsv err = ts_abort_signal_reason(signal);
     ts_gc_root(&err);
     ts_promise_reject_v(pv, err);
     ts_gc_unroot(5);
@@ -35781,11 +35677,6 @@ tsv ts_fetch(tsv urlv, tsv opts){
   io->body = fetch_opt_str(opts, "body");
   io->body_len = io->body ? strlen(io->body) : 0;
   io->timeout_ms = fetch_opt_timeout_ms(opts);
-  long signal_timeout_ms = ts_abort_signal_timeout_ms(signal);
-  if (signal_timeout_ms >= 0 && (io->timeout_ms <= 0 || signal_timeout_ms <= io->timeout_ms)){
-    io->timeout_ms = signal_timeout_ms;
-    io->timeout_from_signal = 1;
-  }
 
   /* snapshot headers: each own enumerable prop of options.headers becomes a
      "Key: Value" line (values coerced to string). */
@@ -37433,7 +37324,6 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
   free(iso->json_buf);
   free(iso->json_vals);
   free(iso->json_keys);
-  for (ts_abort_timer* t = (ts_abort_timer*)iso->abort_timers; t; ){ ts_abort_timer* n = t->next; free(t); t = n; }
 #if defined(TSAOT_ENABLE_FETCH)
   if (iso->curl_multi){ curl_multi_cleanup((CURLM*)iso->curl_multi); iso->curl_multi = NULL; }
 #endif

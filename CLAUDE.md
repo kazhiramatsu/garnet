@@ -260,7 +260,7 @@ Rust in §315; selfhost is kept as a performance metric).
 - An object made inside a shared worker's arena (`garnet:arena`, docs/arena_design.md) is frozen when the arena ends, whether a
   `publish` reaches it or not (Node's polyfill freezes what `publish` reaches); an arena's cell that refers to a mutable cell the
   worker made outside it hands that cell over unfrozen (`TSAOT_ARENA_CHECK=1` finds it).
-- `Request.signal` is the init's signal itself (Node: a fresh signal following it; docs/web_fetch_api_design.md).
+- An EventTarget is Node's without `NodeEventTarget` (docs/web_fetch_api_design.md, "Events").
 - Web Crypto (`docs/web_crypto_design.md`) provides digests and HMAC keys only: an RSA, ECDSA or AES key
   stops at `importKey` / `generateKey` with a `NotSupportedError` (Node imports them).
 - WHATWG streams (`docs/web_streams_design.md`) are default streams only: `new ReadableStream({ type:
@@ -278,7 +278,7 @@ Rust in §315; selfhost is kept as a performance metric).
   relative string, its type allows or its concatenations of those make); of a bundled module it is evaluated when asked, and a lazy module that cannot be
   linked rejects with its SyntaxError (`docs/dynamic_import_design.md`, `docs/module_linking_design.md`). An imported
   binding read before its module evaluated (an import cycle) is not a ReferenceError, through a namespace object neither. `new X()` of a constructor the environment declares but the runtime lacks
-  (CustomEvent, WebSocket) is a ReferenceError where it is reached (Node without the
+  (WebSocket, MessageChannel) is a ReferenceError where it is reached (Node without the
   global throws there too); `console.trace` as a value is the error writer (no stack).
 - `Promise.prototype.finally` called on a thenable that is not a promise is a garnet TypeError (V8
   builds its thenFinally / catchFinally for any receiver); then and catch on other receivers follow V8

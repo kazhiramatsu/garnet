@@ -129,6 +129,8 @@ export interface GarnetNodeHost {
    *  await never settled, else 0; the hook's number is the exit status), phase 2 asks for the
    *  status the program has set. */
   atExit(hook: (phase: number, status: number) => number | undefined): void;
+  /** What nothing caught is asked of the hook (Process._uncaught). */
+  onUncaught(hook: (how: number, value: unknown, promise: unknown) => number): void;
   /** A timer: the callback with the arguments after `delayMs` (again every `repeatMs` when > 0); its id. */
   timerAdd(callback: (...args: unknown[]) => void, args: unknown[] | undefined, delayMs: number, repeatMs: number): number;
   timerClear(id: number): void;

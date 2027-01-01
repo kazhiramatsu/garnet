@@ -118,11 +118,32 @@ process.on("beforeExit") when the loop would exit; "exit" when it does
 
 `setTimeout` returns a `Timeout` object (`ref unref hasRef refresh
 [Symbol.toPrimitive]`), as Node does; `clearTimeout` takes it or its number.
-`process.nextTick` callbacks run before promise reactions, as in Node. An
-exception thrown by a callback is uncaught: the error prints and the program
-exits with status 1 (the behavior of an exception out of `main`). The
-runtime's existing `AbortSignal.timeout` timers become entries of the same
-timer list.
+`process.nextTick` callbacks run before promise reactions, as in Node.
+
+#### What nothing caught
+
+The loop and the entry module's evaluation each have a handler under them (`ts_run_event_loop`,
+`TS_ENTRY_BEGIN` in the program's `main`), so an exception that nothing caught arrives with its stack
+unwound, one of a stack overflow too, and the loop can go on. `uncaught_exception` asks the process object
+(`Process._uncaught`, `lib/node/process.ts`, registered as `host.onUncaught`; a program that does not name
+`process` has no hook and pays nothing):
+
+- an exception emits `uncaughtExceptionMonitor`, then goes to the capture callback
+  (`process.setUncaughtExceptionCaptureCallback`) or to `uncaughtException`, with the origin;
+- a rejection that nothing had handled when the jobs of a turn were done emits `unhandledRejection`, in the
+  order of the rejections; what no listener took is an uncaught exception of the origin `unhandledRejection`,
+  an `UnhandledPromiseRejection` when the reason is no error. A reaction that comes later emits
+  `rejectionHandled`;
+- when a listener took it the loop goes on with what the turn had left: the jobs behind the one that threw,
+  the ticks, the other timers and immediates of the phase;
+- when none did, `exit` is emitted with 1, the error is printed, and the program ends with
+  `process.exitCode`. A listener that throws ends it with 7.
+
+What the entry module throws, or its promise's rejection when it awaits, is reported by a job behind those
+it had queued, as Node's loader does, with the origin `unhandledRejection` and no `unhandledRejection`
+event: the promise reactions queued before the throw run, the ticks do not. A worker has its own handler:
+its uncaught exception is its parent's `error`, and its process object's listeners are not asked (Node's
+are). `tests/conformance/exhaustive/node/uncaught_*.ts`.
 
 ### Buffer
 

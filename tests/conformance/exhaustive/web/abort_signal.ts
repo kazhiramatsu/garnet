@@ -1,0 +1,14 @@
+const t = (n: string, f: () => unknown): void => { try { console.log(n, f()); } catch (e) { console.log(n, (e as Error).name, (e as Error).message); } };
+t("new", () => { const c = new AbortController(); return [c.signal.aborted, c.signal.reason, c.signal instanceof AbortSignal].join(); });
+t("abort", () => { const c = new AbortController(); c.abort(); const r = c.signal.reason as Error; return [c.signal.aborted, r.name, r.message, r instanceof Error].join(); });
+t("reason", () => { const c = new AbortController(); c.abort("why"); return c.signal.reason; });
+t("listener", () => { const c = new AbortController(); const log: string[] = []; c.signal.addEventListener("abort", (e) => { log.push("l " + e.type); }); c.signal.onabort = () => { log.push("on"); }; c.abort(); c.abort(); return log.join(); });
+t("throwIfAborted", () => { const c = new AbortController(); c.signal.throwIfAborted(); c.abort(new Error("x")); try { c.signal.throwIfAborted(); } catch (e) { return (e as Error).message; } return "no"; });
+t("static abort", () => { const s = AbortSignal.abort("z"); return [s.aborted, s.reason].join(); });
+t("any", () => { const a = new AbortController(), b = new AbortController(); const s = AbortSignal.any([a.signal, b.signal]); b.abort("bb"); return [s.aborted, s.reason].join(); });
+t("event target", () => { const e = new EventTarget(); let n = 0; e.addEventListener("x", () => n++); e.dispatchEvent(new Event("x")); return n; });
+t("tostring", () => [String(new AbortController()), String(new AbortController().signal), typeof AbortController, AbortController.name].join());
+t("keys", () => Object.keys(new AbortController()).join());
+t("request", () => { const c = new AbortController(); const r = new Request("http://a/", { signal: c.signal }); const same = r.signal === c.signal; c.abort("q"); return [same, r.signal.aborted, r.signal.reason].join(); });
+const s5 = AbortSignal.timeout(5); s5.addEventListener("abort", () => console.log("timeout", (s5.reason as Error).name, (s5.reason as Error).message)); setTimeout(() => console.log("later", s5.aborted), 30);
+export {};

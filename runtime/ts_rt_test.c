@@ -448,23 +448,6 @@ static tsv fetch_abort_catch(tsv* a, int n){
   return TS_UNDEFINED;
 }
 
-static int fetch_timeout_caught = 0;
-static tsv fetch_timeout_catch(tsv* a, int n){
-  tsv err = n > 0 ? a[0] : TS_UNDEFINED;
-  ts_gc_root(&err);
-  tsv name = ts_get(err, ts_intern_field("name", 4));
-  ts_gc_root(&name);
-  tsv message = ts_get(err, ts_intern_field("message", 7));
-  ts_gc_root(&message);
-  tsv expect_name = ts_new_string("TimeoutError", 12);
-  ts_gc_root(&expect_name);
-  tsv expect_message = ts_new_string("signal timed out", 16);
-  ts_gc_root(&expect_message);
-  fetch_timeout_caught = ts_strict_eq(name, expect_name) && ts_strict_eq(message, expect_message);
-  ts_gc_unroot(5);
-  return TS_UNDEFINED;
-}
-
 static int headers_get_illegal_invocation_caught(void){
   int caught = 0;
   tsv bad=ts_new_object(); ts_gc_root(&bad);
@@ -2125,69 +2108,32 @@ int main(){
   ts_run_event_loop();
   CK("fetch malformed rejects with timeout option", fetch_error_caught);
   ts_gc_unroot(5);
-  tsv ac=ts_abort_controller_new(); ts_gc_root(&ac);
-  tsv asig=ts_get(ac, ts_intern_field("signal", 6)); ts_gc_root(&asig);
+  /* (an AbortSignal is lib/node/web/events.ts's; fetch reads these two properties of it) */
+  tsv asig=ts_new_object(); ts_gc_root(&asig);
+  ts_set_cstr(asig, "aborted", ts_bool(0));
   CK("abort signal initially false", !ts_abort_signal_is_aborted(asig));
-  tsv abortm=ts_get(ac, ts_intern_field("abort", 5)); ts_gc_root(&abortm);
-  tsv abortargs[1]={ac};
-  ts_call_method(abortm, abortargs, 1);
-  CK("abort signal flips true", ts_abort_signal_is_aborted(asig));
-  tsv abort_reason=ts_abort_signal_reason(asig); ts_gc_root(&abort_reason);
-  tsv abort_reason_name=ts_get(abort_reason, ts_intern_field("name", 4)); ts_gc_root(&abort_reason_name);
-  tsv abort_reason_expect=ts_new_string("AbortError", 10); ts_gc_root(&abort_reason_expect);
-  CK("abort signal reason default", ts_strict_eq(abort_reason_name, abort_reason_expect));
-  ts_gc_unroot(3);
-  tsv rac=ts_abort_controller_new(); ts_gc_root(&rac);
-  tsv rsig=ts_get(rac, ts_intern_field("signal", 6)); ts_gc_root(&rsig);
-  tsv rcustom=ts_new_string("custom reason", 13); ts_gc_root(&rcustom);
-  tsv rm=ts_get(rac, ts_intern_field("abort", 5)); ts_gc_root(&rm);
-  tsv rargs[2]={rac, rcustom};
-  ts_call_method(rm, rargs, 2);
-  CK("abort custom reason", ts_strict_eq(ts_abort_signal_reason(rsig), rcustom));
-  ts_abort_controller_abort(rac);
-  CK("abort reason idempotent", ts_strict_eq(ts_abort_signal_reason(rsig), rcustom));
-  ts_gc_unroot(4);
-  fetch_abort_caught = 0;
-  tsv abortopts=ts_new_object(); ts_gc_root(&abortopts);
-  ts_set_cstr(abortopts, "signal", asig);
-  tsv aborturl=ts_new_string("https://example.invalid/", 24); ts_gc_root(&aborturl);
-  tsv abortp=ts_fetch(aborturl, abortopts); ts_gc_root(&abortp);
-  tsv aborthandler=ts_make_fn(fetch_abort_catch, NULL, 0); ts_gc_root(&aborthandler);
-  tsv abortcatch=ts_promise_catch(abortp, aborthandler); ts_gc_root(&abortcatch);
-  ts_run_event_loop();
-  CK("fetch aborted signal rejects", fetch_abort_caught);
-  ts_gc_unroot(8);
-  tsv qac=ts_abort_controller_new(); ts_gc_root(&qac);
-  tsv qsig=ts_get(qac, ts_intern_field("signal", 6)); ts_gc_root(&qsig);
+  tsv abort_reason=ts_new_object(); ts_gc_root(&abort_reason);
+  ts_set_cstr(abort_reason, "name", ts_new_string("AbortError", 10));
+  ts_set_cstr(abort_reason, "message", ts_new_string("fetch aborted", 13));
   fetch_abort_caught = 0;
   tsv qopts=ts_new_object(); ts_gc_root(&qopts);
-  ts_set_cstr(qopts, "signal", qsig);
+  ts_set_cstr(qopts, "signal", asig);
   tsv qurl=ts_new_string("https://example.invalid/", 24); ts_gc_root(&qurl);
   tsv qp=ts_fetch(qurl, qopts); ts_gc_root(&qp);
   tsv qhandler=ts_make_fn(fetch_abort_catch, NULL, 0); ts_gc_root(&qhandler);
   tsv qcatch=ts_promise_catch(qp, qhandler); ts_gc_root(&qcatch);
-  ts_abort_controller_abort(qac);
+  ts_set_cstr(asig, "aborted", ts_bool(1));
+  ts_set_cstr(asig, "reason", abort_reason);
+  CK("abort signal flips true", ts_abort_signal_is_aborted(asig));
+  CK("abort signal reason", ts_strict_eq(ts_abort_signal_reason(asig), abort_reason));
   ts_run_event_loop();
   CK("fetch queued abort rejects", fetch_abort_caught);
-  ts_gc_unroot(7);
-  tsv timeout_sig=ts_abort_signal_timeout(ts_num(0.0)); ts_gc_root(&timeout_sig);
-  CK("AbortSignal.timeout starts false", !ts_abort_signal_is_aborted(timeout_sig));
-  fetch_timeout_caught = 0;
-  tsv timeout_opts=ts_new_object(); ts_gc_root(&timeout_opts);
-  ts_set_cstr(timeout_opts, "signal", timeout_sig);
-  tsv timeout_url=ts_new_string("https://example.invalid/", 24); ts_gc_root(&timeout_url);
-  tsv timeout_p=ts_fetch(timeout_url, timeout_opts); ts_gc_root(&timeout_p);
-  tsv timeout_handler=ts_make_fn(fetch_timeout_catch, NULL, 0); ts_gc_root(&timeout_handler);
-  tsv timeout_catch=ts_promise_catch(timeout_p, timeout_handler); ts_gc_root(&timeout_catch);
+  fetch_abort_caught = 0;
+  tsv abortp=ts_fetch(qurl, qopts); ts_gc_root(&abortp);
+  tsv abortcatch=ts_promise_catch(abortp, qhandler); ts_gc_root(&abortcatch);
   ts_run_event_loop();
-  CK("AbortSignal.timeout flips true", ts_abort_signal_is_aborted(timeout_sig));
-  CK("fetch timeout signal rejects", fetch_timeout_caught);
-  tsv timeout_reason=ts_abort_signal_reason(timeout_sig); ts_gc_root(&timeout_reason);
-  tsv timeout_reason_name=ts_get(timeout_reason, ts_intern_field("name", 4)); ts_gc_root(&timeout_reason_name);
-  tsv timeout_reason_expect=ts_new_string("TimeoutError", 12); ts_gc_root(&timeout_reason_expect);
-  CK("AbortSignal.timeout reason", ts_strict_eq(timeout_reason_name, timeout_reason_expect));
-  ts_gc_unroot(3);
-  ts_gc_unroot(6);
+  CK("fetch aborted signal rejects", fetch_abort_caught);
+  ts_gc_unroot(9);
   /* fetch option snapshot: exercise method/body/headers extraction without
      running the event loop, so the test is network-independent. */
   tsv opts=ts_new_object(); ts_gc_root(&opts);

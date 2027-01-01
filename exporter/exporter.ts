@@ -277,7 +277,7 @@ let nodeLibDir: string | undefined;
 const NODE_PRELUDE_GLOBALS = new Set(["process", "Buffer", "atob", "btoa", "escape", "unescape", "DOMException", "setTimeout", "setInterval", "setImmediate", "clearTimeout",
   "clearInterval", "clearImmediate", "queueMicrotask", "structuredClone", "performance", "URL", "URLSearchParams", "global",
   // the Web standard objects (docs/web_fetch_api_design.md)
-  "Headers", "Request", "Response", "FormData", "fetch", "DataView",
+  "Headers", "Request", "Response", "FormData", "fetch", "DataView", "Event", "CustomEvent", "EventTarget", "AbortSignal", "AbortController",
   // Web Crypto (docs/web_crypto_design.md)
   "crypto", "Crypto", "SubtleCrypto", "CryptoKey",
   // streams (docs/web_streams_design.md)
@@ -292,6 +292,7 @@ const NODE_PRELUDE_GLOBALS = new Set(["process", "Buffer", "atob", "btoa", "esca
 /** The members of a builtin namespace a library part puts on the object: read, and called, as properties. */
 const LIBRARY_NAMESPACE_MEMBERS = new Set(["rawJSON", "isRawJSON", "fromAsync", "raw", "waitAsync", "fromBase64", "fromHex"]);
 const NODE_PRELUDE_CTORS = new Set(["URL", "URLSearchParams", "Headers", "Request", "Response", "FormData", "DataView",
+  "Event", "CustomEvent", "EventTarget", "AbortSignal", "AbortController",
   "Crypto", "SubtleCrypto", "CryptoKey",
   "ReadableStream", "WritableStream", "TransformStream", "ReadableStreamDefaultReader", "WritableStreamDefaultWriter", "ReadableStreamDefaultController", "WritableStreamDefaultController", "TransformStreamDefaultController", "TextEncoderStream", "TextDecoderStream", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "Blob", "File",
   // the compression streams (docs/web_compression_design.md)
@@ -368,6 +369,7 @@ const NODE_PRELUDE_PARTS: { file: string; names: string[]; defaultImport?: strin
   { file: "url", names: ["URL", "URLSearchParams"] },
   // the Web standard objects (docs/web_fetch_api_design.md)
   { file: "web/fetch", names: ["Headers", "Request", "Response", "FormData", "fetch"] },
+  { file: "web/events", names: ["Event", "CustomEvent", "EventTarget", "AbortSignal", "AbortController"] },
   { file: "web/dataview", names: ["DataView"] },
   // Web Crypto (docs/web_crypto_design.md): the `crypto` global over node:crypto's digests and HMAC
   { file: "web/crypto", names: ["crypto", "Crypto", "SubtleCrypto", "CryptoKey"] },
@@ -13828,12 +13830,6 @@ class Exporter {
       }
       return dst;
     }
-    if (ctorName === "AbortController") {
-      const dst = this.newLocal(ctx, "reference");
-      const argLs = this.lowerSequenced(ctx, node.arguments ? Array.from(node.arguments) : []);
-      ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "abortcontroller.new", args: argLs });
-      return dst;
-    }
     // new Proxy(target, handler) -> a runtime proxy that intercepts every
     // property/call/construct operation and dispatches to handler traps.
     if (ctorName === "Proxy") {
@@ -15242,10 +15238,6 @@ class Exporter {
       if (!Object.prototype.hasOwnProperty.call(arity, member)) return "__UNSUPPORTED__";
       return argc <= arity[member] ? `atomics.${member}` : "__UNSUPPORTED__";
     }
-    if (ns === "AbortSignal") {
-      if (member === "timeout") return argc === 1 ? "abortsignal.timeout" : "__UNSUPPORTED__";
-      return undefined;
-    }
     if (ns === "Reflect") {
       // Reflect mirrors the proxy traps. get/set/construct accept an optional
       // trailing arg (receiver / newTarget) which v1 ignores.
@@ -15635,7 +15627,6 @@ class Exporter {
     if (ns === "String" && str.has(member)) return `string.${member}`;
     if (ns === "Promise" && (member === "resolve" || member === "reject" || member === "all" ||
         member === "race" || member === "allSettled" || member === "any")) return `promise.${member}`;
-    if (ns === "AbortSignal" && member === "timeout") return "abortsignal.timeout";
     if (ns === "Symbol" && (member === "for" || member === "keyFor")) return `symbol.${member}`;
     if (ns === "Date" && member === "now") return "date.now";
     if (ns === "Date" && member === "parse") return "date.parse";
@@ -15658,8 +15649,6 @@ class Exporter {
       case "Object":
       case "Promise":
       case "Headers":
-      case "AbortController":
-      case "AbortSignal":
       case "Map":
       case "Set":
       case "WeakMap":

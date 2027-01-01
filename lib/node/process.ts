@@ -4,7 +4,7 @@
 // listeners, clocks, memory, standard output and error as writable streams.
 import { EventEmitter } from "./events";
 import { host } from "./host";
-import { lastError, invalidArgType, validateString } from "./errors";
+import { codedError, lastError, invalidArgType, validateString } from "./errors";
 import type { ReadStream } from "./tty";
 
 /** process.stdout and process.stderr: the writable half of a tty.WriteStream as a
@@ -192,6 +192,33 @@ export class Process extends EventEmitter {
     }
     return this.exitCode === undefined ? c : this.exitCode;
   }
+  private _capture: ((error: unknown) => void) | null = null;
+  /** What nothing caught (the runtime calls it, uncaught_exception in ts_rt.c). `how`: 0 an exception, 1 the entry module's,
+   *  2 a rejection, asked of its own listeners, 3 a rejection that none of them took, 4 one with a handler after it was
+   *  reported. Below zero a listener took it; else the status the program ends with. */
+  _uncaught(how: number, value: unknown, promise: unknown): number {
+    if (how === 4) { this.emit("rejectionHandled", promise); return -1; }
+    if (how === 2) return this.emit("unhandledRejection", value, promise) ? -1 : 0;
+    const origin = how === 0 ? "uncaughtException" : "unhandledRejection";
+    const error = how === 3 && !isErrorLike(value) ? unhandledRejectionError(value) : value;
+    this.emit("uncaughtExceptionMonitor", error, origin);
+    const capture = this._capture;
+    if (capture !== null) { capture(error); return -1; }
+    if (this.emit("uncaughtException", error, origin)) return -1;
+    if (!this._exiting) {
+      this._exiting = true;
+      this.exitCode = 1;
+      try { this.emit("exit", 1); } catch { /* the program ends with what it had thrown before */ }
+    }
+    return this.exitCode === undefined ? 1 : this.exitCode;
+  }
+  hasUncaughtExceptionCaptureCallback(): boolean { return this._capture !== null; }
+  setUncaughtExceptionCaptureCallback(fn: ((error: any) => void) | null): void {
+    if (fn === null) { this._capture = null; return; }
+    if (typeof fn !== "function") throw invalidArgType("fn", "of type function or null", fn);
+    if (this._capture !== null) throw codedError("ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET", "`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active");
+    this._capture = fn;
+  }
   reallyExit(code: number): never { return host.exit(code); }
   abort(): never { return host.exit(134); }
   hrtime(previous?: [number, number]): [number, number] {
@@ -247,7 +274,19 @@ export class Process extends EventEmitter {
   geteuid(): number { return host.userInfo()[1]; }
   getgid(): number { return host.userInfo()[2]; }
   getegid(): number { return host.userInfo()[2]; }
-  hasUncaughtExceptionCaptureCallback(): boolean { return false; }
+}
+function isErrorLike(value: unknown): boolean { return typeof value === "object" && value !== null && Object.prototype.hasOwnProperty.call(value, "stack"); }
+/** The exception a rejection becomes when its reason is no error. */
+function unhandledRejectionError(reason: unknown): Error {
+  let text: string;
+  if (typeof reason !== "object" || reason === null) text = String(reason);
+  else {
+    const toString = (reason as { toString?: unknown }).toString;
+    text = reason instanceof Error ? String(reason) : toString === Object.prototype.toString ? `#<${reason.constructor.name}>` : Object.prototype.toString.call(reason);
+  }
+  const error = codedError("ERR_UNHANDLED_REJECTION", `This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${text}".`);
+  error.name = "UnhandledPromiseRejection";
+  return error;
 }
 const darwin = host.platform === "darwin";
 export const SIGNALS: { [name: string]: number } = {
@@ -261,6 +300,7 @@ host.atExit((phase: number, status: number): number | undefined => {
   if (phase === 0) { process._beforeExit(); return undefined; }
   return phase === 1 ? process._atExit(status) : process.exitCode;
 });
+host.onUncaught((how: number, value: unknown, promise: unknown): number => process._uncaught(how, value, promise));
 export default process;
 // The named exports of `node:process` (`import { env, emitWarning } from "node:process"`): the instance's
 // fields and its methods bound to it. The stdio streams stay behind the instance (they are created on first use).

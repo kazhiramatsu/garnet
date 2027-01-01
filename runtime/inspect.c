@@ -1197,7 +1197,7 @@ static ins_s ins_value(ins_ctx* c, tsv v, int rt, int typed_array){
       if (ts_is_callable(custom)){
         tsv opts = ts_new_object(); ts_gc_root(&opts); ts_gc_root(&custom);
         tsv depth = c->depth == INT_MAX ? TS_NULL : ts_num((double)(c->depth - rt));
-        ts_set_cstr(opts, "depth", depth);
+        ts_set_cstr(opts, "depth", c->depth == INT_MAX ? TS_NULL : ts_num((double)c->depth));   /* as it was asked for; the first argument is what is left */
         ts_set_cstr(opts, "colors", ts_bool(c->colors));
         ts_set_cstr(opts, "compact", c->compact == -1 ? ts_bool(1) : c->compact == 0 ? ts_bool(0) : ts_num(c->compact));
         ts_set_cstr(opts, "breakLength", c->break_length == INT_MAX ? ts_num(INFINITY) : ts_num(c->break_length));

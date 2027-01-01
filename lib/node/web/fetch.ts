@@ -5,6 +5,8 @@
 import { URL, URLSearchParams } from "../url";
 import { ReadableStream, TransformStream } from "./streams";
 import { Blob, File, concatParts } from "./blob";
+import { AbortController, AbortSignal } from "./events";
+import { inspectValue } from "../internal/inspect";
 
 declare global {
   /** The runtime's transport (ts_rt.c ts_fetch over libcurl): the exporter lowers a call of this
@@ -518,7 +520,7 @@ export class Request extends BodyMixin {
       cell = new BodyCell(body);
     }
     if (opts.signal !== undefined) {
-      if (opts.signal !== null && (typeof opts.signal !== "object" || !("aborted" in (opts.signal as object)))) throw new TypeError("Failed to construct 'Request': member signal is not of type AbortSignal.");
+      if (opts.signal !== null && !(opts.signal instanceof AbortSignal)) throw new TypeError(`RequestInit: Expected signal ("${typeof opts.signal === "string" ? `"${opts.signal}"` : inspectValue(opts.signal)}") to be an instance of AbortSignal.`);
       signal = opts.signal === null ? undefined : opts.signal;
     }
     if (opts.cache !== undefined) this.#cache = String(opts.cache);
@@ -534,7 +536,8 @@ export class Request extends BodyMixin {
     this.#method = method;
     this.__headers = headers;
     this.__cell = cell;
-    this.#signal = signal === undefined ? freshSignal() : signal;
+    // (a signal of its own, which follows the one it was given)
+    this.#signal = signal === undefined ? freshSignal() : AbortSignal.any([signal as AbortSignal]);
   }
   get url(): string { return this.#url; }
   get method(): string { return this.#method; }
