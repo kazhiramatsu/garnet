@@ -227,6 +227,39 @@ const BIGINT_COMPOUND: Record<number, number> = {
   [ts.SyntaxKind.AsteriskAsteriskEqualsToken]: 5, [ts.SyntaxKind.AmpersandEqualsToken]: 6, [ts.SyntaxKind.BarEqualsToken]: 7, [ts.SyntaxKind.CaretEqualsToken]: 8,
   [ts.SyntaxKind.LessThanLessThanEqualsToken]: 9, [ts.SyntaxKind.GreaterThanGreaterThanEqualsToken]: 10, [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken]: 11,
 };
+/** The last program had the declarations of `@types/node` in it and uses a module or a global of lib/node. */
+let typedByNodeTypes = false;
+const NODE_TYPES_FILE = /node_modules[\\/]@types[\\/]node[\\/]/;
+/** A host under which `@types/node` is empty. Its `declare module "node:fs"` wins over the path that leads to
+ *  lib/node/fs.ts, so an imported name was the declaration, which has no code: every `node:` import of a project
+ *  with `@types/node` was a ReferenceError. The program is checked against Node's types, as its author does, and
+ *  lowered with the types of the modules that run. */
+function withoutNodeTypes(options: ts.CompilerOptions, host: ts.CompilerHost = ts.createCompilerHost(options)): ts.CompilerHost {
+  return Object.assign({}, host, {
+    getSourceFile: (fileName: string, languageVersion: ts.ScriptTarget, onError?: (m: string) => void, fresh?: boolean) =>
+      NODE_TYPES_FILE.test(fileName) ? ts.createSourceFile(fileName, "", languageVersion) : host.getSourceFile(fileName, languageVersion, onError, fresh),
+  });
+}
+/** What lib/node's types say of a program that Node's types accept. What it names and lib/node has no type for is
+ *  `any` (a type's name, a parameter whose type came from there); a module, an export or a member that is missing is
+ *  refused here, and so is a use that lib/node's types do not admit. */
+function nodeLibraryDiagnostics(program: ts.Program, files: readonly ts.SourceFile[], checked: ts.Program): ts.Diagnostic[] {
+  const unnamed = new Set([2304, 2503, 2688, 2571, 18046]), noValue = new Set([2305, 2307, 2552, 2614, 2694, 2724]);
+  const erased = (c: ts.ImportClause | undefined): boolean => c !== undefined && (c.isTypeOnly || (!c.name && !!c.namedBindings &&
+    ts.isNamedImports(c.namedBindings) && c.namedBindings.elements.length > 0 && c.namedBindings.elements.every((e) => e.isTypeOnly)));
+  const typeOnly = (d: ts.Diagnostic): boolean => {
+    const sf = d.file && checked.getSourceFile(d.file.fileName);
+    if (!sf || d.start === undefined) return false;
+    let n: ts.Node = sf;
+    for (let next: ts.Node | undefined = sf; next; ) { n = next; next = ts.forEachChild(n, (c) => (c.getStart(sf) <= d.start! && d.start! < c.end ? c : undefined)); }
+    if (d.code === 2307) return ts.isImportDeclaration(n.parent) && erased(n.parent.importClause);
+    const ck = checked.getTypeChecker(), sym = ck.getSymbolAtLocation(n);
+    const target = sym && sym.flags & ts.SymbolFlags.Alias ? ck.getAliasedSymbol(sym) : sym;
+    return target !== undefined && (target.flags & ts.SymbolFlags.Value) === 0;
+  };
+  return files.flatMap((f) => program.getSemanticDiagnostics(f)).filter((d) => d.category === ts.DiagnosticCategory.Error &&
+    !(d.code >= 7000 && d.code < 7100) && !unnamed.has(d.code) && !(noValue.has(d.code) && typeOnly(d)));
+}
 let nodePreludeFile: string | undefined;
 /** lib/node's directory once the prelude is in use: a lib module's own ambient primitive
  *  (`__garnet_fetch`) is recognized by its declaration's file. */
@@ -937,6 +970,7 @@ function jsxAttributeName(attr: ts.JsxAttribute): string {
 function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions, host: ts.CompilerHost | undefined,
                                 sourceMode: SourceMode): ts.Program {
   nodePreludeFile = undefined;
+  typedByNodeTypes = false;
   if (sourceMode === "script" || process.env.TSAOT_NODE_PRELUDE === "0") return ts.createProgram(rootNames, options, host);
   const libNode = path.join(__dirname, "..", "lib", "node");
   // node:worker_threads: the modules `new Worker(...)` names are compiled as entry functions
@@ -946,6 +980,7 @@ function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions
   const program = workers.program;
   host = workers.host;
   const files = program.getSourceFiles();
+  const declaresNode = (f: ts.SourceFile): boolean => NODE_TYPES_FILE.test(f.fileName) && f.text !== "";
   const checker = program.getTypeChecker();
   const isProjectFile = (f: ts.SourceFile): boolean =>
     !program.isSourceFileDefaultLibrary(f) && !program.isSourceFileFromExternalLibrary(f) && !f.fileName.startsWith(libNode);
@@ -954,7 +989,7 @@ function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions
   const processSym = checker.resolveName("process", undefined, ts.SymbolFlags.Value, false);
   const processDecls = processSym?.declarations ?? [];
   if (processDecls.some((d) => isProjectFile(d.getSourceFile()))) return program;
-  const hasTypesNode = processDecls.length > 0 || files.some((f) => /node_modules[\\/]@types[\\/]node[\\/]/.test(f.fileName));
+  const hasTypesNode = processDecls.length > 0 || files.some(declaresNode);
   // an import the project's own `paths` map elsewhere is the project's module, not ours
   const ownMapped = (spec: string): boolean => {
     const targets = options.paths?.[spec];
@@ -1023,6 +1058,7 @@ function programWithNodeSupport(rootNames: string[], options: ts.CompilerOptions
   }
   const needed = namedGlobals(program, undefined);
   if (!needs && needed.size === 0) return program;
+  typedByNodeTypes = files.some(declaresNode);
   const typeRoots = hasTypesNode ? [] : [path.join(libNode, "globals.d.ts")];
   // the lib modules the prelude pulls in may name further globals: rescan until stable
   let current = program;
@@ -22183,7 +22219,8 @@ function batchMain(listPath: string, outDir: string, strictCompiler = false) {
   });
   for (const e of entries) {
     try {
-      const program = programWithJsxRuntime([e.input], opts, host, "module");
+      let program = programWithJsxRuntime([e.input], opts, host, "module");
+      if (typedByNodeTypes) program = programWithJsxRuntime([e.input], opts, withoutNodeTypes(opts, host), "module");
       if (process.env.TSAOT_UNTYPED === "1") {
         // what the single-file path refuses in this mode: a syntax or an early error stops the compile
         const sf = program.getSourceFile(e.input);
@@ -22331,7 +22368,9 @@ function main() {
       ? ts.JsxEmit.ReactJSX : ts.JsxEmit.Preserve;
   }
   const program = programWithJsxRuntime(rootNames, compilerOptions, undefined, sourceMode);
-  const sf = program.getSourceFile(input)!;
+  const nodeTypes = typedByNodeTypes;
+  const lowered = nodeTypes ? programWithJsxRuntime(rootNames, compilerOptions, withoutNodeTypes(compilerOptions), sourceMode) : program;
+  const sf = lowered.getSourceFile(input)!;
   // Type-error gate: the checker still assigns a type to every node when the
   // program is ill-typed, but those types are unsound — either the error type
   // (an `any`), or worse a concrete-but-false annotation type (`const n: number
@@ -22343,10 +22382,14 @@ function main() {
   // when ill-typed (correct JS semantics, just slower).
   const untyped = process.env.TSAOT_UNTYPED === "1";
   {
-    const userFiles = program.getSourceFiles().filter((f) =>
+    const sources = (p: ts.Program) => p.getSourceFiles().filter((f) =>
       !f.isDeclarationFile &&
-      !program.isSourceFileDefaultLibrary(f) &&
-      !program.isSourceFileFromExternalLibrary(f));
+      !p.isSourceFileDefaultLibrary(f) &&
+      !p.isSourceFileFromExternalLibrary(f));
+    // (with `@types/node`, garnet's own library is checked under the types it is lowered with)
+    const inLibrary = (f: ts.SourceFile): boolean => garnetRelativeName(posixAbsolute(f.fileName)) !== undefined;
+    const userFiles = nodeTypes ? sources(program).filter((f) => !inLibrary(f)) : sources(program);
+    const again = nodeTypes ? sources(lowered) : [];
     // garnet's own library files (lib/node, lib/garnet) are checked with the project's options; the
     // lint-only diagnostics a stricter project enables (unused names, override modifiers, the form of
     // type-only imports) are not type errors and do not block the compile; type errors in them do
@@ -22365,7 +22408,11 @@ function main() {
           ...userFiles.flatMap(declarationsInStatementPosition),
           ...program.getGlobalDiagnostics(),
           ...program.getOptionsDiagnostics(),
+          ...again.filter(inLibrary).flatMap((f) => lowered.getSemanticDiagnostics(f)),
         ].filter((d) => !(d.file !== undefined && path.resolve(d.file.fileName).startsWith(libDir) && lintOnly.has(d.code)) && !isImportSourceDiagnostic(d));
+    const ours = nodeTypes && !untyped && diagnostics.length === 0
+      ? nodeLibraryDiagnostics(lowered, again.filter((f) => !inLibrary(f)), program).filter((d) => !isImportSourceDiagnostic(d)) : [];
+    diagnostics.push(...ours);
     if (diagnostics.length > 0) {
       const fmtHost: ts.FormatDiagnosticsHost = {
         getCanonicalFileName: (f) => f,
@@ -22380,6 +22427,11 @@ function main() {
         console.error(`\nSyntaxError: ${diagnostics.length} early error(s). Refusing to compile input JavaScript itself refuses.`);
         process.exit(2);
       }
+      if (ours.length > 0) {
+        console.error(`\n${ours.length} use(s) of Node that @types/node admits and garnet's Node modules (lib/node) do not have. ` +
+          `Refusing to compile: TSAOT_UNTYPED=1 compiles the program, and such a use throws or is undefined where it is reached.`);
+        process.exit(2);
+      }
       const errs = diagnostics.filter((d) => d.category === ts.DiagnosticCategory.Error).length;
       console.error(`\n${errs || diagnostics.length} type error(s). Refusing to compile ill-typed input ` +
         `(types are unsound under type errors — silent-miscompile hazard). ` +
@@ -22388,7 +22440,7 @@ function main() {
       process.exit(2);
     }
   }
-  const ex = new Exporter(program, sourceMode);
+  const ex = new Exporter(lowered, sourceMode);
   ex.run(sf);
   const prog = ex.programJson();
   ex.printStaticSlotLog();

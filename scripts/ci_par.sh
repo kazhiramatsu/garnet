@@ -64,6 +64,7 @@ negatives() {  # negative + golden + fetch + runtime suite (ci_fast minus Rust/b
   bash "$ROOT/tests/mimalloc_static_link_gate.sh" || rc=1
   bash "$ROOT/tests/default_optimizations_gate.sh" || rc=1
   bash "$ROOT/tests/project_options_gate.sh" || rc=1
+  bash "$ROOT/tests/node_types_gate.sh" || rc=1
   if [[ "$TSAOT_CI_GC_STRESS" == "1" ]]; then
     bash "$ROOT/tests/pretenure_aot_gate.sh" || rc=1
   fi
