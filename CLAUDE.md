@@ -208,6 +208,16 @@ Rust in §315; selfhost is kept as a performance metric).
   primitive and no function has all of its type's members (`exporter.ts` `holdsOnlyHeapObjects`). A fact about a local
   made from its definitions leaves out its parameters and what a `catch` binds, which no instruction defines
   (`compact_value_locals`; a caught value was taken for an object, Session 376).
+- **A fact about the whole program is tested with one way in a program, and the test is seen to fail without the fact.** A table of 46
+  ways in one program passed while 46 of 81 ways gave NaN: one that was known switched the fact on for the others. The readers
+  that were handed on as functions did the same (Session 382, `docs/absent_numbers_design.md` "Checking it").
+- **A shortcut that reads another representation owes every answer of the ordinary path.** The JSON read that stays in its function had
+  rules of its own for numbers, prototypes, the order of keys and toJSON (silent, Session 382).
+- **A message runs no code of the program**: it reads data properties (`message_get`), no getter and no trap.
+- **On x64 a mask helper is for masks**: SSE2's movemask looks at the top bits, so a test of data by it is wrong where NEON's is right
+  (`ts_u16x8_any`, Session 382). Only the x64 suites see it.
+- **A KPI that got worse is read by function first** (`docs/kpi.md`, "Which function"): the job's summary names what grew. Bytes and
+  instructions are bought on purpose or given back, commit by commit: what several commits add up to is not to be told apart later.
 - **`ts_to_num` is a raw bit reinterpretation (not ToNumber).** `undefined`→NaN matches JS, but
   `null`→NaN does not.
 - **Gate a new feature behind a single predictable branch** (e.g. `if (g_has_proxies && ...)`) = zero
