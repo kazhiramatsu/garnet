@@ -86,5 +86,18 @@ method or an accessor lives on the prototype under its hidden key, and the brand
 
 ## Gaps
 
-- `super()` inside an arrow function is a compile-time reject in such a class.
-- Parameter defaults run before the field initializers of a base class (the specification has them after).
+None is known (`super()` in an arrow function and the order of parameter defaults were listed here until Session 382).
+
+## Over a class of the program
+
+What a class made at run time overrides is in no vtable, and the parent was compiled as if nothing did: `class D extends B { init() {...} }` in a
+function, where D takes a local of it, left `this.init()` in B's constructor and methods on B's own `init` (silent, Session 382). It was
+seen only where no instance of D went into a place typed as B, for such a flow makes B unstable by itself. Now a class of the program
+that a class made at run time extends, and a member of which that class has, is unstable (`seedDynamicSubclasses`): the calls of its
+methods find them by the instance. An accessor or a field over a member is a property of its own, and the member is *shadowed*
+(read and called by name). The same holds for a field of a class of the program over a method of its parent
+(`m = () => 2` over `m() {}`, `shadowByFields`): legal TypeScript, and `this.m()` in the parent called the parent's.
+
+`super.m()` of such a class enters a method of the program's class with an instance that was relinked. Its layout is that of the class
+that made it, which is what the check of a borrowed method asks for (`typed_slow_check_borrow`): it refused every relinked one and the
+program stopped.

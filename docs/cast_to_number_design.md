@@ -84,14 +84,9 @@ over a value it could not vouch for; one that flows on pays one test.
 
 ## Gaps
 
-- The elements of `xs as number[]` are tested only for a value out of JSON: `["x"] as unknown as number[]` reads NaN (V8:
-  the string). A number array inside a foreign type is read as `any` by `for..of`, not by a callback's parameter.
-- What was cast from an `any` that came from elsewhere (a `fetch` wrapper of the program's own, a global) is trusted.
-- A number field read through a class cast that lied, `(new Q() as unknown as P).x` for a field `P` declares and the
-  value lacks, reads NaN (V8: undefined).
-- Only explicit casts are covered: an `any` assigned to a `number` slot without one is still unboxed unchecked.
-- `(5 as unknown as string).toUpperCase()` answers "5" (V8: a TypeError); a boxed string type stays a dynamic fallback,
-  which hono needs.
+None is known in what is read. What this section listed (the elements of `xs as number[]`, a field that a cast made up, an `any` assigned
+without a cast, a method of a number cast to a string) is followed since Session 382 (`docs/absent_numbers_design.md`): the value is read as
+what it is, and in a program of more than 2,000 functions a value that is no number is a TypeError where it goes into a number.
 
 ## A parameter of a built-in
 

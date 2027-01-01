@@ -57,12 +57,11 @@ own: every field analysis (the store-proven integer slots, the frozen tests) kee
 
 ## Gaps
 
-In `tests/conformance/KNOWN_GAPS.md`:
+None is known. Those that this section listed are gone since Sessions 377 and 382: a name belongs to an evaluation of the class, the
+fields go on what `super()` returned (a second time is a TypeError), and a frozen object's private field can be written.
 
-- **One name per declaration, not per evaluation.** A class in a function evaluated twice shares its names:
-  an instance of one evaluation passes the other's check (V8 throws).
-- **An element read before its initializer ran** answers undefined (V8: a TypeError). The slot exists from the
-  allocation.
-- **`super()` returning another object**: the fields go on the instance garnet allocated, not on that object
-  (as with public fields). A second initialization of a name on one object is not detected.
-- **A frozen object's private field** cannot be written (V8 can: a private element is not a property).
+**An element that is read before its initializer ran** (V8: a TypeError) exists in a sized struct from the allocation. So a class in which
+that can happen is made at run time (`readsPrivateFieldEarly`, `docs/dynamic_classes_design.md`): a field's initializer names a
+private field declared at or after it, or calls a method or a getter that does, or a parent's constructor or initializer calls a method that
+this class overrides with one that does. Every such read throws, so a program has one by mistake or behind a condition, and no class that is
+in order pays. A handler (`onUp = () => { this.#n++; }; #n = 0`) runs later and is none (fixture `classes/private_read_early`).

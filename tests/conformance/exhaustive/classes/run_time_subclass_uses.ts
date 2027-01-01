@@ -1,0 +1,16 @@
+// Classes made at run time as they are written in practice: an abstract class implemented in a function, a spy, a scaled node, an
+// error of its own.
+abstract class Repo<T> { protected items: T[] = []; add(x: T): this { this.items.push(x); this.changed(this.items.length); return this; } protected changed(_n: number): void {} find(f: (x: T) => boolean): T | undefined { return this.items.find(f); } get size(): number { return this.items.length; } abstract key(x: T): string; keys(): string { return this.items.map((x) => this.key(x)).join("|"); } }
+function repo(log: string[]): Repo<number> { return new (class extends Repo<number> { key(x: number): string { return "k" + x; } protected changed(n: number): void { super.changed(n); log.push("n" + n + this.size); } })(); }
+const log: string[] = []; const r = repo(log).add(1).add(2); console.log(r.keys(), r.size, log.join(), r.find((x) => x > 1));
+function spy<T extends object>(o: T, name: keyof T): number[] { const calls: number[] = []; const old = o[name] as any; (o as any)[name] = function (this: any, ...a: any[]): any { calls.push(a.length); return old.apply(this, a); }; return calls; }
+const calls = spy(r, "find"); r.find(() => true); r.find(() => false); console.log(calls.join());
+class Ev { private hs: Record<string, (() => void)[]> = {}; on(n: string, h: () => void): void { (this.hs[n] ??= []).push(h); } emit(n: string): number { for (const h of this.hs[n] ?? []) h(); return (this.hs[n] ?? []).length; } }
+function traced(out: string[]): Ev { class T extends Ev { emit(n: string): number { out.push(n); return super.emit(n); } } const t = new T(); t.on("a", () => { out.push("h"); t.on("b", () => out.push("hb")); t.emit("b"); }); return t; } const out: string[] = []; console.log(traced(out).emit("a"), out.join());
+class Node2 { kids: Node2[] = []; v: number; constructor(v: number) { this.v = v; } add(k: Node2): this { this.kids.push(k); return this; } sum(): number { let s = this.value(); for (const k of this.kids) s += k.sum(); return s; } value(): number { return this.v; } }
+function scaled(f: number): new (v: number) => Node2 { return class extends Node2 { value(): number { return super.value() * f; } }; }
+const S2 = scaled(2), S3 = scaled(3); const t = new S2(1).add(new S3(1)).add(new Node2(5).add(new S2(4))); console.log(t.sum(), t.value(), new Node2(1).sum());
+class Err extends Error { code: number; constructor(m: string, code: number) { super(m); this.code = code; } describe(): string { return this.kind() + this.code + this.message; } kind(): string { return "E"; } }
+function fail(k: string): never { throw new (class extends Err { kind(): string { return k; } })("boom", 7); } try { fail("KK"); } catch (e) { console.log(e instanceof Err, (e as Err).describe()); }
+class Acc { total = 0; add(n: number): void { this.total += this.weigh(n); } weigh(n: number): number { return n; } } function heavy(w: number): Acc { const a = new (class extends Acc { total = w; weigh(n: number): number { return n * w; } })(); for (let i = 0; i < 10; i++) a.add(i); return a; } console.log(heavy(2).total, heavy(0.5).total, Object.keys(heavy(1)).join());
+const objs: Acc[] = [new Acc(), heavy(3)]; for (const o of objs) { o.add(1); console.log(o.total); }

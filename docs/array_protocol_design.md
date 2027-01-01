@@ -46,6 +46,4 @@ An array as a prototype (`F.prototype = [1, 2, 3]`) answers its length and eleme
 ## Gaps
 
 - `keys`, `values`, `entries` and the array iterator stay the runtime's.
-- A store to a hole does not consult the prototypes (a setter on `Array.prototype[1]`), and neither do a typed site's
-  mutating methods; a program through `any` takes the library.
-- `Object.setPrototypeOf(arr, { 0: "x" })`: the elements of any other prototype of an array are not seen by a hole.
+- (A store to a hole asks the prototypes, and a hole of an array with another prototype reads that one's, since Session 382.)

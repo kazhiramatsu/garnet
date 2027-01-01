@@ -86,8 +86,7 @@ call goes to the prelude's function through the global object.
   buffer", "Invalid DataView length N"), `buffer` / `byteLength` / `byteOffset`, the Int8 to
   Float64 getters and setters with the endianness flag (the floats through a `Float64Array` and
   a `Float32Array` sharing a scratch buffer with a `Uint8Array`), an access past the end a
-  RangeError ("Offset is outside the bounds of the DataView"); the BigInt accessors throw (no
-  bigint). `ArrayBuffer.isView` does not know it (the runtime's views are the typed arrays).
+  RangeError ("Offset is outside the bounds of the DataView"). The BigInt accessors and `ArrayBuffer.isView` came later (Session 382).
 
 ## Verification
 
@@ -115,8 +114,7 @@ over a request mix under both engines (`build/real/hono_app` is a link to the ho
   opened the program's receivers only for the program's own classes; the escape analysis now maps
   lib.dom's interface method to the library's class, so the borrowed call with a foreign `this` is
   a catchable TypeError, not the closed-receivers abort.
-- `ArrayBuffer.isView(new DataView(b))` is false (the runtime's views are the typed arrays); a
-  bytes body sent through `fetch` is decoded as UTF-8 for the transport, which takes a string.
+- A bytes body sent through `fetch` is decoded as UTF-8 for the transport, which takes a string.
 - The fetch gate (`scripts/run_fetch_test.sh`) runs its programs as module programs now (they
   name the Web globals, which bring the prelude): they call `main()` themselves, a transport
   failure is a resolve failure (a bad URL is a parse error, as in Node), and a response's headers

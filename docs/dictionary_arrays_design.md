@@ -45,7 +45,6 @@ order, with `length` between them for an array. Its selection sort was quadratic
 
 ## Gaps
 
-- The methods over a dictionary array work on a snapshot of the elements (`arrproto_elements`): a getter runs once per element
-  up front, and a callback that mutates the array does not see its changes. The specification's per-step `[[Get]]` is the
-  generic library's (next slice).
-- An element absent from a dense array does not consult `Array.prototype` (a hole reads undefined inline).
+None is known. What was listed here (one snapshot of the elements for a whole method, an absent element that did not ask the
+prototype) went with the generic library (`docs/array_protocol_design.md`); the last of it, an element past the end of an array
+that scalar replacement had taken apart, in Session 382 (fixture `stdlib/array_proto_past_the_end`).

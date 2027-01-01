@@ -27,6 +27,7 @@ use crate::escape_ir::*;
 mod inline_lists;
 
 pub fn run_sroa(program: &mut Program, result: &EscapeResult) {
+    PROTO_ELEMENTS.with(|p| p.set(program.fields.iter().any(|f| f.name.as_deref() == Some("trackProtoElements"))));
     // field_types: (class id, field id) -> "number" when monomorphization resolved
     // the field to a concrete scalar. Numeric field scalars (and locals that copy
     // from them) are forced to the unboxed Primitive representation.
@@ -841,6 +842,11 @@ fn inline_literal_reads(body: &[Inst], bodies: &BTreeMap<u32, Function>) -> Opti
     changed
 }
 
+thread_local! {
+    /// The program can put elements on Array.prototype or Object.prototype (the library that handles them is in it).
+    static PROTO_ELEMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn find_array_sroa_targets(
     body: &[Inst],
     number_locs: &BTreeSet<u32>,
@@ -921,6 +927,10 @@ fn find_array_sroa_targets(
                         if let Some(t) = targets.get_mut(&root) {
                             t.indices.insert(idx);
                         }
+                        // (an element that is not there is the prototype's, where the program gives it some)
+                        if !current_numeric.contains_key(&(root, idx)) && PROTO_ELEMENTS.with(|p| p.get()) {
+                            disq.insert(root);
+                        }
                         let is_num = current_numeric.get(&(root, idx)).copied().unwrap_or(false);
                         reads_numeric
                             .entry((root, idx))
@@ -958,6 +968,10 @@ fn find_array_sroa_targets(
                     if let Some(idx) = const_indices.get(&key.0).copied() {
                         if let Some(t) = targets.get_mut(&root) {
                             t.indices.insert(idx);
+                        }
+                        // (an element that is not there is the prototype's, where the program gives it some)
+                        if !current_numeric.contains_key(&(root, idx)) && PROTO_ELEMENTS.with(|p| p.get()) {
+                            disq.insert(root);
                         }
                         let is_num = current_numeric.get(&(root, idx)).copied().unwrap_or(false);
                         reads_numeric

@@ -78,7 +78,7 @@ export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeCh
   dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl) || hasArrowSuperCall(decl) || superChangesInFunction(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || readsPrivateFieldEarly(decl, checker) || isMultiEvalPrivateClass(decl) || hasArrowSuperCall(decl) || superChangesInFunction(decl));
   dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
@@ -154,35 +154,65 @@ export function isMultiEvalPrivateClass(decl: ts.ClassLikeDeclaration): boolean 
   }
   return false;
 }
-/** A class whose instance field initializer references a private field declared at or after it
- *  (e.g. `y = this.#x; #x;` or `#x = this.#x;`): on a static sized struct all slots exist from
- *  allocation, whereas a dynamic class defines fields in order so `ts_private_check` throws. */
-function hasForwardPrivateFieldInit(decl: ts.ClassLikeDeclaration): boolean {
-  const fields: ts.PropertyDeclaration[] = [];
-  for (const m of decl.members) {
-    if (!ts.isPropertyDeclaration(m)) continue;
-    const mods = ts.getModifiers(m);
-    if (mods?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword || mod.kind === ts.SyntaxKind.DeclareKeyword || mod.kind === ts.SyntaxKind.AbstractKeyword)) continue;
-    fields.push(m);
-  }
-  if (fields.length === 0) return false;
-  const remaining = new Set<string>();
-  for (const f of fields) if (ts.isPrivateIdentifier(f.name)) remaining.add(f.name.text);
-  if (remaining.size === 0) return false;
-  for (const f of fields) {
-    if (f.initializer) {
-      let hit = false;
-      const walk = (n: ts.Node): void => {
-        if (hit || ts.isClassLike(n)) return;
-        if (ts.isPrivateIdentifier(n) && remaining.has(n.text)) { hit = true; return; }
-        ts.forEachChild(n, walk);
-      };
-      walk(f.initializer);
-      if (hit) return true;
+/** A class that can read, write or call for a private field before the field is there: a field's initializer that names one
+ *  declared at or after it (`y = this.#x; #x;`), or calls what does; a parent's constructor or initializer that calls a method
+ *  which this class overrides with one that does. A sized struct has all its slots from the allocation; a dynamic class
+ *  defines its fields in order, and `ts_private_check` throws. Such a read always throws, so that a class found here is one
+ *  that the program means to fail in, or that it reads behind a condition. */
+function readsPrivateFieldEarly(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): boolean {
+  const has = (m: ts.PropertyDeclaration, ...kinds: ts.SyntaxKind[]): boolean => ts.getModifiers(m)?.some((mod) => kinds.includes(mod.kind)) ?? false;
+  const fieldsOf = (d: ts.ClassLikeDeclaration): ts.PropertyDeclaration[] => d.members.filter(ts.isPropertyDeclaration).filter((m) =>
+    !has(m, ts.SyntaxKind.StaticKeyword, ts.SyntaxKind.DeclareKeyword, ts.SyntaxKind.AbstractKeyword));
+  const fields = fieldsOf(decl), missing = new Set<string>();
+  for (const f of fields) if (ts.isPrivateIdentifier(f.name)) missing.add(f.name.text);
+  if (missing.size === 0) return false;
+  const instance = checker.getTypeAtLocation(decl);
+  /** A function that is a value of the object that is being made runs later (`onClick = () => this.#n++`); one that a call takes runs now. */
+  const runsLater = (f: ts.Node): boolean => {
+    let p = f.parent;
+    while (ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isObjectLiteralExpression(p) || ts.isArrayLiteralExpression(p) ||
+      ts.isPropertyAssignment(p) || ts.isConditionalExpression(p)) p = p.parent;
+    return ts.isPropertyDeclaration(p) || ts.isVariableDeclaration(p) || ts.isReturnStatement(p) || (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken);
+  };
+  let walked = new Set<ts.Node>();   // (the bodies that are known to touch none of `missing`)
+  const touches = (n: ts.Node): boolean => {
+    if (ts.isClassLike(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ((ts.isArrowFunction(n) || ts.isMethodDeclaration(n)) && runsLater(n))) return false;
+    if (ts.isPrivateIdentifier(n) && missing.has(n.text) && !ts.isPropertyDeclaration(n.parent)) return true;
+    if (ts.isPropertyAccessExpression(n) && n.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      const member = ts.isPrivateIdentifier(n.name) ? checker.getSymbolAtLocation(n.name) : instance.getProperty(n.name.text);
+      const called = ts.isCallExpression(n.parent) && n.parent.expression === n;
+      for (const d of member?.declarations ?? [])
+        if ((ts.isGetAccessorDeclaration(d) || ts.isSetAccessorDeclaration(d) || (ts.isMethodDeclaration(d) && called && !d.asteriskToken)) && d.body && !walked.has(d)) {
+          walked.add(d);
+          if (touches(d.body)) return true;
+        }
     }
-    if (ts.isPrivateIdentifier(f.name)) remaining.delete(f.name.text);
+    return ts.forEachChild(n, touches) ?? false;
+  };
+  for (const parent of parentsOf(decl, checker)) {
+    for (const f of fieldsOf(parent)) if (f.initializer && touches(f.initializer)) return true;
+    const body = parent.members.find((m): m is ts.ConstructorDeclaration => ts.isConstructorDeclaration(m) && m.body !== undefined)?.body;
+    if (body && touches(body)) return true;
+  }
+  for (const f of fields) {
+    if (f.initializer && touches(f.initializer)) return true;
+    if (ts.isPrivateIdentifier(f.name)) { missing.delete(f.name.text); walked = new Set(); }
+    if (missing.size === 0) return false;
   }
   return false;
+}
+/** The declarations of the classes that a class extends, the nearest first */
+function parentsOf(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): ts.ClassLikeDeclaration[] {
+  const out: ts.ClassLikeDeclaration[] = [];
+  for (let at: ts.ClassLikeDeclaration | undefined = decl; at;) {
+    const from: ts.Expression | undefined = at.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+    let symbol = from && checker.getSymbolAtLocation(from);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    const next: ts.Declaration | undefined = symbol?.declarations?.find(ts.isClassLike);
+    at = next && ts.isClassLike(next) && !out.includes(next) && next !== decl ? next : undefined;
+    if (at) out.push(at);
+  }
+  return out;
 }
 /** A class with a dynamic computed prototype member followed by another prototype member: static
  *  prototype setup defines named methods before computed ones, scrambling `getOwnPropertyNames`. */
@@ -512,7 +542,7 @@ export class ClassExtractor {
 
   // ----- pass 1: declare classes, own members -----
   private declareClass(decl: ts.ClassLikeDeclaration) {
-    if (isDynamicClass(decl, this.checker)) return;   // a value made at run time, not a class of the program's
+    if (isDynamicClass(decl, this.checker)){ this.dynamicDecls.push(decl); return; }   // a value made at run time, not a class of the program's
     const name = decl.name?.text ?? `anonClass${this.classes.length}`;
     const id = this.classes.length;
     const info: ClassInfo = {
@@ -657,6 +687,15 @@ export class ClassExtractor {
       info.ownFields = info.ownFields.filter((f) => !(info.ctorAssigned!.includes(f) && accessor(f)));
       delete info.ctorAssigned;
     }
+  }
+
+  /** A field of a class below a method of the same name (`m = () => 2` over `m() {}`) is the instance's own: a call of the
+   *  parent's goes by name (the parent's `this.m()` called the parent's, silently). */
+  private shadowByFields(): void {
+    for (const c of this.classes)
+      for (const f of c.ownFields)
+        for (let p = c.parentId; p !== undefined; p = this.classes[p].parentId)
+          if (this.classes[p].ownMethods.some((m) => m.name === f)) this.shadow(p, f, `a field of ${c.name}`);
   }
 
   // ----- pass 2: whole-program stability scan -----
@@ -1353,7 +1392,30 @@ export class ClassExtractor {
       }
     }
   }
+  private dynamicDecls: ts.ClassLikeDeclaration[] = [];
+  /** A class made at run time that overrides a member of a class of the program's: the calls of that member in the parent's own
+   *  methods (`this.m()`) and on a value typed as the parent are not the parent's alone, and no vtable knows the other one. */
+  private seedDynamicSubclasses(): void {
+    for (const d of this.dynamicDecls) {
+      const from = d.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+      if (from === undefined) continue;
+      for (const made of this.checker.getTypeAtLocation(from).getConstructSignatures().map((g) => g.getReturnType())) {
+        let overrides = false;
+        for (const m of d.members) {
+          if (m.name === undefined || ts.isPrivateIdentifier(m.name) || (ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static)) continue;
+          const name = memberKeyName(m.name), over = name === undefined ? undefined : made.getProperty(name);
+          if (name !== undefined && over === undefined) continue;
+          overrides = true;
+          // (a method over a method is found by the lookup of an unstable class; an accessor or a field is a property)
+          if (name !== undefined && !ts.isMethodDeclaration(m) && (over!.flags & (ts.SymbolFlags.Accessor | ts.SymbolFlags.Method)))
+            for (const c of this.classLeaves(made).keys()) this.shadow(c, name, `a class made at run time${this.flowSite(d)}`);
+        }
+        if (overrides) for (const c of this.classLeaves(made).keys()) this.seedFlow(c, `the class made at run time ${d.name?.text ?? "(anonymous)"}${this.flowSite(d)}`);
+      }
+    }
+  }
   private closeStructuralFlows(): void {
+    this.seedDynamicSubclasses();
     this.closeParameterFlows();
     const work = [...this.flowSeed.keys()];
     const done = new Set<number>();
@@ -1938,6 +2000,7 @@ export class ClassExtractor {
     this.breakParentCycles();
     this.dropAbstractAccessors();
     this.dropAccessorStores();
+    this.shadowByFields();
     for (const sf of sfs) this.scanStability(sf);
     for (const sf of sfs) this.shadowByCalls(sf);
     this.shadowRemoved(sfs);

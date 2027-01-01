@@ -54,17 +54,10 @@ to hold it (`gc/unsized_with_class_proto` reads them through `any`).
   way: every typed field access of the compiler took the layout test, 5%
   slower.
 
-## Not covered (known gaps)
+## Gaps
 
-- A method grafted onto a plain object (`o.m = C.prototype.m; o.m()`) and
-  called through the dynamic method path: no hook sees the receiver; it
-  would need a check at every method entry.
-- A borrowed method called on a sized instance of an unrelated class (the
-  layout test is size-based, not class-based).
-- A plain object cast to a class type (`({} as any) as C`) is a type lie
-  (V8 would not find the method either); typed mode trusts it.
-- `o.__proto__ = P` is not modeled at all (an own property named
-  `__proto__`; `KNOWN_GAPS.md`).
+None is known. Four were listed here, and read as V8 reads them since Session 382 at the latest: a method put on a plain object, a method
+borrowed by an instance of an unrelated class, a plain object cast to a class type, `o.__proto__ = P`.
 
 ## Gates
 

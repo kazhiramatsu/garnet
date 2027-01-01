@@ -20056,6 +20056,7 @@ static int proto_chain_has_class_of(tsv proto, tsv home){
 /* A struct method called with a `this` that is not a sized, unrelinked
    instance of its class (one whose chain holds the method's prototype, or
    a per-evaluation clone of it). */
+static tsv layout_proto_of(const ts_object* o);
 static void typed_slow_check_borrow(tsv fn, tsv thisArg){
   if (!g_struct_methods_len || !ts_is_func(fn)) return;
   if (!((ts_func*)ts_ptr(fn))->takes_this) return;   /* a struct method reads its this: a function without one is no method (rxjs's project.call) */
@@ -20066,7 +20067,10 @@ static void typed_slow_check_borrow(tsv fn, tsv thisArg){
     tsv tp = ts_obj_proto(t);
     /* an instance of a later evaluation of the class carries the flag for the caches' sake, not for a chain of another shape */
     int relinked = (ts_obj_cls(t) & TS_CLS_RELINKED) && !(ts_is_obj(tp) && (((ts_object*)ts_ptr(tp))->h.flags & TS_HDR_LATER_EVAL));
-    if (ts_obj_is_sized(t) && !relinked &&
+    /* `super.m()` of a class made at run time: its instance was made by the program's class above it, whose layout it has
+       (ts_dyn_super relinked it). That the prototypes in between are others is known: the class was seen to be extended so. */
+    if (relinked && ts_obj_is_sized(t)) tp = layout_proto_of(t);
+    if (ts_obj_is_sized(t) &&
         (proto_chain_includes(tp, home) || proto_chain_has_class_of(tp, home))) return;
   }
   typed_this_raise("a class method called with a foreign this");

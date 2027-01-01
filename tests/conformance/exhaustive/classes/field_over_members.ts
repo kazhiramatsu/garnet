@@ -1,0 +1,10 @@
+// A field over an abstract or redefined accessor, a method with defaults, an async method, a generator.
+class P { a = 1; get g(): number { return this.a; } m(): number { return this.g; } } class Q extends P { declare a: number; get g(): number { return 5; } } class R extends P { a = 9; }
+console.log(new P().m(), new Q().m(), new R().m());
+abstract class Ab { abstract readonly kind: string; tell(): string { return this.kind; } } class Ac extends Ab { readonly kind = "ac"; } class Ad extends Ab { get kind(): string { return "ad"; } } console.log(new Ac().tell(), new Ad().tell(), ([new Ac(), new Ad()] as Ab[]).map((x) => x.kind).join());
+interface I { f(): string; } class J implements I { f(): string { return "J"; } } class K implements I { f = (): string => "K"; } const is: I[] = [new J(), new K(), { f: () => "L" }]; console.log(is.map((i) => i.f()).join());
+class T0 { on?: () => string; fire(): string { return this.on?.() ?? "-"; } } class T1 extends T0 { on = (): string => "on"; } class T2 extends T0 { constructor() { super(); this.on = () => "late"; } } console.log(new T0().fire(), new T1().fire(), new T2().fire());
+class V0 { m(x = 1): number { return x; } call(): number { return this.m(); } } class V1 extends V0 { m(x = 2, y = 3): number { return x * y; } } class V2 extends V0 { m = (x = 4): number => x; } console.log(new V0().call(), new V1().call(), new V2().call());
+class W0 { async m(): Promise<string> { return "w0"; } async go(): Promise<string> { return await this.m(); } } class W1 extends W0 { m = async (): Promise<string> => "w1"; } void new W0().go().then(async (v) => console.log(v, await new W1().go()));
+class X0 { *m(): Generator<number> { yield 0; } go(): number[] { return [...this.m()]; } } class X1 extends X0 { m = function* (): Generator<number> { yield 1; }; } console.log(new X0().go(), new X1().go());
+class Y0 { m(): string { return "y0"; } } class Y1 extends Y0 { m: () => string; constructor() { super(); const old = super.m; this.m = () => "wrap " + old.call(this); } } const y: Y0 = new Y1(); console.log(y.m());

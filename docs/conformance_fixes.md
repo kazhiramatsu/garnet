@@ -2482,7 +2482,5 @@ body reaches its class value as any method reaches a module-scope binding
 class binding, which the module init publishes in a global slot).
 Fixtures: `classes/super_dynamic_parent`, `classes/dynamic_method_calls`.
 
-Gaps kept: a class declared inside a function keeps the static resolution (a
-method cannot capture its enclosing function's local, so the home object is
-out of reach), and `super` inside an arrow function is a loud reject as
-before.
+The gaps that were kept here are gone: a class in a function whose methods take its locals is made at run time
+(`docs/dynamic_classes_design.md`), and `super` works in an arrow function.
