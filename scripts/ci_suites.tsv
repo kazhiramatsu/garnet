@@ -25,6 +25,7 @@ linux-conf-strict	ubuntu-24.04-arm	40	TSAOT_CONF_STRICT=1 scripts/gate.sh conf a
 linux-conf-units	ubuntu-24.04-arm	45	TSAOT_CONF_UNITS=1 scripts/gate.sh conf all
 linux-misc	ubuntu-24.04-arm	40	TSAOT_NO_BUDGET=1 scripts/gate.sh each syntax bundler bench real
 linux-gc	ubuntu-24.04-arm	40	TSAOT_GC_STRESS_PROTECT=0 TSAOT_GC_STRESS_STRING_SCALE=0 TSAOT_GC_STRESS_CELL_HEADER=0 scripts/gate.sh gc
+linux-nan	ubuntu-24.04-arm	35	scripts/gate.sh nan
 linux-threads	ubuntu-24.04-arm	25	scripts/gate.sh threads
 linux-gcc	ubuntu-24.04-arm	25	TSAOT_CC="gcc-13 -O2" scripts/gate.sh conf basic
 linux-x64-conf	ubuntu-24.04	40	scripts/gate.sh conf all

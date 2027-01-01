@@ -14,6 +14,7 @@
 #   bundler             run_bundler_tests.sh（40 fixture）
 #   unit                run_runtime_tests.sh + run_unit_tests.sh + tests/closed_receivers.sh + tests/proof_check_gate.sh + tests/type_proofs_gate.sh + tests/array_fields_gate.sh + tests/frozen_classes_gate.sh + tests/compact_refs_gate.sh + tests/typed_json_schema_gate.sh + tests/pgo_build_gate.sh
 #   gc                  run_gc_stress.sh (hosted only: refused on a development machine without TSAOT_GC_STRESS_LOCAL=1)
+#   nan                 scripts/fuzz/nan_table.sh: where a value typed number is none, a part of the table against Node (hosted)
 #   threads             tests/threads_gate.sh: the worker fixtures under the OS-thread workers (TSAOT_THREADS=1)
 #   bench [filter]      run_benchmarks.sh（correctness + time budget）
 #   bench-correct       ci_bench_correct1.sh + ci_bench_correct2.sh（budget なし全シャード）
@@ -41,7 +42,7 @@ cd "$ROOT"
 S="$ROOT/scripts"
 
 die() { echo "[gate] $*" >&2; exit 1; }
-usage() { sed -n '2,36p' "$S/gate.sh" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,37p' "$S/gate.sh" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # ---------------------------------------------------------------- ir-parity --
 IRP_DIR="$ROOT/build/ir_parity"
@@ -207,6 +208,11 @@ case "$cmd" in
   selfconf)     run_selfconf "${1:-}" ;;
   bundler)      exec bash "$S/run_bundler_tests.sh" ;;
   threads)      exec bash "$S/../tests/threads_gate.sh" ;;   # the worker fixtures under the OS-thread workers (hosted)
+  nan)          rc=0   # a twentieth of the table of numbers that are none, the same as a large program is compiled, cases drawn at random
+                bash "$S/fuzz/nan_table.sh" 0 20 4 || rc=1
+                TSAOT_CHECKED_NUMBERS=1 bash "$S/fuzz/nan_table.sh" 10 20 4 || rc=1
+                bash "$S/fuzz/nan_table.sh" single 600 1 4 || rc=1
+                exit $rc ;;
   unit)         rc=0
                 bash "$S/run_runtime_tests.sh" || rc=1
                 bash "$S/run_unit_tests.sh" || rc=1
