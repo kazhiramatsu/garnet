@@ -2475,7 +2475,7 @@ fn needs_materialized_this(f: &Function, bodies: &BTreeMap<u32, Function>, depth
 }
 thread_local! {
     /// `needs_materialized_this` by (function, depth), for the bodies of one `run_sroa`
-    static NEEDS_THIS_MEMO: std::cell::RefCell<std::collections::HashMap<(u32, u32), bool>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static NEEDS_THIS_MEMO: std::cell::RefCell<crate::fast_hash::HashMap<(u32, u32), bool>> = std::cell::RefCell::new(crate::fast_hash::HashMap::default());
 }
 fn needs_materialized_this_walk(f: &Function, bodies: &BTreeMap<u32, Function>, depth: u32) -> bool {
     if f.is_generator || f.is_async || f.rest_param.is_some() {

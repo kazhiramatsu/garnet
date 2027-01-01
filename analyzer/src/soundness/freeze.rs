@@ -12,7 +12,8 @@
 use crate::escape_ir::{ArgSpec, CalleeRef, ConstVal, Function, Inst, Program};
 use crate::soundness::receiver::ReceiverSoundness;
 use crate::soundness::world::{collect_block_defs, flatten_inst, WorldAudit};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::fast_hash::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Audit of whether `Object.freeze` can reach a class instance.
 #[derive(Debug, Clone, Copy, Default)]
@@ -2340,8 +2341,8 @@ impl PublishGraph {
             loads_proto_rev: vec![Vec::new(); num_nodes],
             hidden_slots: vec![Vec::new(); num_nodes],
             keyed_clones: BTreeMap::new(),
-            obj_sens_clones: HashMap::new(),
-            cls_sens_clones: HashMap::new(),
+            obj_sens_clones: HashMap::default(),
+            cls_sens_clones: HashMap::default(),
             fwd: vec![Vec::new(); num_nodes],
             bwd: vec![Vec::new(); num_nodes],
             stores_any: vec![Vec::new(); num_nodes],
@@ -2377,7 +2378,7 @@ impl PublishGraph {
             fn_partial_ret_params: vec![Vec::new(); world.program.functions.len()],
             visitor_forward: vec![None; world.program.functions.len()],
             lazy_ops: vec![None; world.program.functions.len()],
-            lazy_sub_site: HashMap::new(),
+            lazy_sub_site: HashMap::default(),
             proto_promise_site: u32::MAX,
             async_resolve_site: u32::MAX,
             async_reject_site: u32::MAX,
@@ -3069,7 +3070,7 @@ impl PublishGraph {
         let obj_native_mut = push_synth_obj(Vec::new(), None);
         let obj_promise_then = push_synth_obj(Vec::new(), None);
 
-        let mut method_fn_obj: HashMap<u32, u32> = HashMap::new();
+        let mut method_fn_obj: HashMap<u32, u32> = HashMap::default();
         if !load_mvals.is_empty() {
             for ts in world.by_name.values() {
                 for &mfid in ts {
@@ -3153,7 +3154,7 @@ impl PublishGraph {
             }
         }
 
-        let mut class_to_owners: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut class_to_owners: HashMap<u32, Vec<u32>> = HashMap::default();
         for &owner in &all_needed_owners {
             // Specialized classes (`specializationOf`) have their own distinct `classId`,
             // vtable, and cloned methods (and `parent: None`); only runtime subclasses in
@@ -3229,7 +3230,7 @@ impl PublishGraph {
             }
         }
 
-        let mut native_method_obj: HashMap<u32, u32> = HashMap::new();
+        let mut native_method_obj: HashMap<u32, u32> = HashMap::default();
         for m in world
             .program
             .object_proto_methods
@@ -3359,7 +3360,7 @@ impl PublishGraph {
         }
 
         // Precompute `(class_id, method_id) -> [method_fn_obj | OBJ_TOP]` for `LoadMethodValue`.
-        let mut class_method_objs: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut class_method_objs: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
         if !load_mvals.is_empty() {
             let needed_mids: HashSet<u32> = load_mvals.iter().map(|&(_, mid, _)| mid).collect();
             for &cid in &self.class_idx_to_id {
@@ -3398,10 +3399,10 @@ impl PublishGraph {
             vc_by_node[vc.callee as usize].push(vci);
         }
         let mut vc_root: Vec<usize> = (0..value_calls.len()).collect();
-        let mut bound_visited: HashSet<(usize, u32)> = HashSet::new();
-        let mut bound_collapsed: HashSet<(usize, u32)> = HashSet::new();
-        let mut invoke_arg0_visited: HashSet<(usize, u32)> = HashSet::new();
-        let mut vc_fired: HashSet<(usize, u32)> = HashSet::new();
+        let mut bound_visited: HashSet<(usize, u32)> = HashSet::default();
+        let mut bound_collapsed: HashSet<(usize, u32)> = HashSet::default();
+        let mut invoke_arg0_visited: HashSet<(usize, u32)> = HashSet::default();
+        let mut vc_fired: HashSet<(usize, u32)> = HashSet::default();
         let mut vc_fired_count = 0usize;
         let mut dyn_pub_seeds: Vec<u32> = Vec::new();
         let mut dyn_shallow_seeds: Vec<u32> = Vec::new();
@@ -3416,7 +3417,7 @@ impl PublishGraph {
         for (ndi, &(callee_n, _, _, _, _)) in new_dynamics.iter().enumerate() {
             new_dyn_by_node[callee_n as usize].push(ndi);
         }
-        let mut new_dyn_fired: HashSet<(usize, u32)> = HashSet::new();
+        let mut new_dyn_fired: HashSet<(usize, u32)> = HashSet::default();
         let mut new_dyn_fired_count = 0usize;
 
         // Index pending guarded dispatches by guard node, sorted by `owner` for O(log k)
@@ -3468,19 +3469,19 @@ impl PublishGraph {
             }
         }
         let mut fired: Vec<bool> = vec![false; dispatches.len()];
-        let mut fired_obj_sens: HashSet<(usize, u32)> = HashSet::new();
+        let mut fired_obj_sens: HashSet<(usize, u32)> = HashSet::default();
         let mut fired_count = 0usize;
 
         // Precompute fast concrete-class method resolution for pure visitor-forwarding methods
         // (`VisitorForwardSummary`), plus dynamic per-call-site relay/dispatch tables.
         let has_visitor_forward = self.visitor_forward.iter().any(|s| s.is_some());
         let has_lazy_ops = self.lazy_ops.iter().any(|s| s.is_some());
-        let mut vf_class_method_impl: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut vf_below_sets: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut vf_getter_classes: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut lazy_setter_classes: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut vf_class_method_impl: HashMap<(u32, u32), u32> = HashMap::default();
+        let mut vf_below_sets: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut vf_getter_classes: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut lazy_setter_classes: HashMap<u32, Vec<u32>> = HashMap::default();
         if has_lazy_ops {
-            let mut lazy_sflds: HashSet<u32> = HashSet::new();
+            let mut lazy_sflds: HashSet<u32> = HashSet::default();
             for op in self.lazy_ops.iter().flatten() {
                 if let LazyOp::Set2 { f2, .. } | LazyOp::Init2 { f2, .. } = *op {
                     lazy_sflds.insert(f2);
@@ -3501,9 +3502,9 @@ impl PublishGraph {
             }
         }
         if has_visitor_forward {
-            let mut vf_methods: HashSet<u32> = HashSet::new();
-            let mut vf_rcs: HashSet<u32> = HashSet::new();
-            let mut vf_gflds: HashSet<u32> = HashSet::new();
+            let mut vf_methods: HashSet<u32> = HashSet::default();
+            let mut vf_rcs: HashSet<u32> = HashSet::default();
+            let mut vf_gflds: HashSet<u32> = HashSet::default();
             for s_opt in &self.visitor_forward {
                 if let Some(s) = s_opt {
                     for vc in &s.calls {
@@ -3576,19 +3577,19 @@ impl PublishGraph {
                 fallback_di: usize,
             },
         }
-        let mut dyn_ops: HashMap<u32, Vec<DynOp>> = HashMap::new();
+        let mut dyn_ops: HashMap<u32, Vec<DynOp>> = HashMap::default();
         let mut dyn_lf_waiting_dyn: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
-        let mut vf_child_hubs: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut vf_mid_hubs: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut vf_wired_recv: HashSet<(usize, u32)> = HashSet::new();
-        let mut vf_dispatched: HashSet<(u32, u32, u32, Option<u32>)> = HashSet::new();
-        let mut vf_step_fld_node: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut vf_step_elem_node: HashMap<u32, u32> = HashMap::new();
-        let mut vf_checked_no_getter: HashSet<(u32, u32, usize)> = HashSet::new();
-        let mut vf_fell_back: HashSet<usize> = HashSet::new();
+        let mut vf_child_hubs: HashMap<(usize, usize), u32> = HashMap::default();
+        let mut vf_mid_hubs: HashMap<(usize, usize), u32> = HashMap::default();
+        let mut vf_wired_recv: HashSet<(usize, u32)> = HashSet::default();
+        let mut vf_dispatched: HashSet<(u32, u32, u32, Option<u32>)> = HashSet::default();
+        let mut vf_step_fld_node: HashMap<(u32, u32), u32> = HashMap::default();
+        let mut vf_step_elem_node: HashMap<u32, u32> = HashMap::default();
+        let mut vf_checked_no_getter: HashSet<(u32, u32, usize)> = HashSet::default();
+        let mut vf_fell_back: HashSet<usize> = HashSet::default();
         let mut vf_specialized_fires = 0usize;
-        let mut lazy_set_wired: HashSet<(u32, u32, u32)> = HashSet::new();
-        let mut lazy_load_wired: HashSet<(u32, u32, u32)> = HashSet::new();
+        let mut lazy_set_wired: HashSet<(u32, u32, u32)> = HashSet::default();
+        let mut lazy_load_wired: HashSet<(u32, u32, u32)> = HashSet::default();
         let mut lazy_fires = 0usize;
         let mut pending_fires: Vec<(usize, u32)> = Vec::new();
         let mut pending_vf_calls: Vec<(u32, u32, u32, u32, Option<u32>, usize)> = Vec::new();
@@ -3600,7 +3601,7 @@ impl PublishGraph {
                 copy_props_by_src[sc as usize].push(dc as u32);
             }
         }
-        let mut wired_copy_props: HashSet<(u32, u32)> = HashSet::new();
+        let mut wired_copy_props: HashSet<(u32, u32)> = HashSet::default();
         let mut src_copy_props_dsts: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
         let mut pending_cp_pairs: Vec<(u32, u32)> = Vec::new();
         let mut pending_cp_fields: Vec<(u32, u32, u32)> = Vec::new();
@@ -3815,7 +3816,7 @@ impl PublishGraph {
         let mut delta: Vec<Vec<u32>> = vec![Vec::new(); total_init];
         let mut in_queue: Vec<bool> = vec![false; total_init];
         let mut edge_fwd: Vec<Vec<u32>> = vec![Vec::new(); total_init];
-        let mut edge_seen: HashSet<(u32, u32)> = HashSet::with_capacity(n * 2);
+        let mut edge_seen: HashSet<(u32, u32)> = HashSet::with_capacity_and_hasher(n * 2, Default::default());
         let mut q: VecDeque<u32> = VecDeque::new();
 
         // Pre-populate initial value-flow edges `self.fwd`, `dyn_prop(o) -> elem(o)`, and `elem(o) -> all_fields(o)`.
@@ -3837,8 +3838,8 @@ impl PublishGraph {
         }
 
         // Per-object lazy field table, lazy elem/dyn-prop writer tracking, and dynamic prototypes.
-        let mut field_node_map: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut waiting_fld_loads: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut field_node_map: HashMap<(u32, u32), u32> = HashMap::default();
+        let mut waiting_fld_loads: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
         let mut obj_lf_nodes: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
         let mut obj_guarded_nodes: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
         let mut obj_fields: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_objs]; // oid -> [(field, fnode)]
@@ -3847,7 +3848,7 @@ impl PublishGraph {
         let mut lf_nodes_waiting_dyn: Vec<Vec<u32>> = vec![Vec::new(); num_objs]; // oid -> [u with loads_field_rev]
         let mut la_dsts_waiting_elem: Vec<Vec<u32>> = vec![Vec::new(); num_objs]; // oid -> [dst]
         let mut site_protos: Vec<Vec<u32>> = vec![Vec::new(); num_objs]; // site_oid -> [proto_oid]
-        let mut attached_proto_pair: HashSet<(u32, u32)> = HashSet::new();
+        let mut attached_proto_pair: HashSet<(u32, u32)> = HashSet::default();
         let mut site_inherited_classes: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
         let mut top_guarded_nodes: Vec<u32> = Vec::new(); // guarded value nodes reached by OBJ_TOP
         let mut top_classes: Vec<u32> = Vec::new(); // classes that entered pts[NODE_TOP]
@@ -3860,7 +3861,7 @@ impl PublishGraph {
         let mut sf_by_src: Vec<Vec<(u32, u32, bool)>> = vec![Vec::new(); n];
         let mut sa_by_src: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut se_by_src: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut fld_has_store: HashSet<u32> = HashSet::new();
+        let mut fld_has_store: HashSet<u32> = HashSet::default();
         for obj_n in 0..n {
             for &fs in &self.stores_field[obj_n] {
                 sf_by_src[fs.src as usize].push((obj_n as u32, fs.field, fs.skip_tag));
@@ -3998,7 +3999,7 @@ impl PublishGraph {
         let has_bit_filters = raw_filters
             .iter()
             .any(|gf| matches!(gf.guard, FilterGuard::FieldBitZero(..)));
-        let mut tag_intern: HashMap<TagConst, u32> = HashMap::new();
+        let mut tag_intern: HashMap<TagConst, u32> = HashMap::default();
         let mut intern_tag = |tc: TagConst| -> u32 {
             let next_id = tag_intern.len() as u32;
             *tag_intern.entry(tc).or_insert(next_id)
@@ -4009,7 +4010,7 @@ impl PublishGraph {
         let mut gf_by_intersect_b: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut gf_by_undef_rhs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut intersect_bypassed: Vec<bool> = vec![false; raw_filters.len()];
-        let mut guarded_tag_fields: HashSet<u32> = HashSet::new();
+        let mut guarded_tag_fields: HashSet<u32> = HashSet::default();
         for gf in raw_filters {
             let fi = compiled_filters.len();
             gf_by_src[gf.src as usize].push(fi);
@@ -4060,7 +4061,7 @@ impl PublishGraph {
                 }
             }
         }
-        let mut oid_must_bits: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut oid_must_bits: HashMap<(u32, u32), u32> = HashMap::default();
         let mut oid_must_bit_fields: Vec<Vec<u32>> = if has_bit_filters {
             vec![Vec::new(); num_objs]
         } else {
@@ -4076,7 +4077,7 @@ impl PublishGraph {
         } else {
             Vec::new()
         };
-        let mut bit_filter_waiting: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut bit_filter_waiting: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
         if has_bit_filters {
             for (site_n, fld, mb) in raw_init_bits {
                 if mb == 0 {
@@ -4135,7 +4136,7 @@ impl PublishGraph {
         } else {
             Vec::new()
         };
-        let mut skip_tag_edges: HashSet<(u32, u32)> = HashSet::new();
+        let mut skip_tag_edges: HashSet<(u32, u32)> = HashSet::default();
         let mut fnode_info: Vec<(u32, u32)> = Vec::new();
         let mut tag_stores_by_obj: Vec<Vec<(u32, u32)>> = if has_tag_filters {
             vec![Vec::new(); n]
@@ -4187,7 +4188,7 @@ impl PublishGraph {
         }
         let undef_tag_set = TagSet::Known(vec![undef_tag_id]);
         let mut oid_dyn_tag_any: Vec<bool> = vec![false; num_objs];
-        let mut tag_filter_waiting: HashMap<(u32, u32), Vec<(u32, usize)>> = HashMap::new();
+        let mut tag_filter_waiting: HashMap<(u32, u32), Vec<(u32, usize)>> = HashMap::default();
         let mut oid_waiting_tag_filters: Vec<Vec<usize>> = vec![Vec::new(); num_objs];
         let mut iof_waiting_by_obj: Vec<Vec<usize>> = vec![Vec::new(); num_objs];
 
@@ -9689,14 +9690,14 @@ where
 {
     let mut g = PublishGraph::new(world, wild_funcs);
     let global_this_site = g.alloc_site();
-    let mut builtin_sites: HashMap<String, u32> = HashMap::new();
-    let mut fields_by_name_pg: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut builtin_sites: HashMap<String, u32> = HashMap::default();
+    let mut fields_by_name_pg: HashMap<&str, Vec<u32>> = HashMap::default();
     for fi in &world.program.fields {
         if let Some(nm) = fi.name.as_deref() {
             fields_by_name_pg.entry(nm).or_default().push(fi.id.0);
         }
     }
-    let mut method_ids_by_name: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut method_ids_by_name: HashMap<&str, Vec<u32>> = HashMap::default();
     for c in &world.program.classes {
         for m in &c.own_methods {
             if m.kind == crate::escape_ir::MethodKind::Method {
@@ -10210,11 +10211,11 @@ where
             let mut flat_buf = Vec::new();
             flatten_inst_skip_dead(&f.body, dead_if_ptrs, &mut flat_buf);
             let flat = &flat_buf;
-            let mut catch_vars: HashSet<u32> = HashSet::new();
+            let mut catch_vars: HashSet<u32> = HashSet::default();
             collect_rfr_catch_vars(&f.body, dead_if_ptrs, &mut catch_vars);
             // Map every non-rest parameter to its `RetParam` slot (`None` for rest param).
             let rest_idx = f.rest_param.map(|r| r as usize);
-            let mut param_slot: HashMap<u32, Option<RetParam>> = HashMap::new();
+            let mut param_slot: HashMap<u32, Option<RetParam>> = HashMap::default();
             for (i, p) in f.params.iter().enumerate() {
                 if rest_idx == Some(i) {
                     param_slot.insert(p.0, None);
@@ -10228,7 +10229,7 @@ where
                 }
             }
             // Pass 1: record Copy/Prim/FieldOf/Other sources for every local.
-            let mut srcs: HashMap<u32, Vec<PfrSrc>> = HashMap::new();
+            let mut srcs: HashMap<u32, Vec<PfrSrc>> = HashMap::default();
             for &cv in &catch_vars {
                 srcs.entry(cv).or_default().push(PfrSrc::Other);
             }
@@ -10287,7 +10288,7 @@ where
                                            srcs: &HashMap<u32, Vec<PfrSrc>>,
                                            param_slot: &HashMap<u32, Option<RetParam>>|
              -> Option<(RetParam, u32)> {
-                let mut vis: HashSet<(u32, u8)> = HashSet::new();
+                let mut vis: HashSet<(u32, u8)> = HashSet::default();
                 let mut stk: Vec<(u32, u8)> = vec![(start, 0)];
                 let mut cand_rp: Option<RetParam> = None;
                 let mut cand_fld: Option<u32> = None;
@@ -10394,7 +10395,7 @@ where
             for &inst in flat {
                 if let Inst::Return { src: Some(s) } = inst {
                     saw_ret = true;
-                    let mut vis: HashSet<(u32, u8)> = HashSet::new();
+                    let mut vis: HashSet<(u32, u8)> = HashSet::default();
                     let mut stk: Vec<(u32, u8)> = vec![(s.0, 0)];
                     while let Some((v, depth)) = stk.pop() {
                         if !vis.insert((v, depth)) {
@@ -10535,7 +10536,7 @@ where
                     continue;
                 }
                 let def_cnt = &rp_def_cnt[fidx];
-                let mut catch_vars: HashSet<u32> = HashSet::new();
+                let mut catch_vars: HashSet<u32> = HashSet::default();
                 collect_rfr_catch_vars(&f.body, dead_if_ptrs, &mut catch_vars);
                 let param_ids: HashSet<u32> = f.params.iter().map(|p| p.0).collect();
                 let mut param_alias: BTreeMap<u32, RetParam> = BTreeMap::new();
@@ -10737,7 +10738,7 @@ where
     // are reading plain non-accessor fields/elements from one parameter and invoking a stable
     // virtual method on the other parameter (e.g. `accept(v)`, `forEachChild(v)`, `visitList(l)`).
     if world.closed_receivers && !has_proto_mutation {
-        let mut method_safe_cache: HashMap<(u32, u32, Option<u32>), bool> = HashMap::new();
+        let mut method_safe_cache: HashMap<(u32, u32, Option<u32>), bool> = HashMap::default();
         let mut method_safe_in_below = |recv_class: u32, mid: u32, mf: Option<u32>| -> bool {
             if let Some(&cached) = method_safe_cache.get(&(recv_class, mid, mf)) {
                 return cached;
@@ -10892,7 +10893,7 @@ where
             if !ok {
                 continue;
             }
-            let mut vals: HashMap<u32, VfVal> = HashMap::new();
+            let mut vals: HashMap<u32, VfVal> = HashMap::default();
             vals.insert(p_this, VfVal::Path(true, Vec::new()));
             vals.insert(p_arg, VfVal::Path(false, Vec::new()));
             for _ in 0..5 {
@@ -11219,7 +11220,7 @@ where
                 };
                 if *d != n { *d = n; true } else { false }
             }
-            let mut vals: HashMap<u32, L1V> = HashMap::new();
+            let mut vals: HashMap<u32, L1V> = HashMap::default();
             vals.insert(alloc_dst, L1V::Fresh);
             for _ in 0..4 {
                 let mut ch = false;
@@ -11400,8 +11401,8 @@ where
             if setter_bad {
                 continue;
             }
-            let mut copy_of: HashMap<u32, u32> = HashMap::new();
-            let mut multi_def: HashSet<u32> = HashSet::new();
+            let mut copy_of: HashMap<u32, u32> = HashMap::default();
+            let mut multi_def: HashSet<u32> = HashSet::default();
             for &inst in flat {
                 if let Inst::Copy { dst, src } = inst {
                     if copy_of.insert(dst.0, src.0).is_some() {
@@ -11563,7 +11564,7 @@ where
             if grc != src_rc || gf1 != sf1 || gf2 != sf2 {
                 continue;
             }
-            let mut ok_val: HashSet<u32> = HashSet::new();
+            let mut ok_val: HashSet<u32> = HashSet::default();
             ok_val.insert(adst);
             ok_val.insert(gdst);
             for _ in 0..4 {
@@ -11639,7 +11640,7 @@ where
             if flat.is_empty() {
                 continue;
             }
-            let mut param_rp: HashMap<u32, RetParam> = HashMap::new();
+            let mut param_rp: HashMap<u32, RetParam> = HashMap::default();
             for (i, p) in f.params.iter().enumerate() {
                 let rp = if f.takes_this {
                     if i == 0 { RetParam::This } else { RetParam::Arg(i - 1) }
@@ -11653,9 +11654,9 @@ where
             let mut saw_store = false;
             let mut stores: Vec<(u32, u32)> = Vec::new();
             let mut rets: Vec<u32> = Vec::new();
-            let mut prim_locals: HashSet<u32> = HashSet::new();
-            let mut copy_of: HashMap<u32, u32> = HashMap::new();
-            let mut multi_def: HashSet<u32> = HashSet::new();
+            let mut prim_locals: HashSet<u32> = HashSet::default();
+            let mut copy_of: HashMap<u32, u32> = HashMap::default();
+            let mut multi_def: HashSet<u32> = HashSet::default();
             for &inst in flat {
                 if let Some(d) = crate::soundness::world::inst_def_local(inst) {
                     if param_rp.contains_key(&d) {
@@ -12050,7 +12051,7 @@ where
     // (mirroring `emit_c.rs`'s `ts_define_data(CLASS_PROTO[c], prop_key, var)`), so first-class
     // `LoadField` reads of prototype methods resolve soundly via `GuardedValueCall`.
     {
-        let mut proto_method_sites: HashMap<u32, u32> = HashMap::new();
+        let mut proto_method_sites: HashMap<u32, u32> = HashMap::default();
         for c in &world.program.classes {
             let Some(pn) = g.proto_node(c.id.0) else { continue };
             for m in &c.own_methods {
@@ -12102,7 +12103,7 @@ where
         g.cur_fn_id = f.id.0;
         flatten_inst_skip_dead(&f.body, dead_if_ptrs, &mut flats_active[fidx]);
         let flat = &flats_active[fidx];
-        let mut def_cnt: HashMap<u32, usize> = HashMap::new();
+        let mut def_cnt: HashMap<u32, usize> = HashMap::default();
         for p in &f.params {
             local_const_str[fidx].insert(p.0, None);
             local_wksym[fidx].insert(p.0, None);
@@ -12204,8 +12205,8 @@ where
 
         // Track finite constant-string key sets for non-escaping literal objects (`Object.keys(lit)`)
         // and non-escaping constant-string arrays (`["then", "catch", "finally"]`).
-        let mut obj_origin: HashMap<u32, u32> = HashMap::new();
-        let mut arr_origin: HashMap<u32, u32> = HashMap::new();
+        let mut obj_origin: HashMap<u32, u32> = HashMap::default();
+        let mut arr_origin: HashMap<u32, u32> = HashMap::default();
         for &inst in flat {
             match inst {
                 Inst::AllocObject { dst, .. } if def_cnt.get(&dst.0) == Some(&1) => {
@@ -12242,8 +12243,8 @@ where
             }
             // Audit pure literal objects (`AllocObject` with only constant `StoreField` writes,
             // read-only field loads, and `object.keys(obj)` — never escaping).
-            let mut obj_keys: HashMap<u32, BTreeSet<String>> = HashMap::new();
-            let mut obj_tainted: HashSet<u32> = HashSet::new();
+            let mut obj_keys: HashMap<u32, BTreeSet<String>> = HashMap::default();
+            let mut obj_tainted: HashSet<u32> = HashSet::default();
             if !obj_origin.is_empty() {
                 for &inst in flat {
                     match inst {
@@ -12292,8 +12293,8 @@ where
                 }
             }
             // Promote `object.keys(pure_obj)` results into tracked constant-key arrays.
-            let mut arr_keys: HashMap<u32, BTreeSet<String>> = HashMap::new();
-            let mut arr_tainted: HashSet<u32> = HashSet::new();
+            let mut arr_keys: HashMap<u32, BTreeSet<String>> = HashMap::default();
+            let mut arr_tainted: HashSet<u32> = HashSet::default();
             for &inst in flat {
                 if let Inst::CallBuiltinStatic { dst: Some(d), builtin, args } = inst {
                     if builtin == "object.keys" && args.len() == 1 && def_cnt.get(&d.0) == Some(&1) {
@@ -13076,10 +13077,10 @@ where
     // at least one field/elem write and one value return) and clones their methods + constructor
     // per receiver allocation site so distinct instances (e.g. `Cache<Type>` vs `Cache<Type[]>`,
     // `LinkTable<Node>` vs `LinkTable<Symbol>` vs `LinkTable<Type>`) never cross-pollute.
-    let mut obj_sens_fn_sites: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut prealloc_obj_sens_site: HashMap<usize, u32> = HashMap::new();
+    let mut obj_sens_fn_sites: HashMap<u32, Vec<u32>> = HashMap::default();
+    let mut prealloc_obj_sens_site: HashMap<usize, u32> = HashMap::default();
     if world.closed_receivers && !has_proto_mutation {
-        let mut alloc_sites_by_cls: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+        let mut alloc_sites_by_cls: HashMap<u32, Vec<(u32, usize)>> = HashMap::default();
         for (fidx, f) in world.program.functions.iter().enumerate() {
             if !is_active(f.id.0) {
                 continue;
@@ -13093,7 +13094,7 @@ where
                 }
             }
         }
-        let mut cls_fns_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut cls_fns_map: HashMap<u32, Vec<u32>> = HashMap::default();
         let mut qual_classes: BTreeSet<u32> = BTreeSet::new();
         for c in &world.program.classes {
             let cid = c.id.0;
@@ -13210,7 +13211,7 @@ where
         // Exclude any class allocated inside a keyed clone or inside another 1-obj-sens method
         // so every qualifying `AllocObject` executes under a single base context (`cur_key == None`).
         loop {
-            let mut qual_fn_set: HashSet<u32> = HashSet::new();
+            let mut qual_fn_set: HashSet<u32> = HashSet::default();
             for &cid in &qual_classes {
                 if let Some(fns) = cls_fns_map.get(&cid) {
                     qual_fn_set.extend(fns.iter().copied());
@@ -13261,7 +13262,7 @@ where
     // classes (e.g. `if (!this.ext) this.ext = new Ext(); return this.ext;`): clones the
     // initializer once per concrete subclass so parent and subclass instances never share a
     // single allocated extension sub-object.
-    let mut cls_sens_fn_ctxs: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut cls_sens_fn_ctxs: HashMap<u32, Vec<usize>> = HashMap::default();
     if world.closed_receivers && !has_proto_mutation {
         let mut next_cls_sens_id = 0usize;
         let mut cls_sens_methods = 0usize;
@@ -13271,7 +13272,7 @@ where
             if !(2..=16).contains(&below.len()) {
                 continue;
             }
-            let mut sub_overridden_methods: HashSet<u32> = HashSet::new();
+            let mut sub_overridden_methods: HashSet<u32> = HashSet::default();
             if below.len() <= 8 {
                 for &sub_cid in below {
                     if sub_cid == cid {
@@ -13513,13 +13514,13 @@ where
     let enable_cf_narrow = world.closed_receivers && !has_proto_mutation;
     let mut guarded_fields: BTreeSet<u32> = BTreeSet::new();
     let mut bit_guarded_fields: BTreeSet<u32> = BTreeSet::new();
-    let mut ctor_field_forwards: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
-    let mut forwarded_store_leaves: HashMap<usize, Vec<u32>> = HashMap::new();
-    let mut forwarded_call_flds: HashSet<(usize, usize, u32)> = HashSet::new();
-    let mut forwarded_call_leaves: HashMap<(usize, usize, u32), Vec<u32>> = HashMap::new();
-    let mut partial_ret_param: HashMap<u32, Vec<PartialRetParam>> = HashMap::new();
-    let mut partial_ret_leaves: HashMap<usize, Vec<PartialRetLeaf>> = HashMap::new();
-    let mut bool_param_clones: HashMap<u32, (usize, u32)> = HashMap::new();
+    let mut ctor_field_forwards: HashMap<u32, Vec<(usize, u32)>> = HashMap::default();
+    let mut forwarded_store_leaves: HashMap<usize, Vec<u32>> = HashMap::default();
+    let mut forwarded_call_flds: HashSet<(usize, usize, u32)> = HashSet::default();
+    let mut forwarded_call_leaves: HashMap<(usize, usize, u32), Vec<u32>> = HashMap::default();
+    let mut partial_ret_param: HashMap<u32, Vec<PartialRetParam>> = HashMap::default();
+    let mut partial_ret_leaves: HashMap<usize, Vec<PartialRetLeaf>> = HashMap::default();
+    let mut bool_param_clones: HashMap<u32, (usize, u32)> = HashMap::default();
     let parse_tag_const = |cv: &crate::escape_ir::ConstVal| -> Option<TagConst> {
         match cv {
             crate::escape_ir::ConstVal::Num { value }
@@ -13553,16 +13554,16 @@ where
                 continue;
             }
             let flat = &flats_active[fidx];
-            let mut def_cnt: HashMap<u32, u32> = HashMap::new();
+            let mut def_cnt: HashMap<u32, u32> = HashMap::default();
             for &inst in flat {
                 if let Some(d) = crate::soundness::world::inst_def_local(inst) {
                     *def_cnt.entry(d).or_default() += 1;
                 }
             }
-            let mut has_const: HashSet<u32> = HashSet::new();
-            let mut has_nonzero_u32: HashSet<u32> = HashSet::new();
-            let mut load_fld: HashMap<u32, u32> = HashMap::new();
-            let mut bit_load_fld: HashMap<u32, u32> = HashMap::new();
+            let mut has_const: HashSet<u32> = HashSet::default();
+            let mut has_nonzero_u32: HashSet<u32> = HashSet::default();
+            let mut load_fld: HashMap<u32, u32> = HashMap::default();
+            let mut bit_load_fld: HashMap<u32, u32> = HashMap::default();
             for &inst in flat {
                 match inst {
                     Inst::Const { dst, value } => {
@@ -13631,14 +13632,14 @@ where
     // (b) every `Direct`/`Set`/`CallSpread` invocation of `ctor` is either a matched fresh
     //     `AllocObject(proto=None)` init call or a matched `super(...)` call,
     // (c) every other `StoreField` on `bit_guarded_fields` computes its exact monotone `clear_mask`.
-    let mut ctor_init_bit_store_ptrs: HashSet<usize> = HashSet::new();
-    let mut alloc_init_bits: HashMap<usize, Vec<(u32, u32)>> = HashMap::new();
-    let mut store_clear_mask: HashMap<usize, u32> = HashMap::new();
+    let mut ctor_init_bit_store_ptrs: HashSet<usize> = HashSet::default();
+    let mut alloc_init_bits: HashMap<usize, Vec<(u32, u32)>> = HashMap::default();
+    let mut store_clear_mask: HashMap<usize, u32> = HashMap::default();
     if enable_cf_narrow && !bit_guarded_fields.is_empty() {
-        let mut ctor_init_bits: HashMap<u32, Vec<(u32, Option<usize>, u32)>> = HashMap::new();
+        let mut ctor_init_bits: HashMap<u32, Vec<(u32, Option<usize>, u32)>> = HashMap::default();
         let mut ctor_store_entries: Vec<(u32, usize)> = Vec::new();
-        let mut ctor_super_edges: HashMap<u32, Vec<u32>> = HashMap::new(); // super_fid -> [sub_fid]
-        let mut valid_super_call_ptrs: HashSet<usize> = HashSet::new();
+        let mut ctor_super_edges: HashMap<u32, Vec<u32>> = HashMap::default(); // super_fid -> [sub_fid]
+        let mut valid_super_call_ptrs: HashSet<usize> = HashSet::default();
         for _round in 0..4 {
             let mut ch = false;
             for f in &world.program.functions {
@@ -13655,12 +13656,12 @@ where
                 }
                 let this_lid = f.params[0].0;
                 let mut this_set: HashSet<u32> = std::iter::once(this_lid).collect();
-                let mut param_bits: HashMap<u32, (Option<usize>, u32)> = HashMap::new();
-                let mut const_u32: HashMap<u32, u32> = HashMap::new();
+                let mut param_bits: HashMap<u32, (Option<usize>, u32)> = HashMap::default();
+                let mut const_u32: HashMap<u32, u32> = HashMap::default();
                 for (pos, p) in f.params[1..].iter().enumerate() {
                     param_bits.insert(p.0, (Some(pos), 0));
                 }
-                let mut written_flds: HashSet<u32> = HashSet::new();
+                let mut written_flds: HashSet<u32> = HashSet::default();
                 for inst in &f.body {
                     match inst {
                         Inst::Const { dst, value } => {
@@ -13905,7 +13906,7 @@ where
                         Inst::If { then_body, else_body, .. } => {
                             st.fresh_alloc.clear();
                             let skip_then = dead_if_ptrs.contains(&(inst as *const Inst as usize));
-                            let mut defs = HashSet::new();
+                            let mut defs = HashSet::default();
                             if !skip_then {
                                 let mut ts = st.clone();
                                 walk_bit_block(
@@ -13940,7 +13941,7 @@ where
                         }
                         Inst::Loop { cond_body, body, .. } => {
                             st.fresh_alloc.clear();
-                            let mut defs = HashSet::new();
+                            let mut defs = HashSet::default();
                             collect_bt_defs(cond_body, &mut defs);
                             collect_bt_defs(body, &mut defs);
                             st.kill_all(&defs);
@@ -13972,7 +13973,7 @@ where
                         }
                         Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
                             st.fresh_alloc.clear();
-                            let mut tdefs = HashSet::new();
+                            let mut tdefs = HashSet::default();
                             collect_bt_defs(try_body, &mut tdefs);
                             let mut ts = st.clone();
                             walk_bit_block(
@@ -13991,7 +13992,7 @@ where
                             if let Some(cv) = catch_var {
                                 st.kill(cv.0);
                             }
-                            let mut cdefs = HashSet::new();
+                            let mut cdefs = HashSet::default();
                             collect_bt_defs(catch_body, &mut cdefs);
                             let mut cs = st.clone();
                             walk_bit_block(
@@ -14216,7 +14217,7 @@ where
                     }
                 }
             }
-            let mut valid_ctor_call_ptrs: HashSet<usize> = HashSet::new();
+            let mut valid_ctor_call_ptrs: HashSet<usize> = HashSet::default();
             let mut alloc_candidates: Vec<(usize, u32, u32, u32)> = Vec::new();
             for f in &world.program.functions {
                 if !is_active(f.id.0) {
@@ -14238,7 +14239,7 @@ where
             }
             // Audit: any `ctor_init_bits` constructor called directly outside a matched fresh
             // `AllocObject` or matched `super(...)` call is disqualified transitively.
-            let mut bad_ctors: HashSet<u32> = HashSet::new();
+            let mut bad_ctors: HashSet<u32> = HashSet::default();
             for (fidx, f) in world.program.functions.iter().enumerate() {
                 if !is_active(f.id.0) {
                     continue;
@@ -14339,7 +14340,7 @@ where
             copy_srcs: &HashMap<u32, Vec<u32>>,
             non_copy_defs: &HashSet<u32>,
         ) -> Option<(Vec<RetParam>, Vec<u32>)> {
-            let mut visited: HashSet<u32> = HashSet::new();
+            let mut visited: HashSet<u32> = HashSet::default();
             let mut stack: Vec<u32> = vec![start];
             let mut params: Vec<RetParam> = Vec::new();
             let mut leaves: Vec<u32> = Vec::new();
@@ -14378,8 +14379,8 @@ where
             }
         }
 
-        let mut non_direct_only: HashSet<u32> = HashSet::new();
-        let mut non_partial_ret_only: HashSet<u32> = HashSet::new();
+        let mut non_direct_only: HashSet<u32> = HashSet::default();
+        let mut non_partial_ret_only: HashSet<u32> = HashSet::default();
         if exports_indirect {
             for exp in &world.program.exports {
                 non_direct_only.insert(exp.0);
@@ -14464,7 +14465,7 @@ where
             copy_srcs: HashMap<u32, Vec<u32>>,
             non_copy_defs: HashSet<u32>,
         }
-        let mut fn_copy_info: HashMap<usize, FnCopyInfo> = HashMap::new();
+        let mut fn_copy_info: HashMap<usize, FnCopyInfo> = HashMap::default();
         for (fidx, f) in world.program.functions.iter().enumerate() {
             if !is_active(f.id.0)
                 || (non_direct_only.contains(&f.id.0) && non_partial_ret_only.contains(&f.id.0))
@@ -14479,9 +14480,9 @@ where
             let mut flat_buf = Vec::new();
             flatten_inst_skip_dead(&f.body, dead_if_ptrs, &mut flat_buf);
             let flat = &flat_buf;
-            let mut def_cnt: HashMap<u32, u32> = HashMap::new();
-            let mut copy_srcs: HashMap<u32, Vec<u32>> = HashMap::new();
-            let mut non_copy_defs: HashSet<u32> = HashSet::new();
+            let mut def_cnt: HashMap<u32, u32> = HashMap::default();
+            let mut copy_srcs: HashMap<u32, Vec<u32>> = HashMap::default();
+            let mut non_copy_defs: HashSet<u32> = HashSet::default();
             collect_body_catch_vars(&f.body, dead_if_ptrs, &mut non_copy_defs);
             for &cv in &non_copy_defs {
                 *def_cnt.entry(cv).or_default() += 1;
@@ -14532,7 +14533,7 @@ where
                         }
                     }
                 }
-                let mut arg_param_of: HashMap<u32, RetParam> = HashMap::new();
+                let mut arg_param_of: HashMap<u32, RetParam> = HashMap::default();
                 for (pos, p) in f.params[1..].iter().enumerate() {
                     arg_param_of.insert(p.0, RetParam::Arg(pos));
                 }
@@ -14649,7 +14650,7 @@ where
                 }
                 false
             }
-            let mut bool_cands: HashMap<u32, (usize, usize, u32)> = HashMap::new(); // fid -> (fidx, p_idx, p_lid)
+            let mut bool_cands: HashMap<u32, (usize, usize, u32)> = HashMap::default(); // fid -> (fidx, p_idx, p_lid)
             for (fidx, f) in world.program.functions.iter().enumerate() {
                 if !is_active(f.id.0)
                     || f.takes_this
@@ -14676,7 +14677,7 @@ where
                     continue;
                 }
                 let Some(info) = fn_copy_info.get(&fidx) else { continue };
-                let mut neg_param: HashMap<u32, u32> = HashMap::new();
+                let mut neg_param: HashMap<u32, u32> = HashMap::default();
                 for &inst in flat {
                     if let Inst::UnOp { dst, op, operand } = inst {
                         if op == "!" && info.def_cnt.get(&dst.0).copied().unwrap_or(0) == 1 {
@@ -14709,7 +14710,7 @@ where
                 }
             }
             if !bool_cands.is_empty() {
-                let mut stats: HashMap<u32, (bool, bool, usize)> = HashMap::new();
+                let mut stats: HashMap<u32, (bool, bool, usize)> = HashMap::default();
                 for (cfidx, cf) in world.program.functions.iter().enumerate() {
                     if !is_active(cf.id.0) {
                         continue;
@@ -14725,7 +14726,7 @@ where
                     if !has_cand_call {
                         continue;
                     }
-                    let mut c_def_cnt: HashMap<u32, usize> = HashMap::new();
+                    let mut c_def_cnt: HashMap<u32, usize> = HashMap::default();
                     for p in &cf.params {
                         *c_def_cnt.entry(p.0).or_default() += 1;
                     }
@@ -14734,7 +14735,7 @@ where
                             *c_def_cnt.entry(d).or_default() += 1;
                         }
                     }
-                    let mut c_bool: HashMap<u32, bool> = HashMap::new();
+                    let mut c_bool: HashMap<u32, bool> = HashMap::default();
                     for &inst in cflat {
                         if let Inst::Const {
                             dst,
@@ -14813,7 +14814,7 @@ where
                     continue;
                 }
                 let Some(info) = fn_copy_info.get(&fidx) else { continue };
-                let mut param_of: HashMap<u32, RetParam> = HashMap::new();
+                let mut param_of: HashMap<u32, RetParam> = HashMap::default();
                 if f.takes_this {
                     param_of.insert(f.params[0].0, RetParam::This);
                     for (pos, p) in f.params[1..].iter().enumerate() {
@@ -14833,7 +14834,7 @@ where
                         args: Vec<u32>,
                     },
                 }
-                let mut single_steps: HashMap<u32, SingleDefStep> = HashMap::new();
+                let mut single_steps: HashMap<u32, SingleDefStep> = HashMap::default();
                 if _prp_round > 0 {
                     for &inst in &flats_active[fidx] {
                         match inst {
@@ -14897,7 +14898,7 @@ where
                                 ));
                             }
                         } else if !single_steps.is_empty() {
-                            let mut visited: HashSet<u32> = HashSet::new();
+                            let mut visited: HashSet<u32> = HashSet::default();
                             let mut stack: Vec<u32> = vec![s.0];
                             let mut ret_prps: Vec<PartialRetParam> = Vec::new();
                             let mut ret_leaves: Vec<PartialRetLeaf> = Vec::new();
@@ -15121,8 +15122,8 @@ where
             return None;
         }
         let this_l = mf.params.first().map(|p| p.0)?;
-        let mut dc: HashMap<u32, u32> = HashMap::new();
-        let mut pl: HashSet<u32> = HashSet::new();
+        let mut dc: HashMap<u32, u32> = HashMap::default();
+        let mut pl: HashSet<u32> = HashSet::default();
         for inst in &mf.body {
             if let Some(d) = crate::soundness::world::inst_def_local(inst) {
                 *dc.entry(d).or_default() += 1;
@@ -15186,9 +15187,9 @@ where
         {
             continue;
         }
-        let mut def_cnt: HashMap<u32, u32> = HashMap::new();
-        let mut const_vals: HashMap<u32, Option<TagConst>> = HashMap::new();
-        let mut prim_locs: HashSet<u32> = HashSet::new();
+        let mut def_cnt: HashMap<u32, u32> = HashMap::default();
+        let mut const_vals: HashMap<u32, Option<TagConst>> = HashMap::default();
+        let mut prim_locs: HashSet<u32> = HashSet::default();
         let mut alloc_info: Option<(u32, u32)> = None;
         let mut ctor_info: Option<(u32, u32, Vec<u32>)> = None;
         let mut extra_method_calls: Vec<(u32, u32, u32)> = Vec::new();
@@ -15298,7 +15299,7 @@ where
         const_vals.retain(|l, _| def_cnt.get(l).copied().unwrap_or(0) == 1);
         prim_locs.retain(|l| def_cnt.get(l).copied().unwrap_or(0) == 1);
         let mut alias: HashSet<u32> = std::iter::once(al).collect();
-        let mut copy_src: HashMap<u32, u32> = HashMap::new();
+        let mut copy_src: HashMap<u32, u32> = HashMap::default();
         for inst in &f.body {
             if let Inst::Copy { dst, src } = inst {
                 if def_cnt.get(&dst.0).copied().unwrap_or(0) == 1 {
@@ -15369,7 +15370,7 @@ where
         }
         let arg_base = usize::from(f.takes_this);
         let this_lid = if f.takes_this { f.params.first().map(|p| p.0) } else { None };
-        let mut param_map: HashMap<u32, usize> = HashMap::new();
+        let mut param_map: HashMap<u32, usize> = HashMap::default();
         for (pos, p) in f.params.iter().skip(arg_base).enumerate() {
             if def_cnt.get(&p.0).copied().unwrap_or(0) == 0 {
                 param_map.insert(p.0, pos);
@@ -16236,8 +16237,8 @@ where
                     } else {
                         None
                     };
-                    let mut then_defs = HashSet::new();
-                    let mut else_defs = HashSet::new();
+                    let mut then_defs = HashSet::default();
+                    let mut else_defs = HashSet::default();
                     if !skip_then {
                         collect_block_defs(then_body, &mut then_defs);
                     }
@@ -16418,7 +16419,7 @@ where
                     let then_exits = !skip_then && block_always_exits(then_body);
                     let else_exits = !skip_else && block_always_exits(else_body);
                     if else_body.is_empty() && then_exits {
-                        let mut rest_defs = HashSet::new();
+                        let mut rest_defs = HashSet::default();
                         collect_block_defs(&insts[idx + 1..], &mut rest_defs);
                         if let Some(gs) = branch_guard {
                             for (neg, x, guard) in gs {
@@ -16435,7 +16436,7 @@ where
                             }
                         }
                     } else if !else_body.is_empty() && else_exits && !then_exits {
-                        let mut rest_defs = HashSet::new();
+                        let mut rest_defs = HashSet::default();
                         collect_block_defs(&insts[idx + 1..], &mut rest_defs);
                         if let Some(gs) = branch_guard {
                             for (neg, x, guard) in gs {
@@ -16641,7 +16642,7 @@ where
                     }
                 }
                 Inst::Loop { cond, cond_body, body } => {
-                    let mut loop_defs = HashSet::new();
+                    let mut loop_defs = HashSet::default();
                     collect_block_defs(cond_body, &mut loop_defs);
                     collect_block_defs(body, &mut loop_defs);
                     let loop_ro = block_is_heap_readonly(
@@ -16699,7 +16700,7 @@ where
                         out,
                         catch_vars,
                     );
-                    let mut body_defs = HashSet::new();
+                    let mut body_defs = HashSet::default();
                     collect_block_defs(body, &mut body_defs);
                     for &d in &body_defs {
                         iter_env.remove(&d);
@@ -16747,7 +16748,7 @@ where
                     );
                 }
                 Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
-                    let mut try_defs = HashSet::new();
+                    let mut try_defs = HashSet::default();
                     collect_block_defs(try_body, &mut try_defs);
                     let try_ro = block_is_heap_readonly(
                         try_body,
@@ -16805,7 +16806,7 @@ where
                         narrow_env.remove(&cv.0);
                         active_field_guards.retain(|&(o, _), _| o != cv.0);
                     }
-                    let mut catch_defs = HashSet::new();
+                    let mut catch_defs = HashSet::default();
                     collect_block_defs(catch_body, &mut catch_defs);
                     let catch_ro = block_is_heap_readonly(
                         catch_body,
@@ -17423,8 +17424,8 @@ where
                     Inst::If { cond, then_body, else_body } => {
                         let skip_then = dead_if_ptrs.contains(&(inst as *const Inst as usize));
                         let branch_guard = facts.cond_fact.get(&cond.0).cloned();
-                        let mut then_defs = HashSet::new();
-                        let mut else_defs = HashSet::new();
+                        let mut then_defs = HashSet::default();
+                        let mut else_defs = HashSet::default();
                         if !skip_then {
                             collect_block_defs(then_body, &mut then_defs);
                         }
@@ -17579,7 +17580,7 @@ where
                         }
                     }
                     Inst::Loop { cond, cond_body, body } => {
-                        let mut loop_defs = HashSet::new();
+                        let mut loop_defs = HashSet::default();
                         collect_block_defs(cond_body, &mut loop_defs);
                         collect_block_defs(body, &mut loop_defs);
                         facts.kill_all(&loop_defs);
@@ -17618,7 +17619,7 @@ where
                         );
                     }
                     Inst::TryCatch { try_body, catch_var, catch_body, finally_body } => {
-                        let mut try_defs = HashSet::new();
+                        let mut try_defs = HashSet::default();
                         collect_block_defs(try_body, &mut try_defs);
                         let mut try_facts = facts.clone();
                         let mut try_pg = path_guards.clone();
@@ -17640,7 +17641,7 @@ where
                         if let Some(cv) = catch_var {
                             facts.kill(cv.0);
                         }
-                        let mut catch_defs = HashSet::new();
+                        let mut catch_defs = HashSet::default();
                         collect_block_defs(catch_body, &mut catch_defs);
                         let mut catch_facts = facts.clone();
                         let mut catch_pg = path_guards.clone();
@@ -17953,10 +17954,10 @@ where
                 {
                     continue;
                 }
-                let mut body_defs = HashSet::new();
+                let mut body_defs = HashSet::default();
                 collect_block_defs(&f.body, &mut body_defs);
                 let rest_idx = f.rest_param.map(|r| r as usize);
-                let mut param_of: HashMap<u32, RetParam> = HashMap::new();
+                let mut param_of: HashMap<u32, RetParam> = HashMap::default();
                 for (i, p) in f.params.iter().enumerate() {
                     if rest_idx == Some(i) || body_defs.contains(&p.0) {
                         continue;
@@ -17992,11 +17993,11 @@ where
                     continue;
                 }
                 let mut summary: Vec<(RetParam, FilterGuard)> = Vec::new();
-                let mut seen_iof: HashSet<(RetParam, u32)> = HashSet::new();
-                let mut seen_niof: HashSet<(RetParam, u32)> = HashSet::new();
-                let mut seen_arr: HashSet<RetParam> = HashSet::new();
-                let mut seen_fld: HashSet<(RetParam, u32)> = HashSet::new();
-                let mut seen_bit: HashSet<(RetParam, u32)> = HashSet::new();
+                let mut seen_iof: HashSet<(RetParam, u32)> = HashSet::default();
+                let mut seen_niof: HashSet<(RetParam, u32)> = HashSet::default();
+                let mut seen_arr: HashSet<RetParam> = HashSet::default();
+                let mut seen_fld: HashSet<(RetParam, u32)> = HashSet::default();
+                let mut seen_bit: HashSet<(RetParam, u32)> = HashSet::default();
                 for (rp, gd) in &rets[0] {
                     match gd {
                         FilterGuard::InstanceOf(cid) => {
@@ -18145,13 +18146,13 @@ where
         // Track single-def small constant integer indices (`0..TUPLE_SLOT_COUNT`) for sound
         // tuple-slot separation on `LoadIndex` / `StoreIndex`, plus locals whose sole definition
         // is a pre-allocated 1-obj-sens `AllocObject` site and unmodified `this` aliases.
-        let mut single_alloc_site: HashMap<u32, u32> = HashMap::new();
-        let mut this_aliases: HashSet<u32> = HashSet::new();
-        let mut local_const_idx: HashMap<u32, u32> = HashMap::new();
-        let mut local_const_bool: HashMap<u32, bool> = HashMap::new();
-        let mut multi_def: HashSet<u32> = HashSet::new();
+        let mut single_alloc_site: HashMap<u32, u32> = HashMap::default();
+        let mut this_aliases: HashSet<u32> = HashSet::default();
+        let mut local_const_idx: HashMap<u32, u32> = HashMap::default();
+        let mut local_const_bool: HashMap<u32, bool> = HashMap::default();
+        let mut multi_def: HashSet<u32> = HashSet::default();
         {
-            let mut def_cnt: HashMap<u32, usize> = HashMap::new();
+            let mut def_cnt: HashMap<u32, usize> = HashMap::default();
             for p in &f.params {
                 *def_cnt.entry(p.0).or_default() += 1;
             }
@@ -18298,8 +18299,8 @@ where
                         }
                     }
                 }
-                let mut nenv = HashMap::new();
-                let mut afg = HashMap::new();
+                let mut nenv = HashMap::default();
+                let mut afg = HashMap::default();
                 collect_narrowed_insts(
                     &f.body,
                     fidx,

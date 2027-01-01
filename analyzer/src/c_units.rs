@@ -17,7 +17,8 @@
 //! `static`. The copies live in the units that use them, not in the shared
 //! header, so editing a copied function recompiles only its callers' units.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::fast_hash::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -465,7 +466,7 @@ fn demote_hinted_with_statics(items: Vec<Item>) -> Result<Vec<Item>, String> {
         let k = body_start(t).unwrap_or(t.len());
         declared_name(&t[..k])
     };
-    let mut demote: HashSet<String> = HashSet::new();
+    let mut demote: HashSet<String> = HashSet::default();
     for it in &items {
         if let Item::Header(text) = it {
             let t = text.trim_start();
@@ -939,7 +940,7 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
     // the prologue's arrays (`TYPE NAME[N];`, the environment of a closure the escape analysis put on the stack,
     // declared at function scope beside its `ts_func`): name -> dimensions. A value made in one chunk points
     // into it and is used by a later one, so it is a member of the shared struct whatever its users.
-    let mut pro_dims: HashMap<String, String> = HashMap::new();
+    let mut pro_dims: HashMap<String, String> = HashMap::default();
     let mut k = 1;
     while k < lines.len() - 1 {
         match top_stmt(lines[k]) {
@@ -988,7 +989,7 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
         return init_stays_whole(fname, line!());
     }
     // what the split does not move between functions
-    let mut fscope: HashMap<String, usize> = HashMap::new(); // function-scope name -> prologue index or usize::MAX
+    let mut fscope: HashMap<String, usize> = HashMap::default(); // function-scope name -> prologue index or usize::MAX
     for (k, p) in pro.iter().enumerate() {
         fscope.insert(p.1.clone(), k);
     }
@@ -1002,9 +1003,9 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
             }
         }
     }
-    let mut mid_plain: HashMap<String, (usize, String, Option<String>)> = HashMap::new(); // name -> (line, type, init)
+    let mut mid_plain: HashMap<String, (usize, String, Option<String>)> = HashMap::default(); // name -> (line, type, init)
     let mut pinned: Vec<(String, usize)> = Vec::new(); // (name, declaring line)
-    let mut pinned_static: HashSet<String> = HashSet::new();
+    let mut pinned_static: HashSet<String> = HashSet::default();
     let mut tokens_of: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n);
     for (i, l) in body_lines.iter().enumerate() {
         let toks = identifiers(l);
@@ -1109,7 +1110,7 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
         }
     }
     // spans no cut may enter: a label with its gotos, a pinned name with its uses
-    let mut occurrences: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut occurrences: HashMap<&str, (usize, usize)> = HashMap::default();
     for (i, l) in body_lines.iter().enumerate() {
         for &(s, e) in &tokens_of[i] {
             let id = &l[s..e];
@@ -1126,7 +1127,7 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
             block[hi] -= 1;
         }
     };
-    let mut labels: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut labels: HashMap<String, (usize, usize)> = HashMap::default();
     for (i, l) in body_lines.iter().enumerate() {
         let toks = &tokens_of[i];
         if toks.len() == 1 && l[..toks[0].0].trim().is_empty() && {
@@ -1193,7 +1194,7 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
     }
     let chunk_of = |line: usize| -> usize { cuts.partition_point(|&c| c <= line) - 1 };
     // which chunks use each function-scope variable
-    let mut users: HashMap<&str, BTreeSet<usize>> = HashMap::new();
+    let mut users: HashMap<&str, BTreeSet<usize>> = HashMap::default();
     for (i, l) in body_lines.iter().enumerate() {
         let c = chunk_of(i);
         for &(s, e) in &tokens_of[i] {
@@ -1212,7 +1213,7 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
     // escape analysis put on the stack, whose address a value holds), lives on
     // the caller's stack whatever its users: a pointer to it may outlive the
     // chunk that made it (a frame slot, a root, another object)
-    let mut addressed: HashSet<&str> = HashSet::new();
+    let mut addressed: HashSet<&str> = HashSet::default();
     for (i, l) in body_lines.iter().enumerate() {
         let lb = l.as_bytes();
         for &(s, e) in &tokens_of[i] {
@@ -1323,10 +1324,10 @@ fn split_init_function(name: &str, sig: &str, body: &str, chunk_lines: usize) ->
     if framed {
         let _ = writeln!(cb, "  {ft} mi__fv;\n  {ft}* mi__f = &mi__fv;", ft = frame_t);
         for l in &frame_inits {
-            cb.push_str(&rewrite_chunk_line(l, &HashSet::new()));
+            cb.push_str(&rewrite_chunk_line(l, &HashSet::default()));
             cb.push('\n');
         }
-        cb.push_str(&rewrite_chunk_line(push_line, &HashSet::new()));
+        cb.push_str(&rewrite_chunk_line(push_line, &HashSet::default()));
         cb.push('\n');
     }
     for (pname, _, _) in &parts {
@@ -1447,9 +1448,9 @@ pub fn split(
     }
     let items = demote_hinted_with_statics(items)?;
     // the module initialization's chunks (docs/startup_design.md, S1)
-    let mut forced_unit: HashMap<String, String> = HashMap::new();
-    let mut preamble: HashMap<String, String> = HashMap::new();
-    let mut parts_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut forced_unit: HashMap<String, String> = HashMap::default();
+    let mut preamble: HashMap<String, String> = HashMap::default();
+    let mut parts_of: HashMap<String, Vec<String>> = HashMap::default();
     let items = if opt.split_init {
         split_init_items(items, opt, &mut forced_unit, &mut preamble, &mut parts_of)
     } else {
@@ -1460,8 +1461,8 @@ pub fn split(
         .flat_map(|(caller, parts)| parts.iter().map(move |p| (p.clone(), caller.clone())))
         .collect();
     // functions: unit assignment
-    let mut lines_of: HashMap<String, usize> = HashMap::new();
-    let mut is_fn: HashSet<String> = HashSet::new();
+    let mut lines_of: HashMap<String, usize> = HashMap::default();
+    let mut is_fn: HashSet<String> = HashSet::default();
     for it in &items {
         if let Item::Func { name, lines, .. } = it {
             lines_of.insert(name.clone(), *lines);
@@ -1506,7 +1507,7 @@ pub fn split(
     // path; each cold function is a unit of its own; wide fallback bodies are
     // grouped into dedicated cold-linked `zwide_*.c` units so they never
     // interleave with hot code or inflate ThinLTO hot units.
-    let mut unit_of: HashMap<String, String> = HashMap::new();
+    let mut unit_of: HashMap<String, String> = HashMap::default();
     let mut module_fns: BTreeMap<u32, Vec<(String, usize)>> = BTreeMap::new();
     let mut wide_fns: Vec<(String, usize)> = Vec::new();
     for it in &items {
@@ -1587,7 +1588,7 @@ pub fn split(
         }
     }
     // calls and the inline copies
-    let mut callers_units: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut callers_units: HashMap<String, BTreeSet<String>> = HashMap::default();
     for it in &items {
         if let Item::Func { name, body, .. } = it {
             let u = &unit_of[name];
@@ -1612,8 +1613,8 @@ pub fn split(
             _ => None,
         })
         .collect();
-    let mut cand: HashSet<String> = HashSet::new();
-    let mut same_unit_inline: HashSet<String> = HashSet::new();
+    let mut cand: HashSet<String> = HashSet::default();
+    let mut same_unit_inline: HashSet<String> = HashSet::default();
     for it in &items {
         if let Item::Func { name, body, .. } = it {
             let u = &unit_of[name];
@@ -1635,7 +1636,7 @@ pub fn split(
         }
     }
     // references after the rewrite: which functions stay in their unit
-    let mut refs: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut refs: HashMap<String, BTreeSet<String>> = HashMap::default();
     let note_refs = |text: &str, place: &str, own: Option<&str>, refs: &mut HashMap<String, BTreeSet<String>>| {
         for (s, e) in identifiers(text) {
             let id = &text[s..e];
@@ -1646,9 +1647,9 @@ pub fn split(
     };
     // A body calls the copies of the functions of other units (a cold unit,
     // compiled without inlining, calls the originals); a copy calls copies.
-    let mut rewritten: HashMap<String, String> = HashMap::new();
-    let mut copy_text: HashMap<String, String> = HashMap::new();
-    let mut copy_uses: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut rewritten: HashMap<String, String> = HashMap::default();
+    let mut copy_text: HashMap<String, String> = HashMap::default();
+    let mut copy_uses: HashMap<String, BTreeSet<String>> = HashMap::default();
     let mut unit_uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for it in &items {
         match it {
@@ -1691,7 +1692,7 @@ pub fn split(
     let mut header = String::new();
     let mut data = String::from("#include \"prog.h\"\n");
     let mut units: BTreeMap<String, (String, String)> = BTreeMap::new(); // file -> (protos, defs)
-    let mut seen_proto: HashSet<String> = HashSet::new();
+    let mut seen_proto: HashSet<String> = HashSet::default();
     for it in &items {
         match it {
             Item::Header(t) => {
@@ -1767,14 +1768,14 @@ pub fn split(
             _ => None,
         })
         .collect();
-    let mut sig_of: HashMap<&str, &str> = HashMap::new();
+    let mut sig_of: HashMap<&str, &str> = HashMap::default();
     for it in &items {
         if let Item::Func { name, sig, .. } = it {
             sig_of.insert(name, sig);
         }
     }
     let copies_for = |uses: &BTreeSet<String>| -> String {
-        let mut need: HashSet<&str> = HashSet::new();
+        let mut need: HashSet<&str> = HashSet::default();
         let mut work: Vec<&str> = uses.iter().map(|s| s.as_str()).collect();
         while let Some(f) = work.pop() {
             if need.insert(f) {

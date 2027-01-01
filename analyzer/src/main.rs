@@ -15,6 +15,7 @@ mod codegen;
 mod devirt;
 mod emit_c;
 mod escape_ir;
+mod fast_hash;
 mod interproc;
 mod parallel;
 mod rx_native;

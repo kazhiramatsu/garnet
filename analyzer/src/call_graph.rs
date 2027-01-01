@@ -200,7 +200,7 @@ fn tarjan_scc(adj: &[Vec<FunctionId>]) -> Vec<Vec<FunctionId>> {
 /// throws a RangeError a program can catch; the C compiler would turn it into a loop, which has no stack to overflow
 /// and spins (docs/exceptions_design.md). Only these lose their tail calls: a recursion with a way out wants the loop
 /// (`fib`'s second call), and one whose exit is never taken still spins.
-pub fn recursion_without_exit(program: &Program) -> std::collections::HashSet<u32> {
+pub fn recursion_without_exit(program: &Program) -> crate::fast_hash::HashSet<u32> {
     fn leaves(body: &[Inst]) -> bool {
         body.iter().any(|i| match i {
             Inst::Return { .. } | Inst::Throw { .. } => true,
@@ -237,8 +237,8 @@ pub fn recursion_without_exit(program: &Program) -> std::collections::HashSet<u3
         }
         cur
     }
-    let mut out = std::collections::HashSet::new();
-    let by_id: std::collections::HashMap<u32, &Function> = program.functions.iter().map(|f| (f.id.0, f)).collect();
+    let mut out = crate::fast_hash::HashSet::default();
+    let by_id: crate::fast_hash::HashMap<u32, &Function> = program.functions.iter().map(|f| (f.id.0, f)).collect();
     let graph = build_call_graph(program);
     for scc in graph.order.iter().filter(|scc| graph.is_cyclic(scc)) {
         let mut live: BTreeSet<u32> = scc

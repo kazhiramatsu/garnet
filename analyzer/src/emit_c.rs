@@ -2398,7 +2398,7 @@ fn emit_class_layout(s: &mut String, classes: &BTreeMap<u32, &ClassDef>) {
     for &cid in &order {
         w.struct_def(&struct_name(cid), |w| {
             w.line_fmt(format_args!("{} header;", head_ty));
-            let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut seen: crate::fast_hash::HashSet<u32> = crate::fast_hash::HashSet::default();
             let mut cur_off: usize = 0;
             emit_field_chain(w.raw_buf(), cid, classes, &mut seen, &mut cur_off);
             if compact_head_enabled() && cur_off > 0 {
@@ -2429,7 +2429,7 @@ fn emit_field_chain(
     s: &mut String,
     cid: u32,
     classes: &BTreeMap<u32, &ClassDef>,
-    seen: &mut std::collections::HashSet<u32>,
+    seen: &mut crate::fast_hash::HashSet<u32>,
     cur_off: &mut usize,
 ) {
     if let Some(c) = classes.get(&cid) {
@@ -12907,7 +12907,7 @@ fn infer_typed_array_facts(
         Return(u32),
     }
     let eligible_ids: BTreeSet<u32> = eligible.keys().map(|k| k.1).collect();
-    let mut flows: std::collections::HashMap<Place, Vec<Place>> = std::collections::HashMap::new();
+    let mut flows: crate::fast_hash::HashMap<Place, Vec<Place>> = crate::fast_hash::HashMap::default();
     let mut work: Vec<(Place, Option<u8>)> = Vec::new(); // None: arrays of more than one element kind
     for f in &program.functions {
         let mut local_class = local_class_map(f);
@@ -12966,7 +12966,7 @@ fn infer_typed_array_facts(
             }
         }
     }
-    let mut kinds: std::collections::HashMap<Place, Option<u8>> = std::collections::HashMap::new();
+    let mut kinds: crate::fast_hash::HashMap<Place, Option<u8>> = crate::fast_hash::HashMap::default();
     while let Some((place, e)) = work.pop() {
         let kind = match kinds.get(&place) {
             None => e,
