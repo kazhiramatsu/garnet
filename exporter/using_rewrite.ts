@@ -3,6 +3,7 @@
 // lines: the keyword becomes `const`, the initializer a call that registers the resource, and the statement list that holds
 // them moves into a try whose finally disposes.
 import * as ts from "typescript";
+import { withParents } from "./fn_rebind_rewrite";
 
 function hasUsing(list: ts.VariableDeclarationList): "sync" | "await" | undefined {
   // a binding pattern or a missing initializer is left as it is: the exporter refuses what it finds. So is a
@@ -17,9 +18,13 @@ function hasUsing(list: ts.VariableDeclarationList): "sync" | "await" | undefine
 /** Text edits: an insertion at `pos`, or a replacement of [pos, end). */
 type Edit = { pos: number; end: number; text: string };
 
+/** `using x = `, `using x: T = `, `for (using x of `: the word alone is in half of all comments. */
+const SPACE = String.raw`(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)`;
+const USING_DECLARATION = new RegExp(String.raw`\busing${SPACE}+[^\s=:;,()]+?${SPACE}*(?:[=:!]|\bof\b)`);
+
 export function rewriteUsing(source: ts.SourceFile): string | undefined {
-  if (!/\busing\b/.test(source.text)) return undefined;
-  const sf = ts.createSourceFile(source.fileName, source.text, source.languageVersion, true);   /* with parents */
+  if (!USING_DECLARATION.test(source.text)) return undefined;
+  const sf = withParents(source);
   const edits: Edit[] = [];
   let counter = 0;
   let any = false;

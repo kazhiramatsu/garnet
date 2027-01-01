@@ -21,11 +21,26 @@ export function hasUnpairedSurrogate(s: string): boolean {
   return false;
 }
 
-/** Normalize the plain IR tree without cloning unchanged arrays/objects. String
- * validation shares the conversion walk, so large programs need one traversal. */
-export function toWireProgram(prog: any): any {
-  // (the keys on the way to the value that is looked at, for the message)
-  const at: (string | number)[] = [];
+/** The program's JSON. JSON.stringify writes an unpaired surrogate as an escape, `\udXXX`, and a pair as it is: the parts
+ * whose text has no such escape need no look at every string of theirs (a large program has millions), and no part but a few
+ * has one. */
+export function wireText(prog: any): string {
+  const part = (key: string, value: any, at: (string | number)[]): string | undefined => {
+    const text = JSON.stringify(value);
+    return text !== undefined && text.includes("\\ud") ? JSON.stringify(key === "fields" ? wireValue(wireFields(value), at) : wireValue(value, at)) : text;
+  };
+  const out: string[] = [];
+  for (const key of Object.keys(prog)) {
+    const value = prog[key];
+    const text = key === "functions" ? `[${value.map((f: any, i: number) => part(key, f, [key, i])).join(",")}]` : part(key, value, [key]);
+    if (text !== undefined) out.push(`${JSON.stringify(key)}:${text}`);
+  }
+  return `{${out.join(",")}}`;
+}
+
+/** The plain IR tree with every string that no JSON can carry as units. Unchanged arrays and objects are not cloned. */
+function wireValue(root: any, at: (string | number)[]): any {
+  // (`at`: the keys on the way to the value that is looked at, for the message)
   const visit = (value: any): any => {
     if (typeof value === "string") {
       if (hasUnpairedSurrogate(value))
@@ -66,13 +81,9 @@ export function toWireProgram(prog: any): any {
     }
     return out;
   };
-  let fields = prog.fields;
-  for (let i = 0; i < prog.fields.length; i++) {
-    const field = prog.fields[i];
-    if (typeof field.name === "string" && hasUnpairedSurrogate(field.name)) {
-      if (fields === prog.fields) fields = fields.slice();
-      fields[i] = { id: field.id, nameUnits: utf16Units(field.name), declaringType: field.declaringType };
-    }
-  }
-  return visit(fields === prog.fields ? prog : { ...prog, fields });
+  return visit(root);
+}
+function wireFields(fields: any[]): any[] {
+  return fields.map((field) => (typeof field.name === "string" && hasUnpairedSurrogate(field.name)
+    ? { id: field.id, nameUnits: utf16Units(field.name), declaringType: field.declaringType } : field));
 }

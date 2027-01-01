@@ -11,6 +11,13 @@ import * as ts from "typescript";
 
 type Edit = { pos: number; end: number; text: string };
 
+/** The file's nodes with their parents, which the program's host leaves to the checker. */
+export function withParents(sf: ts.SourceFile): ts.SourceFile {
+  const visit = (n: ts.Node): void => ts.forEachChild(n, (c) => { (c as { parent: ts.Node }).parent = n; visit(c); });
+  visit(sf);
+  return sf;
+}
+
 /** The names a binding name declares (an identifier, or every identifier of a pattern). */
 function bindingNames(name: ts.BindingName, out: string[]): string[] {
   if (ts.isIdentifier(name)) out.push(name.text);
@@ -129,7 +136,7 @@ export function rewriteReboundFunctions(source: ts.SourceFile, untyped: boolean)
   const fileName = source.fileName;
   const unchecked = untyped || /\.(c|m)?jsx?$/.test(fileName) || /^\s*(\/\/[^\n]*\n\s*)*\/\/\s*@ts-nocheck\b/.test(source.text);
   if (!unchecked || !/\b(function|class)\b/.test(source.text)) return undefined;
-  const sf = ts.createSourceFile(fileName, source.text, source.languageVersion, true);   /* with parents */
+  const sf = withParents(source);
   const scopes = collectScopes(sf);
   const rebound = new Set<ts.FunctionDeclaration>();
   const reboundClasses = new Set<ts.ClassDeclaration>();
@@ -198,9 +205,9 @@ export function rewriteDefaultExportedBindings(source: ts.SourceFile, untyped: b
   if (!/\bexport\s+default\s+[A-Za-z_$\\]/.test(source.text)) return undefined;
   const fileName = source.fileName;
   const unchecked = untyped || /\.(c|m)?jsx?$/.test(fileName) || /^\s*(\/\/[^\n]*\n\s*)*\/\/\s*@ts-nocheck\b/.test(source.text);
-  const sf = ts.createSourceFile(fileName, source.text, source.languageVersion, true);   /* with parents */
-  const exports = sf.statements.filter((s): s is ts.ExportAssignment => ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(s.expression));
+  const exports = source.statements.filter((s): s is ts.ExportAssignment => ts.isExportAssignment(s) && !s.isExportEquals && ts.isIdentifier(s.expression));
   if (exports.length === 0) return undefined;
+  const sf = withParents(source);
   const scopes = collectScopes(sf);
   let assigned: Set<ts.Node> | undefined;
   const isAssigned = (d: ts.Node): boolean => {

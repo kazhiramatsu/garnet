@@ -37,7 +37,7 @@ function splitRegExpLiteral(raw: string): { source: string; flags: string } | un
   if (slash <= 0) return undefined;
   return { source: raw.slice(1, slash), flags: raw.slice(slash + 1) };
 }
-import { hasUnpairedSurrogate, toWireProgram } from "./wire_program";
+import { hasUnpairedSurrogate, wireText } from "./wire_program";
 
 type RefKind = "reference" | "primitive" | "unknown";
 type SourceMode = "module" | "script";
@@ -4405,10 +4405,14 @@ class Exporter {
     const pid = cid !== undefined ? this.parentIdOf(cid) : undefined;
     return pid !== undefined ? this.ctorNodeOfClassId(pid) : undefined;
   }
-  sortedFreeVars(F: FnLike): ts.Symbol[] {
+  private sortedFrees = new Map<FnLike, readonly ts.Symbol[]>();
+  sortedFreeVars(F: FnLike): readonly ts.Symbol[] {
+    const known = this.sortedFrees.get(F);
+    if (known !== undefined) return known;
     const arr = [...this.freeVars(F)];
     for (const s of arr) this.bindingIdOf(s); // ensure ids assigned
     arr.sort((a, b) => this.bindingIdOf(a) - this.bindingIdOf(b));
+    this.sortedFrees.set(F, arr);
     return arr;
   }
 
@@ -5014,7 +5018,7 @@ class Exporter {
    *  distinct owner record (by record binding id), then one slot per cell-
    *  resident binding (by binding id). Pure in `frees`, so creation sites, call
    *  sites and the callee prologue agree. */
-  captureSlots(frees: ts.Symbol[]): CaptureSlot[] {
+  captureSlots(frees: readonly ts.Symbol[]): CaptureSlot[] {
     const cells: ts.Symbol[] = [];
     const values: ts.Symbol[] = [];
     const recs = new Map<ts.Node, ts.Symbol[]>();
@@ -17396,9 +17400,8 @@ class Exporter {
     const SIZED_CANDS_MAX = 32;
     const out: number[] = [];
     try {
-      for (const [csym, cid] of this.classSymToId) {
-        if (!this.classNodeOfId.has(cid)) continue;
-        if (!this.checker.isTypeAssignableTo(this.checker.getDeclaredTypeOfSymbol(csym), t)) continue;
+      for (const { cid, inst } of this.classesWithMembersOf(t)) {
+        if (!this.checker.isTypeAssignableTo(inst, t)) continue;
         out.push(cid);
         if (out.length > SIZED_CANDS_MAX) { out.length = 0; break; }
       }
@@ -17408,6 +17411,48 @@ class Exporter {
     return out;
   }
   private sizedCandsCache = new Map<ts.Type, number[]>();
+  /** The program's classes whose instances have every member that the object type `t` requires, in the order of the classes:
+   *  an instance without one is not assignable to `t`, which the checker finds out at a hundred times the cost, for every
+   *  pair of a class and a type. */
+  private classesWithMembersOf(t: ts.Type): readonly { cid: number; inst: ts.Type }[] {
+    if (this.classMembers === undefined) {
+      const all: { cid: number; inst: ts.Type }[] = [], by = new Map<ts.__String, Set<number>>();
+      for (const [csym, cid] of this.classSymToId) {
+        if (!this.classNodeOfId.has(cid)) continue;
+        const inst = this.checker.getDeclaredTypeOfSymbol(csym);
+        for (const p of this.checker.getPropertiesOfType(inst)) {
+          let has = by.get(p.escapedName);
+          if (has === undefined) by.set(p.escapedName, has = new Set());
+          has.add(all.length);
+        }
+        all.push({ cid, inst });
+      }
+      this.classMembers = { all, by };
+    }
+    const { all, by } = this.classMembers, sets: Set<number>[] = [];
+    if (!(t.flags & ts.TypeFlags.Object)) return all;
+    for (const p of this.checker.getPropertiesOfType(t)) {
+      if (p.flags & ts.SymbolFlags.Optional) continue;
+      const has = by.get(p.escapedName);
+      // (what every object has of Object.prototype, `toString`, is no member of the class)
+      if (has === undefined) { if (this.objectMember(p.escapedName)) continue; return []; }
+      if (!this.objectMember(p.escapedName)) sets.push(has);
+    }
+    if (sets.length === 0) return all;
+    sets.sort((a, b) => a.size - b.size);
+    const first = [...sets[0]].filter((i) => sets.every((s) => s.has(i)));
+    return first.map((i) => all[i]);
+  }
+  private classMembers: { all: { cid: number; inst: ts.Type }[]; by: Map<ts.__String, Set<number>> } | undefined;
+  private objectMembers: Set<string> | undefined;
+  /** A member of the library's interface Object: the checker finds it on every object type. */
+  private objectMember(name: ts.__String): boolean {
+    if (this.objectMembers === undefined) {
+      const sym = this.checker.resolveName("Object", undefined, ts.SymbolFlags.Interface, false);
+      this.objectMembers = new Set(sym ? this.checker.getPropertiesOfType(this.checker.getDeclaredTypeOfSymbol(sym)).map((p) => p.escapedName as string) : []);
+    }
+    return this.objectMembers.has(name as string) || !(this.objectMembers.size > 0);
+  }
   /** `freezeArgs` of the program: the classes whose instances the argument of a direct `Object.freeze` call can
    *  hold, by the argument's static type; `all` for a type that names none (`any`, `unknown`, an unbound type
    *  parameter) or that the walk does not read. The analyzer keeps those classes out of the ones it compiles
@@ -17554,11 +17599,7 @@ class Exporter {
       const own = sym ? this.classSymToId.get(sym) : undefined;
       if (own !== undefined) res = t.getConstructSignatures().length === 0;   // an instance type (not `typeof C`)
       else if (t.getCallSignatures().length === 0 && t.getConstructSignatures().length === 0) {
-        for (const [csym, cid] of this.classSymToId) {
-          if (!this.classNodeOfId.has(cid)) continue;
-          const inst = this.checker.getDeclaredTypeOfSymbol(csym);
-          if (this.checker.isTypeAssignableTo(inst, t)) { res = true; break; }
-        }
+        for (const { inst } of this.classesWithMembersOf(t)) if (this.checker.isTypeAssignableTo(inst, t)) { res = true; break; }
       }
     } catch { res = false; }
     this.admitsClassCache.set(t, res);
@@ -22678,7 +22719,7 @@ function exportOne(program: ts.Program, input: string, progOut: string, labelOut
   ex.run(sf);
   const prog = ex.programJson();
   ex.printStaticSlotLog();
-  fs.writeFileSync(progOut, JSON.stringify(toWireProgram(prog)));
+  fs.writeFileSync(progOut, wireText(prog));
   fs.writeFileSync(labelOut, JSON.stringify(ex.labels, null, 2));
   const spansOut = labelOut.replace(/labels\.json$|\.json$/, "") + "sites.json";
   fs.writeFileSync(spansOut, JSON.stringify(ex.siteSpans));
@@ -22939,7 +22980,7 @@ function main() {
   const prog = ex.programJson();
   reportPhase("table");
   ex.printStaticSlotLog();
-  fs.writeFileSync(progOut ?? "program.json", JSON.stringify(toWireProgram(prog)));
+  fs.writeFileSync(progOut ?? "program.json", wireText(prog));
   fs.writeFileSync(labelOut ?? "labels.json", JSON.stringify(ex.labels, null, 2));
   const spansOut = (labelOut ?? "labels.json").replace(/labels\.json$|\.json$/, "") + "sites.json";
   fs.writeFileSync(spansOut, JSON.stringify(ex.siteSpans));
