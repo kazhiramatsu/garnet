@@ -117,7 +117,7 @@ pub fn emit_program_with_string_metrics(
 }
 
 fn builtin_needs_regexp(builtin: &str) -> bool {
-    builtin == "global.RegExp" || builtin.starts_with("regexp.")
+    builtin == "global.RegExp" || builtin == "globalobj.RegExp" || builtin.starts_with("regexp.")
 }
 
 fn builtin_needs_unicode(builtin: &str) -> bool {
@@ -1143,6 +1143,9 @@ fn emit_program_with_string_plans(
             }
             builtins.insert(b);
         }
+        if program_needs_regexp(program) {
+            builtins.insert("global.RegExp");
+        }
         if program_needs_uri_fn_values(program) {
             for b in ["global.encodeURIComponent", "global.decodeURIComponent", "global.encodeURI", "global.decodeURI"] {
                 builtins.insert(b);
@@ -1159,7 +1162,7 @@ fn emit_program_with_string_plans(
             }
         }
     }
-    emit_global_setup(&mut s, needs_fetch, needs_typed_array_globals, program_needs_uri_fn_values(program));
+    emit_global_setup(&mut s, needs_fetch, needs_typed_array_globals, program_needs_uri_fn_values(program), program_needs_regexp(program));
 
     let empty_param_facts: BTreeMap<u32, NumFact> = BTreeMap::new();
     let no_i64_fast: BTreeMap<u32, I64FuncInfo> = BTreeMap::new();
@@ -5114,8 +5117,10 @@ fn inst_never_freezes(inst: &Inst, env: &NfEnv<'_>) -> bool {
             if b == "forof.isDone" {
                 return true;
             }
-            if matches!(b, "forof.next" | "forof.skip" | "forof.open")
+            if matches!(b, "forof.next" | "forof.nextLoop" | "forof.skip" | "forof.open")
                 || b.starts_with("forof.open:")
+                || b.starts_with("forof.openLoop:")
+                || b.starts_with("forof.leave:")
                 || b.starts_with("forof.method:")
                 || b.starts_with("forof.close:")
             {
@@ -17846,7 +17851,7 @@ fn compute_callable_flow(
                         } else if matches!(
                             b,
                             "array.pop" | "array.shift"
-                                | "iter.stepWith" | "iter.stepFresh" | "forof.next"
+                                | "iter.stepWith" | "iter.stepFresh" | "forof.next" | "forof.nextLoop"
                                 | "asyncgen.next" | "asyncgen.return" | "asyncgen.throw"
                         ) {
                             if let Some(d) = dst {
@@ -17867,6 +17872,8 @@ fn compute_callable_flow(
                             || b.starts_with("iter.close:")
                             || b.starts_with("iter.method:")
                             || b.starts_with("forof.method:")
+                            || b.starts_with("forof.openLoop:")
+                            || b.starts_with("forof.leave:")
                             || b.starts_with("forof.close:"))
                         {
                             for a in args {
@@ -21985,6 +21992,16 @@ fn checked_numbers(program: &Program) -> bool {
     }
 }
 
+/// What a call puts into the array of a rest parameter. `rests`: by function, which parameter that is, the receiver counted.
+fn rest_elements(inst: &Inst, rests: &BTreeMap<u32, usize>) -> Vec<u32> {
+    let Inst::Call { callee, recv, args, .. } = inst else { return Vec::new() };
+    let from = match callee {
+        CalleeRef::Direct { func } => rests.get(&func.0).copied(),
+        CalleeRef::Set { funcs } => funcs.iter().filter_map(|g| rests.get(&g.0).copied()).min(),
+        _ => rests.values().copied().min().map(|k| k.min(usize::from(recv.is_some()))),
+    };
+    from.map_or(Vec::new(), |k| recv.iter().chain(args).skip(k).map(|a| a.0).collect())
+}
 /// What an instruction puts into an array, a Map or a dictionary.
 fn stored_elements(inst: &Inst) -> Vec<u32> {
     match inst {
@@ -22060,6 +22077,7 @@ fn expect_numbers(
     typed: &[BTreeSet<u32>],
 ) {
     let numbers: Vec<BTreeSet<u32>> = functions.iter().map(|f| f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect()).collect();
+    let rests: BTreeMap<u32, usize> = functions.iter().filter_map(|f| f.rest_param.map(|k| (f.id.0, k as usize))).collect();
     // (a parameter that is a number: its place among the arguments, the receiver first)
     let takes: BTreeMap<u32, (Vec<bool>, String)> = functions
         .iter()
@@ -22093,6 +22111,7 @@ fn expect_numbers(
             numbers: &'a BTreeSet<u32>,
             typed: &'a BTreeSet<u32>,
             takes: &'a BTreeMap<u32, (Vec<bool>, String)>,
+            rests: &'a BTreeMap<u32, usize>,
             slot: &'a dyn Fn(u32, u32, u32) -> Option<String>,
             next: &'a mut u32,
             made: &'a mut Vec<(u32, bool)>,
@@ -22112,6 +22131,14 @@ fn expect_numbers(
             fn body(&mut self, body: &mut Vec<Inst>) {
                 for mut inst in std::mem::take(body) {
                     let mut after: Option<Inst> = None;
+                    let into_rest = rest_elements(&inst, self.rests);
+                    if let Inst::Call { args, .. } = &mut inst {
+                        for a in args.iter_mut() {
+                            if into_rest.contains(&a.0) && self.other.contains(&a.0) && self.typed.contains(&a.0) {
+                                self.expect(a, "an element", body);
+                            }
+                        }
+                    }
                     match &mut inst {
                         Inst::Loop { cond_body, body, .. } => { self.body(cond_body); self.body(body); }
                         Inst::If { then_body, else_body, .. } => { self.body(then_body); self.body(else_body); }
@@ -22163,7 +22190,7 @@ fn expect_numbers(
             }
         }
         let stray: BTreeSet<u32> = other.iter().chain(capped[i].difference(&numbers[i])).copied().collect();
-        Walk { other: &other, stray: &stray, capped: &capped[i], numbers: &numbers[i], typed: &typed[i], takes: &takes, slot: &number_slot, next: &mut next, made: &mut made }.body(&mut f.body);
+        Walk { other: &other, stray: &stray, capped: &capped[i], numbers: &numbers[i], typed: &typed[i], takes: &takes, rests: &rests, slot: &number_slot, next: &mut next, made: &mut made }.body(&mut f.body);
         f.locals.extend(made.into_iter().map(|(id, number)| Local {
             id: LocalId(id),
             type_id: TypeId(0),
@@ -22280,6 +22307,7 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     const ANY: u32 = u32::MAX;
     const LITERAL: u32 = u32::MAX - 1;
     let index: BTreeMap<u32, usize> = program.functions.iter().enumerate().map(|(i, f)| (f.id.0, i)).collect();
+    let rests: BTreeMap<u32, usize> = program.functions.iter().filter_map(|f| f.rest_param.map(|k| (f.id.0, k as usize))).collect();
     let params: Vec<Vec<u32>> = program.functions.iter().map(|f| f.params.iter().map(|p| p.0).collect()).collect();
     let every = |g: usize| params[g].iter().map(move |&p| (g, p));
     // (the parameter that a caller of the value gives its argument `k`)
@@ -22798,7 +22826,8 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                 }
             };
             // (a number's local that holds something else, put into an array or a Map: what the types do not tell of)
-            if !checked && !elements.is_empty() && flat.iter().any(|inst| stored_elements(inst).iter().any(|a| other.contains(a) && numbers[i].contains(a))) {
+            let strays = |a: u32| other.contains(&a) && numbers[i].contains(&a);
+            if !checked && !elements.is_empty() && flat.iter().any(|inst| stored_elements(inst).into_iter().chain(rest_elements(inst, &rests)).any(strays)) {
                 wild.append(&mut elements);
             }
             for &inst in &flat {
@@ -34805,7 +34834,7 @@ fn global_fn_value_builtins() -> &'static [&'static str] {
     ]
 }
 
-fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_globals: bool, needs_uri_fn_values: bool) {
+fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_globals: bool, needs_uri_fn_values: bool, needs_regexp: bool) {
     fn cstr(v: &str) -> String {
         format!("{:?}", v)
     }
@@ -34863,6 +34892,7 @@ fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_global
     s.push_str("  ts_global_this_init();\n");
     s.push_str("  tsv _g = ts_global_this();\n");
     s.push_str("  ts_global_set(\"globalThis\", _g);\n");
+    s.push_str("  ts_define_data(_g, TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG), ts_new_string(\"global\", 6), 0, 0, 1);\n");
     set_const(s, "_g", "undefined", "TS_UNDEFINED");
     set_const(s, "_g", "NaN", "ts_num(0.0/0.0)");
     set_const(s, "_g", "Infinity", "ts_num(1.0/0.0)");
@@ -35175,6 +35205,11 @@ fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_global
     set_fn(s, "_Date", "UTC", "date.UTC", 7, "UTC");
     global_set_rooted(s, "Date", "_Date");
 
+    /* (before the program runs: `/x/.constructor` was Object until something had named RegExp) */
+    if needs_regexp {
+        let _ = writeln!(s, "  ts_global_set(\"RegExp\", ts_regexp_ctor_value({}));", fnval_adapter_name("global.RegExp"));
+    }
+
     s.push_str("  tsv _BigInt = ts_make_global_fn(ts_fnval_global_BigInt, 1u, \"BigInt\", 0);\n");
     root_local(s, "_BigInt");
     s.push_str("  ts_bigint_ctor_link(_BigInt);\n");
@@ -35285,6 +35320,7 @@ fn emit_global_setup(s: &mut String, needs_fetch: bool, needs_typed_array_global
 
     s.push_str("  tsv _console = ts_new_object();\n");
     root_local(s, "_console");
+    s.push_str("  ts_define_data(_console, TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG), ts_new_string(\"console\", 7), 0, 0, 1);\n");
     set_fn(s, "_console", "log", "console.log", 0, "log");
     set_fn(s, "_console", "info", "console.log", 0, "info");
     set_fn(s, "_console", "debug", "console.log", 0, "debug");
@@ -45774,6 +45810,16 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 }
                 "forof.next" => (format!("ts_forof_next({}, {}, {})", r, ctx.num(args[0].0), v(1)), false),
                 "forof.skip" => (format!("ts_forof_skip({}, {}, {})", r, ctx.num(args[0].0), v(1)), false),
+                // a loop that the runtime keeps on its list of open ones
+                _ if builtin.starts_with("forof.openLoop:") => {
+                    let rid: u32 = builtin["forof.openLoop:".len()..].parse().unwrap_or(0);
+                    (format!("ts_forof_open_loop_inline({}, {})", r, method_key_str(rid, ctx.wksym)), false)
+                }
+                "forof.nextLoop" => (format!("ts_forof_next_loop({}, {}, {})", r, ctx.num(args[0].0), v(1)), false),
+                _ if builtin.starts_with("forof.leave:") => {
+                    let last = if args.is_empty() { "TS_UNDEFINED".to_string() } else { v(0) };
+                    (format!("ts_forof_leave({}, {})", r, last), false)
+                }
                 // IteratorClose of a value's driver: nothing for an array
                 _ if builtin.starts_with("forof.close:") => {
                     let rid: u32 = builtin["forof.close:".len()..].parse().unwrap_or(0);

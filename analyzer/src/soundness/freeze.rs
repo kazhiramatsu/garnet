@@ -7771,6 +7771,7 @@ fn builtin_has_no_callback_arg(b: &str) -> bool {
                 | "class.ownStatics"
                 | "forof.open"
                 | "forof.next"
+                | "forof.nextLoop"
                 | "forof.skip"
                 | "iter.acquiredSync"
                 | "iter.stepFresh"
@@ -7780,6 +7781,8 @@ fn builtin_has_no_callback_arg(b: &str) -> bool {
         )
         || crate::emit_c::is_array_source(b)
         || b.starts_with("forof.open:")
+        || b.starts_with("forof.openLoop:")
+        || b.starts_with("forof.leave:")
         || b.starts_with("forof.method:")
         || b.starts_with("forof.close:")
         || b.starts_with("iter.acquire:")
@@ -8975,7 +8978,7 @@ fn wire_builtin<F>(
                 });
             }
         }
-        "forof.next" => {
+        "forof.next" | "forof.nextLoop" => {
             if let Some(r) = recv {
                 // Fast path: plain array source walked by index.
                 if let Some(d) = dst {
@@ -9238,7 +9241,7 @@ fn wire_builtin<F>(
                 }
             }
         }
-        _ if builtin.starts_with("forof.open:") => {
+        _ if builtin.starts_with("forof.open:") || builtin.starts_with("forof.openLoop:") => {
             if let Some(d) = dst {
                 if let Some(&src) = recv.as_ref().or(arg_nodes.first()) {
                     wire_iter_acquire(g, world, src, d, false, has_proto_mutation, fields_by_name);
@@ -9277,9 +9280,10 @@ fn wire_builtin<F>(
                 }
             }
         }
-        _ if builtin.starts_with("forof.close:") || builtin.starts_with("iter.close:") => {
+        _ if builtin.starts_with("forof.close:") || builtin.starts_with("forof.leave:") || builtin.starts_with("iter.close:") => {
             let rid_str = builtin
                 .strip_prefix("forof.close:")
+                .or_else(|| builtin.strip_prefix("forof.leave:"))
                 .or_else(|| builtin.strip_prefix("iter.close:"))
                 .unwrap_or("0");
             let rid = rid_str.parse::<u32>().unwrap_or(0);

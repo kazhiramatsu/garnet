@@ -1243,7 +1243,7 @@ interface FnCtx {
   loopStack?: string[];
   loopLabels?: (string | undefined)[]; // label of each loop on loopStack (parallel)
   /** Parallel to loopStack: a `for..of` whose iterator a jump out of it closes (lowerDynamicForOf), else undefined. */
-  loopCloses?: ({ it: number; loop: ts.Node } | undefined)[];
+  loopCloses?: (number | undefined)[];
   pendingLabel?: string;               // label to attach to the next loop entered
   hoistedFns: Set<ts.Node>;            // function decls already hoisted at prologue (Step D)
   ownThisCells?: Set<number>;          // lexical-this cells this function made (not an inherited parameter)
@@ -2400,24 +2400,6 @@ class Exporter {
         ts.isForStatement(p) || ts.isForOfStatement(p) || ts.isForInStatement(p) ||
         ts.isWhileStatement(p) || ts.isDoStatement(p)
       ) return true;
-      p = p.parent;
-    }
-    return false;
-  }
-  // True if `node` is lexically inside the try-block or catch-clause of an
-  // enclosing try/finally (within the current function). A multi-level labeled
-  // break/continue from here would cross/sit-within that finally; the structured
-  // finally path only models a single enclosing loop, so we reject those (the
-  // common multi-level case — nested loops without finally — is unaffected).
-  insideTryWithFinally(node: ts.Node): boolean {
-    let child: ts.Node = node;
-    let p: ts.Node | undefined = node.parent;
-    while (p && !isFunctionLike(p)) {
-      if (ts.isTryStatement(p) && p.finallyBlock &&
-          (child === p.tryBlock || (p.catchClause !== undefined && child === p.catchClause))) {
-        return true;
-      }
-      child = p;
       p = p.parent;
     }
     return false;
@@ -7623,12 +7605,21 @@ class Exporter {
       return ts.isCallExpression(p) && p.expression !== e && ts.isPropertyAccessExpression(p.expression) &&
         ["push", "unshift", "fill", "splice", "toSpliced", "with", "set", "add", "concat"].includes(p.expression.name.text);
     };
+    // (the array of a rest parameter holds what the call gives)
+    const restArgument = (e: ts.Expression): boolean => {
+      while (ts.isParenthesizedExpression(e.parent) || ts.isAsExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
+      const p = e.parent;
+      if (!(ts.isCallExpression(p) || ts.isNewExpression(p)) || p.expression === e) return false;
+      const last = c.getResolvedSignature(p)?.parameters.at(-1)?.valueDeclaration;
+      return last !== undefined && ts.isParameter(last) && last.dotDotDotToken !== undefined && !this.program.isSourceFileDefaultLibrary(last.getSourceFile()) &&
+        p.arguments !== undefined && p.arguments.indexOf(e) >= last.parent.parameters.filter((q) => q.name.getText() !== "this").length - 1;
+    };
     const convert = (e: ts.Expression, from: ts.Type, to: ts.Type): void => {
       if (this.looseness(to) === 2) lentView ||= (content(from) & 1) !== 0 && !this.libraryArgument(e);
       if (from === to || this.looseness(to) === 2) return;
       if (this.looseness(from) === 2) {
         if (fresh(e) || this.foreignSource(e)) return;
-        if (inserts(e) && this.onlyNumbers(to, true)) found |= 1;
+        if ((inserts(e) || restArgument(e)) && this.onlyNumbers(to, true)) found |= 1;
         found |= inside(to);
         name(to, 1);
         return;
@@ -8295,12 +8286,7 @@ class Exporter {
       if (this.isGlobalThisPropertyAccess(node, "fetch")) {
         return this.loadGlobalObjectProperty(ctx, "fetch");
       }
-      if (this.isGlobalThisPropertyAccess(node, "RegExp")) {
-        this.unsupported(node, "globalThis.RegExp as a value (not implemented)");
-        const dst = this.newLocal(ctx, "reference");
-        ctx.body.push({ kind: "Const", dst, value: { kind: "Undef" } });
-        return dst;
-      }
+      if (this.isGlobalThisPropertyAccess(node, "RegExp")) return this.loadGlobalObjectProperty(ctx, "RegExp");
       // `super.X` (READ) inside a STATIC body: resolve X starting at the parent
       // class. A getter/method runs with this=the current receiver (subclass view);
       // a data field reads the parent's container chain (super doesn't see subclass
@@ -8720,12 +8706,7 @@ class Exporter {
       if (this.isGlobalThisPropertyAccess(node, "fetch")) {
         return this.loadGlobalObjectProperty(ctx, "fetch");
       }
-      if (this.isGlobalThisPropertyAccess(node, "RegExp")) {
-        this.unsupported(node, "globalThis.RegExp as a value (not implemented)");
-        const dst = this.newLocal(ctx, "reference");
-        ctx.body.push({ kind: "Const", dst, value: { kind: "Undef" } });
-        return dst;
-      }
+      if (this.isGlobalThisPropertyAccess(node, "RegExp")) return this.loadGlobalObjectProperty(ctx, "RegExp");
       const base = this.lowerExpr(ctx, node.expression);
       // obj[symbolKey] — symbol-keyed property read (user OR well-known symbol).
       if (this.isSymbolKeyExpr(node.argumentExpression)) {
@@ -8805,11 +8786,6 @@ class Exporter {
         const dst = this.newLocal(ctx, "reference");
         ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "global.fetch", args: argLs });
         return dst;
-      }
-      if ((ts.isPropertyAccessExpression(fnx) || ts.isElementAccessExpression(fnx)) &&
-          this.isGlobalThisPropertyAccess(fnx, "RegExp")) {
-        this.unsupported(node, "globalThis.RegExp(...) (not implemented)");
-        return this.newLocal(ctx, "reference");
       }
       // C0 (property_model_redesign §3.6): real Symbols are not implemented. A call
       // to Symbol(...) / Symbol.for(...) / Symbol.keyFor(...) would otherwise lower
@@ -16404,13 +16380,18 @@ class Exporter {
   /** `for..of` over a value whose iteration protocol is a run-time question
    *  (docs/array_iterators_design.md): `forof.open` gives an array (walked by
    *  index, no iterator object) or an iterator (GetIterator); `forof.next`
-   *  returns the next element or the done marker. A jump out of the loop closes the iterator
-   *  (emitLoopExitCloses); a throw does in an untyped program only (KNOWN_GAPS.md): a try/finally
-   *  per loop entry costs more than the typed loops it would serve. */
+   *  returns the next element or the done marker. However the loop is left before its end, the iterator is closed
+   *  (IteratorClose): an iterator that is no array is on the runtime's list of open loops while the loop runs, so that a
+   *  throw closes it with no handler around the loop, and a jump closes it on its way (`forof.leave`). */
   private lowerDynamicForOf(ctx: FnCtx, init: ts.ForInitializer, statement: ts.Statement, expr: ts.Expression): void {
     const src = this.lowerExpr(ctx, expr);
     const it = this.newLocal(ctx, "reference", "forofIter");
-    ctx.body.push({ kind: "CallBuiltin", dst: it, builtin: "forof.open", recv: src, args: [] });
+    // The list is a stack of the C calls: a loop of a function that suspends is not on it, nor is one that a jump leaves
+    // through a `finally` (which runs before the close). Those run in a try whose finally closes the iterator unless the
+    // record is done (a step that ended it, or threw: `open` false across a step); so does a program without types.
+    const guarded = this.untyped || ctx.isAsync === true || ctx.isGenerator === true || this.containsTryFinally(statement);
+    const returnId = this.internName("return");
+    ctx.body.push({ kind: "CallBuiltin", dst: it, builtin: guarded ? "forof.open" : `forof.openLoop:${returnId}`, recv: src, args: [] });
     const nextMethod = this.newLocal(ctx, "reference", "forofNext");
     ctx.body.push({ kind: "CallBuiltin", dst: nextMethod, builtin: `forof.method:${this.internName("next")}`, recv: it, args: [] });
     const idx = this.newLocal(ctx, "primitive");
@@ -16421,10 +16402,6 @@ class Exporter {
     const decl = ts.isVariableDeclarationList(init) ? init.declarations[0] : undefined;
     const captureCells = decl && (init.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
       ? this.setupForOfCaptureCells(ctx, decl.name, decl) : [];
-    // An untyped program closes the iterator on every abrupt exit, a throw's included: the loop runs in a try whose
-    // finally closes it unless the record is done (a step that ended it, or threw: `open` false across a step). A typed
-    // one closes it at the jumps that leave the loop (emitLoopExitCloses), with no handler around the loop.
-    const guarded = this.untyped;
     let open = -1, yes = -1, no = -1;
     if (guarded) {
       open = this.newLocal(ctx, "primitive");
@@ -16435,13 +16412,12 @@ class Exporter {
     let condLocal = -1;
     const condBody = this.captureBody(ctx, () => {
       if (guarded) ctx.body.push({ kind: "Copy", dst: open, src: no });
-      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: "forof.next", recv: it, args: [idx, nextMethod] });
+      ctx.body.push({ kind: "CallBuiltin", dst: elem, builtin: guarded ? "forof.next" : "forof.nextLoop", recv: it, args: [idx, nextMethod] });
       const done = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "CallBuiltin", dst: done, builtin: "forof.isDone", recv: elem, args: [] });
       condLocal = this.newLocal(ctx, "primitive");
       ctx.body.push({ kind: "UnOp", dst: condLocal, op: "!", operand: done });
     });
-    const loopNode = statement.parent;
     const bodyB = this.captureLoopBody(ctx, "forof", () => {
       if (guarded) ctx.body.push({ kind: "Copy", dst: open, src: yes });
       // the index advances before user code (continue must not skip it)
@@ -16453,12 +16429,16 @@ class Exporter {
       else this.lowerAssignTarget(ctx, init as ts.Expression, elem);
       this.emitPerIterationBodyCells(ctx, statement);
       this.lowerStmt(ctx, statement);
-    }, guarded ? undefined : { it, loop: loopNode });
+    }, guarded ? undefined : it);
     for (const c of captureCells) {
       if (c.saved !== undefined) ctx.cellAccess.set(c.sym, c.saved);
       else ctx.cellAccess.delete(c.sym);
     }
-    if (!guarded) { ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB }); return; }
+    if (!guarded) {
+      ctx.body.push({ kind: "Loop", cond: condLocal, condBody, body: bodyB });
+      ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.leave:${returnId}`, recv: it, args: [elem] });
+      return;
+    }
     const threw = this.newLocal(ctx, "primitive");
     ctx.body.push({ kind: "Copy", dst: threw, src: no });
     const thrown = this.newLocal(ctx, "reference");
@@ -18582,7 +18562,7 @@ class Exporter {
   }
   // capture a loop/switch body with its kind on the loopStack so break/continue
   // inside it lower correctly.
-  captureLoopBody(ctx: FnCtx, kind: string, fn: () => void, close?: { it: number; loop: ts.Node }): any[] {
+  captureLoopBody(ctx: FnCtx, kind: string, fn: () => void, close?: number): any[] {
     if (!ctx.loopStack) ctx.loopStack = [];
     if (!ctx.loopLabels) ctx.loopLabels = [];
     if (!ctx.loopCloses) ctx.loopCloses = [];
@@ -18597,25 +18577,21 @@ class Exporter {
     ctx.loopCloses.pop();
     return body;
   }
-  /** A jump that leaves the innermost `exited` loops (a break, a continue of an outer loop, a return): IteratorClose of
-   *  each `for..of` among them whose iterator is still open (innermost first, an array's a no-op), before the jump. A loop
-   *  past a try with a finally on the way is left open: the finally runs first, which this cannot order. */
-  emitLoopExitCloses(ctx: FnCtx, jump: ts.Node, exited: number): void {
+  /** A jump that goes past the end of the innermost `exited` loops (a continue of an outer loop, a break out of two, a
+   *  return): IteratorClose of each `for..of` among them that is on the runtime's list (innermost first, an array's a
+   *  no-op), before the jump. A break out of one loop comes to what stands behind it, which closes. */
+  emitLoopExitCloses(ctx: FnCtx, exited: number): void {
     const closes = ctx.loopCloses ?? [];
     for (let i = closes.length - 1; i >= 0 && i >= closes.length - exited; i--) {
-      const c = closes[i];
-      if (c === undefined) continue;
-      if (this.tryFinallyBetween(jump, c.loop)) return;
-      ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.close:${this.internName("return")}`, recv: c.it, args: [] });
+      const it = closes[i];
+      if (it !== undefined) ctx.body.push({ kind: "CallBuiltin", dst: this.newLocal(ctx, "reference"), builtin: `forof.leave:${this.internName("return")}`, recv: it, args: [] });
     }
   }
-  /** Is a try with a finally block between a node and an enclosing one (the node in its try or catch block)? */
-  private tryFinallyBetween(node: ts.Node, outer: ts.Node): boolean {
-    let child: ts.Node = node;
-    for (let p = node.parent; p && p !== outer; child = p, p = p.parent) {
-      if (ts.isTryStatement(p) && p.finallyBlock && (child === p.tryBlock || child === p.catchClause)) return true;
-    }
-    return false;
+  /** Does a statement have a try with a finally block of this function in it? */
+  private containsTryFinally(node: ts.Node): boolean {
+    if (isFunctionLike(node)) return false;
+    if (ts.isTryStatement(node) && node.finallyBlock) return true;
+    return ts.forEachChild(node, (c) => this.containsTryFinally(c)) === true;
   }
   constBool(ctx: FnCtx, b: boolean): number {
     const dst = this.newLocal(ctx, "primitive");
@@ -18779,7 +18755,7 @@ class Exporter {
       let v: number;
       if (stmt.expression) v = this.lowerExpr(ctx, stmt.expression);
       else { v = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: v, value: { kind: "Undef" } }); }
-      this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
+      this.emitLoopExitCloses(ctx, ctx.loopCloses?.length ?? 0);
       if (ctx.dynCtor.retVal !== undefined && ctx.dynCtor.exitLoopIndex !== undefined) {
         ctx.body.push({ kind: "Copy", dst: ctx.dynCtor.retVal, src: v });
         const up = (ctx.loopStack?.length ?? 1) - 1 - ctx.dynCtor.exitLoopIndex;
@@ -18796,10 +18772,10 @@ class Exporter {
           ctx.body.push({ kind:"Await",dst:awaited,operand:src });
           src=awaited;
         }
-        this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
+        this.emitLoopExitCloses(ctx, ctx.loopCloses?.length ?? 0);
         ctx.body.push({ kind: "Return", src });
       } else {
-        this.emitLoopExitCloses(ctx, stmt, ctx.loopCloses?.length ?? 0);
+        this.emitLoopExitCloses(ctx, ctx.loopCloses?.length ?? 0);
         ctx.body.push({ kind: "Return" });
       }
     } else if (ts.isThrowStatement(stmt)) {
@@ -19138,15 +19114,8 @@ class Exporter {
           return;
         }
         if (depth >= 1) {
-          // Multi-level jump. Defer the try/finally interaction (the structured
-          // finally path models only one enclosing loop) by rejecting when inside
-          // any try-with-finally.
-          if (this.insideTryWithFinally(stmt)) {
-            this.unsupported(stmt, `labeled ${isBreak ? "break" : "continue"} '${targetLabel}' inside a try/finally (multi-level jump across/within finally not yet modeled)`);
-            return;
-          }
           if (isBreak) {
-            this.emitLoopExitCloses(ctx, stmt, depth + 1);
+            this.emitLoopExitCloses(ctx, depth);
             ctx.body.push({ kind: "Break", up: depth });
           } else {
             const targetKind = stack[stack.length - 1 - depth];
@@ -19154,7 +19123,7 @@ class Exporter {
               this.unsupported(stmt, `labeled continue '${targetLabel}' to a ${targetKind} loop (increment-skipping not yet modeled)`);
               return;
             }
-            this.emitLoopExitCloses(ctx, stmt, depth);
+            this.emitLoopExitCloses(ctx, depth);
             ctx.body.push({ kind: "Continue", up: depth });
           }
           return;
@@ -19170,22 +19139,19 @@ class Exporter {
         let depth = 1;
         while (stack[stack.length - 1 - depth] === "block") depth++;
         if (stack[stack.length - 1 - depth] === undefined) this.unsupported(stmt, "break outside any loop/switch");
-        else if (this.insideTryWithFinally(stmt)) this.unsupported(stmt, "break out of a labeled block inside a try/finally");
-        else { this.emitLoopExitCloses(ctx, stmt, depth + 1); ctx.body.push({ kind: "Break", up: depth }); }
+        else { this.emitLoopExitCloses(ctx, depth); ctx.body.push({ kind: "Break", up: depth }); }
       } else if (ctxKind === "switch" || ctxKind === "block") {
         if (isBreak) ctx.body.push({ kind: "Break" });
         else {
           let depth = 1;
           while (stack[stack.length - 1 - depth] === "switch" || stack[stack.length - 1 - depth] === "block") depth++;
           const targetKind = stack[stack.length - 1 - depth];
-          if (ctxKind === "block" && this.insideTryWithFinally(stmt)) this.unsupported(stmt, "continue out of a labeled block inside a try/finally");
-          else if (continueSafe(targetKind)) { this.emitLoopExitCloses(ctx, stmt, depth); ctx.body.push({ kind: "Continue", up: depth }); }
+          if (continueSafe(targetKind)) { this.emitLoopExitCloses(ctx, depth); ctx.body.push({ kind: "Continue", up: depth }); }
           else this.unsupported(stmt, "continue without an enclosing iteration statement");
         }
       } else if (ctxKind === "do") {
         this.unsupported(stmt, `${ts.SyntaxKind[stmt.kind]} in do-while (not yet modeled)`);
       } else if (isBreak) {
-        this.emitLoopExitCloses(ctx, stmt, 1);
         ctx.body.push({ kind: "Break" });
       } else {
         // Every supported loop advances before the user body or in condBody.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # A cast to `number` of a value of another type that flows on into a number-typed slot is a TypeError, in typed mode:
 # the slot is unboxed, the value would turn into NaN silently (docs/cast_to_number_design.md). V8 does not check casts,
-# so the conformance oracle cannot show this; used in place such a cast agrees with V8 (types/cast_lies).
+# so the conformance oracle cannot show this; undefined passes, as in V8 (docs/absent_numbers_design.md); used in place such a cast agrees with V8 (types/cast_lies).
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); fail=0
 cat > "$tmp/c.ts" <<'TS'
@@ -28,7 +28,7 @@ TypeError: A value of type object was cast to number
 6
 7
 TypeError: 'port' is typed number and holds a value of type string
-TypeError: 'port' is typed number and holds a value of type undefined
+undefined
 TypeError: A value of type string was cast to number
 TypeError: 'element' is typed number and holds a value of type string
 WANT

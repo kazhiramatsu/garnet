@@ -521,6 +521,7 @@ function invalidUrl(input: string, base?: string): TypeError {
 }
 
 export class URL {
+  get [Symbol.toStringTag](): string { return "URL"; }
   private rec: UrlRecord;
   private params: URLSearchParams | null = null;
   constructor(input: string | URL, base?: string | URL) {
@@ -704,6 +705,7 @@ function formEncode(s: string): string { return percentEncode(s, FORM_SET, true)
 
 export type URLSearchParamsInit = string | URLSearchParams | { [key: string]: string } | Iterable<[string, string]> | [string, string][];
 export class URLSearchParams {
+  get [Symbol.toStringTag](): string { return "URLSearchParams"; }
   private list: [string, string][] = [];
   private url: URL | null = null;
   constructor(init?: URLSearchParamsInit | null) {

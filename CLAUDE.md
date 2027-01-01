@@ -211,40 +211,25 @@ Rust in §315; selfhost is kept as a performance metric).
   checker's compile-time scope resolution = builtin detection is symbol-based (shadow-aware).
 
 ## Known remaining items (low priority, intentionally deferred)
-- Precision of int-specialized `+`/`-` loop variables in the rare case they straddle [2^53, 2^63]
-  (V8 uses double rounding).
-- Array.prototype monkey-patch: a replaced method (`Array.prototype.push = f`) is not seen by a typed call
-  (outside the model; replacing or deleting `Array.prototype[Symbol.iterator]` is honored: a program that
-  names it walks every array through the protocol, Session 363).
-- An array with accessor elements (`Object.defineProperty(a, 1, { get })`) in a program that does not name
-  `Array.prototype`: the generic methods read every element first (a getter runs more often than under V8,
-  `indexOf` does not stop at its find, `copyWithin` writes through an accessor it would not reach). A
-  function's `length` redefined moves to the end of its keys; `delete arguments.length` is a ReferenceError
-  (V8: true). V8 itself answers `Object.isFrozen` true for a non-extensible empty array and a sealed function,
-  whose `length` and `prototype` stay writable; garnet answers false, as the specification does (Session 364).
-- A method borrowed with a `this` of another class (`D.prototype.d.call(x)`) takes a clone whose `this.m()` calls
-  dispatch by name (Session 364, `docs/foreign_receivers_design.md`), except an async or generator method and an
-  arrow function inside the method (its `this` is a capture). An own method assigned through an `any` value
-  (`const d: any = new D(); d.y = f`) is not seen by `this.y()` in D's methods: writes through `any` are trusted,
-  where a write through a value typed as D makes the class dynamic.
+- V8 answers `Object.isFrozen` true for a non-extensible empty array and a sealed function, whose `length` and `prototype` stay
+  writable; garnet answers false for the array, as the specification does (Session 364).
 - A value typed `number` that is undefined (an absent key, an element past the end, a field that has no value yet, an argument
   that is not given) is undefined where something looks at it, through calls, fields, captures and computed keys (Sessions 381 and
   382, `docs/absent_numbers_design.md`).
 - An `any` that is no number, in a place typed number (Session 382, `docs/absent_numbers_design.md` "What an `any` gives"), is what V8
   makes of it: `n + 1` with `n: number` that holds "5" is "51". In a program of more than 2,000 functions it is a TypeError that says where
-  (an argument, a field, a result, an element), since following it cost tsc-ts +36% instructions; undefined passes there too. An explicit `x as number` with
-  nothing behind it, and a number field out of JSON, are `any` used in place and a TypeError flowing into a number slot
-  (`docs/cast_to_number_design.md`).
+  (an argument, a field, a result, an element, an index), since following it cost tsc-ts +36% instructions; undefined passes there too. An
+  explicit `x as number` with nothing behind it, and a number field out of JSON, are `any` used in place; into a number slot undefined
+  passes (null too, by a cast) and a text is a TypeError (`docs/cast_to_number_design.md`). `scripts/gate.sh nan` holds all of this against Node.
 - A declared class field without an initializer is laid out (and enumerated) at its declaration
   position, the ES2022 `useDefineForClassFields` semantics; under the legacy semantics (the
   conformance oracle transpiles at ES2020, a project with a lower target) V8 creates it at its first
   assignment, so its key order differs there (Session 354). A declaration without a value over a parent's field resets it
   (Session 377) unless the project's options say fields are assigned (`useDefineForClassFields`, a target below ES2022);
-  with no tsconfig fields are defined. The library's own classes write `declare` where they only narrow a type. A static written through `this` on a
-  subclass that has no static container of its own lands on the ancestor's container.
+  with no tsconfig fields are defined. The library's own classes write `declare` where they only narrow a type.
 - A `number` class field whose every static store is an integer is an integer slot (Session 353,
   `docs/int32_fields_design.md` "Store-proven fields"); a dynamic store of a fraction into it
-  (`(n as any).pos = 2.5`) throws a TypeError naming the field (V8 stores the fraction).
+  (`(n as any).pos = 2.5`) throws a TypeError naming the field in a large program (V8 stores the fraction; a small one follows the store).
   `TSAOT_INT_STORE_FIELDS=0` turns it off.
 - A class field declared an array whose every static store is an array is read without the array test
   in a program of closed receivers (Session 373, `docs/receiver_proofs_design.md` "Array fields"); a store
@@ -253,20 +238,13 @@ Rust in §315; selfhost is kept as a performance metric).
   `TSAOT_ARRAY_FIELDS=0` turns it off. `TSAOT_OBJECT_FIELDS=1` asks for the same of a field every store of which is
   an object (or an object or undefined): a store the compiler does not see of another value is a TypeError naming the
   field. It is not the default (Session 374: such stores were faults at the next read, and the fact is 0.04% of tsc-ts).
-- An ordinary (non-const) enum's member with a constant value is read as that constant at every
-  `E.A` / `E["A"]` site (Session 355), as TypeScript inlines const enum members: a write to the enum
-  object through `any` (`(E as any).A = 5`) is not seen by those reads, and a read before the enum's
-  module has evaluated (an import cycle) gives the constant where V8 throws. The enum object itself
-  is intact for `Object.keys(E)`, `E[0]` and a variable key. `TSAOT_ENUM_FOLD=0` keeps the loads.
-- A private name (`docs/private_names_design.md`) is one per class declaration, not per evaluation: an
-  instance of one evaluation of a class in a function passes the checks of another. An element read
-  before its initializer ran answers undefined (V8: a TypeError), and a frozen object's private field
-  cannot be written.
+- An ordinary (non-const) enum's member with a constant value is read as that constant at every `E.A` / `E["A"]` site (Session 355), as
+  TypeScript inlines const enum members: a read before the enum's module has evaluated (an import cycle) gives the constant where V8 throws.
+  A member that the program writes through `any` is read from the object. `TSAOT_ENUM_FOLD=0` keeps the loads.
 - An object made inside a shared worker's arena (`garnet:arena`, docs/arena_design.md) is frozen when the arena ends, whether a
   `publish` reaches it or not (Node's polyfill freezes what `publish` reaches); an arena's cell that refers to a mutable cell the
   worker made outside it hands that cell over unfrozen (`TSAOT_ARENA_CHECK=1` finds it).
-- `Request.signal` is the init's signal itself (Node: a fresh signal following it), and
-  `ArrayBuffer.isView` does not recognize the library's `DataView` (docs/web_fetch_api_design.md).
+- `Request.signal` is the init's signal itself (Node: a fresh signal following it; docs/web_fetch_api_design.md).
 - Web Crypto (`docs/web_crypto_design.md`) provides digests and HMAC keys only: an RSA, ECDSA or AES key
   stops at `importKey` / `generateKey` with a `NotSupportedError` (Node imports them).
 - WHATWG streams (`docs/web_streams_design.md`) are default streams only: `new ReadableStream({ type:
@@ -313,13 +291,9 @@ Rust in §315; selfhost is kept as a performance metric).
   a class field whose declared type holds heap objects and undefined only is stored in four bytes, and a store of
   another value into it (a cast, `any`, a computed key) is a TypeError that names the field where V8 stores the value.
   The heap of such a program lies at a fixed address, 32 GB at most, or the program stops at its start.
-- A function's `prototype` replaced through `Object.defineProperty(F, "prototype", { value: inst })` is not what
-  `new F()` links (`o instanceof Base` false where V8 says true; an assignment `F.prototype = inst` is honored, or
-  stops loudly in a program of closed receivers).
-- A class extending an expression, a built-in other than the Error kinds or a value, and a class whose
-  methods or static initializers capture a function's locals, is a value made at run time
-  (`docs/dynamic_classes_design.md`): nothing types its instances, they are read by key. `super()` inside an
-  arrow function is a compile-time reject there.
+- A class extending an expression, a built-in other than the Error kinds or a value, a class whose methods or static
+  initializers capture a function's locals, and a class in a function whose methods use `super` in a program that changes
+  prototypes, is a value made at run time (`docs/dynamic_classes_design.md`): nothing types its instances, they are read by key.
 - `Function.prototype.toString` answers `function name() { [native code] }` for every function (a compiled
   program keeps no source text): a library that reads a function's source sees no body. `err.stack` is the
   header and one `at <anonymous>` line, made when read. A WeakRef holds its target strongly and a
@@ -327,29 +301,21 @@ Rust in §315; selfhost is kept as a performance metric).
 - A recursion the C compiler makes a loop spins where V8 throws a RangeError, when it has an exit that is never taken
   (`if (n < 0) return 0; return f(n + 1) + 1;`); one with no exit keeps its calls and overflows (`docs/exceptions_design.md`).
   A sparse array past 2^29 elements stays sparse and a generic method over it (`indexOf`, `join`) is a RangeError
-  where V8 walks its dictionary; its own keys, values and `console.log` come from the table. `new Float64Array(2 ** 33)` is a RangeError where V8 maps it lazily. V8's cycle error
-  has the path in its message, garnet's is the first line; a cycle past 1024 levels is found up to 1024 levels late.
+  where V8 walks its dictionary; its own keys, values and `console.log` come from the table. `new Float64Array(2 ** 33)` is a RangeError where V8 maps it lazily. A cycle
+  past 1024 levels is found by `JSON.stringify` up to 1024 levels late.
 - A property name is interned for the life of the run: a program that makes unbounded distinct dynamic keys grows, and stops loudly at 1.9 G of them (64 M
   under the OS-thread workers, whose tables of names do not move).
   A dense integer-keyed plain object is a dictionary of those names (V8: elements), x35 of Node on a million keys.
-- A dead-zone read of a class binding other than `new` and `instanceof` is undefined, and the static analysis sees through an import cycle only
-  for an import that names the module's own `let` / `const` back (`docs/tdz_design.md`). `Number.prototype.valueOf` installed on a typed `Date` instance is not seen by `d.valueOf()` (a builtin receiver's method is static).
+- The static analysis of the dead zone sees through an import cycle only for an import that names the module's own `let` / `const` back
+  (`docs/tdz_design.md`).
 - A sibling class's instance behind a class type (a downcast that is wrong for a value, an override's narrower parameter, an
   array written through an alias typed with the parent) is read by name as V8 reads it (Session 382). What its field, getter or
   method answers is held to what the class's own gives: a string where the class's `n()` is a number, or a fraction where it is
   an integer, is a TypeError that names the member (V8 goes on with the value), and so is a private element, which it does not have.
-  Silent still: arithmetic on a number inside an object, an array or a function that such a field holds (`a.list[0] + 1`, the
-  sibling's `list` of strings) is NaN. The classes' types would have to be compared member by member, and every cast down a
-  hierarchy would make the numbers in a program's literals values.
-- `if (o)` with an `o` whose type is an object's and that holds `0n` by way of an `any` is true: a BigInt is a cell as an object is,
-  and to ask for it is a read of every object.
 - A class whose constructor returns a value is a dynamic class, its subclasses too (`return new Proxy(this, h)`); a private element on a Proxy `this` is a TypeError at its read.
-- A `for..in` over a Proxy does not skip a key deleted during the walk (its keys and descriptors are read at the start, V8 reads each
-  descriptor at the visit). `Array.prototype.join.call(arrayLike)` through the array library has no cycle stack (a plain array has, Session 363).
-- A typed receiver that is a Proxy (vue's reactive arrays and collections) takes its methods through
-  the traps, but a typed `for..of` over one, and a cursor `for..of` over a Proxy of a Map or Set,
-  walk a snapshot taken through the iteration protocol at loop entry (elements added during the
-  loop are not visited; an array's or a Map's are). The array species lookup (`constructor`) is not
-  modelled, and the generic read methods over a Proxy read each element behind a `has` (V8's `join`
-  and `includes` do not): a get trap's sequence differs in those details, the values agree
-  (Session 354 vue note).
+- A typed `for..of` over a Proxy whose `get` trap answers for the elements walks a snapshot taken through the iteration protocol at loop
+  entry: what the loop adds is not visited (over a Proxy without such a trap, an array or a Map it is).
+- An error's message that names an expression by its source (`p.m is not a function`, `a is not iterable`, `function '() => 1'`) names the
+  property or the value's kind alone: a compiled program keeps no source text.
+- A project with `@types/node` is checked against Node's types and lowered with lib/node's (Session 382, `docs/node_compat_design.md`): what
+  lib/node has not is refused at compile time, as it is without the package.

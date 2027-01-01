@@ -379,11 +379,19 @@ typedef struct ts_iso_full {
   uint32_t gen_slot_cap;
   uint32_t* json_dom_field_hints;
   uint32_t json_dom_field_hints_cap;
+  struct tjson_value** dom_foreign;
+  uint32_t dom_foreign_n, dom_foreign_cap;
+  struct tjson_value** dom_chars;
+  tsv dom_string_value;
+  struct tjson_value* dom_string_node;
+  int dom_string_rooted;
 
   /* ---- Exceptions, Microtasks & Event Loop ---- */
   void* handlers;
   tsv exception;
   void* handler_free;
+  void* open_loops;
+  int open_loops_n, open_loops_cap;
   tsv* unhandled;
   int unhandled_len, unhandled_cap;
   tsv* microq;
@@ -658,10 +666,20 @@ typedef struct ts_iso_full {
 #define g_gen_slot_cap (ISO()->gen_slot_cap)
 #define ts_json_dom_field_hints (ISO()->json_dom_field_hints)
 #define ts_json_dom_field_hints_cap (ISO()->json_dom_field_hints_cap)
+#define g_dom_foreign (ISO()->dom_foreign)
+#define g_dom_foreign_n (ISO()->dom_foreign_n)
+#define g_dom_foreign_cap (ISO()->dom_foreign_cap)
+#define g_dom_chars (ISO()->dom_chars)
+#define g_dom_string_value (ISO()->dom_string_value)
+#define g_dom_string_node (ISO()->dom_string_node)
+#define g_dom_string_rooted (ISO()->dom_string_rooted)
 
 #define g_handlers (*(ts_handler**)&ISO()->handlers)
 #define g_exception (ISO()->exception)
 #define g_handler_free (*(ts_handler**)&ISO()->handler_free)
+#define g_open_loops (*(open_loop**)&ISO()->open_loops)
+#define g_open_loops_n (ISO()->open_loops_n)
+#define g_open_loops_cap (ISO()->open_loops_cap)
 #define g_unhandled (ISO()->unhandled)
 #define g_unhandled_len (ISO()->unhandled_len)
 #define g_unhandled_cap (ISO()->unhandled_cap)

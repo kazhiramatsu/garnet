@@ -34,6 +34,9 @@ typedef struct {
   int ok;
 } tjparse;
 
+static void ts_fmt_num(double d, char* buf, size_t n);
+static int ts_i64_to_str(long long v, char* buf);
+
 static void* tj_xmalloc(size_t n){
   void* p = malloc(n ? n : 1);
   if (!p){ fprintf(stderr, "tsaot: json_core: out of memory\n"); abort(); }
@@ -164,8 +167,8 @@ static void tj_buf_putz(tjbuf* b, const char* s){
   tj_buf_puts(b, s, strlen(s));
 }
 
+/* (a surrogate alone as three bytes, WTF-8: it stays one in the string) */
 static void tj_put_utf8(tjbuf* b, uint32_t cp){
-  if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
   if (cp < 0x80u) tj_buf_putc(b, (char)cp);
   else if (cp < 0x800u){
     tj_buf_putc(b, (char)(0xC0u | (cp >> 6)));
@@ -277,20 +280,94 @@ static int tj_key_eq(tjson_string a, tjson_string b){
   return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
 }
 
-static void tj_object_set(tjson_value* obj, tjson_string key, tjson_value* val){
-  for (uint32_t i=0;i<obj->as.object.len;i++){
-    if (tj_key_eq(obj->as.object.members[i].key, key)){
-      tjson_free_value_arrays(obj->as.object.members[i].value);
-      obj->as.object.members[i].value = val;
-      return;
-    }
+/* The keys of a large object, by hash: an entry is a member's place + 1. */
+#define TJ_HASH_MIN 24u
+typedef struct { uint32_t mask; uint32_t at[]; } tjkeys;
+static uint32_t tj_key_hash(const char* s, uint32_t n){
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+  return h ^ (h >> 15);
+}
+static uint32_t tj_keys_find(const tjkeys* t, const tjson_member* m, const char* key, uint32_t len){
+  for (uint32_t h = tj_key_hash(key, len) & t->mask; t->at[h]; h = (h + 1u) & t->mask){
+    tjson_string k = m[t->at[h] - 1u].key;
+    if (k.len == len && memcmp(k.data, key, len) == 0) return t->at[h];
   }
-  if (obj->as.object.len == obj->as.object.cap){
+  return 0;
+}
+static void tj_keys_add(tjkeys* t, const tjson_member* m, uint32_t i){
+  uint32_t h = tj_key_hash(m[i].key.data, m[i].key.len) & t->mask;
+  while (t->at[h]) h = (h + 1u) & t->mask;
+  t->at[h] = i + 1u;
+}
+static tjkeys* tj_keys_make(const tjson_member* m, uint32_t len, uint32_t room){
+  uint32_t cap = 64u;
+  while (cap < room * 2u) cap *= 2u;
+  tjkeys* t = (tjkeys*)tj_xmalloc(sizeof(tjkeys) + sizeof(uint32_t) * (size_t)cap);
+  memset(t->at, 0, sizeof(uint32_t) * (size_t)cap);
+  t->mask = cap - 1u;
+  for (uint32_t i = 0; i < len; i++) tj_keys_add(t, m, i);
+  return t;
+}
+/* "0" to "4294967294", written as a number is: an object has those keys first, in ascending order. */
+static int tj_index_key(tjson_string k, uint32_t* out){
+  if (!k.len || k.len > 10 || (k.data[0] == '0' && k.len > 1)) return 0;
+  uint64_t v = 0;
+  for (uint32_t i = 0; i < k.len; i++){ if (k.data[i] < '0' || k.data[i] > '9') return 0; v = v * 10u + (uint64_t)(k.data[i] - '0'); }
+  if (v >= 4294967295u) return 0;
+  *out = (uint32_t)v;
+  return 1;
+}
+static int tj_member_by_index(const void* a, const void* b){
+  uint32_t x = 0, y = 0;
+  tj_index_key(((const tjson_member*)a)->key, &x); tj_index_key(((const tjson_member*)b)->key, &y);
+  return x < y ? -1 : x > y;
+}
+/* 1 when a member changed its place */
+static int tj_object_order(tjson_value* obj){
+  tjson_member* m = obj->as.object.members;
+  uint32_t n = obj->as.object.len, count = 0, last = 0, v, sorted = 1;
+  for (uint32_t i = 0; i < n; i++) if (tj_index_key(m[i].key, &v)){ if (i != count || (count && v < last)) sorted = 0; count++; last = v; }
+  if (sorted) return 0;
+  tjson_member* out = (tjson_member*)tj_xmalloc(sizeof(tjson_member) * (size_t)n);
+  uint32_t a = 0, b = count;
+  for (uint32_t i = 0; i < n; i++) if (tj_index_key(m[i].key, &v)) out[a++] = m[i]; else out[b++] = m[i];
+  qsort(out, count, sizeof *out, tj_member_by_index);
+  memcpy(m, out, sizeof(tjson_member) * (size_t)n);
+  free(out);
+  return 1;
+}
+
+/* `keys`: the table of an object under construction (its caller's), made once the object is large */
+static void tj_object_set(tjson_value* obj, tjkeys** keys, tjson_string key, tjson_value* val){
+  tjson_member* same = NULL;
+  if (*keys){
+    uint32_t at = tj_keys_find(*keys, obj->as.object.members, key.data, key.len);
+    if (at) same = &obj->as.object.members[at - 1u];
+  } else for (uint32_t i=0;i<obj->as.object.len;i++){
+    if (tj_key_eq(obj->as.object.members[i].key, key)){ same = &obj->as.object.members[i]; break; }
+  }
+  if (same){
+    tjson_free_value_arrays(same->value);
+    same->value = val;
+    return;
+  }
+  if (obj->as.object.len + 1u >= obj->as.object.cap){   /* (one more for the table) */
     uint32_t nc = obj->as.object.cap ? obj->as.object.cap * 2u : 8u;
     obj->as.object.members = (tjson_member*)tj_xrealloc(obj->as.object.members, sizeof(tjson_member) * (size_t)nc);
     obj->as.object.cap = nc;
   }
-  obj->as.object.members[obj->as.object.len++] = (tjson_member){ key, val };
+  uint32_t i = obj->as.object.len++;
+  obj->as.object.members[i] = (tjson_member){ key, val };
+  if (i + 1u < TJ_HASH_MIN) return;
+  if (!*keys || (i + 1u) * 2u > (*keys)->mask){
+    free(*keys);
+    *keys = tj_keys_make(obj->as.object.members, i + 1u, (i + 1u) * 2u);
+  } else tj_keys_add(*keys, obj->as.object.members, i);
+}
+static void tj_object_done(tjson_value* obj, tjkeys* keys){
+  if (tj_object_order(obj) && keys){ free(keys); keys = tj_keys_make(obj->as.object.members, obj->as.object.len, obj->as.object.len); }
+  if (keys) obj->as.object.members[obj->as.object.len].value = (tjson_value*)keys;
 }
 
 static int tj_number_grammar(tjparse* p, size_t* end_out){
@@ -321,12 +398,23 @@ static int tj_number_grammar(tjparse* p, size_t* end_out){
 static tjson_value* tj_number(tjparse* p){
   size_t end = p->i;
   if (!tj_number_grammar(p, &end)){ p->ok = 0; return NULL; }
+  /* an integer that a double holds needs no strtod (`-0` does) */
+  if (end - p->i <= 15 && p->s[p->i] != '-'){
+    uint64_t v = 0; size_t i = p->i;
+    while (i < end && p->s[i] >= '0' && p->s[i] <= '9') v = v * 10u + (uint64_t)(p->s[i++] - '0');
+    if (i == end){
+      p->i = end;
+      tjson_value* n = tj_new_value(p, TJSON_NUMBER);
+      n->as.number = (double)v;
+      return n;
+    }
+  }
   char saved = ((char*)p->s)[end];
   ((char*)p->s)[end] = 0;
   char* ep = NULL;
   double d = strtod(p->s + p->i, &ep);
   ((char*)p->s)[end] = saved;
-  if (ep != p->s + end || !isfinite(d)){ p->ok = 0; return NULL; }
+  if (ep != p->s + end){ p->ok = 0; return NULL; }   /* (`1e999` is Infinity) */
   p->i = end;
   tjson_value* v = tj_new_value(p, TJSON_NUMBER);
   v->as.number = d;
@@ -349,21 +437,26 @@ static tjson_value* tj_value(tjparse* p){
     tjson_value* obj = tj_new_value(p, TJSON_OBJECT);
     tj_ws(p);
     if (p->i < p->n && p->s[p->i] == '}'){ p->i++; return obj; }
+    tjkeys* keys = NULL;
     for (;;){
       tjson_string key;
       tj_ws(p);
-      if (!tj_string(p, &key)) return NULL;
+      if (!tj_string(p, &key)) break;
       tj_ws(p);
-      if (p->i >= p->n || p->s[p->i] != ':'){ p->ok = 0; return NULL; }
+      if (p->i >= p->n || p->s[p->i] != ':') break;
       p->i++;
       tjson_value* val = tj_value(p);
-      if (!p->ok) return NULL;
-      tj_object_set(obj, key, val);
+      if (!p->ok) break;
+      tj_object_set(obj, &keys, key, val);
       tj_ws(p);
       if (p->i < p->n && p->s[p->i] == ','){ p->i++; continue; }
-      if (p->i < p->n && p->s[p->i] == '}'){ p->i++; return obj; }
-      p->ok = 0; return NULL;
+      if (p->i < p->n && p->s[p->i] == '}'){ p->i++; tj_object_done(obj, keys); return obj; }
+      break;
     }
+    p->ok = 0;
+    if (obj->as.object.len) tj_object_done(obj, keys);
+    tjson_free_value_arrays(obj);   /* (the document frees only what its root holds) */
+    return NULL;
   }
   if (c == '['){
     p->i++;
@@ -372,13 +465,16 @@ static tjson_value* tj_value(tjparse* p){
     if (p->i < p->n && p->s[p->i] == ']'){ p->i++; return arr; }
     for (;;){
       tjson_value* elem = tj_value(p);
-      if (!p->ok) return NULL;
+      if (!p->ok) break;
       tj_array_push(arr, elem);
       tj_ws(p);
       if (p->i < p->n && p->s[p->i] == ','){ p->i++; continue; }
       if (p->i < p->n && p->s[p->i] == ']'){ p->i++; return arr; }
-      p->ok = 0; return NULL;
+      break;
     }
+    p->ok = 0;
+    tjson_free_value_arrays(arr);
+    return NULL;
   }
   if (c == 't' && p->i + 4 <= p->n && memcmp(p->s + p->i, "true", 4) == 0){
     p->i += 4;
@@ -443,6 +539,7 @@ static void tjson_free_value_arrays(tjson_value* v){
     free(v->as.array.items);
   } else if (v->kind == TJSON_OBJECT){
     for (uint32_t i=0;i<v->as.object.len;i++) tjson_free_value_arrays(v->as.object.members[i].value);
+    if (v->as.object.len >= TJ_HASH_MIN) free(v->as.object.members[v->as.object.len].value);   /* the table */
     free(v->as.object.members);
   }
 }
@@ -465,6 +562,12 @@ tjson_value* tjson_object_get_hint(tjson_value* obj, const char* key, uint32_t k
       if (k.len == key_len && (key_len == 0 || memcmp(k.data, key, key_len) == 0))
         return obj->as.object.members[i].value;
     }
+  }
+  if (obj->as.object.len >= TJ_HASH_MIN){
+    uint32_t at = tj_keys_find((const tjkeys*)obj->as.object.members[obj->as.object.len].value, obj->as.object.members, key, key_len);
+    if (!at) return NULL;
+    if (hint) *hint = at;
+    return obj->as.object.members[at - 1u].value;
   }
   for (uint32_t i=0;i<obj->as.object.len;i++){
     tjson_string k = obj->as.object.members[i].key;
@@ -533,6 +636,7 @@ int tjson_truthy(tjson_value* value){
     case TJSON_STRING: return value->as.string.len != 0;
     case TJSON_ARRAY:
     case TJSON_OBJECT: return 1;
+    case TJSON_FOREIGN: break;
   }
   return 0;
 }
@@ -554,6 +658,11 @@ static void tj_quote(tjbuf* b, tjson_string s){
           char tmp[7];
           snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
           tj_buf_putz(b, tmp);
+        } else if (c == 0xEDu && i + 2 < s.len && (unsigned char)s.data[i + 1] >= 0xA0u){   /* a surrogate alone */
+          char tmp[7];
+          snprintf(tmp, sizeof(tmp), "\\u%04x", 0xD000u | (((unsigned)(unsigned char)s.data[i + 1] & 0x3Fu) << 6) | ((unsigned)(unsigned char)s.data[i + 2] & 0x3Fu));
+          tj_buf_putz(b, tmp);
+          i += 2;
         } else {
           tj_buf_putc(b, (char)c);
         }
@@ -574,10 +683,9 @@ static void tj_stringify(tjbuf* b, tjson_value* v){
       double d = v->as.number;
       if (d != d || d == 1.0/0.0 || d == -1.0/0.0) tj_buf_putz(b, "null");
       else if (d == (double)(long long)d && d < 9e15 && d > -9e15){
-        snprintf(tmp, sizeof(tmp), "%lld", (long long)d);
-        tj_buf_putz(b, tmp);
+        tj_buf_puts(b, tmp, (size_t)ts_i64_to_str((long long)d, tmp));
       } else {
-        snprintf(tmp, sizeof(tmp), "%.17g", d);
+        ts_fmt_num(d, tmp, sizeof(tmp));
         tj_buf_putz(b, tmp);
       }
       break;
@@ -602,6 +710,7 @@ static void tj_stringify(tjbuf* b, tjson_value* v){
       }
       tj_buf_putc(b, '}');
       break;
+    case TJSON_FOREIGN: break;   /* (the callers' own: a foreign value is in no tree) */
   }
 }
 

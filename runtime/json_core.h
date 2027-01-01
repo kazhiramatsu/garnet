@@ -10,7 +10,8 @@ typedef enum {
   TJSON_NUMBER = 2,
   TJSON_STRING = 3,
   TJSON_ARRAY = 4,
-  TJSON_OBJECT = 5
+  TJSON_OBJECT = 5,
+  TJSON_FOREIGN = 6   /* a value from outside the tree: what a prototype gave (runtime/ts_rt.c dom_foreign) */
 } tjson_kind;
 
 typedef struct tjson_doc tjson_doc;
@@ -32,6 +33,7 @@ struct tjson_value {
   union {
     double number;
     int boolean;
+    uint64_t foreign;
     tjson_string string;
     struct {
       tjson_value** items;
@@ -39,7 +41,7 @@ struct tjson_value {
       uint32_t cap;
     } array;
     struct {
-      tjson_member* members;
+      tjson_member* members;   /* from TJ_HASH_MIN on, members[len].value is the table of the keys */
       uint32_t len;
       uint32_t cap;
     } object;

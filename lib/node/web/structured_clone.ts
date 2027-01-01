@@ -36,6 +36,7 @@ function clone(v: any, memory: Map<any, any>): any {
   if (typeof v !== "object" || v === null) return v;
   if (memory.has(v)) return memory.get(v);
   if (host.isProxy(v)) refuse("#<Object>");
+  if (Object.prototype.toString.call(v) === "[object Symbol]" && v instanceof Symbol) refuse("[object Symbol]");
   if (v instanceof Boolean || v instanceof Number || v instanceof String) { const out = Object(v.valueOf()); memory.set(v, out); return out; }
   if (typeof BigInt === "function" && Object.prototype.toString.call(v) === "[object BigInt]") { const out = Object(v.valueOf()); memory.set(v, out); return out; }
   if (v instanceof Date) { const out = new Date(v.getTime()); memory.set(v, out); return out; }

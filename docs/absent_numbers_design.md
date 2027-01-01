@@ -158,7 +158,12 @@ the compiler does with them by their type can go wrong. Session 382 went through
 - **A string's method on something else** answered the receiver (`slice`, `trim`, `repeat`), an empty string (`charAt`) or made it a
   string first (`indexOf`, `replace`), where V8 takes the value's own method or has none to call. So does garnet now
   (`str_method_of_other`): `[1, 2].slice(1)` behind the type string is the array's slice. Its `length` and a `for..of` are a TypeError.
-- **`a.length` with an `a` that is no array** was 0: a TypeError now.
+- **`a.length` with an `a` that is no array** was 0: a TypeError now. So is a number that one of the library's objects has (`size`,
+  `byteLength`, a typed array's or a function's `length`) where it is read as a double and is none (`ts_builtin_double`).
+- **A Date out of `JSON.parse` is a string**, and `created.getTime()` was NaN: the method is not a function, as in V8
+  (`cast.dateTime`). `n.toFixed(2)` on a string typed number is the same.
+- **`const [x, y] = a`** reads by index where the type is an array's. Of a value that is none V8 says that it is not iterable, garnet
+  gives undefined: open.
 - **`a + +b`** was compiled as `a - b` where a sum could be a string: the constant 1 of `x++` and what `+b` gives carried the same mark.
 
 ### Large programs

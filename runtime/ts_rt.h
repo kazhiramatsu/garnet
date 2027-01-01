@@ -6088,6 +6088,25 @@ static inline tsv ts_forof_skip(tsv it, double idx, tsv next_method){
 static inline tsv ts_forof_close(tsv it, ts_key rmk){
   return ts_is_indexed_array_fast(it) ? TS_UNDEFINED : ts_iter_close(it, rmk);
 }
+/* A `for..of` loop over such a value is on the runtime's list of open loops while it runs, unless it walks an array
+   (docs/array_iterators_design.md "A loop left by a throw"): a throw that leaves it closes its iterator. */
+tsv ts_forof_open_loop(tsv v, ts_key rmk);
+tsv ts_forof_next_loop_slow(tsv it, tsv next_method);
+tsv ts_forof_leave_loop(tsv it);
+static inline tsv ts_forof_open_loop_inline(tsv v, ts_key rmk){ return ts_forof_plain_array(v) ? v : ts_forof_open_loop(v, rmk); }
+static inline tsv ts_forof_next_loop(tsv it, double idx, tsv next_method){
+  if (ts_is_indexed_array_fast(it)){
+    uint32_t i = (uint32_t)idx;
+    if (i >= ((ts_array*)ts_obj_ptr(it))->len) return TS_ITER_DONE;
+    return ts_array_get_inline(it, i);
+  }
+  return ts_forof_next_loop_slow(it, next_method);
+}
+/* Behind the loop, with the element it had last (the done marker: the iterator ended, nothing is open), and before a jump
+   that goes further, with undefined. */
+static inline tsv ts_forof_leave(tsv it, tsv elem){
+  return ts_is_indexed_array_fast(it) || elem == TS_ITER_DONE ? TS_UNDEFINED : ts_forof_leave_loop(it);
+}
 static inline int ts_array_get_inline_try(tsv arr, int64_t i, tsv* out){
   if (TS_RT_HOT_BRANCH(ts_is_indexed_array_fast(arr))){
     ts_array* a = (ts_array*)ts_obj_ptr(arr);
@@ -6227,6 +6246,7 @@ typedef struct ts_handler {
   ts_frame_hdr* frame_top;
   struct ts_handler* prev;
   void* extbuf;
+  int open_loops;      /* the loops that were open when it was pushed (ts_forof_open_loop) */
 #ifdef TSAOT_STACK_CHECK
   uint64_t sc_act; /* the activation that pushed it (docs/stack_check_design.md) */
 #endif

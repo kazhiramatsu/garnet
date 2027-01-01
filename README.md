@@ -270,14 +270,15 @@ garnet goes by the types it is given and tests them where an `any` or a wrong ca
 says is read as Node.js reads it, except in these places, where the program stops with a `TypeError` that names the place and the value:
 
 - a string, null or another `any` that is no number, given to a `number` in a large program (more than 2,000 functions);
+- a string that `JSON.parse` gave or a cast claimed to be a `number`, where it goes into a variable, an argument or a result;
 - an object of a sibling class whose field, getter or method gives another kind of value than that of the class that the type names;
-- something that is no array behind an array's type, or no string behind `string`, when its `length` is read;
+- something else behind the type of an array, a string, a Map or another of the library's objects, when its `length`, `size` or `byteLength`
+  is read;
 - a value stored by a computed key (`o[key] = v`, `Object.assign`) that does not fit the field: a fraction where the class stores integers
   alone, something else than an array where it stores arrays alone.
 
-One case is left that says nothing: a number inside an object, an array or a function that a field of such a sibling holds (`a.list[0] + 1`,
-where the sibling's `list` is an array of strings) is `NaN`. `--untyped` takes all of these away and costs speed. Besides, a FinalizationRegistry never calls back, and `Function.prototype.toString` gives
-`[native code]`. The whole list, with the rare cases, is in
+`--untyped` takes all of these away and costs speed. Besides, a FinalizationRegistry never calls back, `Function.prototype.toString` gives
+`[native code]`, and an error's message does not quote the program's source. The whole list, with the rare cases, is in
 [CLAUDE.md](CLAUDE.md#known-remaining-items-low-priority-intentionally-deferred).
 
 ### What the messages mean
@@ -319,8 +320,9 @@ bash scripts/gate.sh local          # before a push: builds, a smoke test, the b
 scripts/gate.sh hosted wait         # after it: the result of the whole run on GitHub
 ```
 
-Every push runs 29 jobs on GitHub's macOS and Linux runners: unit tests, conformance against Node.js in several build profiles, the
-bundler and syntax suites, the real projects, the threads, the collector under stress, and the KPIs.
+Every push runs 30 jobs on GitHub's macOS and Linux runners: unit tests, conformance against Node.js in several build profiles, the
+bundler and syntax suites, the real projects, the threads, the collector under stress, a table of every way a number can be
+missing, and the KPIs.
 [`docs/agent_workflow.md`](docs/agent_workflow.md) is the contributor's handbook, [`docs/TODO.md`](docs/TODO.md) the log of
 progress. garnet was called tsaot once, which is why the environment variables (`TSAOT_*`) and some internal names still are.
 

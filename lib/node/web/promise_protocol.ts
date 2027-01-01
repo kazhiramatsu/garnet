@@ -50,8 +50,11 @@ function combine(C: any, iterable: any, perform: (cap: any, step: () => any, res
   try {
     resolveFn = C.resolve;
     if (typeof resolveFn !== "function") throw new TypeError("Promise resolve or reject function is not callable");
-    const method = iterable[Symbol.iterator];
-    if (typeof method !== "function") throw new TypeError(`${typeof iterable} is not iterable`);
+    const method = iterable === null || iterable === undefined ? undefined : iterable[Symbol.iterator];
+    if (typeof method !== "function") {
+      const shown = typeof iterable === "number" || typeof iterable === "boolean" ? `${typeof iterable} ${iterable}` : iterable === null ? "object null" : typeof iterable;
+      throw new TypeError(`${shown} is not iterable (cannot read property Symbol(Symbol.iterator))`);
+    }
     iterator = method.call(iterable);
     if (!isObject(iterator)) throw new TypeError("Result of the Symbol.iterator method is not an object");
     next = iterator.next;
