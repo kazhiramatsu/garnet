@@ -8908,15 +8908,62 @@ static char* ts_string_key_bytes_copy(tsv src, uint32_t* out_len){
 /* Fast signed-integer formatter (avoids snprintf's vfprintf machinery, which is
    the dominant cost when stringifying integer-heavy data). Writes a NUL-terminated
    decimal string and returns its length. buf must hold at least 21 bytes. */
+static const char g_two_digits[] =
+  "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+  "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+/* The eight digits of `u` (below 10^8), leading zeros too, a byte each, the first in the low byte: both halves, then the
+   pairs, then the digits are taken apart at once. */
+static inline uint64_t ts_digits8(uint32_t u){
+  uint64_t x = (uint64_t)(u / 10000u) | (uint64_t)(u % 10000u) << 32;
+  uint64_t q = ((x * 10486u) >> 20) & 0x0000007F0000007Full;
+  x = q | (x - q * 100u) << 16;
+  q = ((x * 103u) >> 10) & 0x000F000F000F000Full;
+  return q | (x - q * 10u) << 8;
+}
+static inline void ts_store8(char* out, uint64_t w){
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  w = __builtin_bswap64(w);
+#endif
+  memcpy(out, &w, 8);
+}
+static inline void ts_eight_digits(uint32_t u, char* out){ ts_store8(out, ts_digits8(u) | 0x3030303030303030ull); }
+/* The digits of `u`, no terminator; how many. Eight bytes are written from where the last eight digits begin: `out` has
+   eleven. */
+static inline uint32_t ts_u32_digits(uint32_t u, char* out){
+  uint32_t n = 0;
+  if (TS_RT_UNLIKELY(u >= 100000000u)){
+    uint32_t top = u / 100000000u;                   /* at most 42 */
+    if (top >= 10u){ memcpy(out, g_two_digits + 2u * top, 2); n = 2; } else { out[0] = (char)('0' + top); n = 1; }
+    ts_eight_digits(u - top * 100000000u, out + n);
+    return n + 8u;
+  }
+  uint64_t w = ts_digits8(u);
+  uint32_t zeros = (uint32_t)__builtin_ctzll(w | 1ull << 56) >> 3;      /* leading; of 0 seven */
+  ts_store8(out, (w | 0x3030303030303030ull) >> (8u * zeros));
+  return 8u - zeros;
+}
+static uint32_t ts_u64_digits(unsigned long long u, char* out){
+  if (TS_RT_LIKELY(u <= 0xFFFFFFFFull)) return ts_u32_digits((uint32_t)u, out);
+  unsigned long long high = u / 100000000ull;
+  uint32_t n;
+  if (TS_RT_LIKELY(high <= 0xFFFFFFFFull)) n = ts_u32_digits((uint32_t)high, out);
+  else {
+    unsigned long long top = high / 100000000ull;      /* at most 1844 */
+    n = ts_u32_digits((uint32_t)top, out);
+    ts_eight_digits((uint32_t)(high - top * 100000000ull), out + n); n += 8u;
+  }
+  ts_eight_digits((uint32_t)(u - high * 100000000ull), out + n);
+  return n + 8u;
+}
+static inline uint32_t ts_i32_to_str(int32_t v, char* out){
+  if (TS_RT_LIKELY(v >= 0)) return ts_u32_digits((uint32_t)v, out);
+  *out = '-';
+  return 1u + ts_u32_digits(0u - (uint32_t)v, out + 1);
+}
 static int ts_i64_to_str(long long v, char* buf){
-  char tmp[20];
-  int n = 0;
   int neg = v < 0;
-  unsigned long long u = TS_RT_UNLIKELY(neg) ? (unsigned long long)(-(v + 1)) + 1ull : (unsigned long long)v;
-  do { tmp[n++] = (char)('0' + (u % 10u)); u /= 10u; } while (u);
-  int len = 0;
-  if (TS_RT_UNLIKELY(neg)) buf[len++] = '-';
-  while (n) buf[len++] = tmp[--n];
+  if (TS_RT_UNLIKELY(neg)) buf[0] = '-';
+  int len = neg + (int)ts_u64_digits(neg ? 0ull - (unsigned long long)v : (unsigned long long)v, buf + neg);
   buf[len] = 0;
   return len;
 }
@@ -8977,47 +9024,59 @@ static int dtoa_shortest(double d, char* digits, int* e10){
       f = (cmp < 0 || (cmp == 0 && (s & 1) == 0)) ? s : u;
     }
   }
-  while (f % 10 == 0){ f /= 10; k++; }
-  char rev[24]; int n = 0;
-  do { rev[n++] = (char)('0' + f % 10); f /= 10; } while (f);
-  for (int i = 0; i < n; i++) digits[i] = rev[n - 1 - i];
+  /* (a short number comes with up to fifteen zeros behind it) */
+  if (f % 10u == 0){
+    f /= 10u; k++;
+    if (f % 100000000u == 0){ f /= 100000000u; k += 8; }
+    if (f % 10000u == 0){ f /= 10000u; k += 4; }
+    if (f % 100u == 0){ f /= 100u; k += 2; }
+    if (f % 10u == 0){ f /= 10u; k++; }
+  }
+  int n = (int)ts_u64_digits(f, digits);
   *e10 = k + n - 1;
   return n;
 }
-static void ts_fmt_num(double d, char* buf, size_t n){
-  if (d != d) { snprintf(buf,n,"NaN"); return; }
-  if (TS_RT_UNLIKELY(d == 1.0/0.0)) { snprintf(buf,n,"Infinity"); return; }
-  if (TS_RT_UNLIKELY(d == -1.0/0.0)) { snprintf(buf,n,"-Infinity"); return; }
+/* At most 26 characters, no terminator, in the TS_NUM_CHARS bytes at `out` (copies of a fixed size write past them); how many. */
+#define TS_NUM_CHARS 48u
+static uint32_t ts_num_to_chars(double d, char* out){
+  if (d != d){ memcpy(out, "NaN", 3); return 3; }
   /* small integers: exact decimal via fast itoa */
-  if (TS_RT_LIKELY(ts_fits_decimal_i64(d))) { ts_i64_to_str((long long)d, buf); return; }
-  char out[64];
-  int o = 0;
+  if (TS_RT_LIKELY(ts_fits_decimal_i64(d))){
+    long long v = (long long)d; uint32_t neg = v < 0;
+    if (neg) out[0] = '-';
+    return neg + ts_u64_digits(neg ? 0ull - (unsigned long long)v : (unsigned long long)v, out + neg);
+  }
+  uint32_t o = 0;
   if (d < 0){ out[o++] = '-'; d = -d; }
-  char digits[24]; int e10;
+  if (TS_RT_UNLIKELY(d == 1.0/0.0)){ memcpy(out + o, "Infinity", 8); return o + 8u; }
+  char digits[40]; int e10;                       /* (17 digits at most; the copies read past them) */
   int k = dtoa_shortest(d, digits, &e10);
   int ne = e10 + 1;                               /* n: x = 0.digits * 10^n */
-  if (k <= ne && ne <= 21){
-    for (int i = 0; i < k; i++) out[o++] = digits[i];
-    for (int i = k; i < ne; i++) out[o++] = '0';
-  } else if (0 < ne && ne <= 21){
-    for (int i = 0; i < ne; i++) out[o++] = digits[i];
-    out[o++] = '.';
-    for (int i = ne; i < k; i++) out[o++] = digits[i];
+  if (0 < ne && ne <= 21){
+    if (k <= ne){
+      memset(out + o, '0', 21); memcpy(out + o, digits, (size_t)k); o += (uint32_t)ne;
+    } else {
+      memcpy(out + o, digits, 17); out[o + (uint32_t)ne] = '.';
+      memcpy(out + o + ne + 1, digits + ne, 17); o += (uint32_t)k + 1u;
+    }
   } else if (-6 < ne && ne <= 0){
     out[o++] = '0'; out[o++] = '.';
     for (int i = 0; i < -ne; i++) out[o++] = '0';
-    for (int i = 0; i < k; i++) out[o++] = digits[i];
+    memcpy(out + o, digits, 17); o += (uint32_t)k;
   } else {
     out[o++] = digits[0];
-    if (k > 1){ out[o++] = '.'; for (int i = 1; i < k; i++) out[o++] = digits[i]; }
+    if (k > 1){ out[o++] = '.'; memcpy(out + o, digits + 1, 17); o += (uint32_t)(k - 1); }
     out[o++] = 'e';
     int x = ne - 1;
     out[o++] = x < 0 ? '-' : '+';
-    char eb[8]; int el = snprintf(eb, sizeof eb, "%d", x < 0 ? -x : x);
-    for (int i = 0; i < el; i++) out[o++] = eb[i];
+    o += ts_u32_digits((uint32_t)(x < 0 ? -x : x), out + o);
   }
-  out[o] = 0;
-  snprintf(buf, n, "%s", out);
+  return o;
+}
+static void ts_fmt_num(double d, char* buf, size_t n){
+  char out[TS_NUM_CHARS]; uint32_t k = ts_num_to_chars(d, out);
+  if (k >= n) k = (uint32_t)n - 1u;
+  memcpy(buf, out, k); buf[k] = 0;
 }
 
 /* ---------------- Symbol (symbol_design.md) ---------------- */
@@ -9270,13 +9329,17 @@ void ts_set_valueof_key(ts_key key){
   g_valueof_key = key;
 }
 static uint32_t g_tojson_key = 0;
+/* `toJSON` is a name of this program: of its text, or of a key it made (field_name_note). Until then no object can have
+   the method, and JSON.stringify asks none (the runtime does not intern the name itself). */
+static int g_tojson_named = 0;
+static uint32_t g_tojson_field = 0;
 void ts_set_tojson_key(ts_key key){
 #if TS_ISO_MODE
   if (g_is_worker) return;
 #endif
   g_tojson_key = key;
+  (void)ts_intern_field("toJSON", 6);
 }
-static uint32_t g_tojson_field = 0;
 /* object-literal の valueOf/toString は FIELD キー（ts_intern_field）の
    データプロパティとして格納される。クラス vtable / ビルトイン prototype が使う
    METHOD キー（g_valueof_key/g_tostring_key）とは別空間。初回 ToPrimitive 時に解決。 */
@@ -9285,7 +9348,6 @@ static int g_prim_field_ready = 0;
 static void ts_prim_field_init_once(void){
   g_valueof_field  = ts_intern_field("valueOf", 7);
   g_tostring_field = ts_intern_field("toString", 8);
-  g_tojson_field   = ts_intern_field("toJSON", 6);
   g_prim_field_ready = 1;
 }
 static void ts_prim_field_init(void){
@@ -18145,7 +18207,8 @@ static inline int ts_key_is_enumerable_field(ts_key k){
 /* A property can be named `hasOwnProperty`: set where the name becomes a key, which a program does that puts one into an object by
    its data (JSON.parse, `o[k] = v`). Until then `o.hasOwnProperty(k)` is Object.prototype's (`ts_has_own_called`). */
 static int g_has_own_named = 0;
-static inline void field_name_note(const char* name, uint32_t len){
+static inline void field_name_note(const char* name, uint32_t len, uint32_t id){
+  if (TS_RT_UNLIKELY(len == 6 && !memcmp(name, "toJSON", 6))){ g_tojson_field = id; __atomic_store_n(&g_tojson_named, 1, __ATOMIC_RELEASE); }
   if (TS_RT_UNLIKELY(len == 14 && !memcmp(name, "hasOwnProperty", 14))) g_has_own_named = 1;
 }
 void ts_init_fields(const char* const* names, const uint32_t* lens, uint32_t count){
@@ -18166,7 +18229,7 @@ void ts_init_fields(const char* const* names, const uint32_t* lens, uint32_t cou
     g_field_names[i] = names[i];
     g_field_lens[i] = lens ? lens[i] : (uint32_t)strlen(names[i]);
     g_field_hidden[i] = (uint8_t)field_name_is_internal(g_field_names[i], g_field_lens[i]);
-    field_name_note(g_field_names[i], g_field_lens[i]);
+    field_name_note(g_field_names[i], g_field_lens[i], i);
   }
   __atomic_store_n(&g_field_count, count, __ATOMIC_RELEASE);
   field_index_reserve_locked(count + 1u);
@@ -18182,7 +18245,7 @@ void ts_init_fields(const char* const* names, const uint32_t* lens, uint32_t cou
     g_field_names[i] = names[i];
     g_field_lens[i] = lens ? lens[i] : (uint32_t)strlen(names[i]);
     g_field_hidden[i] = (uint8_t)field_name_is_internal(g_field_names[i], g_field_lens[i]);
-    field_name_note(g_field_names[i], g_field_lens[i]);
+    field_name_note(g_field_names[i], g_field_lens[i], i);
   }
   g_field_count = count;
   /* build the hash index over the compile-time field table (fresh: this runs once
@@ -18301,7 +18364,7 @@ uint32_t ts_intern_field(const char* name, uint32_t len){
   char* copy = (char*)malloc(len + 1u); memcpy(copy, name, len); copy[len] = 0;
   g_field_names[id] = copy;
   g_field_lens[id] = len;
-  field_name_note(name, len);
+  field_name_note(name, len, id);
   if (g_field_hidden) g_field_hidden[id] = (uint8_t)field_name_is_internal(name, len);
   __atomic_store_n(&g_field_count, id + 1u, __ATOMIC_RELEASE);
   field_index_put_locked(id);
@@ -18332,7 +18395,7 @@ uint32_t ts_intern_field(const char* name, uint32_t len){
   char* copy=malloc(len+1); memcpy(copy,name,len); copy[len]=0;
   g_field_names[id]=copy;
   g_field_lens[id]=len;
-  field_name_note(name, len);
+  field_name_note(name, len, id);
   if (g_field_hidden) g_field_hidden[id] = (uint8_t)field_name_is_internal(name, len);
   g_field_count = id + 1;
   field_index_put(id);
@@ -19026,21 +19089,9 @@ tsv ts_object_from_entries(tsv entries){
 }
 
 /* ---------------- JSON ---------------- */
-/* growable byte buffer for stringify */
-/* The objects and arrays open on the way from the value being stringified
-   down to the current one, each frame's rooted slot (the collector keeps it
-   current): the cycle test. Frames live on the C stack, so a throw that
-   leaves a stringify call leaves nothing behind. */
-typedef struct json_path { tsv* slot; struct json_path* up; uint64_t at; } json_path;
-/* Where a value stands in its holder: a property's key, or the index of an element (the cycle error names both). */
-#define TS_JSON_AT_INDEX(i) (((uint64_t)1 << 32) | (uint32_t)(i))
-/* JSON.stringify's replacer: `fn` a function called as fn.call(holder, key, value) at the root
-   (holder {"": value}) and at every property and element after toJSON, its result serialized;
-   `allow` an array of property names, the properties every object serializes, in that order
-   (arrays are not filtered). Either is undefined when absent; `rep` is NULL without a replacer. */
-typedef struct json_replacer { tsv fn; tsv allow; tsv root_holder; } json_replacer;
-typedef struct { char* p; size_t len, cap; int heap; int nonascii; json_path* path; json_replacer* rep; uint64_t at; char small[256]; } jbuf;
-static void jb_init(jbuf* b){ b->p=b->small; b->len=0; b->cap=sizeof(b->small); b->heap=0; b->nonascii=0; b->path=NULL; b->rep=NULL; b->at=0; }
+/* a growable buffer of UTF-8 bytes */
+typedef struct { char* p; size_t len, cap; int heap; char small[256]; } jbuf;
+static void jb_init(jbuf* b){ b->p=b->small; b->len=0; b->cap=sizeof(b->small); b->heap=0; }
 static void jb_grow(jbuf* b, size_t need){
   size_t nc=b->cap;
   while(need>nc) nc*=2;
@@ -19052,14 +19103,8 @@ static void jb_free(jbuf* b){ if(b->heap) free(b->p); }
 static void jb_putc(jbuf* b, char c){ if(b->len+1>b->cap) jb_grow(b,b->len+1); b->p[b->len++]=c; }
 static void jb_puts(jbuf* b, const char* s, size_t n){ if(b->len+n>b->cap) jb_grow(b,b->len+n); memcpy(b->p+b->len,s,n); b->len+=n; }
 static void jb_putz(jbuf* b, const char* s){ jb_puts(b,s,strlen(s)); }
-static void jb_put_u_escape(jbuf* b, uint32_t cp){
-  char tmp[8];
-  snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)(cp & 0xFFFFu));
-  jb_putz(b, tmp);
-}
 static void jb_put_utf8_cp(jbuf* b, uint32_t cp){
   if (cp > 0x10FFFFu || ts_is_surrogate_code_unit(cp)) cp = 0xFFFDu;
-  if (cp >= 0x80u) b->nonascii = 1;
   char tmp[4]; size_t n=0;
   if (cp < 0x80u) tmp[n++]=(char)cp;
   else if (cp < 0x800u){ tmp[n++]=(char)(0xC0u | (cp >> 6)); tmp[n++]=(char)(0x80u | (cp & 0x3Fu)); }
@@ -19077,577 +19122,6 @@ static uint32_t ts_str_cp_at_view(ts_strview s, uint32_t* i){
     }
   }
   return cp;
-}
-
-static void json_put_quoted_cp(jbuf* b, uint32_t c){
-  switch(c){
-    case '"': jb_putz(b,"\\\""); break;
-    case '\\': jb_putz(b,"\\\\"); break;
-    case '\n': jb_putz(b,"\\n"); break;
-    case '\r': jb_putz(b,"\\r"); break;
-    case '\t': jb_putz(b,"\\t"); break;
-    case '\b': jb_putz(b,"\\b"); break;
-    case '\f': jb_putz(b,"\\f"); break;
-    default:
-      if (c < 0x20u || ts_is_surrogate_code_unit(c)) jb_put_u_escape(b, c);
-      else jb_put_utf8_cp(b,c);
-  }
-}
-/* True when every byte can be emitted verbatim inside JSON quotes: printable
-   ASCII that is neither '"' nor '\\'. Lets the common case (identifiers, plain
-   text) bypass the per-codepoint decode + escape switch and bulk-copy instead. */
-static inline int json_bytes_clean_ascii(const char* d, uint32_t len){
-  for (uint32_t i=0;i<len;i++){
-    unsigned char c=(unsigned char)d[i];
-    if (c < 0x20u || c=='"' || c=='\\' || c>=0x80u) return 0;
-  }
-  return 1;
-}
-static void json_quote(jbuf* b, ts_strview s){
-  char short_data[TS_SHORTSTR_MAX];
-  const char* data = ts_str_view_data(&s, short_data);
-  /* Fast path: 1-byte storage with no chars needing escaping -> bulk copy. */
-  if (!(s.flags & TS_STR_FLAG_UTF16) && json_bytes_clean_ascii(data, s.len)){
-    if (b->len + s.len + 2 > b->cap) jb_grow(b, b->len + s.len + 2);
-    b->p[b->len++]='"';
-    memcpy(b->p + b->len, data, s.len); b->len += s.len;
-    b->p[b->len++]='"';
-    return;
-  }
-  jb_putc(b,'"');
-  for (uint32_t i=0;i<s.len;i++){
-    uint32_t c=ts_str_cp_at_view(s, &i);
-    json_put_quoted_cp(b, c);
-  }
-  jb_putc(b,'"');
-}
-static void json_quote_key_bytes(jbuf* b, const char* name, uint32_t len){
-  /* Fast path: plain ASCII key -> bulk copy (object keys are usually identifiers). */
-  if (json_bytes_clean_ascii(name, len)){
-    if (b->len + len + 2 > b->cap) jb_grow(b, b->len + len + 2);
-    b->p[b->len++]='"';
-    memcpy(b->p + b->len, name, len); b->len += len;
-    b->p[b->len++]='"';
-    return;
-  }
-  jb_putc(b,'"');
-  const unsigned char* p = (const unsigned char*)name;
-  for(uint32_t i=0;i<len;){
-    uint32_t c = utf8_next_cp_allow_surrogate(p, len, &i);
-    json_put_quoted_cp(b, c);
-  }
-  jb_putc(b,'"');
-}
-
-static void json_num(jbuf* b, double d){
-  if (d!=d || d==1.0/0.0 || d==-1.0/0.0){ jb_putz(b,"null"); return; } /* NaN/Inf -> null */
-  /* Fast path: integers (the common case) go straight into the buffer via itoa,
-     skipping the temp-buffer + strlen round trip. */
-  if (ts_fits_decimal_i64(d)){
-    if (b->len + 21 > b->cap) jb_grow(b, b->len + 21);
-    b->len += (size_t)ts_i64_to_str((long long)d, b->p + b->len);
-    return;
-  }
-  char nb[40];
-  ts_fmt_num(d, nb, sizeof nb);
-  jb_putz(b, nb);
-}
-double ts_json_num_len(double d){
-  if (d!=d || d==1.0/0.0 || d==-1.0/0.0) return 4.0; /* null */
-  if (ts_fits_decimal_i64(d)) {
-    long long x = (long long)d;
-    if (x >= 0 && x < 1000000LL) {
-      if (x < 10) return 1.0;
-      if (x < 100) return 2.0;
-      if (x < 1000) return 3.0;
-      if (x < 10000) return 4.0;
-      if (x < 100000) return 5.0;
-      return 6.0;
-    }
-    int n = x < 0 ? 1 : 0;
-    unsigned long long u = x < 0 ? (unsigned long long)(-x) : (unsigned long long)x;
-    do { n++; u /= 10u; } while (u != 0);
-    return (double)n;
-  }
-  char nb[40];
-  ts_fmt_num(d, nb, sizeof nb);
-  return (double)strlen(nb);
-}
-static double json_quoted_view_len(ts_strview s){
-  double n = 2.0; /* quotes */
-  for (uint32_t i=0;i<s.len;i++){
-    uint32_t c=ts_str_cp_at_view(s, &i);
-    switch(c){
-      case '"': case '\\': case '\n': case '\r': case '\t': case '\b': case '\f':
-        n += 2.0; break;
-      default:
-        n += (c < 0x20u || ts_is_surrogate_code_unit(c)) ? 6.0 : (c > 0xFFFFu ? 2.0 : 1.0);
-    }
-  }
-  return n;
-}
-double ts_json_string_len_fast(tsv v){
-  return json_quoted_view_len(ts_str_view_typed(v));
-}
-double ts_json_string_len(tsv v){
-  if (!ts_is_str(v)) return ts_json_stringify_len(v);
-  return ts_json_string_len_fast(v);
-}
-
-/* Pretty-printing: `indent` is the per-level indent unit (e.g. "  "); NULL or ""
-   means compact. jb_indent emits a newline + depth copies of the unit and is a
-   no-op in compact mode — so compact output stays byte-identical. */
-static void jb_indent(jbuf* b, const char* indent, int depth){
-  if (!indent || !*indent) return;
-  jb_putc(b,'\n');
-  for (int i=0;i<depth;i++) jb_putz(b, indent);
-}
-static int json_stringify_val(jbuf* b, tsv v, int depth, const char* indent);
-static int json_is_raw(tsv v);
-/* SerializeJSONProperty step 2: if `v` is an object with a callable `toJSON`,
-   replace it with `v.toJSON(key)`. Applied once at each property/element/top
-   site (not inside json_stringify_val) so the omit decision for objects/maps
-   sees the post-toJSON value and toJSON receives the property key. */
-static tsv json_apply_tojson(tsv v, const char* key, uint32_t keylen){
-  if (!ts_is_obj(v)) return v;
-  ts_prim_field_init();
-  tsv tj = ts_prim_method(v, g_tojson_field, g_tojson_key);
-  if (!ts_is_callable(tj)){
-    /* a Date (the object carrying the time value at the reserved field) serializes as its
-       Date.prototype.toJSON would: the ISO string, null when invalid */
-    static ts_key k_date_ms;
-#if TS_ISO_MODE
-    ts_key kd = ts_cached_key_at(&k_date_ms, "__date_ms", 9, 0u);
-#else
-    if (!k_date_ms) k_date_ms = ts_intern_field("__date_ms", 9);
-    ts_key kd = k_date_ms;
-#endif
-    if (((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_OBJECT && ts_has_own(v, kd)){
-      tsv ms = ts_get(v, kd);
-      return ts_date_to_json(ts_is_num(ms) ? ts_to_num(ms) : NAN);
-    }
-    return v;
-  }
-  ts_gc_root(&v); ts_gc_root(&tj);
-  tsv ks = ts_new_string(key ? key : "", key ? keylen : 0);
-  ts_gc_root(&ks);
-  tsv args[2] = { v, ks };
-  tsv r = ts_call_method(tj, args, 2);   /* this = v, arg0 = key (dropped for an arrow or a plain function value) */
-  ts_gc_unroot(3);
-  return r;
-}
-/* SerializeJSONProperty step 3: the replacer function on (holder, key, value), after toJSON. */
-static tsv json_apply_replacer(jbuf* b, tsv holder, const char* key, uint32_t keylen, tsv val){
-  if (!b->rep || ts_is_undef(b->rep->fn)) return val;
-  ts_gc_root(&holder); ts_gc_root(&val);
-  tsv ks = ts_new_string(key, keylen);
-  ts_gc_root(&ks);
-  tsv args[3] = { holder, ks, val };
-  tsv r = ts_call_method(b->rep->fn, args, 3);   /* this = holder, arg0 = key, arg1 = value (the receiver dropped for an arrow) */
-  ts_gc_unroot(3);
-  return r;
-}
-/* object-property callback for JSON.stringify (routes struct fields + prop map). */
-typedef struct { jbuf* b; int depth; int first; tsv recv; const char* indent; } json_obj_ctx;
-static int json_emit_obj_prop(jbuf* b, tsv recv, uint32_t key, tsv val, int depth, const char* indent, int* first){
-  val = enum_resolve_value(recv, val);                     /* accessor -> getter */
-  const char* n=ts_field_name(key);
-  if (!n) return 0;
-  val = json_apply_tojson(val, n, ts_field_name_len(key)); /* toJSON before omit */
-  val = json_apply_replacer(b, recv, n, ts_field_name_len(key), val);
-  if (ts_is_undef(val)||ts_is_func(val)||ts_is_symbol(val)) return 0;          /* omit in objects */
-  ts_gc_root(&val);
-  if (!*first) jb_putc(b,','); *first=0;
-  jb_indent(b, indent, depth+1);
-  json_quote_key_bytes(b, n, ts_field_name_len(key)); jb_putc(b,':');
-  if (indent && *indent) jb_putc(b,' ');
-  b->at = key;
-  json_stringify_val(b, val, depth+1, indent);
-  ts_gc_unroot(1);
-  return 1;
-}
-static void cb_json_obj_prop(uint32_t key, tsv val, void* ud){
-  json_obj_ctx* c=(json_obj_ctx*)ud;
-  json_emit_obj_prop(c->b, c->recv, key, val, c->depth, c->indent, &c->first);
-}
-/* Can the map be written in its own order, after the struct's fields? Not with an integer key (they come first, the
-   struct's fields after them) nor with an accessor (a getter can change the map: the walk is over its keys). Asked before
-   anything is written: a toJSON or a getter must not run twice. */
-static int json_map_direct_ok(tsv obj){
-  ts_object* o=ts_ptr(obj);
-  for (uint32_t i=0;i<obj_map(o)->len;i++){
-    uint32_t idx;
-    if (obj_flags_at(o, i) & TS_PROP_ACCESSOR) return 0;
-    if (prop_enum_data_at(o, i) && prop_key_is_array_index(obj_key_at(o, i), &idx)) return 0;
-  }
-  return 1;
-}
-static void json_emit_prop_map_direct(jbuf* b, tsv obj, int depth, const char* indent, int* first){
-  ts_object* o;
-  for (uint32_t i=0;;i++){
-    o=ts_ptr(obj);
-    if (i>=obj_map(o)->len) break;
-    if (!prop_enum_data_at(o, i)) continue;
-    uint32_t k=obj_key_at(o, i);
-    tsv val=(obj_val_read(o, i));
-    json_emit_obj_prop(b, obj, k, val, depth, indent, first);
-  }
-}
-
-/* Open an object or array: a value already open on the path is a cycle (json_throw_cycle); past a depth the
-   C stack cannot take, V8's RangeError for a stack overflow. Below 1024 levels every value
-   is looked up on the path, as V8 does; deeper, every 1024th, or a chain of a million links costs
-   half a million million steps: a cycle that long is found up to 1024 levels late. */
-#define TS_JSON_MAX_DEPTH 2000000
-typedef struct { const json_path* at; const void* p; uint32_t level; } json_step;
-static int json_step_cmp(const void* a, const void* b){
-  const json_step* x = (const json_step*)a; const json_step* y = (const json_step*)b;
-  return x->p != y->p ? (x->p < y->p ? -1 : 1) : x->level < y->level ? -1 : x->level > y->level;
-}
-static void json_cycle_step(jbuf* t, const char* lead, uint64_t at){
-  jb_putz(t, lead);
-  if (at >> 32){ char n[24]; snprintf(n, sizeof n, "index %u", (uint32_t)at); jb_putz(t, n); return; }
-  const char* name = ts_field_name((uint32_t)at); uint32_t len = ts_field_name_len((uint32_t)at);
-  if (!len){ jb_putz(t, "<anonymous>"); return; }
-  jb_putz(t, "property '"); jb_puts(t, name, len); jb_putc(t, '\'');
-}
-static void json_cycle_object(jbuf* t, tsv v){
-  jb_putz(t, "object with constructor '");
-  jb_putz(t, g_has_proxies && ts_is_proxy(v) ? "Object" : ts_obj_ctor_name_for_message(v));
-  jb_putz(t, "'");
-}
-/* V8's message: the object the cycle starts at, the first two steps and the last one, the step that closes it.
-   `last`, which stands on the path already, is the newest step; a cycle found late has gone around, and its first
-   repeated object is the one the message is about. */
-static TS_RT_COLD_CALL void json_throw_cycle(jbuf* b, const json_path* last){
-  uint32_t n = 0;
-  for (const json_path* q = last; q; q = q->up) n++;
-  json_step* steps = (json_step*)malloc(2u * (size_t)n * sizeof(json_step));
-  json_step* sorted = steps + n;
-  uint32_t i = n;
-  for (const json_path* q = last; q; q = q->up){ i--; steps[i].at = q; steps[i].p = ts_ptr(*q->slot); steps[i].level = i; }
-  memcpy(sorted, steps, n * sizeof(json_step));
-  qsort(sorted, n, sizeof(json_step), json_step_cmp);
-  uint32_t start = 0, close = n - 1;
-  for (i = 1; i < n; i++)
-    if (sorted[i].p == sorted[i - 1].p && sorted[i].level <= close){ close = sorted[i].level; start = sorted[i - 1].level; }
-  jbuf t; jb_init(&t);
-  jb_putz(&t, "Converting circular structure to JSON\n    --> starting at ");
-  json_cycle_object(&t, *steps[start].at->slot);
-  for (i = start + 1; i < close; i++){
-    if (i == start + 3 && i + 1 < close){ jb_putz(&t, "\n    |     ..."); i = close - 1; }
-    json_cycle_step(&t, "\n    |     ", steps[i].at->at);
-    jb_putz(&t, " -> ");
-    json_cycle_object(&t, *steps[i].at->slot);
-  }
-  json_cycle_step(&t, "\n    --- ", steps[close].at->at);
-  jb_putz(&t, " closes the circle");
-  free(steps);
-  tsv message = ts_new_string(t.p, (uint32_t)t.len);
-  jb_free(&t); jb_free(b);
-  ts_throw(ts_new_error(TS_ERR_TYPE, message));
-}
-static void json_enter(jbuf* b, json_path* node, tsv* slot, int depth){
-  if (depth > TS_JSON_MAX_DEPTH) ts_throw_range_error_msg("Maximum call stack size exceeded");
-  node->slot = slot; node->up = b->path; node->at = b->at;
-  if (depth < 1024 || (depth & 1023) == 0){
-    void* p = ts_ptr(*slot);
-    for (json_path* q = b->path; q; q = q->up)
-      if (TS_RT_UNLIKELY(ts_ptr(*q->slot) == p)) json_throw_cycle(b, node);
-  }
-  b->path = node;
-}
-static inline void json_leave(jbuf* b, json_path* node){ b->path = node->up; }
-static tsv wrapper_value(tsv v);
-static int json_stringify_val(jbuf* b, tsv v, int depth, const char* indent){
-  /* top-level toJSON (key ""): children get toJSON applied by their property /
-     element / map emitters, so depth>0 never re-applies it to the same value. */
-  if (depth == 0 && ts_is_obj(v)) v = json_apply_tojson(v, "", 0);
-  if (depth == 0 && b->rep) v = json_apply_replacer(b, b->rep->root_holder, "", 0, v);
-  /* a Number, String or Boolean object becomes its value after toJSON and the replacer, which see the object
-     (SerializeJSONProperty step 4: the root's was unwrapped first, so a replacer saw 3 for `new Number(3)`) */
-  if (TS_RT_UNLIKELY(g_has_wrappers)){ tsv w = wrapper_value(v); if (w != TS_UNDEFINED && !ts_is_symbol(w)) v = w; }
-  if (ts_is_undef(v) || ts_is_func(v)) return 0;          /* caller decides null vs omit */
-  if (ts_is_null(v)){ jb_putz(b,"null"); return 1; }
-  if (ts_is_bool(v)){ jb_putz(b,(v&1)?"true":"false"); return 1; }
-  if (ts_is_num(v)){ json_num(b, ts_to_num(v)); return 1; }
-  if (ts_is_bigint(v)) ts_throw_type_error_msg("Do not know how to serialize a BigInt");
-  if (ts_is_str(v)){ json_quote(b, ts_str_view_typed(v)); return 1; }
-  if (ts_is_symbol(v)) return 0;
-  if (TS_RT_UNLIKELY(json_is_raw(v))){
-    tsv text = ts_get(v, ts_intern_field("rawJSON", 7));
-    uint32_t n = 0; char* bytes = ts_string_utf8_copy(text, &n);
-    jb_puts(b, bytes, n);
-    free(bytes);
-    return 1;
-  }
-  if (ts_is_array(v)){
-    ts_gc_root(&v);
-    json_path node; json_enter(b, &node, &v, depth);
-    ts_array* a=ts_obj_ptr(v); uint32_t len=a->len; jb_putc(b,'[');
-    for (uint32_t i=0;i<len;i++){ a=ts_obj_ptr(v); if(i) jb_putc(b,',');
-      jb_indent(b, indent, depth+1);
-      tsv elem = ts_array_get(v, i);
-      if (ts_is_obj(elem) || b->rep){
-        char ib[24]; int il=snprintf(ib,sizeof ib,"%u",i);
-        if (ts_is_obj(elem)) elem=json_apply_tojson(elem, ib, (uint32_t)il);
-        elem = json_apply_replacer(b, v, ib, (uint32_t)il, elem);
-      }
-      b->at = TS_JSON_AT_INDEX(i);
-      if (!json_stringify_val(b, elem, depth+1, indent)) jb_putz(b,"null"); /* holes/undef -> null */ }
-    if (len) jb_indent(b, indent, depth);
-    json_leave(b, &node);
-    jb_putc(b,']'); ts_gc_unroot(1); return 1;
-  }
-  if (b->rep && !ts_is_undef(b->rep->allow) && ts_is_obj(v)){   /* an array replacer: its names, in its order */
-    jb_putc(b,'{');
-    ts_gc_root(&v);
-    json_path node; json_enter(b, &node, &v, depth);
-    int first=1;
-    for (uint32_t i=0;;i++){
-      ts_array* al=ts_ptr(b->rep->allow);
-      if (i>=al->len) break;
-      tsv name = ts_array_get(b->rep->allow, i);
-      uint32_t key = ts_intern_view(ts_str_view_typed(name));
-      tsv val = ts_get(v, key);
-      json_emit_obj_prop(b, v, key, val, depth, indent, &first);
-    }
-    json_leave(b, &node);
-    ts_gc_unroot(1);
-    if (!first) jb_indent(b, indent, depth);
-    jb_putc(b,'}'); return 1;
-  }
-  if (g_has_proxies && ts_is_proxy(v) && ts_array_is_array(v)){   /* a Proxy around an array: an array, its elements through the traps */
-    ts_gc_root(&v);
-    json_path node; json_enter(b, &node, &v, depth);
-    uint32_t len = (uint32_t)arrlike_len(v); jb_putc(b,'[');
-    for (uint32_t i=0;i<len;i++){ if(i) jb_putc(b,',');
-      jb_indent(b, indent, depth+1);
-      tsv elem = arrlike_get(v, (double)i);
-      if (ts_is_obj(elem) || b->rep){
-        char ib[24]; int il=snprintf(ib,sizeof ib,"%u",i);
-        if (ts_is_obj(elem)) elem=json_apply_tojson(elem, ib, (uint32_t)il);
-        elem = json_apply_replacer(b, v, ib, (uint32_t)il, elem);
-      }
-      b->at = TS_JSON_AT_INDEX(i);
-      if (!json_stringify_val(b, elem, depth+1, indent)) jb_putz(b,"null"); }
-    if (len) jb_indent(b, indent, depth);
-    json_leave(b, &node);
-    jb_putc(b,']'); ts_gc_unroot(1); return 1;
-  }
-  /* a Map's entries are not properties: it stringifies as the object it is
-     (its own enumerable properties, V8's {} for a bare Map) */
-  if (g_has_proxies && ts_is_proxy(v)){                     /* proxy: enumerate via traps */
-    jb_putc(b,'{');
-    ts_gc_root(&v);
-    json_path node; json_enter(b, &node, &v, depth);
-    json_obj_ctx jc; jc.b=b; jc.depth=depth; jc.first=1; jc.recv=v; jc.indent=indent;
-    /* SerializeJSONObject: the keys are settled first, a value read afterwards for each */
-    tsv keys = ts_proxy_enumerable_keys(v); ts_gc_root(&keys);
-    for (uint32_t i = 0, n = ts_array_len(keys); i < n; i++){
-      tsv kv = ts_array_get(keys, i);
-      ts_key k;
-      if (ts_key_from_value(kv, &k)) cb_json_obj_prop(k, ts_proxy_get_v(v, kv, v), &jc);
-    }
-    ts_gc_unroot(1);
-    json_leave(b, &node);
-    ts_gc_unroot(1);
-    if (!jc.first) jb_indent(b, indent, depth);
-    jb_putc(b,'}'); return 1;
-  }
-  if (ts_is_obj(v)){                                        /* plain object / class instance */
-    jb_putc(b,'{');
-    ts_gc_root(&v);
-    json_path node; json_enter(b, &node, &v, depth);
-    int first=1;
-    if (json_map_direct_ok(v)){
-      if (ts_is_typed_array(v)) {
-        for (uint32_t i = 0; i < ((ts_typedarray*)ts_obj_ptr(v))->length; i++) {
-          char name[16]; int size = snprintf(name, sizeof name, "%u", i);
-          ts_key key = ts_intern_field(name, (uint32_t)size);
-          json_emit_obj_prop(b, v, key, ts_ta_get(v, i), depth, indent, &first);
-        }
-      }
-      ts_object* o=ts_obj_ptr(v);
-      ts_class_reg* reg=class_reg_for(o);
-      int nf=class_reg_nfields(reg);
-      for (int i=0;i<nf;i++){
-        reg=class_reg_for((ts_object*)ts_obj_ptr(v));
-        uint32_t k=class_reg_field_key(reg, i);
-        if (!sized_field_enumerable((ts_object*)ts_obj_ptr(v), k)) continue;   /* hidden on this instance */
-        tsv val=class_reg_field_value(reg, (ts_object*)ts_obj_ptr(v), i);
-        json_emit_obj_prop(b, v, k, val, depth, indent, &first);
-      }
-      json_emit_prop_map_direct(b, v, depth, indent, &first);
-    } else {
-      /* integer keys or accessors: the canonical order and walk. Before, this path was taken after the struct's fields
-         had been written, and it backed up one byte: a class instance with an integer key gave a string with its fields
-         twice and the first copy cut (silent). */
-      json_obj_ctx jc; jc.b=b; jc.depth=depth; jc.first=1; jc.recv=v; jc.indent=indent;
-      ts_prop_own_enum(v, cb_json_obj_prop, &jc);
-      first=jc.first;
-    }
-    json_leave(b, &node);
-    ts_gc_unroot(1);
-    if (!first) jb_indent(b, indent, depth);
-    jb_putc(b,'}'); return 1;
-  }
-  jb_putz(b,"null"); return 1;
-}
-
-/* JSON.rawJSON: a frozen object without a prototype, its text an own property, stringified as it stands. */
-static ts_key raw_json_key(void){
-  static ts_key k;
-#if TS_ISO_MODE
-  return ts_cached_key_at(&k, "__raw_json", 10, 0u);
-#else
-  if (!k) k = ts_intern_field("__raw_json", 10);
-  return k;
-#endif
-}
-static tsv json_raw_fn(tsv* a, int n){
-  tsv s = ts_to_string_template(n > 0 ? a[0] : TS_UNDEFINED); ts_gc_root(&s);
-  uint32_t len = ts_str_len_typed(s);
-  ts_strview v = ts_str_view_typed(s);
-  if (len == 0) ts_throw_syntax_error_msg("Invalid value for JSON.rawJSON");
-  uint16_t first = ts_str_cu_at_view(v, 0), last = ts_str_cu_at_view(v, len - 1);
-  if (first == 9 || first == 10 || first == 13 || first == 32 || last == 9 || last == 10 || last == 13 || last == 32 || first == '[' || first == '{')
-    ts_throw_syntax_error_msg("Invalid value for JSON.rawJSON");
-  (void)ts_json_parse(s);
-  tsv o = ts_new_object(); ts_gc_root(&o);
-  ((ts_object*)ts_ptr(o))->proto = TS_NULL;
-  ts_define_data(o, raw_json_key(), ts_bool(1), 0, 0, 0);
-  ts_set(o, ts_intern_field("rawJSON", 7), s);
-  ts_object_freeze(o);
-  ts_gc_unroot(2);
-  return o;
-}
-static int json_is_raw(tsv v){ return ts_is_obj(v) && !ts_is_prim_cell(v) && ((ts_gc_header*)ts_ptr(v))->kind == TS_KIND_OBJECT && find_slot((ts_object*)ts_ptr(v), raw_json_key(), 0) != NULL; }
-static tsv json_is_raw_fn(tsv* a, int n){ return ts_bool(n > 0 && json_is_raw(a[0])); }
-void ts_json_extras(tsv json){
-  ts_gc_root(&json);
-  tsv f = ts_make_fn_t(json_raw_fn, NULL, 0, 0); ts_gc_root(&f);
-  ts_set_fn_meta(f, 1u, "rawJSON");
-  ts_define_data(json, ts_intern_field("rawJSON", 7), f, 0, 1, 1);
-  f = ts_make_fn_t(json_is_raw_fn, NULL, 0, 0);
-  ts_set_fn_meta(f, 1u, "isRawJSON");
-  ts_define_data(json, ts_intern_field("isRawJSON", 9), f, 0, 1, 1);
-  ts_gc_unroot(2);
-}
-tsv ts_json_stringify(tsv v){
-  jbuf b; jb_init(&b);
-  ts_gc_root(&v);
-  if (!json_stringify_val(&b, v, 0, NULL)){ ts_gc_unroot(1); jb_free(&b); return TS_UNDEFINED; } /* top-level undef/fn -> undefined */
-  ts_gc_unroot(1);
-  tsv r = b.nonascii ? ts_new_string(b.p, (uint32_t)b.len) : ts_new_string_ascii(b.p, (uint32_t)b.len);
-  jb_free(&b); return r;
-}
-double ts_json_stringify_len(tsv v){
-  jbuf b; jb_init(&b);
-  ts_gc_root(&v);
-  if (!json_stringify_val(&b, v, 0, NULL)){ ts_gc_unroot(1); jb_free(&b); return NAN; }
-  double n = (double)b.len;
-  ts_gc_unroot(1);
-  jb_free(&b);
-  return n;
-}
-/* A Number or String object as the space argument: ToNumber, ToString (the caller roots what it holds) */
-static tsv json_space(tsv space){
-  if (TS_RT_UNLIKELY(g_has_wrappers)){
-    tsv w = wrapper_value(space);
-    if (ts_is_num(w)) return ts_num(ts_number_coerce(space));
-    if (ts_is_str(w)) return ts_to_string_template(space);
-  }
-  return space;
-}
-/* The gap: at most ten spaces or the first ten units of a string; unit holds at least 64 bytes */
-static int json_gap_unit(tsv space, char* unit){
-  int ui = 0;
-  if (ts_is_num(space)){
-    double d = ts_to_num(space);
-    int sp = d != d || d < 1 ? 0 : d >= 10 ? 10 : (int)d;
-    for (int i=0;i<sp;i++) unit[ui++] = ' ';
-  } else if (ts_is_str(space)){
-    ts_strview s = ts_str_view_typed(space);
-    uint32_t n = s.len > 10 ? 10 : s.len;
-    for (uint32_t i=0;i<n;i++){
-      uint32_t before = i;
-      uint32_t cp = ts_str_cp_at_view(s, &i);
-      if (i >= n && i != before) break;
-      char tmp[4]; jbuf jb = { tmp, 0, sizeof(tmp) };
-      jb_put_utf8_cp(&jb, cp);
-      for(size_t k=0;k<jb.len && ui < 63;k++) unit[ui++] = tmp[k];
-    }
-  }
-  unit[ui] = 0;
-  return ui;
-}
-/* JSON.stringify(value, replacer, space): the general form. A callable replacer or an array of
-   property names (strings and numbers, as the spec's PropertyList: others skipped, duplicates
-   once); anything else is no replacer, and without a space either the compact form. */
-tsv ts_json_stringify_replacer(tsv v, tsv replacer, tsv space){
-  json_replacer rep; rep.fn = TS_UNDEFINED; rep.allow = TS_UNDEFINED; rep.root_holder = TS_UNDEFINED;
-  ts_gc_root(&v); ts_gc_root(&replacer); ts_gc_root(&space);
-  ts_gc_root(&rep.fn); ts_gc_root(&rep.allow); ts_gc_root(&rep.root_holder);
-  if (ts_is_callable(replacer)) rep.fn = replacer;
-  else if (ts_array_is_array(replacer)){
-    rep.allow = ts_new_array(0);
-    double replacer_len = arrlike_len(replacer);
-    for (double i=0;i<replacer_len;i++){
-      tsv e = ts_get_dyn(replacer, ts_num(i));
-      tsv name;
-      if (ts_is_str(e)) name = e;
-      else if (ts_is_num(e)) name = ts_number_to_string_radix_d(e, 10.0);
-      else if (TS_RT_UNLIKELY(g_has_wrappers) && (ts_is_str(wrapper_value(e)) || ts_is_num(wrapper_value(e)))) name = ts_to_string_template(e);
-      else continue;
-      ts_gc_root(&name);
-      int dup = 0;
-      ts_array* al=ts_ptr(rep.allow);
-      for (uint32_t k=0;k<al->len;k++) if (ts_strict_eq_str(ts_array_get(rep.allow, k), name)){ dup=1; break; }
-      if (!dup) ts_array_push(rep.allow, name);
-      ts_gc_unroot(1);
-    }
-  }
-  space = json_space(space);
-  tsv r;
-  if (ts_is_undef(rep.fn) && ts_is_undef(rep.allow)){
-    r = (ts_is_num(space) || ts_is_str(space)) ? ts_json_stringify_indent(v, space) : ts_json_stringify(v);
-    ts_gc_unroot(6);
-    return r;
-  }
-  rep.root_holder = ts_new_object();
-  ts_set_cstr(rep.root_holder, "", v);
-  char unit[64]; int ui = json_gap_unit(space, unit);
-  jbuf b; jb_init(&b); b.rep = &rep;
-  int ok = json_stringify_val(&b, v, 0, ui ? unit : NULL);
-  ts_gc_unroot(6);
-  if (!ok){ jb_free(&b); return TS_UNDEFINED; }
-  r = b.nonascii ? ts_new_string(b.p, (uint32_t)b.len) : ts_new_string_ascii(b.p, (uint32_t)b.len);
-  jb_free(&b); return r;
-}
-/* JSON.stringify(value, null, space): pretty-print. `space` is a number (that
-   many spaces, clamped to 10) or a string (used directly, first 10 chars). A
-   non-positive / non-string space falls back to compact. */
-tsv ts_json_stringify_indent(tsv v, tsv space){
-  ts_gc_root(&v);
-  space = json_space(space);
-  char unit[64]; int ui = json_gap_unit(space, unit);
-  jbuf b; jb_init(&b);
-  if (!json_stringify_val(&b, v, 0, ui ? unit : NULL)){ ts_gc_unroot(1); jb_free(&b); return TS_UNDEFINED; }
-  ts_gc_unroot(1);
-  tsv r = b.nonascii ? ts_new_string(b.p, (uint32_t)b.len) : ts_new_string_ascii(b.p, (uint32_t)b.len);
-  jb_free(&b); return r;
-}
-double ts_json_stringify_indent_len(tsv v, tsv space){
-  ts_gc_root(&v);
-  space = json_space(space);
-  char unit[64]; int ui = json_gap_unit(space, unit);
-  jbuf b; jb_init(&b);
-  if (!json_stringify_val(&b, v, 0, ui ? unit : NULL)){ ts_gc_unroot(1); jb_free(&b); return NAN; }
-  double n = (double)b.len;
-  ts_gc_unroot(1);
-  jb_free(&b);
-  return n;
 }
 
 /* ---- structural inspection (console.dir / console.log of objects) ---- */
@@ -21127,6 +20601,7 @@ static void ts_prop_own_enum(tsv obj, ts_prop_enum_cb cb, void* ud){
     cb(k, v, ud);
   }
 }
+#include "json_write.c"
 
 /* obj instanceof C: true iff CLASS_PROTO[C] (target_proto) is in obj's prototype
    chain. Subclass protos chain to their parent, so this handles inheritance.
@@ -21233,24 +20708,6 @@ tsv ts_ordinary_has_instance(tsv obj, tsv ctorv){
   ts_throw_type_error_msg(ts_object_like(ctorv) && !ts_is_prim_cell(ctorv) ? "Right-hand side of 'instanceof' is not callable" : "Right-hand side of 'instanceof' is not an object");
   return ts_bool(0);   /* unreachable */
 }
-/* ---- JSON.parse: recursive descent ---- */
-typedef struct { const char* s; size_t i, n; int ok; } jparse;
-static void jp_ws(jparse* p){ while(p->i<p->n){ char c=p->s[p->i]; if(c==' '||c=='\t'||c=='\n'||c=='\r') p->i++; else break; } }
-static tsv jp_value(jparse* p);
-
-/* Four hex digits of a `\u` escape, -1 when they are not (strtol took `\u12g4` as 0x12). */
-static int jp_hex4(jparse* p){
-  if (p->i + 4 > p->n) return -1;
-  int v = 0;
-  for (int k = 0; k < 4; k++){
-    char h = p->s[p->i + k];
-    int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-    if (d < 0) return -1;
-    v = v * 16 + d;
-  }
-  p->i += 4;
-  return v;
-}
 static tsv string_from_units(const uint16_t* u, uint32_t n);
 /* A string from WTF-8 (UTF-8 that may carry a surrogate as three bytes): its UTF-16 units. */
 static tsv jp_string_from_wtf8(const char* s, size_t n){
@@ -21270,196 +20727,7 @@ static tsv jp_string_from_wtf8(const char* s, size_t n){
   free(u);
   return r;
 }
-static tsv jp_string(jparse* p){
-  /* assumes p->s[p->i]=='"' */
-  if (p->i >= p->n || p->s[p->i] != '"'){ p->ok=0; return TS_UNDEFINED; }
-  size_t start = p->i + 1;
-  size_t j = start;
-  while (j < p->n){
-    unsigned char c = (unsigned char)p->s[j];
-    if (c == '"'){
-      p->i = j + 1;
-      return ts_new_string(p->s + start, (uint32_t)(j - start));
-    }
-    if (c == '\\') break;
-    if (c < 0x20u){ p->ok=0; return TS_UNDEFINED; }
-    j++;
-  }
-  p->i++; jbuf b; jb_init(&b);
-  int lone = 0;   /* a lone surrogate went into the buffer as WTF-8: the string is made of UTF-16 units */
-  while (p->i<p->n){
-    unsigned char c=(unsigned char)p->s[p->i++];
-    if (c=='"'){ tsv r = lone ? jp_string_from_wtf8(b.p, b.len) : ts_new_string(b.p,(uint32_t)b.len); jb_free(&b); return r; }
-    if (c=='\\' && p->i<p->n){
-      char e=p->s[p->i++];
-      switch(e){
-        case '"': jb_putc(&b,'"'); break;
-        case '\\': jb_putc(&b,'\\'); break;
-        case '/': jb_putc(&b,'/'); break;
-        case 'n': jb_putc(&b,'\n'); break;
-        case 'r': jb_putc(&b,'\r'); break;
-        case 't': jb_putc(&b,'\t'); break;
-        case 'b': jb_putc(&b,'\b'); break;
-        case 'f': jb_putc(&b,'\f'); break;
-        case 'u': {
-          int cp = jp_hex4(p);
-          if (cp < 0){ jb_free(&b); p->ok=0; return TS_UNDEFINED; }
-          /* a pair of escapes is one code point (Python's json.dumps writes every character past the BMP so); a
-             surrogate alone stays one: each half was written as three bytes of its own, two U+FFFD in the string */
-          if (cp >= 0xD800 && cp <= 0xDBFF && p->i+6<=p->n && p->s[p->i]=='\\' && p->s[p->i+1]=='u'){
-            size_t at = p->i; p->i += 2;
-            int lo = jp_hex4(p);
-            if (lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-            else p->i = at;   /* not a low half: this one is alone, the next escape is read on its own */
-          }
-          if (cp >= 0xD800 && cp <= 0xDFFF) lone = 1;
-          if (cp<0x80) jb_putc(&b,(char)cp);
-          else if (cp<0x800){ jb_putc(&b,(char)(0xC0|(cp>>6))); jb_putc(&b,(char)(0x80|(cp&0x3F))); }
-          else if (cp<0x10000){ jb_putc(&b,(char)(0xE0|(cp>>12))); jb_putc(&b,(char)(0x80|((cp>>6)&0x3F))); jb_putc(&b,(char)(0x80|(cp&0x3F))); }
-          else { jb_putc(&b,(char)(0xF0|(cp>>18))); jb_putc(&b,(char)(0x80|((cp>>12)&0x3F))); jb_putc(&b,(char)(0x80|((cp>>6)&0x3F))); jb_putc(&b,(char)(0x80|(cp&0x3F))); }
-        } break;
-        default: jb_free(&b); p->ok=0; return TS_UNDEFINED;   /* `\x`, `\'`: not JSON escapes (the character was kept) */
-      }
-    } else {
-      if (c < 0x20u){ jb_free(&b); p->ok=0; return TS_UNDEFINED; }
-      jb_putc(&b,(char)c);
-    }
-  }
-  jb_free(&b); p->ok=0; return TS_UNDEFINED; /* unterminated */
-}
-static uint32_t jp_key_intern(jparse* p){
-  /* Fast path for the overwhelmingly common object key: an unescaped UTF-8 JSON
-     string. Avoid allocating a temporary ts_string just to intern the field id. */
-  if (p->i >= p->n || p->s[p->i] != '"'){ p->ok = 0; return 0; }
-  size_t start = p->i + 1;
-  size_t j = start;
-  while (j < p->n) {
-    char c = p->s[j];
-    if (c == '"') {
-      p->i = j + 1;
-      return ts_intern_field(p->s + start, (uint32_t)(j - start));
-    }
-    if (c == '\\') break;
-    if ((unsigned char)c < 0x20u){ p->ok = 0; return 0; }
-    j++;
-  }
-  tsv key = jp_string(p);
-  if (!p->ok) return 0;
-  ts_gc_root(&key);
-  uint32_t kid = ts_intern_string_value(key);
-  ts_gc_unroot(1);
-  return kid;
-}
-static tsv jp_number(jparse* p){
-  size_t start = p->i;
-  int neg = 0;
-  if (p->i < p->n && p->s[p->i] == '-') { neg = 1; p->i++; }
-  if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') {
-    p->ok = 0;
-    return TS_UNDEFINED;
-  }
-  const char first = p->s[p->i];
-  uint64_t v = 0;
-  int nd = 0;
-  while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') {
-    if (nd < 16) v = v * 10u + (uint64_t)(p->s[p->i] - '0');
-    nd++;
-    p->i++;
-  }
-  if (first == '0' && nd > 1) { p->ok = 0; return TS_UNDEFINED; }   /* JSON's integer has no leading zero */
-  /* The grammar, then strtod for the value: it takes `1.`, `.5`, hex and `inf`, which JSON does not. Sixteen digits or
-     more do not fit `v` wherever they end, the last byte of the text among the places. */
-  size_t i = p->i;
-  if (i < p->n && p->s[i] == '.') {
-    size_t digits = ++i;
-    while (i < p->n && p->s[i] >= '0' && p->s[i] <= '9') i++;
-    if (i == digits) { p->ok = 0; return TS_UNDEFINED; }
-  }
-  if (i < p->n && (p->s[i] == 'e' || p->s[i] == 'E')) {
-    i++;
-    if (i < p->n && (p->s[i] == '+' || p->s[i] == '-')) i++;
-    size_t digits = i;
-    while (i < p->n && p->s[i] >= '0' && p->s[i] <= '9') i++;
-    if (i == digits) { p->ok = 0; return TS_UNDEFINED; }
-  }
-  if (i != p->i || nd >= 16) {
-    /* the token alone: a string's bytes go on past its end when it is a slice of a longer one */
-    size_t len = i - start;
-    char small[64];
-    char* z = len < sizeof small ? small : (char*)malloc(len + 1);
-    memcpy(z, p->s + start, len);
-    z[len] = 0;
-    double d = strtod(z, NULL);
-    if (z != small) free(z);
-    p->i = i;
-    return ts_num(d);
-  }
-  if (neg && v == 0) return ts_num(-0.0);
-  double d = (double)v;
-  return ts_num(neg ? -d : d);
-}
-static void jp_obj_set_data(tsv obj, uint32_t key, tsv val){
-  ts_object* o=(ts_object*)ts_ptr(obj);
-  ts_pref p=props_define(o, key, TS_PROP_DEFAULT);
-  { tsv* vp = pref_valp(p); *vp = val;
-    if (obj_shaped(o)) ts_write_barrier_ptr(obj, vp, val); else ts_write_barrier(obj, val); }
-}
-static void jp_array_push_fast(tsv arr, tsv val){
-  ts_array* a=(ts_array*)ts_ptr(arr);
-  array_ensure_cap(a, a->len + 1);
-  a->data[a->len++] = val;
-  ts_write_barrier(arr, val);
-}
-static tsv jp_value(jparse* p){
-  jp_ws(p);
-  if (p->i>=p->n){ p->ok=0; return TS_UNDEFINED; }
-  char c=p->s[p->i];
-  if (c=='"') return jp_string(p);
-  if (c=='{'){
-    p->i++; tsv obj=ts_new_object();
-    ts_gc_root(&obj);
-    jp_ws(p);
-    if (p->i<p->n && p->s[p->i]=='}'){ p->i++; ts_gc_unroot(1); return obj; }
-    for (;;){   /* a `}` ends it, nothing else does: `{` and `{"a":1,` were objects (silent) */
-      jp_ws(p);
-      if (p->i>=p->n || p->s[p->i]!='"'){ p->ok=0; ts_gc_unroot(1); return obj; }
-      uint32_t key=jp_key_intern(p); if(!p->ok){ ts_gc_unroot(1); return obj; }
-      jp_ws(p); if (p->i>=p->n||p->s[p->i]!=':'){ p->ok=0; ts_gc_unroot(1); return obj; } p->i++;
-      tsv val=jp_value(p); if(!p->ok){ ts_gc_unroot(1); return obj; }
-      ts_gc_root(&val);
-      jp_obj_set_data(obj, key, val);
-      ts_gc_unroot(1);
-      jp_ws(p);
-      if (p->i<p->n && p->s[p->i]==','){ p->i++; continue; }
-      if (p->i<p->n && p->s[p->i]=='}'){ p->i++; break; }
-      p->ok=0; ts_gc_unroot(1); return obj;
-    }
-    ts_gc_unroot(1);
-    return obj;
-  }
-  if (c=='['){
-    p->i++; tsv arr=ts_new_array(0);
-    ts_gc_root(&arr);
-    jp_ws(p);
-    if (p->i<p->n && p->s[p->i]==']'){ p->i++; ts_gc_unroot(1); return arr; }
-    for (;;){   /* a `]` ends it, nothing else does: `[` and `[1,` were arrays (silent) */
-      tsv val=jp_value(p); if(!p->ok){ ts_gc_unroot(1); return arr; }
-      ts_gc_root(&val);
-      jp_array_push_fast(arr, val);
-      ts_gc_unroot(1);
-      jp_ws(p);
-      if (p->i<p->n && p->s[p->i]==','){ p->i++; continue; }
-      if (p->i<p->n && p->s[p->i]==']'){ p->i++; break; }
-      p->ok=0; ts_gc_unroot(1); return arr;
-    }
-    ts_gc_unroot(1);
-    return arr;
-  }
-  if (c=='t'){ if(p->i+4<=p->n && memcmp(p->s+p->i,"true",4)==0){ p->i+=4; return ts_bool(1);} p->ok=0; return TS_UNDEFINED; }
-  if (c=='f'){ if(p->i+5<=p->n && memcmp(p->s+p->i,"false",5)==0){ p->i+=5; return ts_bool(0);} p->ok=0; return TS_UNDEFINED; }
-  if (c=='n'){ if(p->i+4<=p->n && memcmp(p->s+p->i,"null",4)==0){ p->i+=4; return TS_NULL;} p->ok=0; return TS_UNDEFINED; }
-  return jp_number(p);
-}
+#include "json_read.c"
 /* What V8 says of a text that is no JSON: read again, the fast parser having stopped somewhere in it. Positions and the text
    around one count UTF-16 units. */
 typedef struct { const uint16_t* s; uint32_t n, at; const char* what; } jdiag;
@@ -21482,7 +20750,8 @@ static int jd_string(jdiag* d, uint32_t* ip){
         uint16_t h = d->s[i];
         if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return jd_stop(d, i, "Bad Unicode escape in JSON");
       }
-    } else if (!(c < 128 && strchr("\"\\/bfnrt", (int)c)) || !c) return jd_stop(d, i, "Bad escaped character in JSON");
+    } else if (c > 0xFFu) return jd_stop(d, i, NULL);   /* (V8: an unexpected token) */
+    else if (!(c < 128 && strchr("\"\\/bfnrt", (int)c)) || !c) return jd_stop(d, i, "Bad escaped character in JSON");
     i++;
   }
 }
@@ -21612,27 +20881,6 @@ static TS_RT_NORETURN void json_parse_failed(tsv text){
   free(u);
   ts_throw(ts_new_error(TS_ERR_SYNTAX, string_from_units(out, o)));
 }
-tsv ts_json_parse(tsv text){
-  if (!ts_is_str(text)) text = ts_to_string_template(text); /* JS: JSON.parse coerces ToString first (JSON.parse(5)->5) */
-  ts_gc_root(&text);
-  ts_strview view = ts_str_view_typed(text);
-  char short_text[TS_SHORTSTR_MAX];
-  jparse p;
-  if ((view.flags & TS_STR_FLAG_ASCII) && !(view.flags & TS_STR_FLAG_UTF16)){
-    p = (jparse){ ts_str_view_data(&view, short_text), 0, view.len, 1 };
-  } else {
-    uint32_t text_len = 0;
-    char* copy=ts_string_cstr_copy(text, &text_len);
-    p = (jparse){ copy, 0, text_len, 1 };
-  }
-  tsv r=jp_value(&p);
-  jp_ws(&p);
-  if (!((view.flags & TS_STR_FLAG_ASCII) && !(view.flags & TS_STR_FLAG_UTF16))) free((void*)p.s);
-  if (!p.ok || p.i!=p.n) json_parse_failed(text);
-  ts_gc_unroot(1);
-  return r;
-}
-
 tjson_value* ts_json_dom_parse(tsv text){
   if (!ts_is_str(text)) text = ts_to_string_template(text); /* JS: JSON.parse coerces ToString first (JSON.parse(5)->5) */
   ts_gc_root(&text);
@@ -21847,7 +21095,7 @@ static tsv ts_json_dom_materialize(tjson_value* value){
         uint32_t key = ts_intern_field(m->key.data, m->key.len);
         tsv val = ts_json_dom_materialize(m->value);
         ts_gc_root(&val);
-        jp_obj_set_data(obj, key, val);   /* (`__proto__` is a key like any other) */
+        json_put_large(obj, key, val);   /* (`__proto__` is a key like any other) */
         ts_gc_unroot(1);
       }
       ts_gc_unroot(1);
@@ -21950,7 +21198,7 @@ tsv ts_json_dom_to_tsv(tjson_value* value){
 static int dom_tojson(tjson_value* value){
   if (value->kind == TJSON_FOREIGN) return 1;
   ts_prim_field_init();
-  return ts_is_callable(ts_prim_method(ts_array_proto(), g_tojson_field, g_tojson_key));   /* (Object.prototype behind it) */
+  return g_tojson_named && ts_is_callable(ts_prim_method(ts_array_proto(), g_tojson_field, g_tojson_key));   /* (Object.prototype behind it) */
 }
 tsv ts_json_dom_stringify(tjson_value* value){
   if (!value) return TS_UNDEFINED;
@@ -21968,149 +21216,7 @@ double ts_json_dom_stringify_len(tjson_value* value){
   return tjson_stringify_len(value);
 }
 
-/* JSON.parse's reviver (InternalizeJSONProperty, with the source text access proposal V8 ships): the parse
-   record of a value is [value, source text of a primitive, its elements or entries]; a second walk of the
-   text, already known to be valid, beside the parsed value. The context of a call has `source` while the
-   holder still has what the text said there. */
-static tsv invoke_with_this(tsv fn, tsv this_arg, tsv* args, int n);
-typedef struct { ts_strview v; tsv text; uint32_t i; } json_cursor;
-static uint32_t jc_cu(json_cursor* c){ return c->i < c->v.len ? ts_str_cu_at_view(c->v, c->i) : 0; }
-static void jc_ws(json_cursor* c){ for (uint32_t u = jc_cu(c); u == ' ' || u == '\t' || u == '\n' || u == '\r'; u = jc_cu(c)) c->i++; }
-static void jc_string_end(json_cursor* c){
-  c->i++;
-  for (uint32_t u = jc_cu(c); u != '"'; u = jc_cu(c)) c->i += u == '\\' ? 2 : 1;
-  c->i++;
-}
-static tsv json_record(json_cursor* c, tsv value){
-  tsv rec = ts_new_array(3); ts_gc_root(&rec); ts_gc_root(&value);
-  tsv children = TS_UNDEFINED; ts_gc_root(&children);
-  jc_ws(c);
-  uint32_t start = c->i, u = jc_cu(c);
-  ts_array_set(rec, 0, value);
-  ts_array_set(rec, 1, TS_UNDEFINED);
-  ts_array_set(rec, 2, TS_UNDEFINED);
-  if (u == '['){
-    children = ts_new_array(0);
-    c->i++; jc_ws(c);
-    if (jc_cu(c) == ']') c->i++;
-    else for (uint32_t k = 0;; k++){
-      tsv child = ts_is_indexed_array_fast(value) && k < (uint32_t)ts_array_len(value) ? ts_array_get(value, k) : TS_UNDEFINED;
-      tsv r = json_record(c, child);
-      ts_array_push(children, r);
-      jc_ws(c);
-      uint32_t sep = jc_cu(c);
-      c->i++;
-      if (sep != ',') break;
-    }
-    ts_array_set(rec, 2, children);
-  } else if (u == '{'){
-    children = ts_object_create(TS_NULL);
-    c->i++; jc_ws(c);
-    if (jc_cu(c) == '}') c->i++;
-    else for (;;){
-      jc_ws(c);
-      uint32_t kstart = c->i;
-      jc_string_end(c);
-      tsv ks = ts_json_parse(ts_string_slice_view(c->text, kstart, c->i - kstart));
-      ts_gc_root(&ks);
-      ts_key key = ts_intern_string_value(ks);
-      jc_ws(c);
-      c->i++;    /* the colon */
-      /* (of a key given twice the last one's value stands: a former one's record is replaced) */
-      tsv child = ts_is_obj(value) ? ts_get(value, key) : TS_UNDEFINED;
-      tsv r = json_record(c, child);
-      ts_define_data(children, key, r, 1, 1, 1);
-      ts_gc_unroot(1);
-      jc_ws(c);
-      uint32_t sep = jc_cu(c);
-      c->i++;
-      if (sep != ',') break;
-    }
-    ts_array_set(rec, 2, children);
-  } else {
-    if (u == '"') jc_string_end(c);
-    else for (u = jc_cu(c); u && u != ',' && u != ']' && u != '}' && u != ' ' && u != '\t' && u != '\n' && u != '\r'; u = jc_cu(c)) c->i++;
-    tsv src = ts_string_slice_view(c->text, start, c->i - start);
-    ts_array_set(rec, 1, src);
-  }
-  ts_gc_unroot(3);
-  return rec;
-}
-/* CreateDataProperty, its failure ignored */
-static void json_create_data(tsv o, tsv name, tsv v){
-  tsv d = ts_new_object(); ts_gc_root(&d); ts_gc_root(&o); ts_gc_root(&name);
-  ts_set(d, ts_intern_field("value", 5), v);
-  ts_set(d, ts_intern_field("writable", 8), ts_bool(1));
-  ts_set(d, ts_intern_field("enumerable", 10), ts_bool(1));
-  ts_set(d, ts_intern_field("configurable", 12), ts_bool(1));
-  ts_reflect_define_property(o, name, d);
-  ts_gc_unroot(3);
-}
-static tsv json_internalize(tsv holder, tsv name, tsv reviver, tsv rec){
-  ts_gc_root(&holder); ts_gc_root(&name); ts_gc_root(&reviver); ts_gc_root(&rec);
-  tsv val = ts_get_dyn(holder, name);
-  tsv context = ts_new_object();
-  tsv children = TS_UNDEFINED;
-  ts_gc_root(&val); ts_gc_root(&context); ts_gc_root(&children);
-  int is_object = (ts_is_obj(val) || ts_is_func(val)) && !ts_is_prim_cell(val);
-  if (ts_is_array(rec) && ts_object_is(ts_array_get(rec, 0), val)){
-    if (is_object) children = ts_array_get(rec, 2);
-    else ts_define_data(context, ts_intern_field("source", 6), ts_array_get(rec, 1), 1, 1, 1);
-  }
-  if (is_object){
-    if (ts_array_is_array(val)){
-      double len = arrlike_len(val);
-      for (double i = 0; i < len; i++){
-        tsv prop = ts_number_to_string_radix_d(ts_num(i), 10.0);
-        ts_gc_root(&prop);
-        tsv child = ts_is_array(children) && i < (double)ts_array_len(children) ? ts_array_get(children, (uint32_t)i) : TS_UNDEFINED;
-        tsv ne = json_internalize(val, prop, reviver, child);
-        ts_gc_root(&ne);
-        if (ts_is_undef(ne)) ts_reflect_delete(val, prop);
-        else json_create_data(val, prop, ne);
-        ts_gc_unroot(2);
-      }
-    } else {
-      tsv keys = ts_object_keys(val);
-      ts_gc_root(&keys);
-      uint32_t n = (uint32_t)ts_array_len(keys);
-      for (uint32_t i = 0; i < n; i++){
-        tsv ks = ts_array_get(keys, i);
-        ts_gc_root(&ks);
-        tsv child = ts_is_obj(children) && !ts_is_array(children) ? ts_get(children, ts_intern_string_value(ks)) : TS_UNDEFINED;
-        tsv ne = json_internalize(val, ks, reviver, child);
-        ts_gc_root(&ne);
-        if (ts_is_undef(ne)) ts_reflect_delete(val, ks);
-        else json_create_data(val, ks, ne);
-        ts_gc_unroot(2);
-      }
-      ts_gc_unroot(1);
-    }
-  }
-  tsv a[3] = { name, val, context };
-  tsv r = invoke_with_this(reviver, holder, a, 3);
-  ts_gc_unroot(7);
-  return r;
-}
-tsv ts_json_parse_reviver(tsv text, tsv reviver){
-  ts_gc_root(&text); ts_gc_root(&reviver);
-  text = ts_to_string_template(text);
-  tsv parsed = ts_json_parse(text);
-  if (!ts_is_callable(reviver)){ ts_gc_unroot(2); return parsed; }       /* non-function reviver: ignored (JS) */
-  ts_gc_root(&parsed);
-  json_cursor cur;
-  cur.v = ts_str_view_typed(text); cur.text = text; cur.i = 0;
-  tsv rec = json_record(&cur, parsed);
-  ts_gc_root(&rec);
-  tsv root = ts_new_object();
-  ts_gc_root(&root);
-  tsv empty = ts_new_string("", 0);
-  ts_gc_root(&empty);
-  ts_define_data(root, ts_intern_string_value(empty), parsed, 1, 1, 1);
-  tsv r = json_internalize(root, empty, reviver, rec);
-  ts_gc_unroot(6);
-  return r;
-}
+#include "json_revive.c"
 
 /* push all elements of src array onto dst array (for array-literal spread) */
 /* An array with an own [Symbol.iterator]: iterating it runs that, not the index walk. (A replaced
@@ -29587,7 +28693,7 @@ static int receiver_part_set(tsv r, ts_key key, tsv v){
     if (!class_has_field(ro, key)){
       ts_pref own = prop_find(ro, key);
       if (pref_ok(own) && (pref_is_accessor(own) || !pref_is_writable(own) || (ts_obj_integrity(ro) & 1u))){ ts_gc_unroot(2); return 0; }
-    }
+    } else if (ts_obj_integrity(ro) & 1u){ ts_gc_unroot(2); return 0; }     /* a frozen instance's field */
     ts_set(r, key, v);          /* an own writable data property: no chain walk */
   } else if (!kind_has_common_header(ro->h.kind) || (ts_obj_integrity(ro) & (1u|2u|4u))){
     ok = 0;
@@ -29852,7 +28958,7 @@ static tsv ts_key_to_value(ts_key k){
   tsv canon = field_string_canonical(k);
   if (canon) return canon;
   const char* n = ts_field_name(k);
-  return n ? ts_new_string(n, ts_field_name_len(k)) : ts_new_string("",0);
+  return n ? ts_new_string_from_key_bytes(n, ts_field_name_len(k)) : ts_new_string("",0);   /* (a lone surrogate stays one) */
 }
 /* Look up a trap on the handler. Throws if the proxy is revoked or the trap is
    present-but-not-callable; returns TS_UNDEFINED when the trap is absent (the
@@ -30961,6 +30067,7 @@ ts_handler* ts_eh_push(void){
   h->prev = g_handlers;
   h->extbuf = NULL;
   h->open_loops = g_open_loops_n;
+  h->json_out = g_json_out;
   g_handlers = h;
   return h;
 }
@@ -30977,6 +30084,7 @@ void ts_eh_push_coro(void* extbuf){
   h->prev = g_handlers;
   h->extbuf = extbuf;
   h->open_loops = g_open_loops_n;
+  h->json_out = g_json_out;
   g_handlers = h;
 }
 void ts_eh_pop(void){
@@ -31029,6 +30137,8 @@ void ts_throw(tsv v){
   g_native_new = 0;      /* (a constructor that threw before it had read it: the next plain call of one was taken for a `new`) */
   int keep = g_handlers ? g_handlers->open_loops : 0;
   if (TS_RT_UNLIKELY(g_open_loops_n > keep)) open_loops_abandon(&v, keep);
+  struct json_out* writing = g_handlers ? g_handlers->json_out : NULL;
+  if (TS_RT_UNLIKELY(g_json_out != writing)) json_abandon(writing);
   if (!g_handlers){
     fflush(stdout);
     tsv s = ts_to_string_v(v);
@@ -35859,6 +34969,7 @@ static __attribute__((noinline)) void gc_scan_async_cell(ts_gc_header* h, gc_mar
 static void gc_mark_async_roots(gc_mark_mode mode){
   for (int i=g_mq_head;i<g_mq_len;i++) gc_visit_slot(&g_microq[i], mode, 0, 1);   /* the pending entries only */
   for (int i=0;i<g_open_loops_n;i++) gc_visit_slot(&g_open_loops[i].it, mode, 0, 1);
+  for (uint32_t i=0;i<g_json_vals_n;i++) gc_visit_slot(&g_json_vals[i], mode, 0, 1);   /* (json_read.c) */
   for (int i=0;i<g_unhandled_len;i++) gc_visit_slot(&g_unhandled[i], mode, 0, 1);
   gc_visit_slot(&g_async_ctx, mode, 0, 1);
   for (int i=0;i<g_ctx_saves_len;i++) gc_visit_slot(&g_ctx_saves[i], mode, 0, 1);
@@ -38139,6 +37250,13 @@ static void ts_iso_destroy_runtime(ts_iso_full* iso){
   free(iso->unhandled);
   free(iso->microq);
   free(iso->open_loops);
+  if (iso->json_plans){
+    for (uint32_t i = 0; i < JSON_PLAN_BUCKETS; i++) for (json_plan* q = ((json_plan**)iso->json_plans)[i]; q;){ json_plan* next = q->next; free(q); q = next; }
+    free(iso->json_plans);
+  }
+  free(iso->json_buf);
+  free(iso->json_vals);
+  free(iso->json_keys);
   for (ts_abort_timer* t = (ts_abort_timer*)iso->abort_timers; t; ){ ts_abort_timer* n = t->next; free(t); t = n; }
 #if defined(TSAOT_ENABLE_FETCH)
   if (iso->curl_multi){ curl_multi_cleanup((CURLM*)iso->curl_multi); iso->curl_multi = NULL; }

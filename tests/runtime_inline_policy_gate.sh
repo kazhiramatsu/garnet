@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 header="$ROOT/runtime/ts_rt.h"
-source="$ROOT/runtime/ts_rt.c"
+sources=("$ROOT/runtime/ts_rt.c" "$ROOT/runtime/json_write.c")      # (the latter is included by the former)
 
 workers="
 ts_str_view_typed_slow
@@ -22,7 +22,7 @@ for name in $workers; do
     echo "[runtime-inline] FAIL: $name has no header declaration"
     exit 1
   }
-  grep -Eq "^[A-Za-z_][A-Za-z0-9_ *]*${name}\\(" "$source" || {
+  grep -Eq "^[A-Za-z_][A-Za-z0-9_ *]*${name}\\(" "${sources[@]}" || {
     echo "[runtime-inline] FAIL: $name has no out-of-line definition"
     exit 1
   }

@@ -6249,6 +6249,7 @@ typedef struct ts_handler {
   struct ts_handler* prev;
   void* extbuf;
   int open_loops;      /* the loops that were open when it was pushed (ts_forof_open_loop) */
+  struct json_out* json_out;   /* the JSON texts that were being written then (json_write.c) */
 #ifdef TSAOT_STACK_CHECK
   uint64_t sc_act; /* the activation that pushed it (docs/stack_check_design.md) */
 #endif

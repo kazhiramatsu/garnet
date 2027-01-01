@@ -391,6 +391,16 @@ typedef struct ts_iso_full {
   tsv exception;
   void* handler_free;
   void* open_loops;
+  struct json_out* json_out;
+  void* json_plans;
+  size_t json_plan_bytes;
+  char* json_buf;
+  size_t json_buf_cap;
+  tsv* json_vals;
+  ts_key* json_keys;
+  uint32_t json_vals_n, json_vals_cap;
+  uint32_t json_like[64];
+  uint32_t json_plain_epoch, json_plain_shapes[2];
   int open_loops_n, open_loops_cap;
   tsv* unhandled;
   int unhandled_len, unhandled_cap;
@@ -679,6 +689,18 @@ typedef struct ts_iso_full {
 #define g_handler_free (*(ts_handler**)&ISO()->handler_free)
 #define g_open_loops (*(open_loop**)&ISO()->open_loops)
 #define g_open_loops_n (ISO()->open_loops_n)
+#define g_json_out (ISO()->json_out)
+#define g_json_plans (*(json_plan***)&ISO()->json_plans)
+#define g_json_plan_bytes (ISO()->json_plan_bytes)
+#define g_json_buf (ISO()->json_buf)
+#define g_json_buf_cap (ISO()->json_buf_cap)
+#define g_json_vals (ISO()->json_vals)
+#define g_json_keys (ISO()->json_keys)
+#define g_json_vals_n (ISO()->json_vals_n)
+#define g_json_vals_cap (ISO()->json_vals_cap)
+#define g_json_like (ISO()->json_like)
+#define g_json_plain_epoch (ISO()->json_plain_epoch)
+#define g_json_plain_shapes (ISO()->json_plain_shapes)
 #define g_open_loops_cap (ISO()->open_loops_cap)
 #define g_unhandled (ISO()->unhandled)
 #define g_unhandled_len (ISO()->unhandled_len)

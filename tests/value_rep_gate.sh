@@ -17,11 +17,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # functions whose shifts are of integers that are no words: a BigInt's limbs, the shortest
-# double-to-decimal conversion, the half-precision conversion
-allowed_fns="big_from_twos dtoa_rop dtoa_shortest ts_double_to_f16_bits"
+# double-to-decimal conversion and the way back, the half-precision conversion
+allowed_fns="big_from_twos dtoa_rop dtoa_shortest json_decimal ts_double_to_f16_bits"
 
-# macros of 64-bit constants that are no words: a double built from its bits, the stack check's magic
-allowed_macros="TSM_NAN TS_SC_MAGIC"
+# macros of 64-bit constants that are no words: a double built from its bits, the stack check's magic, eight bytes of a
+# text at once
+allowed_macros="TSM_NAN TS_SC_MAGIC JSON_ONES JSON_TOPS"
 
 names='TS_SEL_SHIFT|TS_PAYLOAD_MASK|TS_NUM_XOR'
 fail=0

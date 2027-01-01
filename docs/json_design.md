@@ -1,89 +1,96 @@
-# JSON + field-name table (Approach B)
+# JSON
 
-## Goal
-Implement `JSON.stringify` and `JSON.parse` faithfully, including stringifying
-ordinary objects (not just Map), and as a side benefit unlock `Object.keys/
-values/entries`. The enabling piece is a runtime **field-id <-> name table**.
+`JSON.stringify`, `JSON.parse` and its reviver in the runtime, and the table of property names that they and `Object.keys`
+read. (`JSON.parse<T>` of `garnet:json`, which checks a text against a type, is `docs/typed_json_design.md`.)
 
-## The core problem
-Object properties are stored under interned field-id keys (uint32), not string
-names. The compiler interns each property name to a stable id in `program.fields`
-(id -> name). For `JSON.stringify(obj)` / `Object.keys(obj)` we must recover the
-string names; for `JSON.parse` producing an object whose fields are later read by
-dot access (`JSON.parse(s).foo`), the produced keys must match the SAME ids the
-compiler assigned to those names.
+## Property names
 
-## Design
+A property is stored under a number, the id of its name. The compiler numbers the names that a program spells
+(`FIELD_NAMES` in the generated C); `ts_init_fields` puts them into the runtime's table at the start. `ts_field_name(id)`
+gives the name back, `ts_intern_field(name, len)` the number: a name that the program does not spell, first met in a text,
+gets the next one. So `JSON.parse(s).foo` finds what the text calls `foo`. Names are WTF-8: a name can hold a surrogate
+alone. `field_is_hidden` marks the runtime's own slots (`__value`, `__date_ms`, `__coro`, ...), which no walk over a
+program's properties shows.
 
-### 1. Emit the field-name table into the C output
-`emit_c` emits, from `program.fields`:
-```c
-static const char* const FIELD_NAMES[] = { "__value", "__date_ms", "x", "y", ... };
-static const uint32_t FIELD_NAMES_COUNT = N;
-```
-indexed by field id (the exporter assigns ids densely from 0). At startup
-`ts_init_fields(FIELD_NAMES, FIELD_NAMES_COUNT)` seeds the runtime table.
+## Writing (`runtime/json_write.c`)
 
-### 2. Runtime field table (ts_rt)
-- `ts_field_name(id)` -> const char* (NULL if id >= count or id is internal).
-- `ts_intern_field(name, len)` -> uint32 id. Looks up the seeded table; if the
-  name is unknown (a key only seen in JSON at runtime), appends a fresh id beyond
-  the static count and returns it. This keeps runtime-parsed keys consistent and
-  lets JSON round-trip, while names the compiler knew keep their compile-time id
-  so dot access works.
-- "enumerable" predicate: a key is an own enumerable string property iff
-  `id < METHOD_KEY_BASE` (1_000_000) AND its name is non-NULL AND it is not one of
-  the runtime's internal slots (`field_is_hidden`: `__value`, `__date_ms`, `__coro`,
-  the regexp and iterator slots, marked by their full names at interning; a user's
-  own `__typename` is ordinary, Session 355).
-- a Date (the object holding `__date_ms`) with no `toJSON` of its own serializes as
-  `Date.prototype.toJSON` would: the ISO string, `null` when invalid (Session 355).
+A text goes into one buffer (`json_out`), a byte a character as long as every character is below U+0100, and 16-bit units
+from the first that is not. Small texts stay in a buffer of the C stack, and the last text's buffer is kept for the next.
+Texts are copied eight or sixteen characters at a time up to one that needs an escape (`json_quote_bytes`,
+`json_quote_units`).
 
-### 3. Object.keys / values / entries
-Walk `obj->props`; for each enumerable key push name / value / [name,value].
-Returns an array (insertion order, matching prop append order = JS own-key order
-for string keys).
+**Plans.** What an object writes is known from its shape or its class: which properties, in which order (integer keys
+first), where each value stands, and the text `,"name":` with its quotes and escapes. `json_plan_of` makes that once for
+each shape or class (`json_plan`, at most 64 properties, at most 1 MB in all) and keeps it. Dictionaries and larger
+objects are walked property by property.
 
-### 4. JSON.stringify(value, ?, ?)
-Recursive, building a string via a growable buffer:
-- number: `%.17g`-ish but matching JS (use the existing number->string), Infinity
-  and NaN -> `null` (JS behavior).
-- bool -> true/false; null -> null; undefined / function -> omitted (object) or
-  `null` (array element).
-- string -> quoted with JSON escaping (`\" \\ \n \r \t \b \f`, control chars \uXXXX).
-- array -> `[e0,e1,...]` (undefined/function elements -> `null`).
-- Map -> `{}` only if keys are strings (we stringify string keys; non-string keys
-  are skipped, approximating JS which would use String(key)). 
-- plain object -> `{ "name": value, ... }` over enumerable own props.
-- cycle / depth: cap recursion depth (e.g. 256) and error via
-  ts_unsupported_builtin-style trap to avoid infinite loop. (Full cycle detection
-  via a visited set can come later.)
-- The optional `replacer` / `space` (pretty-print) args are NOT supported in the
-  first cut -> rejected loudly at export if passed.
+**The program's code.** A getter, a `toJSON`, a replacer or a Proxy's trap can change anything, while the specification
+fixes an object's keys when the object is opened. So before any code of the program runs, every object that is open keeps
+the keys it has left (`json_before_program`, `json_settle_frame`), and goes on by name. A text in which no such code runs
+pays nothing for that. Which prototypes give their objects no `toJSON` is remembered until code of the program runs, for
+`Object.prototype` and `Array.prototype` from one text to the next, as long as their shapes and the epoch of the prototypes
+stay (`json_known_prototypes`). A program that nowhere has the name `toJSON` is not asked at all (`g_tojson_named`).
 
-### 5. JSON.parse(text)
-Recursive-descent over the string bytes producing tsv directly:
-- object -> a normal ts object; each `"key": value` does
-  `ts_set(obj, ts_intern_field(key), value)`. This yields field-id keys
-  consistent with compile-time interning, so `JSON.parse(s).foo` works when `foo`
-  was used (interned) anywhere in the program; otherwise it still parses (fresh
-  runtime id) and is reachable via dynamic access.
-- array -> ts array.
-- string/number/true/false/null -> the obvious tsv.
-- whitespace skipped; malformed input -> trap (JS throws SyntaxError; we abort
-  loudly for now). The `reviver` arg is unsupported (rejected at export).
+**Throws.** What a text holds outside the collector's heap hangs on `g_json_out`; a handler record remembers the innermost
+text that was open when it was pushed, and a throw frees the ones inside (`json_abandon`).
 
-## Internal-structure changes
-- ts_object, props, find_slot: unchanged.
-- New: a global runtime field table (array of names + a name->id lookup), seeded
-  once at startup. Thread-safety not a concern (single-threaded).
-- emit_c: new prologue emitting FIELD_NAMES and the ts_init_fields call inside
-  the existing startup (where ts_setup_prototypes is called).
-- This does not change the value representation or GC; it only adds a static
-  metadata table and two runtime helpers, plus JSON/Object builtins.
+Cycles are found against the path of open objects, every level down to 1024 and every 1024th below; past two million
+levels V8's RangeError is thrown.
 
-## Safety
-- stringify of a value containing a function or a cycle: functions omitted/`null`
-  like JS; cycles -> depth-capped trap (loud, not silent).
-- parse of malformed JSON -> loud trap.
-- Unsupported options (replacer/space/reviver) -> rejected at export.
+Numbers: `dtoa_shortest` (Schubfach) for the digits, `ts_digits8` for eight of them at once.
+
+## Reading (`runtime/json_read.c`, `json_read_text.h`)
+
+The text is read as it is stored: the same parser is compiled for bytes and for 16-bit units. (Until Session 382 every text
+was copied to UTF-8 first, and each string decoded from it again.) No code of the program runs while a text is read.
+
+- **Arrays and objects are made when they are complete.** Their values wait on a stack that the collector marks
+  (`g_json_vals`), and then an array is allocated at its length, an object in its shape with room for what it has. An array
+  past 4,096 elements is made then and grows, because every collection marks the stack; an object past 32 keys likewise,
+  because a key given twice is looked for among the ones before it.
+- **The next object is like the last one.** For each property (64 slots by the name's id) the shape of the last object
+  found under it is kept. As long as an object's keys come in that order, a key costs one comparison of its text with the
+  name expected: nothing is hashed or interned. `__proto__` is a key like any other.
+- **Numbers.** Up to 19 digits are collected, eight at a time. `m * 10^e` is exact in a double's arithmetic for a small
+  `m` and `e`; otherwise `json_decimal` multiplies by the power that `dtoa_shortest` uses, in 128 bits, and gives up when
+  the product lies next to a tie between two doubles, or the number has more digits or is subnormal. `strtod` answers then.
+- **Errors.** The parser only says that a text is none. `json_parse_failed` reads it again and words V8's message with the
+  position.
+
+## The reviver (`runtime/json_revive.c`)
+
+The text is parsed as above, and a second walk over the text, beside the value, notes what the reviver's third argument
+says: for each value where its source text stands. The notes are numbers in one array, four words each, in the order of the
+text, so that a walk over unchanged objects reads them from front to back. A note serves while the holder still has what
+the text said there; for keys that no longer come in the order of the text an index is made. In a text that gives a name
+twice in one object (the parser says so) the names are read, and the last note of a name counts.
+
+A new value is stored directly when the holder is an array with that element, or a plain object with that property open
+to everything; otherwise `CreateDataProperty` is carried out with a descriptor, its failure ignored.
+
+## The tree (`runtime/json_core.c`)
+
+A `JSON.parse` whose result never leaves the function, and is read by properties and indexes that the compiler sees, is
+read into a tree of C structs and no objects are made. Every read of the tree must give what the objects would, also for a
+property that is not there, `length` of an object, a `toJSON` given to `Object.prototype`, an element past the end:
+`json/tree_reads.ts` and `json/tree_of_large_objects.ts` hold the cases that were wrong until Session 382. Where the
+program does anything else with the value, the objects are made from the tree.
+
+## Checks and numbers
+
+`json/texts_written_random.ts` and `json/texts_read_random.ts` compare values and texts made at random with V8, broken texts
+with their messages and a reviver that changes what it is given included; `json/numbers_read.ts` compares 200,000 numbers
+bit by bit, the exact decimals between two doubles among them.
+
+Times in ms (the best of several runs of one program; macOS, arm64; Node 25), before and after Session 382:
+
+| | before | now | Node |
+| --- | --- | --- | --- |
+| write: records / 20,000 small objects / instances | 1.6 / 10.6 / 6.5 | 0.4 / 3.0 / 2.0 | 0.4 / 2.7 / 2.0 |
+| write: integers / doubles / texts / Japanese texts | 0.9 / 3.7 / 0.8 / 3.8 | 0.3 / 1.0 / 0.3 / 0.4 | 0.5 / 0.9 / 0.3 / 0.9 |
+| write: indented / with `toJSON` / with a replacer | 1.9 / 2.7 / 1.9 | 0.7 / 1.5 / 1.3 | 1.0 / 2.5 / 1.7 |
+| read: records / 20,000 small objects | 1.1 / 6.3 | 0.5 / 2.9 | 1.3 / 10.5 |
+| read: integers / doubles / texts / Japanese texts | 0.8 / 2.3 / 0.9 / 3.1 | 0.5 / 1.3 / 0.5 / 0.4 | 0.5 / 1.3 / 0.8 / 0.8 |
+| read: with a reviver | 16.9 | 2.5 | 8.2 |
+
+Writing doubles costs about a fifth more cycles than in Node; nothing else here is behind it by more than a twentieth.
