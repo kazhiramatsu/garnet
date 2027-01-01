@@ -1419,6 +1419,24 @@ fn emit_program_with_string_plans(
     let fn_values_init = program.functions.iter().find(|f| f.name.as_deref() == Some("__function_values_init"));
     let has_module_init = program.functions.iter().any(|f| f.name.as_deref() == Some("__module_init"));
 
+    // The entry module's evaluation is a function of its own: the handler around it is a setjmp, and a function with one in it
+    // is compiled with every local that lives across it in memory, the loops inlined into it among them (`ts_run_entry`).
+    // Step F: static initialization. When a __module_init exists it calls each
+    // class's __static_init at the class's source position (so static
+    // initializers observe earlier module bindings). Only when there is NO
+    // __module_init (no top-level statements at all) do we call them here, in
+    // function order, as a fallback.
+    s.push_str("static void ts_program_entry(void){\n");
+    if !has_module_init {
+        for f in program.functions.iter().filter(|f| f.name.as_deref().is_some_and(|n| n.starts_with("__static_init_"))) {
+            emit_entry_call(&mut s, f);
+        }
+    }
+    if let Some(mf) = entry_fn {
+        emit_entry_call_noting(&mut s, mf);
+    }
+    s.push_str("}\n");
+
     if iso_mode() {
         s.push_str("static void ts_iso_program_cleanup(ts_iso* iso){\n");
         s.push_str("  free(iso->ics); iso->ics = NULL;\n");
@@ -1492,20 +1510,7 @@ fn emit_program_with_string_plans(
         if let Some(ff) = fn_values_init {
             emit_entry_call(&mut s, ff);
         }
-        s.push_str("  TS_ENTRY_BEGIN\n");
-        if !has_module_init {
-            for f in program.functions.iter() {
-                if let Some(n) = f.name.as_deref() {
-                    if n.starts_with("__static_init_") {
-                        emit_entry_call(&mut s, f);
-                    }
-                }
-            }
-        }
-        if let Some(mf) = entry_fn {
-            emit_entry_call_noting(&mut s, mf);
-        }
-        s.push_str("  TS_ENTRY_END\n");
+        s.push_str("  ts_run_entry(ts_program_entry);\n");
         s.push_str("}\n");
         s.push_str("int main(void){\n");
         if classes.values().any(|c| !c.compact_fields.is_empty()) {
@@ -1586,25 +1591,7 @@ fn emit_program_with_string_plans(
         if let Some(ff) = fn_values_init {
             emit_entry_call(&mut s, ff);
         }
-        // Step F: static initialization. When a __module_init exists it calls each
-        // class's __static_init at the class's source position (so static
-        // initializers observe earlier module bindings). Only when there is NO
-        // __module_init (no top-level statements at all) do we call them here, in
-        // function order, as a fallback.
-        s.push_str("  TS_ENTRY_BEGIN\n");
-        if !has_module_init {
-            for f in program.functions.iter() {
-                if let Some(n) = f.name.as_deref() {
-                    if n.starts_with("__static_init_") {
-                        emit_entry_call(&mut s, f);
-                    }
-                }
-            }
-        }
-        if let Some(mf) = entry_fn {
-            emit_entry_call_noting(&mut s, mf);
-        }
-        s.push_str("  TS_ENTRY_END\n");
+        s.push_str("  ts_run_entry(ts_program_entry);\n");
         // Drive the microtask/I/O event loop so async work (promises, fetch, awaits)
         // completes before the program exits, like a JS runtime.
         s.push_str("  ts_run_event_loop();\n");
@@ -10641,6 +10628,8 @@ fn direct_entry_sigs(
         let next_bool: BTreeSet<u32> = program
             .functions
             .iter()
+            // (from the top, a function that fell out stays out)
+            .filter(|f| !bool_returns_recursive() || bool_callees.contains(&f.id.0))
             .filter(|f| direct_entry_eligible(f) && !bool_return_locals(f).is_empty())
             .map(|f| f.id.0)
             .collect();
@@ -12294,6 +12283,60 @@ fn always_returns(body: &[Inst]) -> bool {
         _ => false,
     }
 }
+/// Which functions read a fact of `infer_array_facts` and `infer_typed_array_facts`. A round of theirs asks a function again
+/// only when one that it reads was lowered in the round before: what it says of the others' facts is what it said then.
+struct FactReaders {
+    /// field -> the functions (by their place in the program) with a load of it
+    fields: BTreeMap<u32, Vec<usize>>,
+    /// function -> the functions that call it where its result has a level
+    returns: BTreeMap<u32, Vec<usize>>,
+    /// function -> its place
+    place: BTreeMap<u32, usize>,
+    /// the functions to ask in this round
+    ask: Vec<bool>,
+}
+impl FactReaders {
+    fn new(program: &Program, by_field: &BTreeMap<u32, Vec<u32>>) -> FactReaders {
+        let mut r = FactReaders { fields: BTreeMap::new(), returns: BTreeMap::new(), place: BTreeMap::new(), ask: vec![true; program.functions.len()] };
+        let note = |at: &mut Vec<usize>, i: usize| {
+            if at.last() != Some(&i) {
+                at.push(i);
+            }
+        };
+        for (i, f) in program.functions.iter().enumerate() {
+            r.place.insert(f.id.0, i);
+            let mut flat = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            for inst in flat {
+                match inst {
+                    Inst::LoadField { field, .. } if by_field.contains_key(&field.0) => note(r.fields.entry(field.0).or_default(), i),
+                    Inst::Call { callee: CalleeRef::Direct { func }, .. } => note(r.returns.entry(func.0).or_default(), i),
+                    Inst::Call { callee: CalleeRef::Set { funcs }, .. } => {
+                        for g in funcs {
+                            note(r.returns.entry(g.0).or_default(), i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        r
+    }
+    /// The next round's functions: the readers of these fields and results, and the functions whose parameters these are.
+    fn next(&mut self, fields: impl Iterator<Item = u32>, returns: impl Iterator<Item = u32>, params: impl Iterator<Item = u32>) {
+        self.ask.iter_mut().for_each(|a| *a = false);
+        for at in fields.filter_map(|x| self.fields.get(&x)).chain(returns.filter_map(|g| self.returns.get(&g))) {
+            for &i in at {
+                self.ask[i] = true;
+            }
+        }
+        for g in params {
+            if let Some(&i) = self.place.get(&g) {
+                self.ask[i] = true;
+            }
+        }
+    }
+}
 /// The program's array fields and array returns (the comment above): the candidates are assumed, a store, a
 /// return or a constructor that does not bear a level lowers its field or function, and the rounds end when
 /// one lowers nothing. TSAOT_ARRAY_FIELDS_LOG=1 prints the rounds and what is left; =<name>,... also the
@@ -12437,13 +12480,17 @@ fn infer_array_facts(
     };
     let class_name = |id: u32| -> String { classes.get(&id).and_then(|c| c.name.clone()).unwrap_or_else(|| format!("Class{}", id)) };
     let mut told: BTreeSet<(u32, u32, u8)> = BTreeSet::new();
+    let mut readers = FactReaders::new(program, &by_field);
     let mut rounds = 0;
     loop {
         rounds += 1;
         let mut lower_fields: BTreeMap<(u32, u32), u8> = BTreeMap::new();
         let mut lower_returns: BTreeMap<u32, u8> = BTreeMap::new();
         let mut lower_params: BTreeMap<(u32, u32), u8> = BTreeMap::new();
-        for f in &program.functions {
+        for (i, f) in program.functions.iter().enumerate() {
+            if !readers.ask[i] {
+                continue;
+            }
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
                 if let Some(p0) = this_param(f) {
@@ -12561,6 +12608,7 @@ fn infer_array_facts(
             }
         }
         let lowered = lower_fields.len() + lower_returns.len() + lower_params.len();
+        readers.next(lower_fields.keys().map(|k| k.1), lower_returns.keys().copied(), lower_params.keys().map(|k| k.0));
         for (k, l) in lower_fields {
             facts.fields.insert(k, l);
         }
@@ -13026,17 +13074,19 @@ fn infer_typed_array_facts(
         }
     }
 
+    // (a level only comes down from one round to the next, so a round begins with the levels of the one before and meets them
+    // with what the functions say whose facts came down)
+    let mut readers = FactReaders::new(program, &by_field);
     let mut rounds = 0;
     loop {
         rounds += 1;
         let mut next_fields: BTreeMap<(u32, u32), TaLevel> = facts.fields.clone();
-        let mut next_returns: BTreeMap<u32, TaLevel> = BTreeMap::new();
-        let mut next_params: BTreeMap<u32, BTreeMap<u32, TaLevel>> = facts
-            .params
-            .iter()
-            .map(|(&fid, ps)| (fid, ps.keys().map(|&p| (p, TaLevel::Top)).collect()))
-            .collect();
-        for f in &program.functions {
+        let mut next_returns: BTreeMap<u32, TaLevel> = facts.returns.clone();
+        let mut next_params: BTreeMap<u32, BTreeMap<u32, TaLevel>> = facts.params.clone();
+        for (i, f) in program.functions.iter().enumerate() {
+            if !readers.ask[i] {
+                continue;
+            }
             let mut local_class = local_class_map(f);
             if let Some(&c) = fclass.get(&f.id.0) {
                 if let Some(p0) = this_param(f) {
@@ -13152,7 +13202,11 @@ fn infer_typed_array_facts(
             tp.retain(|_, l| *l != TaLevel::None);
         }
         next_params.retain(|_, tp| !tp.is_empty());
-        let changed = next_fields != facts.fields || next_returns != facts.returns || next_params != facts.params;
+        let fields: Vec<u32> = next_fields.iter().filter(|(k, l)| facts.fields.get(*k) != Some(*l)).map(|(k, _)| k.1).collect();
+        let returns: Vec<u32> = next_returns.iter().filter(|(g, l)| facts.returns.get(*g) != Some(*l)).map(|(g, _)| *g).collect();
+        let params: Vec<u32> = facts.params.iter().filter(|(g, ps)| next_params.get(*g) != Some(*ps)).map(|(g, _)| *g).collect();
+        let changed = !fields.is_empty() || !returns.is_empty() || !params.is_empty();
+        readers.next(fields.into_iter(), returns.into_iter(), params.into_iter());
         facts.fields = next_fields;
         facts.returns = next_returns;
         facts.params = next_params;
@@ -30361,7 +30415,11 @@ fn bool_return_locals(f: &Function) -> BTreeSet<u32> {
             }
         }
     }
-    if returned.is_empty() {
+    if returned.is_empty() || f.params.iter().any(|p| returned.contains(&p.0)) {
+        return BTreeSet::new();
+    }
+    // (most functions return something else, which one look at the returned locals' definitions tells)
+    if flat.iter().any(|inst| inst_def(inst).is_some_and(|d| returned.contains(&d) && boolean_def(inst).is_none())) {
         return BTreeSet::new();
     }
     let outside: BTreeSet<u32> = f
@@ -30386,54 +30444,16 @@ fn bool_return_locals(f: &Function) -> BTreeSet<u32> {
             _ => {}
         }
         let def = inst_def(inst);
-        match inst {
-            Inst::BinOp { dst, op, .. }
-                if matches!(
-                    op.as_str(),
-                    "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!=="
-                ) =>
-            {
-                defs.entry(dst.0).or_default().push(None);
+        match (boolean_def(inst), def) {
+            (Some(None), Some(d)) => defs.entry(d).or_default().push(None),
+            (Some(Some(src)), Some(d)) => {
+                defs.entry(d).or_default().push(Some(src));
+                copies.entry(src).or_default().push(d);
             }
-            Inst::UnOp { dst, op, .. } if op == "!" => {
-                defs.entry(dst.0).or_default().push(None);
+            (_, Some(d)) => {
+                other_def.insert(d);
             }
-            Inst::Const {
-                dst,
-                value: ConstVal::Bool { .. },
-            } => {
-                defs.entry(dst.0).or_default().push(None);
-            }
-            Inst::Call {
-                dst: Some(dst),
-                callee: CalleeRef::Direct { func },
-                ..
-            } if is_bool_callee(func.0) => {
-                defs.entry(dst.0).or_default().push(None);
-            }
-            Inst::CallBuiltin {
-                dst: Some(dst),
-                builtin,
-                ..
-            } if is_raw_bool_builtin(builtin) => {
-                defs.entry(dst.0).or_default().push(None);
-            }
-            Inst::CallBuiltinStatic {
-                dst: Some(dst),
-                builtin,
-                ..
-            } if is_raw_bool_static_builtin(builtin) => {
-                defs.entry(dst.0).or_default().push(None);
-            }
-            Inst::Copy { dst, src } => {
-                defs.entry(dst.0).or_default().push(Some(src.0));
-                copies.entry(src.0).or_default().push(dst.0);
-            }
-            _ => {
-                if let Some(d) = def {
-                    other_def.insert(d);
-                }
-            }
+            _ => {}
         }
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         for r in inst_refs(inst) {
@@ -30475,6 +30495,21 @@ fn bool_return_locals(f: &Function) -> BTreeSet<u32> {
         kept
     } else {
         BTreeSet::new()
+    }
+}
+
+/// What a definition gives its local for `bool_return_locals`: a boolean made in place (`Some(None)`), another local's value
+/// (`Some(Some(that))`), or neither.
+fn boolean_def(inst: &Inst) -> Option<Option<u32>> {
+    match inst {
+        Inst::BinOp { op, .. } => matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==").then_some(None),
+        Inst::UnOp { op, .. } => (op == "!").then_some(None),
+        Inst::Const { value: ConstVal::Bool { .. }, .. } => Some(None),
+        Inst::Call { dst: Some(_), callee: CalleeRef::Direct { func }, .. } => is_bool_callee(func.0).then_some(None),
+        Inst::CallBuiltin { dst: Some(_), builtin, .. } => is_raw_bool_builtin(builtin).then_some(None),
+        Inst::CallBuiltinStatic { dst: Some(_), builtin, .. } => is_raw_bool_static_builtin(builtin).then_some(None),
+        Inst::Copy { src, .. } => Some(Some(src.0)),
+        _ => None,
     }
 }
 

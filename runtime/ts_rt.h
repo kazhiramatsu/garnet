@@ -6254,11 +6254,8 @@ typedef struct ts_handler {
   uint64_t sc_act; /* the activation that pushed it (docs/stack_check_design.md) */
 #endif
 } ts_handler;
-/* around the entry module's evaluation: what it throws is reported by the loop, after the jobs it queued (ts_entry_close) */
-ts_handler* ts_entry_open(void);
-void ts_entry_close(ts_handler* h, int threw);
-#define TS_ENTRY_BEGIN { ts_handler* _entry = ts_entry_open(); if (!_entry || ts_setjmp(_entry->buf) == 0) {
-#define TS_ENTRY_END ts_entry_close(_entry, 0); } else ts_entry_close(_entry, 1); }
+/* the entry module's evaluation: what it throws is reported by the loop, after the jobs it queued */
+void ts_run_entry(void (*entry)(void));
 #ifdef TSAOT_STACK_CHECK
 /* Stack check: Stack objects in a quarantine, dead after their activation. */
 typedef struct { uint64_t id, prev; } ts_sc_act;

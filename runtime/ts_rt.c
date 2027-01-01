@@ -30313,7 +30313,7 @@ void ts_throw(tsv v){
   if (TS_RT_UNLIKELY(g_open_loops_n > keep)) open_loops_abandon(&v, keep);
   struct json_out* writing = g_handlers ? g_handlers->json_out : NULL;
   if (TS_RT_UNLIKELY(g_json_out != writing)) json_abandon(writing);
-  if (!g_handlers){      /* (under the loop and the entry module there is a handler, ts_run_event_loop and ts_entry_open) */
+  if (!g_handlers){      /* (under the loop and the entry module there is a handler, ts_run_event_loop and ts_run_entry) */
     uncaught_exception(v, TS_UNDEFINED, UNCAUGHT_THROW);
     ts_run_event_loop();
     exit(0);
@@ -30452,12 +30452,12 @@ void ts_entry_result(tsv r){
   ts_root_static_once(&g_entry_promise, &rooted);
   promise_attach_waiter_v(g_entry_promise, entry_job_new(ENTRY_AWAIT_HOPS));
 }
-ts_handler* ts_entry_open(void){ return g_is_worker ? NULL : ts_eh_push(); }
-void ts_entry_close(ts_handler* h, int threw){
-  if (!h) return;
-  if (threw){ ts_gc_set_root_depth(h->gc_root_len); ts_frame_restore(h->frame_top); }
+void ts_run_entry(void (*entry)(void)){
+  if (g_is_worker){ entry(); return; }
+  ts_handler* h = ts_eh_push();
+  if (ts_setjmp(h->buf) == 0){ entry(); ts_eh_pop(); return; }
+  ts_gc_set_root_depth(h->gc_root_len); ts_frame_restore(h->frame_top);
   ts_eh_pop();
-  if (!threw) return;
   tsv exc = ts_current_exception();
   ts_gc_root(&exc);
   tsv wv = entry_job_new(3);
