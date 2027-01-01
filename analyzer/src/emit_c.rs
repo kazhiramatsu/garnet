@@ -21697,6 +21697,9 @@ fn observed_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>, calls: &dy
             nb.insert(id);
         }
     };
+    // (`e as number` lets null pass, which is 0 to an operator, no index, and equal to no number)
+    let mut casts = cast_numbers(f);
+    while !casts.is_empty() && flat.iter().fold(false, |grew, inst| matches!(inst, Inst::Copy { dst, src } if casts.contains(&src.0) && casts.insert(dst.0)) || grew) {}
     // direct observing uses (leaf instructions only; control-flow bodies are
     // flattened separately, so we never recurse a container's body here).
     for inst in &flat {
@@ -21719,10 +21722,10 @@ fn observed_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>, calls: &dy
                     // unequal to it, whatever it is (NaN included). Against a value that may be
                     // `undefined` itself, or one that is no number, the comparison observes
                     // (`undefined === undefined`).
-                    if !definite_number(rhs.0) {
+                    if !definite_number(rhs.0) || casts.contains(&lhs.0) {
                         obs(lhs.0, &mut nb);
                     }
-                    if !definite_number(lhs.0) {
+                    if !definite_number(lhs.0) || casts.contains(&rhs.0) {
                         obs(rhs.0, &mut nb);
                     }
                 }
@@ -21743,8 +21746,14 @@ fn observed_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>, calls: &dy
             // catch_var is a fresh binding; bodies are flattened separately.
             Inst::TryCatch { .. } => {}
             // index operand is ToNumber'd (safe); arr is an array ref (never maybe_undef).
+            Inst::LoadIndex { index, .. } if casts.contains(&index.0) => obs(index.0, &mut nb),
             Inst::LoadIndex { .. } => {}
-            Inst::StoreIndex { src, .. } => obs(src.0, &mut nb),
+            Inst::StoreIndex { index, src, .. } => {
+                if casts.contains(&index.0) {
+                    obs(index.0, &mut nb);
+                }
+                obs(src.0, &mut nb);
+            }
             // A maybe-undef value copied into a slot we do NOT track as
             // maybe-undef (e.g. a boxed Reference local, or a nullable element
             // read assigned into a wider local) escapes our undefined-tracking:
@@ -21980,6 +21989,8 @@ fn checked_numbers(program: &Program) -> bool {
 fn stored_elements(inst: &Inst) -> Vec<u32> {
     match inst {
         Inst::StoreIndex { src, .. } | Inst::ArrayPush { src, .. } | Inst::StoreFieldDynamic { src, .. } => vec![src.0],
+        Inst::Yield { operand, .. } => vec![operand.0],
+        Inst::CallBuiltin { builtin, args, .. } if matches!(builtin.rsplit('.').next(), Some("push" | "unshift" | "fill" | "add" | "concat" | "splice")) => args.iter().map(|a| a.0).collect(),
         Inst::CallBuiltin { builtin, args, .. } | Inst::CallBuiltinStatic { builtin, args, .. }
             if matches!(builtin.rsplit('.').next(), Some("push" | "unshift" | "fill" | "splice" | "toSpliced" | "with" | "set" | "add" | "concat" | "of")) => args.iter().skip(1).map(|a| a.0).collect(),
         _ => Vec::new(),
@@ -22711,7 +22722,7 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
             let stray: BTreeSet<u32> = capped[i].difference(&numbers[i]).copied().collect();
             let level = |l: u32| if other.contains(&l) || stray.contains(&l) { ANYTHING } else if unsure.contains(&l) { ABSENT } else { 0 };
             // (into a place that an `any` names, where a type is nobody's word: what the frontend says of the value)
-            let loose = |l: u32| level(l).min(f.locals.iter().find(|x| x.id.0 == l).map_or(0, |x| if other.contains(&l) { ANYTHING } else if matches!(x.ref_kind, RefKind::Primitive) || x.nullable_numeric { ABSENT } else { x.loose }));
+            let loose = |l: u32| level(l).min(f.locals.iter().find(|x| x.id.0 == l).map_or(0, |x| if other.contains(&l) || stray.contains(&l) { ANYTHING } else if matches!(x.ref_kind, RefKind::Primitive) || x.nullable_numeric { ABSENT } else { x.loose }));
             macro_rules! to {
                 ($level:expr) => { if $level == ANYTHING { &mut wild } else { &mut mark } };
             }
@@ -22729,6 +22740,10 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                     }
                     if f.is_async || f.is_generator {
                         to.extend(&awaited);
+                    }
+                    // (what a callback hands back can be an array's element, `xs.map(f)`; what a generator does, a result's `value`)
+                    if !checked && (values.contains(&i) || f.is_generator) {
+                        to.append(&mut elements);
                     }
                 }
                 told!("the result of {} ({}) from {:?}", f.name.as_deref().unwrap_or("?"), f.id.0, returned.iter().filter(|s| unsure.contains(s)).collect::<Vec<_>>());
@@ -42489,6 +42504,9 @@ fn field_store_value(ctx: &Ctx, kind: FieldKind, field: u32, src: u32) -> String
         FieldKind::Boxed => ctx.val(src),
         FieldKind::Compact => format!("ts_cref_of_k({}, {field}u)", ctx.val(src)),
         FieldKind::CompactObject => format!("ts_cref_of_object_k({}, {field}u)", ctx.val(src)),
+        // (a value whose type is no number's, into a field whose type is: `(c as any).n = x`, where the class is known here)
+        FieldKind::Double | FieldKind::Number if !ctx.prim_kind.contains(&src) && !ctx.unboxed.contains(&src) && !ctx.int_local.contains(&src) && !ctx.json_locals.contains(&src)
+            && !ctx.number_first.contains(&src) && !ctx.cast_numbers.contains(&src) && !number_check_enabled() => format!("ts_number_field_value({}, {field}u)", ctx.val(src)),
         FieldKind::Double => ctx.num_argument(src),
         // (what is raw was computed: a NaN of arithmetic on undefined is not undefined)
         FieldKind::Number if ctx.unboxed.contains(&src) && !ctx.int_local.contains(&src) => format!("ts_settled({})", ctx.num(src)),

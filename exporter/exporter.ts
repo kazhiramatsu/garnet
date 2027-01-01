@@ -19,7 +19,7 @@
 import * as ts from "typescript";
 import * as fs from "fs";
 import * as path from "path";
-import { isOwnLibrary, ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, isMultiEvalPrivateClass, dynamicClasses } from "./class_extract";
+import { isOwnLibrary, notePrototypeChanges, ClassExtractor, ClassInfo, ClosedReceivers, memberKeyName, isDynamicClass, isMultiEvalPrivateClass, dynamicClasses } from "./class_extract";
 import { jsEarlyErrors } from "./early_errors";
 import { ModuleLinker } from "./module_link";
 import { rewriteUsing } from "./using_rewrite";
@@ -1782,6 +1782,7 @@ class Exporter {
 
   constructor(private program: ts.Program, private sourceMode: SourceMode = "module") {
     this.rawChecker = program.getTypeChecker();
+    notePrototypeChanges(program);
     // Whoever asks the type of a number cast with nothing behind it, used in place, is told `any`: one answer
     // for the receiver tests, the operators, the kinds of locals. A `+` over one may be a concatenation.
     const anyType = (this.rawChecker as unknown as { getAnyType(): ts.Type }).getAnyType();
@@ -7613,6 +7614,7 @@ class Exporter {
       return symbol === undefined || passed.has(symbol);
     };
     const inserts = (e: ts.Expression): boolean => {
+      while (ts.isParenthesizedExpression(e.parent) || ts.isAsExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
       const p = e.parent;
       if (ts.isArrayLiteralExpression(p) || ts.isYieldExpression(p)) return true;
       if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === e)) return handsBack(p);
@@ -8354,13 +8356,14 @@ class Exporter {
         const parent = this.parentIdOf(ctx.currentClass);
         if (parent !== undefined) {
           const gfn = this.resolveMemberFunc(parent, node.name.text, "getter");
+          if (gfn !== undefined && this.superPathIsDynamic(parent, node.name.text, "getter")) return this.lowerSuperRead(ctx, node);
           if (gfn !== undefined) {
             const dst = this.newLocal(ctx, this.refKindOf(node));
             ctx.body.push({ kind: "Call", dst, recv: ctx.thisLocal, callee: { kind: "Direct", func: gfn }, args: [] });
             return dst;
           }
           const mfn = this.resolveMemberFunc(parent, node.name.text, "method");
-          if (mfn !== undefined) {
+          if (mfn !== undefined && !this.superPathIsDynamic(parent, node.name.text)) {
             const dst = this.newLocal(ctx, "reference", node.name.text);
             const site = this.site++;
             this.labels[site] = `super-instance-fnref ${node.name.text}@${ctx.name}`;
@@ -17374,14 +17377,15 @@ class Exporter {
         if (ctx.currentClass !== undefined && ctx.thisLocal !== undefined) {
           const parent = this.parentIdOf(ctx.currentClass);
           const sfn = parent !== undefined ? this.resolveMemberFunc(parent, nm, "setter") : undefined;
-          if (sfn !== undefined) {
+          if (sfn !== undefined && !this.superPathIsDynamic(parent!, nm, "setter")) {
             // parent's setter accessor: Direct-call with this=receiver (recv). SROA
             // inlines+scalar-replaces it just like super.method().
             ctx.body.push({ kind: "Call", dst: this.newLocal(ctx, "reference"), recv: ctx.thisLocal, callee: { kind: "Direct", func: sfn }, args: [rhs] });
             return;
           }
-          if (parent !== undefined && this.hasGetter(parent, nm)) {
-            // parent accessor has a getter but no setter: the runtime's [[Set]] refuses it (JS throws a TypeError)
+          if (parent !== undefined && (sfn !== undefined || this.hasGetter(parent, nm))) {
+            // parent accessor has a getter but no setter: the runtime's [[Set]] refuses it (JS throws a TypeError); or a
+            // setter that the program changes
             ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: "super.set",
               args: [this.superBase(ctx)!, this.constString(ctx, nm), rhs, ctx.thisLocal] });
             return;
@@ -20633,8 +20637,8 @@ class Exporter {
   /** `super.m` resolves statically only along stable classes: a dynamic class
    *  between the parent and the one declaring `m` (inclusive) may have had its
    *  prototype written or relinked, so the lookup is a runtime one. */
-  superPathIsDynamic(parentId: number, name: string): boolean {
-    const found = this.findMember(parentId, name, "method");
+  superPathIsDynamic(parentId: number, name: string, kind: "method" | "getter" | "setter" = "method"): boolean {
+    const found = this.findMember(parentId, name, kind);
     let cur: number | undefined = parentId;
     while (cur !== undefined) {
       if (!this.classInfos[cur]?.stable || this.classExtractor.memberShadowed(cur, name)) return true;

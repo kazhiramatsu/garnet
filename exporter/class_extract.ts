@@ -78,11 +78,44 @@ export function isDynamicClass(decl: ts.ClassLikeDeclaration, checker: ts.TypeCh
   dynamicInProgress.add(decl);
   const ambient = (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0;
   // (`export default class {}` has no name to hold it: a value, bound to the default export)
-  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl) || hasArrowSuperCall(decl));
+  const verdict = !ambient && ((ts.isClassDeclaration(decl) && decl.name === undefined) || heritageIsDynamic(decl, checker) || capturesEnclosingLocal(decl, checker) || constructorAnswers(decl) || hasInterleavedComputedProtoMember(decl) || hasForwardPrivateFieldInit(decl) || isMultiEvalPrivateClass(decl) || hasArrowSuperCall(decl) || superChangesInFunction(decl));
   dynamicInProgress.delete(decl);
   dynamicVerdicts.set(decl, verdict);
   if (verdict) dynamicClasses.add(decl);
   return verdict;
+}
+let prototypesChange = false;
+/** Whether the program does more with a prototype than read a member of it (`X.prototype.m.call(o)`): it stores into one,
+ *  deletes, hands one to a function, asks an object for its own. */
+export function notePrototypeChanges(program: ts.Program): void {
+  prototypesChange = program.getSourceFiles().some((f) => {
+    if (f.isDeclarationFile || !/prototype|PrototypeOf|__proto__/.test(f.text) || /[\\/](lib[\\/](node|garnet)|build[\\/]prelude)[\\/]/.test(f.fileName)) return false;
+    const visit = (n: ts.Node): boolean => {
+      if (ts.isIdentifier(n) && /^([gs]etPrototypeOf|__proto__)$/.test(n.text)) return true;
+      if ((ts.isPropertyAccessExpression(n) && n.name.text === "prototype") || (ts.isStringLiteralLike(n) && n.text === "prototype")) {
+        const over = (e: ts.Node): ts.Node => { while (ts.isParenthesizedExpression(e.parent) || ts.isAsExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent; return e; };
+        const proto = over(n), member = (ts.isPropertyAccessExpression(proto.parent) || ts.isElementAccessExpression(proto.parent)) && proto.parent.expression === proto ? over(proto.parent) : undefined;
+        if (member === undefined || ts.isDeleteExpression(member.parent) ||
+            (ts.isBinaryExpression(member.parent) && member.parent.left === member && member.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && member.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment)) return true;
+      }
+      return ts.forEachChild(n, (c) => visit(c) || undefined) ?? false;
+    };
+    return visit(f);
+  });
+}
+/** A class in a function whose methods reach `super.m`, in a program that changes prototypes: what stands behind it is read
+ *  from the home object of this evaluation, which the class's methods keep when it is a value made at run time. (A module's
+ *  class reads it through its own binding, where the member is one that changes: `superPathIsDynamic`.) */
+function superChangesInFunction(decl: ts.ClassLikeDeclaration): boolean {
+  if (!prototypesChange || !decl.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return false;
+  let outer: ts.Node | undefined = decl.parent;
+  while (outer && !ts.isSourceFile(outer) && !ts.isFunctionLike(outer)) outer = outer.parent;
+  if (!outer || ts.isSourceFile(outer)) return false;
+  const visit = (n: ts.Node): boolean => {
+    if (n.kind === ts.SyntaxKind.SuperKeyword && !(ts.isCallExpression(n.parent) && n.parent.expression === n)) return true;
+    return ts.forEachChild(n, (c) => visit(c) || undefined) ?? false;
+  };
+  return decl.members.some(visit);
 }
 /** A derived class whose constructor calls `super()` inside an arrow function: needs the dynamic
  *  constructor's shared `this`-binding cell so the arrow and constructor share [[thisBindingStatus]]. */

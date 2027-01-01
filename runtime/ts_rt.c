@@ -20745,6 +20745,10 @@ static TS_RT_NORETURN void throw_number_field(tsv v, ts_key key){
   snprintf(msg, sizeof msg, "the field '%s' is typed number, and a store the compiler does not see gives it %s", nm, kind_in_words(v));
   ts_throw_type_error_msg(msg);
 }
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_number_field_value_slow(tsv v, uint32_t key){
+  if (!ts_is_undef(v)) throw_number_field(v, key);
+  return ts_to_num(v);
+}
 TS_RT_ALWAYS_INLINE tsv struct_field_get(ts_object* o, size_t off, int numeric){
   return ts_class_field_read((char*)o + off, numeric);
 }

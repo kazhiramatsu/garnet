@@ -1,4 +1,4 @@
-mod escape_ir; mod call_graph; mod interproc; mod codegen; mod devirt;
+mod escape_ir; mod call_graph; mod interproc; mod codegen; mod devirt; mod string_plan;
 use escape_ir::*;
 use devirt::{run_devirt, Dispatch, ClassTable};
 

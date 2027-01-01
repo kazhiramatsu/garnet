@@ -1,3 +1,4 @@
+// @oracle esnext
 // Methods of the library on receivers that are not their own: array-likes, a Proxy (which traps it asks, in which order), an array
 // that names a species, a function whose length is defined again.
 const t = (n: string, f: () => unknown): void => { try { console.log(n, f()); } catch (e) { console.log(n, (e as Error).name, (e as Error).message); } };

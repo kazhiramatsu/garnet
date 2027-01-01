@@ -3895,6 +3895,10 @@ static inline int32_t ts_int32_i64_field_value_k(long long x, uint32_t key){
   if (TS_RT_UNLIKELY(x != (long long)(int32_t)x)) ts_throw_int_field_key((double)x, key);
   return (int32_t)x;
 }
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_number_field_value_slow(tsv v, uint32_t key);
+static inline double ts_number_field_value(tsv v, uint32_t key){
+  return TS_RT_LIKELY(ts_is_num(v)) ? ts_to_num(v) : ts_number_field_value_slow(v, key);
+}
 static inline int32_t ts_int32_field_value_k(double d, uint32_t key){
   if (TS_RT_UNLIKELY(!(d >= INT32_MIN && d <= INT32_MAX))) ts_throw_int_field_key(d, key);
   int32_t i = (int32_t)d;

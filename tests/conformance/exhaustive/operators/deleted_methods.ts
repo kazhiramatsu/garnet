@@ -1,5 +1,4 @@
 // A method, a getter or an accessor deleted from a prototype or a class, by name, by key, in a helper, through Reflect.
-// (tests/open_cases/deleted_super.ts: `super.m()` in a class declared in a function.)
 const t = (n: string, f: () => unknown): void => { try { console.log(n, f()); } catch (e) { console.log(n, (e as Error).name); } };
 const key = (k: string): string => k;
 function strip(o: any, k: string): void { delete o[k]; }
