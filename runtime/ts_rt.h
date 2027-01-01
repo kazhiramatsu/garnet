@@ -3437,11 +3437,12 @@ TS_RT_COLD_CALL void ts_private_check_cold(tsv obj, ts_key key, const char* how)
 #define ts_private_check_cold ts_private_check
 #endif
 void ts_private_add(tsv obj, ts_key key, const char* cls);
-int ts_private_has(tsv obj, ts_key key);
+/* `#x in obj`, which throws for an obj that is none; with no name (a built-in of the library) the answer is no. */
+int ts_private_has(tsv obj, ts_key key, const char* name);
 tsv ts_private_eval_suffix(void);
 void ts_private_check_dyn(tsv obj, tsv keyv, const char* how);
 void ts_private_add_dyn(tsv obj, tsv keyv, const char* cls);
-int ts_private_has_dyn(tsv obj, tsv keyv);
+int ts_private_has_dyn(tsv obj, tsv keyv, const char* name);
 tsv ts_fn_name_from_key(tsv fn, tsv key, const char* prefix);
 tsv ts_new_target_of(tsv self);
 tsv ts_take_new_target(ts_code code);

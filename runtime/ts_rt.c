@@ -26866,8 +26866,8 @@ void ts_private_add(tsv obj, ts_key key, const char* cls){
   }
   ts_throw_type_error_msg(buf);
 }
-int ts_private_has(tsv obj, ts_key key){
-  if (!ts_is_obj(obj) && !ts_is_func(obj)) ts_throw_type_error_msg("Cannot use 'in' operator to search for a private name in a value that is not an object");
+int ts_private_has(tsv obj, ts_key key, const char* name){
+  if (!in_operand_ok(obj) && *name) in_operand_refused(obj, ts_new_string(name, (uint32_t)strlen(name)));
   return private_present(obj, key);
 }
 tsv ts_private_eval_suffix(void){
@@ -26891,8 +26891,8 @@ void ts_private_add_dyn(tsv obj, tsv keyv, const char* cls){
   if (!ts_key_from_value(keyv, &key)) return;
   ts_private_add(obj, key, cls);
 }
-int ts_private_has_dyn(tsv obj, tsv keyv){
-  if (!ts_is_obj(obj) && !ts_is_func(obj)) ts_throw_type_error_msg("Cannot use 'in' operator to search for a private name in a value that is not an object");
+int ts_private_has_dyn(tsv obj, tsv keyv, const char* name){
+  if (!in_operand_ok(obj) && *name) in_operand_refused(obj, ts_new_string(name, (uint32_t)strlen(name)));
   ts_key key;
   if (!ts_key_from_value(keyv, &key)) return 0;
   return private_present(obj, key);

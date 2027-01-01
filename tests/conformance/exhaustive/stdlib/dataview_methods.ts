@@ -1,0 +1,14 @@
+// Every method of DataView: byte orders, indexes and values that are converted, receivers of another kind, a subclass whose
+// methods do not reach into the built-in ones.
+const b = new ArrayBuffer(16); const d = new DataView(b, 2, 12);
+const r: any[] = [];
+for (const le of [true, false, undefined, 1, ""] as any[]) { d.setInt16(0, -2, le); d.setInt32(4, -123456789, le); r.push(d.getInt16(0, le), d.getUint16(0, le), d.getInt32(4, le), d.getUint32(4, le), d.getUint32(4, !le as any), [...new Uint8Array(b)].join()); d.setUint32(8, 0xfffefdfc, le); r.push(d.getUint32(8, le), d.getInt32(8, le), d.getInt8(8), d.getUint8(8)); d.setFloat32(0, 1.1, le); d.setFloat64(4, -Math.PI, le); r.push(d.getFloat32(0, le), d.getFloat64(4, le)); d.setBigInt64(0, -5n, le); r.push(d.getBigInt64(0, le), d.getBigUint64(0, le)); }
+console.log(r);
+const e = (f: () => unknown) => { try { return f(); } catch (x: any) { return `${x.name}: ${x.message}`; } };
+for (const i of [0, 9, 11, 12, -1, 1.9, NaN, undefined, "3", "x", null, Infinity, 2 ** 53, -0.5, { valueOf() { return 2; } }, 1n, Symbol("q"), [], [4], true] as any[]) console.log(e(() => d.getInt8(i)), e(() => d.getInt16(i)), e(() => d.getUint32(i)), e(() => d.setUint16(i, 3)), e(() => d.setInt32(i, "7" as any)), e(() => d.getFloat64(i)));
+for (const v of [300, -1, 2 ** 40 + 5, NaN, Infinity, "12", null, undefined, {}, 1n, 3.99, -3.99] as any[]) console.log(e(() => { d.setInt8(0, v); return d.getInt8(0); }), e(() => { d.setUint8(0, v); return d.getUint8(0); }), e(() => { d.setInt16(0, v); return d.getInt16(0); }), e(() => { d.setUint32(0, v); return d.getUint32(0); }));
+const P: any = DataView.prototype; for (const n of Object.getOwnPropertyNames(P).filter((n) => /^[gs]et/.test(n) && !/16$/.test(n) || /t16$/.test(n)).sort()) console.log(n, P[n].length, e(() => P[n].call({}, 0, 0)), e(() => P[n].call(new Uint8Array(4), 0, 0)), e(() => P[n](0)));
+for (const n of ["buffer", "byteLength", "byteOffset"]) console.log(n, e(() => P[n]), e(() => Object.getOwnPropertyDescriptor(P, n)!.get!.call(1)), e(() => Reflect.get(P, n, d)));
+const Base = DataView as unknown as { new (b: ArrayBuffer): DataView }; class S extends Base { getUint16(): number { return 1; } setUint16(): void { console.log("no"); } getUint32(): number { return 2; } setUint32(): void { console.log("no"); } setUint8(): void { console.log("no"); } } const s = new S(b); s.setInt16(0, 5); s.setInt32(4, 6); s.setInt8(2, 7); console.log(s.getInt16(0), s.getInt32(4), s.getInt8(2), s.getUint16(), s.getUint32());
+console.log(e(() => (DataView as any)(b)), e(() => new DataView({} as any)), e(() => new DataView(b, 17)), e(() => new DataView(b, 1, 16)), e(() => new DataView(b, -1)), Object.prototype.toString.call(d), d[Symbol.toStringTag as never], s instanceof DataView, ArrayBuffer.isView(s));
+export {};

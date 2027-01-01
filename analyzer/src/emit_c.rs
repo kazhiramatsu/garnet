@@ -30567,6 +30567,19 @@ fn foreign_this_test(obj: &str, c: u32, classes: &BTreeMap<u32, &ClassDef>) -> S
 /// A private name's check (`<key>` or `<key>:<class>`, docs/private_names_design.md). The runtime's answer on a sized
 /// instance is whether the class's layout has the slot, which is what a class index in the declaring class's interval
 /// says, so that test is the whole check; anything else, a relinked instance among them, asks the runtime.
+/// `#x in o`: an instance by its class word has what its class declares
+fn private_has_expr(obj: &str, spec: &str) -> String {
+    let mut parts = spec.splitn(3, ':');
+    let (key, class, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), c_string_lit(parts.next().unwrap_or("")));
+    let interval = class.parse::<u32>().ok().filter(|_| class_index_enabled()).and_then(|c| {
+        let dfs = class_dfs();
+        Some((*dfs.index.get(&c)? + 1, *dfs.span.get(&c)?))
+    });
+    match interval {
+        Some((lo, span)) => format!("ts_bool(TS_RT_LIKELY(!ts_typed_outside({obj}, {lo}u, {span}u)) || ts_private_has({obj}, {key}u, {name}))"),
+        None => format!("ts_bool(ts_private_has({obj}, {key}u, {name}))"),
+    }
+}
 fn private_check_expr(obj: &str, spec: &str) -> String {
     let mut parts = spec.splitn(3, ':');
     let (key, class, how) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), c_string_lit(parts.next().unwrap_or("read")));
@@ -44864,7 +44877,9 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                     let class = &builtin["private.addDyn:".len()..];
                     (format!("(ts_private_add_dyn({}, {}, {}), TS_UNDEFINED)", v(0), v(1), c_string_lit(class)), false)
                 }
-                "private.hasDyn" => (format!("ts_bool(ts_private_has_dyn({}, {}))", v(0), v(1)), false),
+                _ if builtin.starts_with("private.hasDyn:") => {
+                    (format!("ts_bool(ts_private_has_dyn({}, {}, {}))", v(0), v(1), c_string_lit(&builtin["private.hasDyn:".len()..])), false)
+                }
                 _ if builtin.starts_with("private.check:") => (private_check_expr(&v(0), &builtin["private.check:".len()..]), false),
                 _ if builtin.starts_with("private.add:") => {
                     let rest = &builtin["private.add:".len()..];
@@ -44872,7 +44887,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                     (format!("(ts_private_add({}, {}u, {}), TS_UNDEFINED)", v(0), key, c_string_lit(class)), false)
                 }
                 _ if builtin.starts_with("private.has:") => {
-                    (format!("ts_bool(ts_private_has({}, {}u))", v(0), &builtin["private.has:".len()..]), false)
+                    (private_has_expr(&v(0), &builtin["private.has:".len()..]), false)
                 }
                 "object.restKeys" => {
                     let keys: Vec<String> = (1..args.len()).map(|i| v(i)).collect();

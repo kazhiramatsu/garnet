@@ -201,6 +201,14 @@ function readsPrivateFieldEarly(decl: ts.ClassLikeDeclaration, checker: ts.TypeC
   }
   return false;
 }
+/** `Object.defineProperty(C.prototype, Symbol.toStringTag, { value: "C" });`, the specification's way to name a class's objects: no
+ *  method, field or layout of C is another after it, and the prototype goes nowhere. */
+function givesTag(call: ts.CallExpression): boolean {
+  const f = call.expression, [to, key] = call.arguments;
+  const global = (e: ts.Node, name: string, of: string): boolean => ts.isPropertyAccessExpression(e) && e.name.text === name && ts.isIdentifier(e.expression) && e.expression.text === of;
+  return call.arguments.length === 3 && ts.isExpressionStatement(call.parent) && global(f, "defineProperty", "Object") && global(key, "toStringTag", "Symbol") &&
+    ts.isPropertyAccessExpression(to) && to.name.text === "prototype" && ts.isIdentifier(to.expression);
+}
 /** The declarations of the classes that a class extends, the nearest first */
 function parentsOf(decl: ts.ClassLikeDeclaration, checker: ts.TypeChecker): ts.ClassLikeDeclaration[] {
   const out: ts.ClassLikeDeclaration[] = [];
@@ -804,7 +812,7 @@ export class ClassExtractor {
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
           ts.isIdentifier(n.expression.expression) && n.expression.expression.text === "Object") {
         const meth = n.expression.name.text;
-        if (meth === "setPrototypeOf" || meth === "defineProperty" || meth === "defineProperties") {
+        if ((meth === "setPrototypeOf" || meth === "defineProperty" || meth === "defineProperties") && !givesTag(n)) {
           const tgt = n.arguments[0] ? this.unwrap(n.arguments[0]) : undefined;
           if (tgt) {
             const t = this.checker.getTypeAtLocation(tgt);
@@ -1247,7 +1255,7 @@ export class ClassExtractor {
         // `C.prototype` is typed C and is no instance: used as a value (not as the object of a member's
         // access), it stands behind the class's type wherever it goes (`const p: C = C.prototype`,
         // `F.prototype = C.prototype`), and a typed access read the class's layout out of it
-        if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" &&
+        if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" && !(ts.isCallExpression(n.parent) && givesTag(n.parent)) &&
             !(n.parent !== undefined && (ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent)) && n.parent.expression === n)) {
           const owner = checker.getTypeAtLocation(n.expression);
           if (owner.getConstructSignatures().length > 0) {

@@ -2176,7 +2176,8 @@ class Exporter {
    *  load is marked as one that may be undefined, as the keyed form `d["zz"]` is: a reader that observes the value
    *  has it boxed, arithmetic takes NaN for it as before. */
   markIndexSignatureRead(ctx: FnCtx, localId: number, node: ts.PropertyAccessExpression): void {
-    if (ctx.locals[localId].refKind !== "primitive") return;
+    // (a private name is one its class declares: its text is no property of the type)
+    if (ctx.locals[localId].refKind !== "primitive" || ts.isPrivateIdentifier(node.name)) return;
     const receiver = this.checker.getApparentType(this.checker.getTypeAtLocation(node.expression));
     const parts = receiver.isUnion() ? receiver.types : [receiver];
     const declared = (t: ts.Type) => this.checker.getPropertyOfType(this.checker.getApparentType(t), node.name.text) !== undefined;
@@ -10179,10 +10180,13 @@ class Exporter {
         const dst = this.newLocal(ctx, "reference");
         const m = this.privateMember(node.left);
         const dynKey = m ? this.privateKeyExpr(ctx, m.classNode, m.brand ?? node.left.text) : undefined;
+        // (a built-in written in TypeScript asks it of any receiver, and words the refusal itself)
+        // (a method or an accessor by its class, as V8 words it)
+        const asked = isLibraryModule(node.getSourceFile()) ? "" : (m?.brand !== undefined ? m.classNode.name?.text : undefined) ?? privateDisplayName(node.left.text);
         if (dynKey !== undefined) {
-          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: "private.hasDyn", args: [obj, dynKey] });
+          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.hasDyn:${asked}`, args: [obj, dynKey] });
         } else {
-          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.has:${this.internField(m?.brand ?? node.left.text)}`, args: [obj] });
+          ctx.body.push({ kind: "CallBuiltinStatic", dst, builtin: `private.has:${this.internField(m?.brand ?? node.left.text)}:${m === undefined ? "" : this.instanceClassOf(m)}:${asked}`, args: [obj] });
         }
         return dst;
       }
@@ -11489,7 +11493,7 @@ class Exporter {
       let om = origUnsafe ? undefined : this.instFieldTypes.get(origId);
       if (!origUnsafe && !om) { om = new Map(); this.instFieldTypes.set(origId, om); }
       for (const fname of specInfo.ownFields) {
-        const prop = this.checker.getPropertyOfType(t, fname);
+        const prop = this.declaredField(t, fname, origId);
         let ftag = "tsv";
         let otag = "tsv";
         if (prop) {
@@ -14266,6 +14270,14 @@ class Exporter {
     return false; // call / field / element / this: never a (non-escaping) poly value
   }
 
+  /** The symbol of a field of class `id` whose instances have type `t`. The type has a private field under a name of TypeScript's own:
+   *  it is the declaration's (asked by its text it was none, and every `#n: number` was a value, its sums the generic ones). */
+  private declaredField(t: ts.Type, name: string, id: number): ts.Symbol | undefined {
+    if (!name.startsWith("#")) return this.checker.getPropertyOfType(t, name);
+    const own = (this.classNodeOfId.get(id) as ts.ClassLikeDeclaration | undefined)?.members.find((m) => m.name !== undefined && ts.isPrivateIdentifier(m.name) && ts.isPropertyDeclaration(m) && m.name.text === name);
+    return own && this.checker.getSymbolAtLocation(own.name!);
+  }
+
   recordInstantiationFieldTypes(classId: number, node: ts.NewExpression) {
     if (!this.strictTypeOptimizationsEnabled()) return;
     if (!this.callArgumentsSafe(node.arguments)) return;
@@ -14290,7 +14302,7 @@ class Exporter {
         let m = this.instFieldTypes.get(id);
         if (!m) { m = new Map(); this.instFieldTypes.set(id, m); }
         for (const fname of info.ownFields) {
-          const prop = this.checker.getPropertyOfType(t, fname);
+          const prop = this.declaredField(t, fname, id);
           let tag = "tsv";
           if (prop && !(prop.declarations ?? []).some((d) => this.unsafeFieldDecls.has(d))) {
             const ft = this.checker.getTypeOfSymbolAtLocation(prop, node);
@@ -14389,7 +14401,7 @@ class Exporter {
       if (!classSym) return [];
       const inst = this.checker.getDeclaredTypeOfSymbol(classSym);
       for (const fname of c.ownFields) {
-        const prop = this.checker.getPropertyOfType(inst, fname);
+        const prop = this.declaredField(inst, fname, c.id);
         if (!prop) continue;
         const type = this.checker.getTypeOfSymbolAtLocation(prop, decl);
         if (!this.holdsOnlyHeapObjects(type)) continue;
@@ -18315,6 +18327,12 @@ class Exporter {
       ["", "()", " ="].some((how) => this.recvStable(recv, `.${name}${how}`));
   }
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
+  /** An instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance;
+   *  a derived class's brand must also check that super() has installed the brand slot, not only the class index). */
+  private instanceClassOf(m: PrivateMember): number | "" {
+    const derivedBrand = m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined;
+    return m.isStatic || m.classId < 0 || derivedBrand ? "" : m.classId;
+  }
   private checkPrivate(ctx: FnCtx, recvExpr: ts.Expression, recv: number, m: PrivateMember, text: string, write = false): void {
     if (this.privateReceiverProven(recvExpr, m, text)) return;
     // (what the error says: of a field whether it is read or written, of a method or an accessor whose it is)
@@ -18325,10 +18343,7 @@ class Exporter {
       ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `private.checkDyn:${how}`, args: [recv, dynKey] });
       return;
     }
-    // an instance element names its class: the emitter tests the class index in line (a dynamic class has none, a static's holder is no instance;
-    // a derived class's brand must also check that super() has installed the brand slot, not only the class index)
-    const derivedBrand = m.brand !== undefined && m.classId >= 0 && this.parentIdOf(m.classId) !== undefined;
-    const cls = m.isStatic || m.classId < 0 || derivedBrand ? "" : m.classId;
+    const cls = this.instanceClassOf(m);
     ctx.body.push({ kind: "CallBuiltinStatic", dst: this.newLocal(ctx, "reference"), builtin: `private.check:${this.internField(m.brand ?? text)}:${cls}:${how}`, args: [recv] });
   }
   private lowerPrivateRead(ctx: FnCtx, access: ts.PropertyAccessExpression, recv: number): number {
@@ -21530,7 +21545,7 @@ class Exporter {
       } else if (sfname !== undefined) {
         let src: number;
         if ((m as ts.PropertyDeclaration).initializer) src = this.lowerExpr(ctx, (m as ts.PropertyDeclaration).initializer!, sfname);
-        else { src = this.newLocal(ctx, "reference"); ctx.body.push({ kind: "Const", dst: src, value: { kind: "Undef" } }); }
+        else { src = this.newLocal(ctx, "reference"); ctx.locals[src].loose = 1; ctx.body.push({ kind: "Const", dst: src, value: { kind: "Undef" } }); }
         const c2 = this.newLocal(ctx, "reference");
         ctx.body.push({ kind: "LoadGlobal", dst: c2, gref: gid });
         // a field defines (CreateDataPropertyOrThrow): `name` and `length` of the class are read only, not its fields'
