@@ -3450,6 +3450,7 @@ tsv ts_import_meta(uint32_t module, tsv path);
 void ts_register_primitive_ctors(tsv object, tsv number, tsv boolean);
 void ts_register_symbol_ctor(tsv symbol);
 void ts_define_has_instance(void);
+void ts_generators_patched(void);   /* the program changes the methods of its generators' prototypes */
 tsv ts_object_freeze_unseen(tsv v);
 tsv ts_object_is_frozen(tsv v);
 /* A typed direct store on a frozen class instance: the strict-mode TypeError

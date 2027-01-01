@@ -1,0 +1,5 @@
+// What a message calls a value that it is about: the kind of a typed array is what its tag's getter would say, and no getter runs.
+const t = (n: string, f: () => unknown): void => { try { f(); console.log(n, "no"); } catch (e) { console.log(n, (e as Error).name, (e as Error).message); } };
+const all: any[] = [new Uint8Array(2), new Float64Array(1), new BigInt64Array(1), new ArrayBuffer(2), new DataView(new ArrayBuffer(2)), new Map(), new Set(), new WeakMap(), new Date(0), /x/, Promise.resolve(), [1], new Error("e"), Symbol.iterator, 5n, JSON, Math, new (class A { get [Symbol.toStringTag]() { return "mine"; } })(), Object.create(null), new Map().entries(), (function* () {})(), new Uint8Array(1).values()];
+for (const v of all) { t("date", () => Date.prototype.setTime.call(v, 1)); t("map", () => Map.prototype.get.call(v, 1)); t("then", () => Promise.prototype.then.call(v, 1 as any)); t("proto", () => { "use strict"; Object.setPrototypeOf(Object.preventExtensions(v), {}); }); t("rx", () => Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")!.get!.call(v)); t("in", () => "a" in (v as any));  t("class", () => { class B extends (v as any) {} }); }
+export {};

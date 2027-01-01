@@ -1006,8 +1006,8 @@ static tsv get_source(tsv* a, int n){ tsv t = this_regexp(a, n, "source"); retur
 /* RegExp.prototype.flags reads each flag's property from any object, in the specification's order. */
 static tsv get_flags(tsv* a, int n){
   tsv t = n > 0 ? a[0] : TS_UNDEFINED;
-  if (!ts_is_obj(t) && !ts_is_func(t)){
-    uint32_t len = 0; char* text = ts_string_utf8_copy(ts_to_string_v(t), &len);
+  if ((!ts_is_obj(t) && !ts_is_func(t)) || ts_is_prim_cell(t)){
+    uint32_t len = 0; char* text = ts_string_utf8_copy(ts_is_symbol(t) ? ts_symbol_tostring(t) : ts_to_string_v(t), &len);
     char msg[160];
     snprintf(msg, sizeof msg, "RegExp.prototype.flags getter called on non-object %.*s", (int)(len > 80 ? 80 : len), text);
     free(text);

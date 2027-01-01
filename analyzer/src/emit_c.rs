@@ -1413,6 +1413,7 @@ fn emit_program_with_string_plans(
     let has_fn_poison = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_function_poison"));
     let has_builtin_tags = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_builtin_tags"));
     let has_has_instance = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_has_instance"));
+    let patches_generators = program.fields.iter().any(|f| f.name.as_deref() == Some("__garnet_generators_patched"));
     let has_transfer = program.fields.iter().any(|f| matches!(f.name.as_deref(), Some("transfer") | Some("transferToFixedLength")));
     let fn_values_init = program.functions.iter().find(|f| f.name.as_deref() == Some("__function_values_init"));
     let has_module_init = program.functions.iter().any(|f| f.name.as_deref() == Some("__module_init"));
@@ -1472,6 +1473,9 @@ fn emit_program_with_string_plans(
         }
         if has_has_instance {
             s.push_str("  ts_define_has_instance();\n");
+        }
+        if patches_generators {
+            s.push_str("  ts_generators_patched();\n");
         }
         s.push_str("  ts_setup_number_proto();\n");
         s.push_str("  ts_setup_boolean_proto();\n");
@@ -1548,6 +1552,9 @@ fn emit_program_with_string_plans(
         }
         if has_has_instance {
             s.push_str("  ts_define_has_instance();\n");
+        }
+        if patches_generators {
+            s.push_str("  ts_generators_patched();\n");
         }
         s.push_str("  ts_setup_number_proto();\n");
         s.push_str("  ts_setup_boolean_proto();\n");

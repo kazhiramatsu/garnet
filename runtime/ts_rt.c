@@ -6718,7 +6718,8 @@ static const char* message_object(tsv v, ts_message_text out){
     }
     int code = 0;
     if (!(g_has_proxies && ts_is_proxy(v))) text = message_get(v, TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG), &code);
-    if (code){ snprintf(out, sizeof(ts_message_text), "[object Object]"); ts_gc_unroot(2); return out; }
+    /* (a typed array's tag is a getter too, and the one thing that it would say is the kind) */
+    if (code){ snprintf(out, sizeof(ts_message_text), "[object %s]", ts_is_typed_array(v) ? g_ta_name[((ts_typedarray*)ts_ptr(v))->elem] : "Object"); ts_gc_unroot(2); return out; }
     text = ts_objproto_tostring_call(v);
   }
   uint32_t n = 0; char* u = ts_string_cstr_copy(text, &n);
@@ -36067,6 +36068,12 @@ static tsv g_gen_return_tag=TS_UNDEFINED;
 static ts_key g_gen_keys[1], g_iter_keys[2];
 static ts_lit_layout g_gen_layout = { 0u, 1u, g_gen_keys, NULL };
 static ts_lit_layout g_iter_layout = { 0u, 2u, g_iter_keys, NULL };
+/* A program that can put a `next`, a `return` or a `throw` on a prototype of its generators (the exporter's
+   `patchesGenerators`) makes them by another layout: no generator of it is one "as it was made", and each step asks for
+   the method by its name. */
+static ts_lit_layout g_gen_patched_layout = { 0u, 1u, g_gen_keys, NULL };
+static ts_lit_layout* g_gen_layout_made = &g_gen_layout;
+void ts_generators_patched(void){ g_gen_layout_made = &g_gen_patched_layout; }
 static void ensure_gen_fields_slow(void);
 /* the generator fields' keys and the return tag, once: the test in line (every step calls it) */
 static inline void ensure_gen_fields(void){
@@ -36216,7 +36223,6 @@ static void ts_generator_proto_init(int async){
   tsv tag = async ? ts_new_string("AsyncGenerator", 14) : ts_new_string("Generator", 9); ts_gc_root(&tag);
   ts_define_data(g_generator_protos[async], TS_KEY_WKSYM(TS_WKSYM_TO_STRING_TAG), tag, 0, 0, 1);
   ts_gc_unroot(2);
-  (void)genfn_proto(async);   /* its `constructor` (`it.constructor` was wrongly Iterator) */
 }
 /* A generator function's `prototype` (docs/generator_functions_design.md): one object per function code,
    the prototype of the generators that code makes, so the entry needs no function value and a generator
@@ -36242,6 +36248,7 @@ static gen_slot* gen_slot_of(uint32_t fnid, int async){
     s->proto = TS_UNDEFINED;
     ts_root_static_once(&s->proto, &s->rooted);
     ts_generator_proto_init(async);
+    (void)genfn_proto(async);   /* %GeneratorPrototype%'s `constructor`, for a program that has a generator: every start makes the prototype */
     s->proto = ts_new_proto_pretenured();
     ((ts_object*)ts_ptr(s->proto))->proto = g_generator_protos[async];
   }
@@ -36310,7 +36317,7 @@ tsv ts_gen_new_v(tsv cv){
   ts_gc_root(&cv);
   ensure_gen_fields();
   ts_generator_proto_init(0);
-  tsv g = ts_new_object_layout(&g_gen_layout);
+  tsv g = ts_new_object_layout(g_gen_layout_made);
   ts_gc_root(&g);
   obj_link_fresh_proto(g, g_generator_protos[0]);
   ts_lit_store(g, 0, cv);   /* __coro: the coroutine (OBJECT-tagged, kind CORO) */
@@ -36321,7 +36328,7 @@ tsv ts_gen_new_fn(tsv cv, uint32_t fnid){
   ts_gc_root(&cv);
   ensure_gen_fields();
   ts_generator_proto_init(0);
-  tsv g = ts_new_object_layout(&g_gen_layout);
+  tsv g = ts_new_object_layout(g_gen_layout_made);
   ts_gc_root(&g);
   obj_link_fresh_proto(g, gen_instance_proto(fnid, 0));
   ts_lit_store(g, 0, cv);   /* __coro: the coroutine (OBJECT-tagged, kind CORO) */
@@ -36783,10 +36790,10 @@ static tsv asyncgen_new(tsv cv, int fnid){
   ensure_gen_fields();
   ts_generator_proto_init(1);
   if (ts_is_coro_value(cv)) ((ts_coro*)ts_ptr(cv))->is_asyncgen=1;
-  tsv g = ts_new_object();
+  tsv g = ts_new_object_layout(g_gen_layout_made);   /* (`gen_as_made` knows a generator by it) */
   ts_gc_root(&g);
   obj_link_fresh_proto(g, fnid < 0 ? g_generator_protos[1] : gen_instance_proto((uint32_t)fnid, 1));
-  ts_set(g, F_coro, cv);
+  ts_lit_store(g, 0, cv);
   ts_gc_unroot(2);
   return g;
 }
