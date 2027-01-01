@@ -558,7 +558,7 @@ fn rewrite_body(
 ) {
     for (idx, inst) in body.iter_mut().enumerate() {
         match inst {
-            Inst::Call { callee, recv, .. } => {
+            Inst::Call { callee, recv, receiver, .. } => {
                 if let CalleeRef::Method {
                     recv_class,
                     method,
@@ -575,6 +575,7 @@ fn rewrite_body(
                     } else {
                         table.devirtualize(recv_class, method, recv_stable, use_rta)
                     };
+                    *receiver = Some(ResolvedReceiver { class: recv_class, method, field: method_field });
                     *callee = match &disp {
                         Dispatch::Direct(func) => CalleeRef::Direct { func: *func },
                         Dispatch::Virtual { .. } => {

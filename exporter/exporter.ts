@@ -1347,6 +1347,8 @@ class Exporter {
   // this function so nested top-level functions capture them as cells.
   moduleInitNode: ts.FunctionDeclaration | undefined;
   moduleInitId: number | undefined;
+  /** The ranges of its locals that belong to the top-level statements of garnet's own library. */
+  libraryInitLocals: [number, number][] = [];
   // Symbols declared at module scope (top-level var/let/const + top-level
   // function/class names). Used to redirect symbolOwnerFunction to moduleInitNode.
   moduleScopeSyms = new Set<ts.Symbol>();
@@ -7242,6 +7244,13 @@ class Exporter {
     }
     return false;
   }
+  /** A file of garnet's own library: what it does by way of an `any` is checked where it is written, and is no reason to doubt the program. */
+  private isGarnetFile(f: ts.SourceFile): boolean {
+    let own = this.garnetFiles.get(f);
+    if (own === undefined) this.garnetFiles.set(f, own = garnetRelativeName(posixAbsolute(f.fileName)) !== undefined);
+    return own;
+  }
+  private garnetFiles = new Map<ts.SourceFile, boolean>();
   /** Is the expression an argument of one of the library's functions, which store nothing into it? */
   private libraryArgument(e: ts.Expression): boolean {
     const p = e.parent;
@@ -7260,7 +7269,9 @@ class Exporter {
     let found = 0, wideView = false, wideStore = false, lentView = false, lentStore = false;
     const nothing = F.Undefined | F.Null | F.Void;
     const parts = (t: ts.Type): ts.Type[] => (t.isUnion() ? t.types : [t]).filter((m) => (m.flags & nothing) === 0);
-    const isLib = (t: ts.Type): boolean => t.symbol !== undefined && this.isDefaultLibSymbol(t.symbol);
+    // (`Record`, `Partial`, `Pick` are the library's names for what the program makes of its own types)
+    const isLib = (t: ts.Type): boolean => t.symbol !== undefined && ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Mapped) === 0 &&
+      (this.isDefaultLibSymbol(t.symbol) || (t.symbol.declarations?.every((d) => this.isGarnetFile(d.getSourceFile())) ?? false));
     const elements = (t: ts.Type): readonly ts.Type[] => {
       if ((t.flags & F.Object) === 0) return [];
       if (c.isArrayType(t) || c.isTupleType(t) || isLib(t)) return ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 ? c.getTypeArguments(t as ts.TypeReference) : [];
@@ -7324,7 +7335,8 @@ class Exporter {
     const inserts = (e: ts.Expression): boolean => {
       const p = e.parent;
       if (ts.isArrayLiteralExpression(p)) return true;
-      if (ts.isBinaryExpression(p)) return p.right === e && ts.isElementAccessExpression(p.left);
+      // (`d.key` of an index signature has no symbol)
+      if (ts.isBinaryExpression(p)) return p.right === e && (ts.isElementAccessExpression(p.left) || (ts.isPropertyAccessExpression(p.left) && c.getSymbolAtLocation(p.left.name) === undefined));
       return ts.isCallExpression(p) && p.expression !== e && ts.isPropertyAccessExpression(p.expression) &&
         ["push", "unshift", "fill", "splice", "toSpliced", "with", "set", "add", "concat"].includes(p.expression.name.text);
     };
@@ -7393,7 +7405,7 @@ class Exporter {
       }
       ts.forEachChild(n, visit);
     };
-    for (const m of this.modules) visit(m);
+    for (const m of this.modules) if (!this.isGarnetFile(m)) visit(m);
     return found | ((wideView && wideStore) || (lentView && lentStore) ? 1 : 0);
   }
   private mayHoldNumber(t: ts.Type): boolean {
@@ -17589,8 +17601,8 @@ class Exporter {
   private accessorProven(e: ts.PropertyAccessExpression, how = ""): boolean {
     return !this.typeProofs || this.typeProofs.receiver(e.expression, `.${e.name.text}${how}`);
   }
-  /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as the class is
-   *  trusted as every typed access is; `this` in the class's own code too, unless the program has foreign
+  /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as a class that extends none is,
+   *  and one that the proofs the program comes with tell of; `this` in the class's own code too, unless the program has foreign
    *  receivers at all (closedReceivers). */
   private privateReceiverProven(recv: ts.Expression, m: PrivateMember, name: string): boolean {
     if (m.isStatic) return false;
@@ -17604,7 +17616,9 @@ class Exporter {
     let r = recv;
     while (ts.isParenthesizedExpression(r)) r = r.expression;
     if (ts.isNonNullExpression(r)) return false;
-    return r.kind === ts.SyntaxKind.ThisKeyword ? this.closedReceivers.closed : !this.untyped &&
+    if (r.kind === ts.SyntaxKind.ThisKeyword) return this.closedReceivers.closed;
+    // (what is no instance can stand behind the class's type: a sibling's instance, or anything where the type is open)
+    return !this.untyped && (this.typeProofs !== undefined || (this.parentIdOf(m.classId) === undefined && !this.classExtractor.openType(m.classId))) &&
       ["", "()", " ="].some((how) => this.recvStable(recv, `.${name}${how}`));
   }
   /** The private name's element must be `recv`'s own: a field's slot, a static member, the class's brand. */
@@ -18349,7 +18363,9 @@ class Exporter {
   }
 
   lowerStmt(ctx: FnCtx, stmt: ts.Statement) {
+    const first = ctx.id === this.moduleInitId && stmt.parent && ts.isSourceFile(stmt.parent) && this.isGarnetFile(stmt.parent) ? ctx.locals.length : -1;
     this.lowerStmtInner(ctx, stmt);
+    if (first >= 0) this.libraryInitLocals.push([first, ctx.locals.length]);
     // a derived class's constructor: the parameter properties and field initializers follow the
     // statement that called super() (each such statement: `if (c) super(a); else super(b);`)
     if (ctx.superCallLowered && ctx.deferredCtorInits !== undefined) {
@@ -21826,6 +21842,9 @@ class Exporter {
       version: 3,   // 3: a class's `specializationOf` (Session 373)
       strictTypeOptimizations: this.strictTypeOptimizationProfile(),
       looseContents: this.contents,
+      libraryModules: this.modules.filter((m) => this.isGarnetFile(m)).map((m) => this.moduleId(m.fileName)),
+      libraryInitLocals: this.libraryInitLocals,
+      ...(this.typeProofs ? { classTypesProved: true } : {}),
       closedReceivers: process.env.TSAOT_CLOSED_RECEIVERS === "0"
         ? { closed: false, reasons: ["TSAOT_CLOSED_RECEIVERS=0"], count: 0 }
         : this.closedReceivers,

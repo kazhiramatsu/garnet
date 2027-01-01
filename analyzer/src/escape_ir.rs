@@ -82,6 +82,16 @@ pub struct Program {
     /// numbers can hold anything; 2, an object's number property can.
     #[serde(default, rename = "looseContents")]
     pub loose_contents: u8,
+    /// Those of `modules` that are garnet's own library: what they do by way of an `any` is no reason to doubt the program's numbers.
+    #[serde(default, rename = "libraryModules")]
+    pub library_modules: Vec<u32>,
+    /// The ranges of the locals of the modules' common initialization (`__module_init`) that belong to them.
+    #[serde(default, rename = "libraryInitLocals")]
+    pub library_init_locals: Vec<(u32, u32)>,
+    /// The program came with proofs of its class types (docs/type_proofs_design.md): a class that the IR names is one, the exporter
+    /// left out the others.
+    #[serde(default, rename = "classTypesProved")]
+    pub class_types_proved: bool,
     /// The classes whose instances the argument of a direct `Object.freeze` call can hold, by the argument's
     /// static type (emit_c.rs `frozen_class_facts_enabled`). Present when the program has such a call.
     #[serde(default, rename = "freezeArgs")]
@@ -777,8 +787,10 @@ pub enum Inst {
         #[serde(default)]
         recv: Option<LocalId>,
         args: Vec<LocalId>,
+        /// Of a method call that the receiver's class resolved (devirt.rs): the class and the method's name. What stands
+        /// behind the type can be another class's instance, which the call finds its method of by name.
         #[serde(default)]
-        resolved_sig: Option<SignatureId>,
+        receiver: Option<ResolvedReceiver>,
     },
     Return {
         #[serde(default)]
@@ -1098,6 +1110,14 @@ pub enum ConstVal {
     /// the exporter can't carry -0 as a `Num`; it emits this tag for the `-0`/`-0.0`
     /// literal. Codegen materializes it as the double -0.0 (never an int local).
     NegZero,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedReceiver {
+    pub class: ClassId,
+    pub method: Name,
+    #[serde(default)]
+    pub field: Option<FieldId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

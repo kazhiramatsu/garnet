@@ -435,10 +435,11 @@ Two tools that look right are wrong on garnet's binaries, and one works:
   property cache again), `TSAOT_ARRAY_FIELDS=0` (no array fields: every
   field's array is tested again; `TSAOT_ARRAY_FIELDS_LOG=1` prints the
   rounds and the proven fields, `=name,...` what lowered a name),
-  `TSAOT_PARAM_CLASS_HINTS=1`
-  (a parameter's class is a hint: its accesses are tested, the open cases
-  of `tests/open_cases/typed_receivers/` but one print what V8 prints;
-  what the test at every access costs), `TSAOT_NULLISH_RECEIVERS=0`
+  `TSAOT_PARAM_CLASS_HINTS=0`
+  (unsound: a parameter's class and a resolved call's receiver are not
+  tested, a sibling's object is read by the wrong layout; what the tests
+  cost), `TSAOT_CHECKED_NUMBERS=1` / `=0` (what an `any` gives a number is
+  tested, as in a program of more than 2,000 functions, or followed), `TSAOT_NULLISH_RECEIVERS=0`
   (no object test of a class-typed parameter's access and of a resolved
   call's receiver: undefined there is a fault again; `=params`, `=calls`
   keep one kind).

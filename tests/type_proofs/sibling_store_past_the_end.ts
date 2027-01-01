@@ -21,7 +21,7 @@ for (let k = 0; k < 2; k++) {
   const b1 = new B();
   const b2 = new B();
   keep.push(b1); keep.push(b2);
-  setG5(keep[keep.length - 2] as A, 42);   // a downcast that is wrong for this value (tests/open_cases/typed_receivers)
+  setG5(keep[keep.length - 2] as A, 42);   // a downcast that is wrong for this value (classes/sibling_*.ts)
   const victim = keep[keep.length - 1];
   try { out += String(victim.count()); } catch (e) { out += (e as Error).constructor.name; }
   out += " ";

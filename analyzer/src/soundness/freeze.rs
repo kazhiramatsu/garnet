@@ -7560,6 +7560,7 @@ fn is_ipc_node_host_method(mname: &str) -> bool {
 fn is_pure_primitive_builtin(b: &str) -> bool {
     b.starts_with("math.")
         || b.starts_with("number.")
+        || b.starts_with("cast.")
         || b.starts_with("string.")
         || b.starts_with("atomics.")
         || b.starts_with("console.")

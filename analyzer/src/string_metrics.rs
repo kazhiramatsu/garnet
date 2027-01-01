@@ -1129,7 +1129,7 @@ mod tests {
             callee: CalleeRef::Unknown,
             recv: Some(l(recv)),
             args,
-            resolved_sig: None,
+            receiver: None,
         }
     }
 

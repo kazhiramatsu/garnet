@@ -187,8 +187,8 @@ Rust in §315; selfhost is kept as a performance metric).
   the array test) passed every gate and were crashed by a review through receivers that were no instances: a
   sibling behind the type, a plain `Object.assign({}, c)`, a function type. The last two were wrong values on main
   (fixed in the exporter's structural flows); array fields came back for the fields the hierarchy's root declares,
-  which a sibling has too; the siblings themselves are open (`tests/open_cases/typed_receivers/`,
-  `docs/receiver_proofs_design.md` "The ground under a class type"). **A change that takes a test away from a
+  which a sibling has too; a sibling behind the type is tested for since Session 382
+  (`docs/receiver_proofs_design.md` "A sibling behind the type"). **A change that takes a test away from a
   typed access runs the suite under the proof-check build** (`TSAOT_PROOF_CHECK=1 TSAOT_CONF_STRICT=1
   scripts/gate.sh conf all`: the generated code asserts what it trusts and names the place), **and is reviewed
   by an agent that did not write it.**
@@ -228,13 +228,13 @@ Rust in §315; selfhost is kept as a performance metric).
   (`const d: any = new D(); d.y = f`) is not seen by `this.y()` in D's methods: writes through `any` are trusted,
   where a write through a value typed as D makes the class dynamic.
 - A value typed `number` that is undefined (an absent key, an element past the end, a field that has no value yet, an argument
-  that is not given) is undefined where something looks at it, through calls, fields and captures (Session 381,
-  `docs/absent_numbers_design.md`). What is left: a method called by a computed key with too few arguments, and a field stored
-  by a computed key, `Object.assign` or `Reflect.set` through `any`, are not seen (NaN).
-- An `any` value that holds a non-number, assigned to a `number`-typed local, keeps its value where it is observed, and
-  arithmetic reads NaN or the number of a string where V8 joins strings (`n + 1` with `n: number = "5" as any`: 6, V8
-  "51"). An explicit `x as number` with nothing behind it, and a number field out of JSON, are `any`
-  used in place and a TypeError flowing into a number slot (`docs/cast_to_number_design.md`).
+  that is not given) is undefined where something looks at it, through calls, fields, captures and computed keys (Sessions 381 and
+  382, `docs/absent_numbers_design.md`).
+- An `any` that is no number, in a place typed number (Session 382, `docs/absent_numbers_design.md` "What an `any` gives"), is what V8
+  makes of it: `n + 1` with `n: number` that holds "5" is "51". In a program of more than 2,000 functions it is a TypeError that says where
+  (an argument, a field, a result, an element), since following it cost tsc-ts +36% instructions; undefined passes there too. An explicit `x as number` with
+  nothing behind it, and a number field out of JSON, are `any` used in place and a TypeError flowing into a number slot
+  (`docs/cast_to_number_design.md`).
 - A declared class field without an initializer is laid out (and enumerated) at its declaration
   position, the ES2022 `useDefineForClassFields` semantics; under the legacy semantics (the
   conformance oracle transpiles at ES2020, a project with a lower target) V8 creates it at its first
@@ -334,14 +334,15 @@ Rust in §315; selfhost is kept as a performance metric).
   A dense integer-keyed plain object is a dictionary of those names (V8: elements), x35 of Node on a million keys.
 - A dead-zone read of a class binding other than `new` and `instanceof` is undefined, and the static analysis sees through an import cycle only
   for an import that names the module's own `let` / `const` back (`docs/tdz_design.md`). `Number.prototype.valueOf` installed on a typed `Date` instance is not seen by `d.valueOf()` (a builtin receiver's method is static).
-- A sibling class's instance behind a class type (a downcast that is wrong for a value, an override's narrower
-  parameter, an array written through an alias typed with the parent), passed to a parameter typed with the class
-  or called a method the class alone has, is read through the class's layout: a wrong value where the layouts
-  differ (V8 reads by name), possibly a fault. Open since Session 373 (`tests/open_cases/typed_receivers/`;
-  `TSAOT_PARAM_CLASS_HINTS=1` tests the parameters' classes, at +1.6 to +2.8% of tsc-ts's instructions); Kaz
-  (2026-12-13): finding the routes is the soundness checker's work, a project of its own. Undefined and null
-  behind a class type are not part of it: they throw as V8 does (`nullish_receivers`, about +1% of tsc-ts's
-  cycles).
+- A sibling class's instance behind a class type (a downcast that is wrong for a value, an override's narrower parameter, an
+  array written through an alias typed with the parent) is read by name as V8 reads it (Session 382). What its field, getter or
+  method answers is held to what the class's own gives: a string where the class's `n()` is a number, or a fraction where it is
+  an integer, is a TypeError that names the member (V8 goes on with the value), and so is a private element, which it does not have.
+  Silent still: arithmetic on a number inside an object, an array or a function that such a field holds (`a.list[0] + 1`, the
+  sibling's `list` of strings) is NaN. The classes' types would have to be compared member by member, and every cast down a
+  hierarchy would make the numbers in a program's literals values.
+- `if (o)` with an `o` whose type is an object's and that holds `0n` by way of an `any` is true: a BigInt is a cell as an object is,
+  and to ask for it is a read of every object.
 - A class whose constructor returns a value is a dynamic class, its subclasses too (`return new Proxy(this, h)`); a private element on a Proxy `this` is a TypeError at its read.
 - A `for..in` over a Proxy does not skip a key deleted during the walk (its keys and descriptors are read at the start, V8 reads each
   descriptor at the visit). `Array.prototype.join.call(arrayLike)` through the array library has no cycle stack (a plain array has, Session 363).

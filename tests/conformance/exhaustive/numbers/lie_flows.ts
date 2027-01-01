@@ -14,7 +14,7 @@ async function main() {
   let w = 1; const set = (v: number) => { w = v; }; set(src.a); console.log(w + 1);
   const o = { n: src.a as any as number, get m(): number { return src.a; } }; console.log(o.m + 1);
   const sw: number = src.a; switch (sw) { case 1: console.log("one"); break; default: console.log("other"); }
-  console.log(Math.max(src.a, 0), (src.a as number | string) + 1, `${sw}!`, sw > 0, sw == 1, sw === 1, -sw, +sw, ~sw, sw ? 1 : 2);
+  console.log(Math.max(src.a, 0), (src.a as string) + 1, `${sw}!`, sw > 0, sw == 1, sw === 1, -sw, +sw, ~sw, sw ? 1 : 2);
   const tern: number = Math.random() < 2 ? src.a : 1; console.log(tern + 1); const nn: number = src.b ?? src.a; console.log(nn + 1);
 }
 main();

@@ -10122,6 +10122,7 @@ int ts_truthy(tsv v){
   if (TS_RT_UNLIKELY(g_has_bigint) && ts_is_bigint(v)) return ((ts_bigint*)ts_ptr(v))->len != 0;
   return 1;
 }
+int ts_truthy_other(tsv v){ return ts_truthy(v); }
 /* forward decl: structural inspection (defined after the jbuf/json helpers). */
 static void ts_inspect_to(FILE* out, tsv v);
 
@@ -11555,12 +11556,38 @@ __attribute__((cold, noinline)) tsv ts_vtable_fallback_call(tsv* a, int argc, ui
   tsv mv;
   if (field_key != UINT32_MAX){
     mv = ts_get(a[0], field_key);
-    if (!ts_is_callable(mv)) mv = ts_get(a[0], method_key);
+    if (!ts_is_callable(mv)) mv = ts_method_behind(a[0], mv, field_key, method_key, NULL);
   } else {
     mv = ts_get(a[0], method_key);
   }
   if (TS_RT_UNLIKELY(!ts_is_callable(mv))) ts_dynamic_method_missing(name_field);
   return ts_call_method_inline(mv, a, argc);
+}
+
+static uint32_t field_of_name(const char* name){ return ts_intern_field(name, (uint32_t)strlen(name)); }
+__attribute__((noinline)) tsv ts_outside_call(tsv* a, int argc, uint32_t field_key, uint32_t method_key, const char* name){
+  if (!ts_is_obj(a[0])) ts_method_of_no_object(a[0], name, 0);
+  return ts_vtable_fallback_call(a, argc, field_key, method_key, field_of_name(name));
+}
+__attribute__((noinline)) tsv ts_outside_get(tsv recv, const char* name){
+  if (!ts_is_obj(recv)) ts_method_of_no_object(recv, name, 0);
+  return ts_get(recv, field_of_name(name));
+}
+__attribute__((noinline)) tsv ts_outside_set(tsv recv, const char* name, tsv v){
+  if (!ts_is_obj(recv)) ts_method_of_no_object(recv, name, 1);
+  ts_set(recv, field_of_name(name), v);
+  return TS_UNDEFINED;
+}
+static void fact_store_check(int level, tsv v, ts_key key);
+__attribute__((noinline)) tsv ts_outside_result(tsv v, int level, const char* name){
+  if (level < 64){ fact_store_check(level, v, field_of_name(name)); return v; }
+  double d = ts_is_num(v) ? ts_to_num(v) : 0;
+  if (!ts_is_num(v) || (level == 65 && !(d >= -9007199254740992.0 && d <= 9007199254740992.0 && (double)(long long)d == d && (d != 0 || !signbit(d))))){
+    char msg[256];
+    snprintf(msg, sizeof msg, "'%s' of another class than the type's gives a value that is no %s", name, level == 65 ? "integer" : "number");
+    ts_throw_type_error_msg(msg);
+  }
+  return v;
 }
 
 /* ---------------- standard library: String methods ---------------- */
@@ -11747,8 +11774,14 @@ int ts_str_case_ascii(tsv s, int upper, tsv* out){
   if (buf != stack) free(buf);
   return 1;
 }
+/* A string method that the types resolved, where the receiver is no string (`const s: string = row.id` with a number in it): the
+   receiver's own method by the name, or the TypeError that it has none. (String.prototype's functions make theirs a string first.) */
+static __attribute__((cold, noinline)) tsv str_method_of_other(tsv s, const char* name, tsv a, tsv b, int n){
+  tsv args[2] = { a, b };
+  return ts_method_dynamic(s, name, args, n);
+}
 static tsv ts_str_case_convert(tsv s, int upper){
-  if (!ts_is_str(s)) return s;
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, upper ? "toUpperCase" : "toLowerCase", TS_UNDEFINED, TS_UNDEFINED, 0);
   tsv quick;
   if (ts_str_case_ascii(s, upper, &quick)) return quick;
   ts_gc_root(&s);
@@ -11785,7 +11818,7 @@ static long ts_slice_index(double value, long length){
    conversions and clamps, for a range the caller knows lies in the string. */
 tsv ts_str_slice_units(tsv s, uint32_t start, uint32_t len){ return ts_string_slice_view(s, start, len); }
 tsv ts_str_slice(tsv s, double start, double end, int has_end){
-  if(!ts_is_str(s)) return s;
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "slice", ts_num(start), ts_num(end), has_end ? 2 : 1);
   long n=(long)ts_str_len_typed(s);
   long a=ts_slice_index(start,n); long b=has_end ? ts_slice_index(end,n) : n;
   if(b<a) b=a;
@@ -11794,7 +11827,7 @@ tsv ts_str_slice(tsv s, double start, double end, int has_end){
 /* String.prototype.substring: like slice, but negatives clamp to 0 (not from the
    end) and the two indices are SWAPPED when start > end. */
 tsv ts_str_substring(tsv s, double start, double end, int has_end){
-  if(TS_RT_UNLIKELY(!ts_is_str(s))) return s;
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "substring", ts_num(start), ts_num(end), has_end ? 2 : 1);
   long n=(long)ts_str_len_typed(s);
   long a=ts_slice_index(fmax(0,start),n);
   long b=has_end ? ts_slice_index(fmax(0,end),n) : n;
@@ -11802,12 +11835,8 @@ tsv ts_str_substring(tsv s, double start, double end, int has_end){
   return ts_string_slice_view(s, (uint32_t)a, (uint32_t)(b-a));
 }
 tsv ts_str_substr(tsv s, tsv start, tsv length){
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "substr", start, length, 2);
   ts_gc_root(&s); ts_gc_root(&start); ts_gc_root(&length);
-  if (s == TS_UNDEFINED || s == TS_NULL)
-    ts_throw_type_error_msg("String.prototype.substr called on null or undefined");
-  s = ts_to_primitive(s, 1);
-  if (ts_is_symbol(s)) ts_throw_type_error_msg("Cannot convert a Symbol value to a string");
-  if (!ts_is_str(s)) s = ts_to_string_v(s);
   double n = ts_str_len_typed(s);
   double a = ts_number_coerce(start);
   a = isnan(a) ? 0 : trunc(a);
@@ -12120,9 +12149,8 @@ static void str_require_coercible(tsv s, const char* name){
   ts_throw_type_error_msg(msg);
 }
 double ts_str_search_coerce(tsv s, tsv needle, double from, int has_from, int last){
-  str_require_coercible(s, last ? "lastIndexOf" : "indexOf");
+  if (!ts_is_str(s)) return ts_number_coerce(str_method_of_other(s, last ? "lastIndexOf" : "indexOf", needle, ts_num(from), has_from ? 2 : 1));
   ts_gc_root(&s); ts_gc_root(&needle);
-  s = str_arg(s);
   needle = str_arg(needle);
   ts_gc_unroot(2);
   return last ? ts_str_lastindexof_fast(s, needle, from, has_from) : ts_str_indexof_fast(s, needle, from, has_from);
@@ -12172,9 +12200,7 @@ static void str_require_global(tsv arg, const char* name){
 }
 /* includes / startsWith / endsWith: IsRegExp is a TypeError, then ToString. */
 static void str_search_args(tsv* s, tsv* arg, const char* name){
-  str_require_coercible(*s, name);
   ts_gc_root(s); ts_gc_root(arg);
-  *s = str_arg(*s);
   if (str_is_regexp(*arg)){
     char msg[96];
     snprintf(msg, sizeof msg, "First argument to String.prototype.%s must not be a regular expression", name);
@@ -12184,11 +12210,12 @@ static void str_search_args(tsv* s, tsv* arg, const char* name){
   ts_gc_unroot(2);
 }
 int ts_str_includes(tsv s, tsv needle, double pos, int has_pos){
-  if (TS_RT_UNLIKELY(!ts_is_str(s) || !ts_is_str(needle))) str_search_args(&s, &needle, "includes");
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return ts_truthy(str_method_of_other(s, "includes", needle, ts_num(pos), has_pos ? 2 : 1));
+  if (TS_RT_UNLIKELY(!ts_is_str(needle))) str_search_args(&s, &needle, "includes");
   return ts_str_indexof(s,needle,pos,has_pos) >= 0;
 }
 tsv ts_str_charat(tsv s, double idx){
-  if(!ts_is_str(s)) return ts_new_string("",0);
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "charAt", ts_num(idx), TS_UNDEFINED, 1);
   long i=(long)ts_index_ll(idx); if(i<0||i>=(long)ts_str_len_typed(s)) return ts_new_string("",0);
   return ts_string_slice_view(s, (uint32_t)i, 1);
 }
@@ -12197,7 +12224,7 @@ double ts_str_charcodeat(tsv s, double idx){
 }
 /* String.prototype.codePointAt: index is a UTF-16 code-unit index. */
 tsv ts_str_codepointat(tsv s, double idx){
-  if(!ts_is_str(s)) return TS_UNDEFINED;
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "codePointAt", ts_num(idx), TS_UNDEFINED, 1);
   ts_strview xs=ts_str_view_typed(s);
   long i=(long)ts_index_ll(idx); if(i<0||i>=(long)xs.len) return TS_UNDEFINED;
   uint16_t hi = ts_str_cu_at_view(xs, (uint32_t)i);
@@ -12212,7 +12239,7 @@ tsv ts_str_codepointat(tsv s, double idx){
 }
 
 int ts_str_is_well_formed(tsv s){
-  if (!ts_is_str(s)) return 1;
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return ts_truthy(str_method_of_other(s, "isWellFormed", TS_UNDEFINED, TS_UNDEFINED, 0));
   ts_strview xs = ts_str_view_typed(s);
   for (uint32_t i = 0; i < xs.len; i++){
     uint16_t cu = ts_str_cu_at_view(xs, i);
@@ -12229,7 +12256,7 @@ int ts_str_is_well_formed(tsv s){
 }
 
 tsv ts_str_to_well_formed(tsv s){
-  if (!ts_is_str(s)) return s;
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "toWellFormed", TS_UNDEFINED, TS_UNDEFINED, 0);
   ts_gc_root(&s);
   ts_strview xs = ts_str_view_typed(s);
   ts_cu_builder out;
@@ -12260,6 +12287,7 @@ tsv ts_str_to_well_formed(tsv s){
 }
 
 tsv ts_str_concat(tsv a, tsv b){
+  if (TS_RT_UNLIKELY(!ts_is_str(a))) return str_method_of_other(a, "concat", b, TS_UNDEFINED, 1);
   if (TS_RT_LIKELY(ts_is_str(b))) return ts_add(a, b);
   ts_gc_root(&a);
   b = str_arg(b);
@@ -12297,6 +12325,7 @@ static void collate_key(uint32_t cu, uint32_t* primary, uint32_t* accent, uint32
   else *primary = 1000u + cu;
 }
 double ts_str_locale_compare(tsv a, tsv b){
+  if (TS_RT_UNLIKELY(!ts_is_str(a))) return ts_number_coerce(str_method_of_other(a, "localeCompare", b, TS_UNDEFINED, 1));
   collate_init();
   tsv sa = ts_to_string_v(a); ts_gc_root(&sa);
   tsv sb = ts_to_string_v(b);
@@ -12316,7 +12345,7 @@ double ts_str_locale_compare(tsv a, tsv b){
   return accent ? accent : upper;
 }
 tsv ts_str_repeat(tsv s, double count){
-  if(!ts_is_str(s)) return s;
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "repeat", ts_num(count), TS_UNDEFINED, 1);
   double whole = count != count ? 0 : trunc(count);
   if (whole < 0 || isinf(whole)){
     char msg[64], num[40];
@@ -12350,7 +12379,7 @@ tsv ts_str_repeat(tsv s, double count){
   return r;
 }
 tsv ts_str_trim(tsv s){
-  if(!ts_is_str(s)) return s;
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "trim", TS_UNDEFINED, TS_UNDEFINED, 0);
   ts_strview xs=ts_str_view_typed(s);
   long a=0,b=(long)xs.len;
   while(a<b){ uint16_t c=ts_str_cu_at_view(xs,(uint32_t)a); if(ts_str_is_trim_ws(c)) a++; else break; }
@@ -12429,13 +12458,12 @@ static uint32_t str_next_counted_match(ts_strview text, ts_strview pat, uint32_t
   return (uint32_t)hit;
 }
 tsv ts_str_split(tsv s, tsv sep, tsv limit){
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "split", sep, limit, 2);
   if (TS_RT_UNLIKELY(g_regexp_protocol)){
     tsv r;
     if (str_protocol(s, sep, TS_WKSYM_SPLIT, limit, 1, &r)) return r;
-  } else if (g_regexp_hooks && ts_is_regexp(sep)) return g_regexp_hooks->split(ts_is_str(s) ? s : ts_to_string_v(s), sep, limit);
-  if (!ts_is_str(s) && (s == TS_UNDEFINED || s == TS_NULL)) str_require_coercible(s, "split");
+  } else if (g_regexp_hooks && ts_is_regexp(sep)) return g_regexp_hooks->split(s, sep, limit);
   ts_gc_root(&s); ts_gc_root(&sep);
-  s = str_arg(s);
   /* optional limit: truncate the result to ToUint32(limit) substrings; split(sep,-1) is
      4294967295, effectively no limit. Converted before the separator, as the spec does. */
   uint32_t lim = limit != TS_UNDEFINED ? ts_to_uint32(ts_number_coerce(limit)) : UINT32_MAX;
@@ -12651,9 +12679,9 @@ uint32_t ts_array_len_foreign(tsv v){
   if (!(g_has_proxies && ts_is_proxy(v))){
     /* an array-like a cast called an array: its own `length` */
     tsv l = ts_get(v, ts_intern_field("length", 6));
-    if (!ts_is_num(l)) return 0;
-    double n = ts_to_num(l);
-    return n >= 0.0 && n <= 4294967295.0 ? (uint32_t)n : 0u;
+    double n = ts_is_num(l) ? ts_to_num(l) : -1;
+    if (!(n >= 0.0 && n <= 4294967295.0 && n == (double)(uint32_t)n)) ts_throw_type_error_msg("a value typed as an array is none: its 'length' is no array's length");
+    return (uint32_t)n;
   }
   double d = arrlike_len(v);
   return d > 4294967295.0 ? 4294967295u : (uint32_t)d;
@@ -13238,6 +13266,7 @@ static tsv array_join_slow_body(tsv arr, tsv sep, tsv* args, int nargs){
   ts_gc_root(&arr);
   if(sep==TS_UNDEFINED) sep=ts_new_string(",",1);   /* join() / join(undefined) -> "," */
   ts_gc_root(&sep);
+  if(!ts_is_str(sep)) sep=ts_to_string_template(ts_to_primitive(sep, 1));   /* (once, before the elements) */
   tsv acc=ts_new_string("",0);
   ts_gc_root(&acc);
   for(uint32_t i=0;;i++){
@@ -13248,7 +13277,7 @@ static tsv array_join_slow_body(tsv arr, tsv sep, tsv* args, int nargs){
     a=as_arr(arr);
     tsv e=ts_array_get(arr, i);
     if(e!=TS_UNDEFINED && e!=TS_NULL){
-      tsv sv=ts_to_string_v(e);
+      tsv sv=ts_to_string_template(e);
       ts_gc_root(&sv);
       acc=ts_add(acc, sv);
       ts_gc_unroot(1);
@@ -13330,7 +13359,7 @@ tsv ts_array_join(tsv arr, tsv sep){
     /* a string the array holds stays alive with the (rooted) array, and nothing here runs user code (the parts are
        strings, numbers and booleans): only a converted value needs a root */
     if (ts_is_str(e)) parts[i] = e;
-    else { parts[i] = ts_to_string_v(e); ts_gc_root(&parts[i]); rooted++; }
+    else { parts[i] = ts_to_string_template(e); ts_gc_root(&parts[i]); rooted++; }
     ts_strview pv=ts_str_view_typed(parts[i]);
     uint32_t pf = pv.flags & TS_STR_FLAG_UTF16;
     int pa = !!(pv.flags & TS_STR_FLAG_ASCII);
@@ -17448,14 +17477,16 @@ tsv ts_array_tospliced(tsv arr, double start, double dc, int has_dc, tsv items){
 
 /* ---------------- String: additional methods ---------------- */
 int ts_str_startswith_slow(tsv s, tsv pre, double pos, int has_pos){
-  if(TS_RT_UNLIKELY(!ts_is_str(s)||!ts_is_str(pre))) str_search_args(&s, &pre, "startsWith");
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return ts_truthy(str_method_of_other(s, "startsWith", pre, ts_num(pos), has_pos ? 2 : 1));
+  if(TS_RT_UNLIKELY(!ts_is_str(pre))) str_search_args(&s, &pre, "startsWith");
   ts_strview xs=ts_str_view_typed(s), ps=ts_str_view_typed(pre);
   long start = has_pos ? (long)ts_index_ll(pos) : 0; if(start<0) start=0; if(start>(long)xs.len) start=(long)xs.len;
   if((long)ps.len > (long)xs.len - start) return 0;
   return ts_str_region_eq(xs, (uint32_t)start, ps, 0, ps.len);
 }
 int ts_str_endswith(tsv s, tsv suf, double endpos, int has_endpos){
-  if(TS_RT_UNLIKELY(!ts_is_str(s)||!ts_is_str(suf))) str_search_args(&s, &suf, "endsWith");
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return ts_truthy(str_method_of_other(s, "endsWith", suf, ts_num(endpos), has_endpos ? 2 : 1));
+  if(TS_RT_UNLIKELY(!ts_is_str(suf))) str_search_args(&s, &suf, "endsWith");
   ts_strview xs=ts_str_view_typed(s), ps=ts_str_view_typed(suf);
   long end = TS_RT_UNLIKELY(has_endpos) ? (long)ts_index_ll(endpos) : (long)xs.len;
   if(TS_RT_UNLIKELY(end<0)) end=0; if(TS_RT_UNLIKELY(end>(long)xs.len)) end=(long)xs.len;
@@ -17464,10 +17495,8 @@ int ts_str_endswith(tsv s, tsv suf, double endpos, int has_endpos){
 }
 /* padStart / padEnd: ToLength of the target, the fill by ToString with undefined a space. An
    empty fill, or a target within the string, answers the string. */
-static long str_pad_prepare(tsv* s, double target, tsv* pad, const char* name){
-  str_require_coercible(*s, name);
+static long str_pad_prepare(tsv* s, double target, tsv* pad){
   ts_gc_root(s); ts_gc_root(pad);
-  *s = str_arg(*s);
   long t = (long)ts_index_ll(target), slen = (long)ts_str_len_typed(*s);
   if (t > slen){
     if (*pad != TS_UNDEFINED) *pad = str_arg(*pad);
@@ -17478,7 +17507,8 @@ static long str_pad_prepare(tsv* s, double target, tsv* pad, const char* name){
   return t;
 }
 tsv ts_str_padstart(tsv s, double target, tsv pad){
-  long t = str_pad_prepare(&s, target, &pad, "padStart");
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "padStart", ts_num(target), pad, 2);
+  long t = str_pad_prepare(&s, target, &pad);
   int pad_is_str=ts_is_str(pad);
   ts_strview xs=ts_str_view_typed(s), ps={0};
   if(pad_is_str) ps=ts_str_view_typed(pad);
@@ -17499,7 +17529,8 @@ tsv ts_str_padstart(tsv s, double target, tsv pad){
   tsv r=ts_str_v(y); ts_gc_unroot(2); return r;
 }
 tsv ts_str_padend(tsv s, double target, tsv pad){
-  long t = str_pad_prepare(&s, target, &pad, "padEnd");
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "padEnd", ts_num(target), pad, 2);
+  long t = str_pad_prepare(&s, target, &pad);
   int pad_is_str=ts_is_str(pad);
   ts_strview xs=ts_str_view_typed(s), ps={0};
   if(pad_is_str) ps=ts_str_view_typed(pad);
@@ -17520,19 +17551,21 @@ tsv ts_str_padend(tsv s, double target, tsv pad){
   tsv r=ts_str_v(y); ts_gc_unroot(2); return r;
 }
 tsv ts_str_trimstart(tsv s){
-  if(!ts_is_str(s)) return s; long a=0,b=(long)ts_str_len_typed(s);
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "trimStart", TS_UNDEFINED, TS_UNDEFINED, 0);
+  long a=0,b=(long)ts_str_len_typed(s);
   ts_strview xs=ts_str_view_typed(s);
   while(a<b){ uint16_t c=ts_str_cu_at_view(xs,(uint32_t)a); if(ts_str_is_trim_ws(c)) a++; else break; }
   return ts_string_slice_view(s, (uint32_t)a, (uint32_t)(b-a));
 }
 tsv ts_str_trimend(tsv s){
-  if(!ts_is_str(s)) return s; long a=0,b=(long)ts_str_len_typed(s);
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "trimEnd", TS_UNDEFINED, TS_UNDEFINED, 0);
+  long a=0,b=(long)ts_str_len_typed(s);
   ts_strview xs=ts_str_view_typed(s);
   while(b>a){ uint16_t c=ts_str_cu_at_view(xs,(uint32_t)b-1); if(ts_str_is_trim_ws(c)) b--; else break; }
   return ts_string_slice_view(s, (uint32_t)a, (uint32_t)(b-a));
 }
 tsv ts_str_at(tsv s, double idx){
-  if(!ts_is_str(s)) return TS_UNDEFINED;
+  if(TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, "at", ts_num(idx), TS_UNDEFINED, 1);
   long len=(long)ts_str_len_typed(s);
   long i=(long)ts_index_ll(idx); if(i<0) i+=len;
   if(i<0||i>=len) return TS_UNDEFINED;
@@ -17618,17 +17651,16 @@ static tsv ts_str_replace_literal_build(tsv s, tsv pat, tsv rep, int all){
 }
 
 tsv ts_str_replace(tsv s, tsv pat, tsv rep, int all){
+  if (TS_RT_UNLIKELY(!ts_is_str(s))) return str_method_of_other(s, all ? "replaceAll" : "replace", pat, rep, 2);
   if (TS_RT_UNLIKELY(g_regexp_protocol)){
     tsv r;
     if (all) str_require_global(pat, "replaceAll");
     if (str_protocol(s, pat, TS_WKSYM_REPLACE, rep, 1, &r)) return r;
-  } else if (g_regexp_hooks && ts_is_regexp(pat)) return g_regexp_hooks->replace(ts_is_str(s) ? s : ts_to_string_v(s), pat, rep, all);
+  } else if (g_regexp_hooks && ts_is_regexp(pat)) return g_regexp_hooks->replace(s, pat, rep, all);
   /* rep may be a FUNCTION replacer (called per match) instead of a string. */
   int rep_is_fn = ts_is_callable(rep);
-  if (TS_RT_UNLIKELY(!ts_is_str(s) || !ts_is_str(pat) || (!rep_is_fn && !ts_is_str(rep)))){
-    str_require_coercible(s, all ? "replaceAll" : "replace");
+  if (TS_RT_UNLIKELY(!ts_is_str(pat) || (!rep_is_fn && !ts_is_str(rep)))){
     ts_gc_root(&s); ts_gc_root(&pat); ts_gc_root(&rep);
-    s = str_arg(s);
     pat = str_arg(pat);
     if (!rep_is_fn) rep = str_arg(rep);
     ts_gc_unroot(3);
@@ -20342,7 +20374,15 @@ TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) double ts_arg_num_slow(tsv v, const char* fn, i
   ts_throw_type_error_msg(msg);
 }
 TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_loaded_number(tsv v, uint32_t key){
-  if (!ts_is_undef(v) && !ts_is_null(v)) ts_throw_foreign_number(v, ts_field_name(key));
+  if (ts_is_num(v) || ts_is_undef(v)) return;
+  if (key != UINT32_MAX) ts_throw_foreign_number(v, ts_field_name(key));
+  char msg[160]; snprintf(msg, sizeof msg, "an element typed number is %s", kind_in_words(v));
+  ts_throw_type_error_msg(msg);
+}
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_any_number(tsv v, const char* place){
+  if (ts_is_undef(v)) return;
+  char msg[256]; snprintf(msg, sizeof msg, "%s is typed number, and an 'any' gives it %s", place, kind_in_words(v));
+  ts_throw_type_error_msg(msg);
 }
 /* A field typed number holds a double: undefined is its NaN, and no other value has a place in it. */
 static TS_RT_NORETURN void throw_number_field(tsv v, ts_key key){
@@ -21645,9 +21685,9 @@ tsv ts_sb_append(tsv sb, tsv e){
   int digits = ts_is_num(e) && ts_int_digits(ts_to_num(e), nb, &nl);
   ts_gc_root(&sb); ts_gc_root(&e);
   if (!digits && !ts_is_str(e)){
-    /* `L + e` with L a string: ToPrimitive(default), then ToString */
+    /* `L + e` with L a string: ToPrimitive(default), then ToString (of a Symbol, a TypeError) */
     if (ts_object_like(e) && !ts_is_prim_cell(e)) e = ts_to_primitive(e, 2);
-    e = ts_to_string_v(e);
+    e = ts_to_string_template(e);
   }
   uint32_t add_len, add_utf16 = 0, add_ascii = 1;
   if (digits) add_len = nl;
@@ -27240,6 +27280,7 @@ tsv ts_method_lookup_sized_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* 
           if (sic && !numeric){ sic->cls = w; sic->kind = TS_MSIC_FIELD; sic->slot = (uint32_t)off; sic->holder_shape = 0u; sic->holder = 0; }
           return v;
         }
+        if (v != TS_UNDEFINED) return v;   /* (undefined: a field that its initializer has not reached yet hides nothing) */
       }
       if (ts_obj_has_ext(o)){
         ts_pref p = prop_find(o, fkey);
@@ -27288,8 +27329,22 @@ tsv ts_method_lookup_sized_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* 
     }
   }
   tsv mv = ts_get_pic_checked_inline(recv, fkey, field_ic);
-  if (!ts_is_callable(mv)) mv = ts_get_pic_checked_inline(recv, mkey, proto_ic);
+  if (!ts_is_callable(mv)) mv = ts_method_behind(recv, mv, fkey, mkey, proto_ic);
   return mv;
+}
+tsv ts_method_behind_field(tsv recv, tsv mv, ts_key fkey, ts_key mkey, ts_prop_ic* proto_ic){
+  if (TS_TOP16(recv) == TS_SEL_OBJECT && !ts_is_prim_cell(recv) && !(g_has_proxies && ts_is_proxy(recv))){
+    ts_object* o = (ts_object*)ts_obj_ptr(recv);
+    if (ts_obj_has_ext(o) && pref_ok(prop_find(o, fkey))) return mv;
+    if (mv != TS_UNDEFINED){   /* (on the chain: the nearest of the two) */
+      for (ts_object* p = ts_next_proto(o); p; p = ts_next_proto(p)){
+        if (chain_link_exotic(p) || p->h.kind == TS_KIND_FUNC) break;
+        if (pref_ok(prop_find(p, fkey))) return mv;
+        if (pref_ok(prop_find(p, mkey))) break;
+      }
+    }
+  }
+  return ts_get_pic_checked_inline(recv, mkey, proto_ic);
 }
 /* The out-of-line half of ts_method_lookup_dyn_ic (ts_rt.h) for a sized receiver: the site's
    cache, then the lookup, which fills the cache with a prototype method or the receiver's own
@@ -27325,6 +27380,14 @@ tsv ts_get_checked(tsv obj, ts_key key){
   return ts_get(obj, key);
 }
 tsv ts_get_checked_cold(tsv obj, ts_key key){ return ts_get_checked(obj, key); }
+tsv ts_get_outside_number(tsv obj, ts_key key){
+  tsv v = ts_get_checked(obj, key);
+  return ts_is_num(v) || ts_is_undef(v) ? v : ts_outside_result(v, 64, ts_field_name(key));
+}
+tsv ts_get_outside_integer(tsv obj, ts_key key){
+  tsv v = ts_get_checked(obj, key);
+  return ts_outside_result(v, 65, ts_field_name(key));
+}
 tsv ts_get_cold(tsv obj, ts_key key){ return ts_get(obj, key); }
 void ts_set_cold(tsv obj, ts_key key, tsv val){ ts_set(obj, key, val); }
 /* (ts_rt.h) The read and the store of a property of a receiver that is no object, where only an instance,

@@ -2,9 +2,9 @@
 
 A parameter typed with a class and the receiver of a resolved call are read through the class's layout without a
 test (`docs/receiver_proofs_design.md`, "The ground under a class type"). A sibling's instance can stand there
-without a cast: the read is a wrong value, a store can land in the next cell. `TSAOT_PARAM_CLASS_HINTS=1` tests
-every such parameter (+1.6 to +2.8% of tsc-ts's instructions). This is the other half: test where nothing is
-proved.
+without a cast: the read is a wrong value, a store can land in the next cell. Since Session 382 every such
+place is tested unless it is proved (`docs/receiver_proofs_design.md`, "A sibling behind the type"), and the other object is read by name. This
+is the other half: no test where touchstone has proved the type.
 
 [touchstone](https://github.com/kazhiramatsu/touchstone) follows the values of a program from where they are made
 to every place, has the result checked by a kernel whose rules are proved in Lean, and says of each place with a type
@@ -20,13 +20,14 @@ TSAOT_TYPE_PROOFS=proofs.json node exporter/exporter.js --strict entry.ts entry.
 
 | the place | the goal it needs | where that is not proved |
 |---|---|---|
-| a parameter typed with a class, a captured variable that is a function's leading parameter | `parameter` / `variable` at its declaration | no `paramClasses` entry: each access takes its own hint and the hint's test |
+| a parameter typed with a class, a captured variable that is a function's leading parameter | `parameter` / `variable` at its declaration | no `paramClasses` entry: each access takes its own hint and the hint's test, as without proofs |
 | the receiver of a method call | `receiver` `.m()` | `recvStable: false`: the method is found by name |
 | the receiver of a getter or a setter | `receiver` `.x`, `.x =` | the property is read or stored by name (another class may have a field there, or nothing) |
 | the receiver of a private name | one of `.#x`, `.#x =`, `.#x()` | the brand is tested |
 | `this` as a receiver | `this` of the method, or of the class for its initializers | the same |
 
-Nothing changes without the variable. "proved" counts, and so does "unreached": nothing comes there. "in part",
+The IR then says `classTypesProved`, and the analyzer takes the classes that it names for what they are. Without the variable every such
+place is tested. "proved" counts, and so does "unreached": nothing comes there. "in part",
 "open" and a place that the answer does not name are tested. garnet's own library is believed as before.
 
 An answer is about the program that it was made for. It is refused, and the compile stops, when a file's digest is not
@@ -37,7 +38,7 @@ is no answer ("cannot tell"); and in another format. A file that the exporter re
 ## Checked
 
 `tests/type_proofs_gate.sh`: 14 programs in which a sibling stands behind a class type, among them those of
-`tests/open_cases/typed_receivers/` that print something else than V8, print what V8 prints; five answers that are
+`tests/conformance/exhaustive/classes/sibling_*.ts`, print what V8 prints; five answers that are
 about something else are refused. `scripts/type_proofs_answers.sh TOUCHSTONE` makes the answers again.
 
 ## Left

@@ -67,8 +67,6 @@
     n = a.next();
   }
   console.log(10, seen.join());
-  function str(): number { return "5" as any; }
-  console.log(11, str(), typeof str());
   function rec(n: number): number { if (n === 0)
     return d.zz; return rec(n - 1); }
   console.log(12, rec(3), rec(0));

@@ -226,15 +226,19 @@ tsv ts_unicode_case_tsv(tsv input, int upper){
   return ts_unicode_case_tsv_inner(input, upper, 0);
 }
 
+/* (a receiver whose type is string and that is none: its own method, or the TypeError that it has none) */
 tsv ts_unicode_toupper_tsv(tsv input){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_method_dynamic(input, "toUpperCase", NULL, 0);
   return ts_unicode_case_tsv(input, 1);
 }
 
 tsv ts_unicode_tolower_tsv(tsv input){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_method_dynamic(input, "toLowerCase", NULL, 0);
   return ts_unicode_case_tsv(input, 0);
 }
 
 tsv ts_unicode_tolocaleupper_tsv(tsv input, tsv locales){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_method_dynamic(input, "toLocaleUpperCase", &locales, 1);
   int locale_kind = 0;
 #ifdef TSAOT_HAS_QUICKJS_UNICODE
   if (!ts_unicode_locale_kind(locales, &locale_kind)) return TS_UNDEFINED;
@@ -245,6 +249,7 @@ tsv ts_unicode_tolocaleupper_tsv(tsv input, tsv locales){
 }
 
 tsv ts_unicode_tolocalelower_tsv(tsv input, tsv locales){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_method_dynamic(input, "toLocaleLowerCase", &locales, 1);
   int locale_kind = 0;
 #ifdef TSAOT_HAS_QUICKJS_UNICODE
   if (!ts_unicode_locale_kind(locales, &locale_kind)) return TS_UNDEFINED;
@@ -260,7 +265,8 @@ tsv ts_unicode_normalize_tsv(tsv input, tsv form){
   (void)form;
   return ts_unsupported_builtin("String.prototype.normalize");
 #else
-  tsv s = ts_to_string_v(input);
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_method_dynamic(input, "normalize", &form, 1);
+  tsv s = input;
   ts_gc_root(&s);
   UnicodeNormalizationEnum ntype;
   if (!ts_unicode_normalization_form(form, &ntype)){
@@ -293,12 +299,6 @@ tsv ts_unicode_normalize_tsv(tsv input, tsv form){
 #endif
 }
 
-tsv ts_strproto_normalize(tsv* args, int nargs){
-  tsv input = nargs > 0 ? args[0] : TS_UNDEFINED;
-  tsv form = nargs > 1 ? args[1] : TS_UNDEFINED;
-  return ts_unicode_normalize_tsv(input, form);
-}
-
 /* `this`: RequireObjectCoercible, then ToString */
 static tsv unicode_this(tsv* args, int nargs, const char* name){
   tsv v = nargs > 0 ? args[0] : TS_UNDEFINED;
@@ -310,6 +310,10 @@ static tsv unicode_this(tsv* args, int nargs, const char* name){
   }
   return ts_to_string_template(v);
 }
+tsv ts_strproto_normalize(tsv* args, int nargs){
+  return ts_unicode_normalize_tsv(unicode_this(args, nargs, "normalize"), nargs > 1 ? args[1] : TS_UNDEFINED);
+}
+
 tsv ts_unicode_strproto_toUpperCase(tsv* args, int nargs){
   return ts_unicode_toupper_tsv(unicode_this(args, nargs, "toUpperCase"));
 }

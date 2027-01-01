@@ -3133,7 +3133,7 @@ fn inline_free_fn(
         let nl = fresh(next, new_locals, !matches!(l.ref_kind, RefKind::Primitive));
         // (a number that may be undefined is one in the caller's body too)
         let made = new_locals.last_mut().unwrap();
-        (made.nullable_numeric, made.converted, made.narrowed) = (l.nullable_numeric, l.converted, l.narrowed);
+        (made.nullable_numeric, made.converted, made.narrowed, made.loose) = (l.nullable_numeric, l.converted, l.narrowed, l.loose);
         subst.insert(l.id.0, nl);
     }
     let m = |id: LocalId| -> LocalId { LocalId(*subst.get(&id.0).unwrap_or(&id.0)) };
@@ -3310,7 +3310,7 @@ fn inline_callee(
         let nl = fresh(next, new_locals, !matches!(l.ref_kind, RefKind::Primitive));
         // (a number that may be undefined is one in the caller's body too)
         let made = new_locals.last_mut().unwrap();
-        (made.nullable_numeric, made.converted, made.narrowed) = (l.nullable_numeric, l.converted, l.narrowed);
+        (made.nullable_numeric, made.converted, made.narrowed, made.loose) = (l.nullable_numeric, l.converted, l.narrowed, l.loose);
         subst.insert(l.id.0, nl);
     }
     let cx = InlineCx {
@@ -3432,7 +3432,7 @@ fn inline_insts(
                         callee: CalleeRef::Direct { func: *func },
                         recv: Some(m(*r)),
                         args: margs,
-                        resolved_sig: None,
+                        receiver: None,
                     });
                 }
             }
@@ -3771,13 +3771,13 @@ pub(crate) fn remap_inst_operands(inst: &Inst, m: &dyn Fn(LocalId) -> LocalId) -
             callee,
             recv,
             args,
-            resolved_sig,
+            receiver,
         } => Inst::Call {
             dst: mopt(dst),
             callee: mcallee(callee),
             recv: mopt(recv),
             args: args.iter().map(|a| m(*a)).collect(),
-            resolved_sig: *resolved_sig,
+            receiver: *receiver,
         },
         Inst::CallSpread {
             dst,

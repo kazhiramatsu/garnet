@@ -71,7 +71,7 @@ kpi_base() {
   # the programs whose types lie, and the open cases: V8's output, a loud refusal, or another value and no word
   local same=0 loud=0 silent=0 line
   export DT_EXPORT_FLAGS=--strict
-  for src in tests/lying_types/*.ts tests/open_cases/typed_receivers/*.ts tests/open_cases/shadowed_methods/*.ts; do
+  for src in tests/lying_types/*.ts tests/conformance/exhaustive/classes/sibling_*.ts tests/open_cases/shadowed_methods/*.ts; do
     n="$(basename "$src" .ts)"; line="$(dt "$n" "$(cat "$src")" 2>&1)"
     case "$line" in
       *" OK"*) same=$((same + 1)); echo "[kpi] lying types: $n: as V8" ;;

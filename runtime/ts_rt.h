@@ -473,6 +473,14 @@ static inline tsv ts_bool(int b) { return TS_BOX(TS_SEL_BOOL, b ? 1 : 0); }
 static inline int ts_is_bool(tsv v) { return TS_TOP16(v) == TS_SEL_BOOL; }
 static inline int ts_is_undef(tsv v) { return TS_TOP16(v) == TS_SEL_UNDEF; }
 static inline int ts_is_null(tsv v) { return TS_TOP16(v) == TS_SEL_NULL; }
+/* (one shift and one comparison: the selectors 4 to 7, where 7 is no value's) */
+static inline int ts_is_bool_or_nullish(tsv v) {
+#if TSAOT_SELECTOR_PAIRS
+  return TS_TOP16(v) >> 2 == 1;
+#else
+  return ts_is_bool(v) || ts_is_undef(v) || ts_is_null(v);
+#endif
+}
 int ts_truthy(tsv v);
 
 /* ---- heap object model (the dynamic fallback) ----
@@ -2187,7 +2195,7 @@ static inline double ts_length(tsv v){
   if (ts_is_indexed_array_fast(v)) return (double)((ts_array*)ts_obj_ptr(v))->len;
   return ts_length_slow(v);
 }
-TS_RT_COLD_CALL uint32_t ts_array_len_foreign(tsv v);   /* a Proxy's length through its trap; null and undefined throw; 0 for anything else */
+TS_RT_COLD_CALL uint32_t ts_array_len_foreign(tsv v);   /* a Proxy's length through its trap, an array-like's own; anything else throws */
 static inline uint32_t ts_array_len_fast(tsv arr){
 #ifdef TSAOT_MEASURE_ARRAY_TRUST
   return ((ts_array*)ts_obj_ptr(arr))->len;
@@ -2258,26 +2266,21 @@ TS_RT_ALWAYS_INLINE int ts_truthy_fast(tsv v){
   return 1;   /* a symbol: every other value is one of the above (ts_truthy's order) */
 }
 static inline int ts_is_nullish_fast(tsv v){ return ts_is_null(v) || ts_is_undef(v); }
+/* The truthiness of a value whose type is an object's, string or boolean. The type may not be true (`const b: boolean = row.flag`
+   with a 1 in it): what is none of the type's values is asked what it is, out of line. (0n is a cell, and true behind an object's
+   type: to ask for it is a read of every object.) */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) int ts_truthy_other(tsv v);
 static inline int ts_truthy_ref(tsv v){
-#ifdef TS_VALUE_CHECK
-  if (TS_RT_UNLIKELY(!ts_is_nullish_fast(v) && !ts_is_func(v) && (!ts_is_obj(v) || ts_is_prim_cell(v))))
-    ts_value_check_failed("ts_truthy_ref of primitive", v);
-#endif
-  return !ts_is_nullish_fast(v);
+  if (ts_object_like(v)) return 1;   /* (one shift with the next test: the selectors stand in pairs) */
+  return TS_RT_LIKELY(ts_is_nullish_fast(v)) ? 0 : ts_truthy_other(v);
 }
 static inline int ts_truthy_str(tsv v){
   if (ts_is_short_str(v)) return ts_short_str_len(v) != 0;
   if (ts_is_heap_str(v)) return ts_str_ptr_typed(v)->len != 0;
-#ifdef TS_VALUE_CHECK
-  if (TS_RT_UNLIKELY(!ts_is_nullish_fast(v))) ts_value_check_failed("ts_truthy_str of non-string", v);
-#endif
-  return 0;
+  return TS_RT_LIKELY(ts_is_nullish_fast(v)) ? 0 : ts_truthy_other(v);
 }
 static inline int ts_truthy_bool(tsv v){
-#ifdef TS_VALUE_CHECK
-  if (TS_RT_UNLIKELY(!ts_is_bool(v) && !ts_is_nullish_fast(v))) ts_value_check_failed("ts_truthy_bool of non-boolean", v);
-#endif
-  return (int)(v & 1u);
+  return TS_RT_LIKELY(ts_is_bool_or_nullish(v)) ? (int)(v & 1u) : ts_truthy_other(v);
 }
 /* `typeof x === "lit"` as a tag test (the emitter fuses the compare); each
    predicate mirrors ts_typeof's classification order exactly. */
@@ -3329,6 +3332,17 @@ static inline tsv ts_loaded_number(tsv v, uint32_t key){
   if (TS_RT_UNLIKELY(!ts_is_num(v))) ts_check_loaded_number(v, key);
   return v;
 }
+static inline double ts_loaded_double(tsv v, uint32_t key){
+  double d = ts_to_num(v);
+  if (TS_RT_UNLIKELY(d != d)) ts_check_loaded_number(v, key);
+  return d;
+}
+/* a value of type any in a place typed number, in a program too large to follow it there (docs/absent_numbers_design.md) */
+TS_RT_PATH_ATTR(TS_RT_SLOW_CALL) void ts_check_any_number(tsv v, const char* place);
+static inline tsv ts_any_number(tsv v, const char* place){
+  if (TS_RT_UNLIKELY(!ts_is_num(v))) ts_check_any_number(v, place);
+  return v;
+}
 static inline double ts_cast_to_num(tsv v){ return TS_RT_UNLIKELY(ts_is_null(v)) ? 0.0 : ts_to_num(v); }
 /* a property of data out of JSON, typed number, flowing into a number slot: nothing else fits there */
 TS_RT_NORETURN void   ts_throw_foreign_number(tsv v, const char* name);
@@ -3545,6 +3559,10 @@ void ts_set(tsv obj, ts_key key, tsv val);
 /* The failing side of a typed field access's guard (a receiver that is not the struct its type names): the
    generic read and store, called so that the function around the access keeps its registers. */
 TS_RT_COLD_CALL tsv  ts_get_checked_cold(tsv obj, ts_key key);
+/* What another class's object holds where the class of the type has a number (a number or undefined) or an integer (one that a
+   long long holds): a TypeError that names the property where it is something else. */
+TS_RT_COLD_CALL tsv  ts_get_outside_number(tsv obj, ts_key key);
+TS_RT_COLD_CALL tsv  ts_get_outside_integer(tsv obj, ts_key key);
 TS_RT_COLD_CALL tsv  ts_get_cold(tsv obj, ts_key key);
 TS_RT_COLD_CALL void ts_set_cold(tsv obj, ts_key key, tsv val);
 /* The failing side where the receiver can only be an instance, undefined or null: the root of a stable
@@ -3598,16 +3616,21 @@ tsv  ts_add(tsv a, tsv b);            /* JS '+' (number add or string concat) */
 /* `a + b` where the number is what the program goes on with (`total += o.x + o.y`): two numbers are added in line,
    without the box between the sum and its use. *sum is the value itself, for a use of it after this one. */
 TS_RT_ALWAYS_INLINE double ts_add_number(tsv a, tsv b, tsv* sum){
-  if (TS_RT_LIKELY(ts_is_num(a) && ts_is_num(b))){
-    double d = ts_to_num(a) + ts_to_num(b);
-    *sum = ts_num(d);
+  double d = ts_to_num(a) + ts_to_num(b);
+  if (TS_RT_LIKELY(d == d)){
+    *sum = ts_num_nonnan(d);
     return d;
   }
   *sum = ts_add(a, b);
   return ts_to_num(*sum);
 }
+/* The word of what is no number reads as a NaN, and a NaN goes through the addition: one test of the sum says
+   that both are numbers. */
+/* A local held as a double beside its value, which counts when the double is a NaN. */
+static inline tsv ts_number_first(double n, tsv v){ return n == n ? ts_num_nonnan(n) : v; }
 TS_RT_ALWAYS_INLINE tsv ts_add_any(tsv a, tsv b){
-  return TS_RT_LIKELY(ts_is_num(a) && ts_is_num(b)) ? ts_num(ts_to_num(a) + ts_to_num(b)) : ts_add(a, b);
+  double d = ts_to_num(a) + ts_to_num(b);
+  return TS_RT_LIKELY(d == d) ? ts_num_nonnan(d) : ts_add(a, b);
 }
 tsv ts_str_add_i64(tsv a, int64_t b);
 tsv ts_i64_add_str(int64_t a, tsv b);
@@ -3757,6 +3780,13 @@ static inline void ts_check_method_recv(tsv recv, uint32_t name_field){
 /* Cold fallback for a guarded vtable call when the receiver is outside the class interval,
    has own extension properties shadowing the method, or a prototype was relinked. */
 tsv ts_vtable_fallback_call(tsv* a, int argc, uint32_t field_key, uint32_t method_key, uint32_t name_field);
+/* A member that the receiver's class resolved, of a receiver that is no instance of the class: found by name, as V8 finds
+   it. `ts_outside_result`: what the class's own member is known to give (a fact level of ts_class_field, or a number (64),
+   an integer (65)) is asked for of this one. */
+__attribute__((cold)) tsv ts_outside_call(tsv* a, int argc, uint32_t field_key, uint32_t method_key, const char* name);
+__attribute__((cold)) tsv ts_outside_get(tsv recv, const char* name);
+__attribute__((cold)) tsv ts_outside_set(tsv recv, const char* name, tsv v);
+__attribute__((cold)) tsv ts_outside_result(tsv v, int level, const char* name);
 TS_RT_NORETURN void ts_throw_not_a_function(const char* name); /* throws TypeError: <name>/value is not a function */
 /* diagnostic per-site allocation counters (TSAOT_SITE_STATS=1 builds only) */
 void ts_site_note(uint32_t site, uint32_t func);
@@ -4396,14 +4426,20 @@ TS_RT_ALWAYS_INLINE tsv ts_get_pic_checked_inline(
    pays the sized test alone: an extra call there cost 0.2% of its
    instructions). The lookup's answers are those of the two cached reads. */
 tsv ts_method_lookup_dyn_fill(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field_ic, ts_prop_ic* proto_ic, ts_method_site_ic* sic);
+/* The method of a receiver whose property of that name, `mv`, is no function: none when the property is nearer than the method. */
+tsv ts_method_behind_field(tsv recv, tsv mv, ts_key fkey, ts_key mkey, ts_prop_ic* proto_ic);
+TS_RT_ALWAYS_INLINE tsv ts_method_behind(tsv recv, tsv mv, ts_key fkey, ts_key mkey, ts_prop_ic* proto_ic){
+  if (TS_RT_UNLIKELY(mv != TS_UNDEFINED || (TS_TOP16(recv) == TS_SEL_OBJECT && ts_obj_has_ext((const ts_object*)ts_obj_ptr(recv)))))
+    return ts_method_behind_field(recv, mv, fkey, mkey, proto_ic);
+  return ts_get_pic_checked_inline(recv, mkey, proto_ic);
+}
 TS_RT_ALWAYS_INLINE tsv ts_method_lookup_dyn_ic(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field_ic, ts_prop_ic* proto_ic, ts_method_site_ic* sic){
   tsv v;
-  if (ts_prop_ic_read_inline(recv, fkey, field_ic, &v) && ts_is_callable(v)) return v;
+  if (ts_prop_ic_read_inline(recv, fkey, field_ic, &v)) return v;   /* (an own property, a function or not: the prototype's method is behind it) */
   if (TS_TOP16(recv) == TS_SEL_OBJECT && ts_obj_is_sized((const ts_object*)ts_obj_ptr(recv)))
     return ts_method_lookup_dyn_fill(recv, fkey, mkey, field_ic, proto_ic, sic);
   tsv mv = ts_get_pic_checked(recv, fkey, field_ic);
-  if (!ts_is_callable(mv)) mv = ts_get_pic_checked_inline(recv, mkey, proto_ic);
-  return mv;
+  return ts_is_callable(mv) ? mv : ts_method_behind(recv, mv, fkey, mkey, proto_ic);
 }
 #ifndef TSAOT_PIC_STORE_FAST
 #define TSAOT_PIC_STORE_FAST 1

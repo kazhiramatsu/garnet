@@ -123,14 +123,55 @@ A marked local that only arithmetic reads stays raw. One that is observed is box
 (docs/unmasked_pointers_design.md) and the write barrier's test where it is stored. None of the kernels that the KPIs time
 changes; 16 of the 102 programs in `benchmarks/` do, by a dozen lines.
 
-## What is left
+## What an `any` gives: a string, null, a boolean behind the type number
 
-- A value of another kind behind the type (`"5" as any` in a number) is kept where it is observed, but arithmetic that is
-  compiled raw reads NaN for a string and for null: `n + 1` is NaN or 6 where V8 says "51".
-- A method called by a computed key with too few arguments (`o[k]()`), a field stored by a computed key, `Object.assign` or
-  `Reflect.set` through `any`: not seen, the number is NaN there.
+`const n: number = row.count` with `row: any` can be `"5"`, and `n + 1` is then "51". The mark has a level (Session 382): 0 a number, 1
+(`ABSENT`) a number or undefined, 2 (`ANYTHING`) whatever an `any` can hold. A level goes where a mark goes, with these sources:
+
+- a local of type `any` or `unknown` (`Local.loose` 2, by the exporter) copied, passed, stored or returned into a number's place;
+- a store into a property by a key that the program does not spell (`o[k] = v`, `Object.assign`, `Reflect.set`) through an `any` or an
+  object of any class (`Local.loose` 1): every number field the receiver's type can have, all of them where it has none;
+- a read of a method by such a key (`o[k]`): its parameters are a closure's, given anything or nothing;
+- a generic class's value where another instance of the class can stand (`Box<string>` behind `Box<number>` by way of an `any`);
+- the elements of arrays, Maps and dictionaries of numbers, and the number properties of literals: what is in them nobody sees, so
+  the exporter says for the program whether one can hold something else (`looseContents`: `as any` on the container, an insert of an
+  `any`, a view of it by a wider type that is stored through).
+
+A local of level 2 is no number to the code generator: it becomes a local of type `any` before the scalar replacement, and its
+operators are the dynamic ones. What an operator makes of it is known again (`x - 1` is a number or a BigInt, `x + 1` is not
+known), so a mark ends where the program counts with the value.
+
+A sum of a loop over such values would be a boxed value at every step. It is held as a double beside the value
+(`number_first_sums`): every word that is no number reads as a NaN and a NaN goes through the additions, so one test at the end of
+`t + (x + y)` says that all three were numbers. Only where it fails are the additions made one by one, in V8's order.
+(`property_pic_kernel`: 4% fewer instructions than when the types' word was taken.)
+
+garnet's own library (`libraryModules`, `libraryInitLocals`) is no source of unknown keys: `proto[name] = f` is how it is written.
+
+### The other types
+
+A string, a boolean, an object and an array behind an untrue type are kept as they are (one word each, whatever it is), so only what
+the compiler does with them by their type can go wrong. Session 382 went through it:
+
+- **`if (b)` with `b: boolean`** compared the word with `true`, and a 1, an object or `"false"` was not. The comparisons by the type
+  (`ts_truthy_ref`, `_str`, `_bool`) hold for a word of that type only; any other goes to the general test (`ts_truthy_other`).
+- **A string's method on something else** answered the receiver (`slice`, `trim`, `repeat`), an empty string (`charAt`) or made it a
+  string first (`indexOf`, `replace`), where V8 takes the value's own method or has none to call. So does garnet now
+  (`str_method_of_other`): `[1, 2].slice(1)` behind the type string is the array's slice. Its `length` and a `for..of` are a TypeError.
+- **`a.length` with an `a` that is no array** was 0: a TypeError now.
+- **`a + +b`** was compiled as `a - b` where a sum could be a string: the constant 1 of `x++` and what `+b` gives carried the same mark.
+
+### Large programs
+
+In tsc-ts one `any` that is stored by an unknown key reached all 823 number fields, and the numbers of 10,271 locals became values:
++36% instructions. A program of more than 2,000 functions (`checked_numbers`; `TSAOT_CHECKED_NUMBERS=1` and `=0` choose) is compiled
+another way: level 2 is followed inside one function only, and what would carry it further is tested. An argument, a store into a
+class's number field and into an array of numbers, a call's result, an element, a captured variable: a value there that is neither a
+number nor undefined is a TypeError that says what it is and where ("an argument of 'f' is typed number, and an 'any' gives it a
+string"). It is loud where a small program does as V8 does. `tests/checked_numbers_gate.sh` compiles the small programs so.
 
 `TSAOT_UNSURE_NUMBERS=0` takes the types' word, `TSAOT_UNSURE_NUMBERS_LOADS=class` marks the loads of the class alone,
 `TSAOT_UNSURE_NUMBERS_DEMAND=0` takes every call for a look,
 `TSAOT_VALUE_ENTRIES=0` makes no clones: for measurements. `TSAOT_UNSURE_NUMBERS_LOG=1` prints the counts and, for each
-field, the first store that can give it such a value. Fixtures: `tests/conformance/exhaustive/numbers/absent_*.ts`; random programs: `scripts/fuzz/run.sh absent`.
+field, the first store that can give it such a value. Fixtures: `tests/conformance/exhaustive/numbers/{absent,lie}_*.ts`; random
+programs: `scripts/fuzz/run.sh absent` and `scripts/fuzz/run.sh lies`.

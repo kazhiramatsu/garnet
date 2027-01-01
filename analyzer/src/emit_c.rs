@@ -2619,6 +2619,11 @@ struct Ctx<'a> {
     stack_cells: bool,
     /// locals of numeric type in the IR (RefKind::Primitive), whatever their
     /// representation: a maybe-undefined or nullable numeric stays boxed
+    /// The call being emitted has tested its receiver (`outside_call`).
+    receiver_tested: std::cell::Cell<bool>,
+    /// See `CHECKED`: the numbers, and the boxed elements that a number is copied from.
+    checked_numbers: BTreeSet<u32>,
+    checked_elements: BTreeSet<u32>,
     /// The local and the property's name of the load being emitted, where a value that is no number can be behind a
     /// property typed number (`STRAY_PROPERTIES`).
     stray_load: std::cell::Cell<Option<(u32, u32)>>,
@@ -2626,6 +2631,10 @@ struct Ctx<'a> {
     cast_numbers: BTreeSet<u32>,
     /// Locals of type `any` (`Local.loose`): a sum held there is likely one of two numbers.
     any_kind: BTreeSet<u32>,
+    /// See `number_first_sums`: `n<id>` holds the number, `v<id>` the value when `n<id>` is a NaN.
+    number_first: BTreeSet<u32>,
+    /// The number-first sum just emitted, for the addition that takes it (`emit_number_first_sum`).
+    last_sum: std::cell::RefCell<Option<NumberFirstSum>>,
     prim_kind: BTreeSet<u32>,
     /// the returned locals when every return of the body is a boolean (bool_return_locals):
     /// a boxed entry boxes them as booleans, not numbers
@@ -2831,6 +2840,8 @@ impl<'a> Ctx<'a> {
             format!("ts_json_dom_number(j{})", id)
         } else if self.unboxed.contains(&id) {
             format!("d{}", id)
+        } else if self.number_first.contains(&id) {
+            format!("n{id}")
         } else if self.cast_numbers.contains(&id) {
             format!("ts_cast_to_num({})", self.vname(id))
         } else {
@@ -2847,6 +2858,8 @@ impl<'a> Ctx<'a> {
             format!("ts_json_dom_number(j{})", id)
         } else if self.unboxed.contains(&id) {
             format!("d{}", id)
+        } else if self.number_first.contains(&id) {
+            format!("(n{id} == n{id} ? n{id} : ts_number_coerce(v{id}))")
         } else if let Some(leave) = self.entry_leave.as_deref() {
             let v = self.vname(id);
             format!("(TS_RT_LIKELY(ts_is_num({v})) ? ts_to_num({v}) : ({{ {leave} 0.0; }}))")
@@ -2859,6 +2872,8 @@ impl<'a> Ctx<'a> {
             format!("ts_json_dom_number(j{})", id)
         } else if self.unboxed.contains(&id) {
             format!("((double)d{})", id)
+        } else if self.number_first.contains(&id) {
+            format!("(n{id} == n{id} ? n{id} : ts_number_coerce(v{id}))")
         } else if let Some(leave) = self.entry_leave.as_deref() {
             let v = self.vname(id);
             format!("(TS_RT_LIKELY(ts_is_num({v})) ? ts_to_num({v}) : ({{ {leave} 0.0; }}))")
@@ -2906,6 +2921,8 @@ impl<'a> Ctx<'a> {
             format!("{}((double)d{})", nonnan_boxer(), id)
         } else if self.unboxed.contains(&id) {
             format!("ts_num(d{})", id)
+        } else if self.number_first.contains(&id) {
+            format!("ts_number_first(n{id}, v{id})")
         } else {
             self.vname(id)
         }
@@ -3034,6 +3051,8 @@ impl<'a> Ctx<'a> {
             }
         } else if self.unboxed.contains(&id) {
             format!("  d{} = {};\n", id, e)
+        } else if self.number_first.contains(&id) {
+            format!("  n{id} = {e}; v{id} = ts_num(NAN);\n")
         } else {
             format!("  {} = {boxer}({});\n", self.vname(id), e)
         }
@@ -3041,6 +3060,9 @@ impl<'a> Ctx<'a> {
     fn set_val(&self, id: u32, e: &str) -> String {
         let checked;
         let e = match self.stray_load.get() {
+            Some((of, key)) if of == id && self.unboxed.contains(&id) && !self.int32_use.contains(&id) && !self.int_local.contains(&id) && !self.json_locals.contains(&id) => {
+                return format!("  d{id} = ts_loaded_double({e}, {key}u);\n");
+            }
             Some((of, key)) if of == id => {
                 checked = format!("ts_loaded_number({e}, {key}u)");
                 &checked
@@ -3059,6 +3081,8 @@ impl<'a> Ctx<'a> {
             }
         } else if self.unboxed.contains(&id) {
             format!("  d{} = ts_to_num({});\n", id, e)
+        } else if self.number_first.contains(&id) {
+            format!("  v{id} = {e}; n{id} = ts_to_num(v{id});\n")
         } else {
             format!("  {} = {};\n", self.vname(id), e)
         }
@@ -4366,6 +4390,7 @@ fn known_prim_locals_ex(
                             | "date.now" | "date.value_ms" | "date.component" | "performance.now"
                             | "object.is" | "map.cursorNext" | "map.cursorOrder"
                     ) || builtin.starts_with("math.")
+                        || builtin.starts_with("cast.")
                         || builtin.starts_with("instanceof.class:")
                         || builtin.starts_with("symbol.wksym:")
                         || builtin == "instanceof",
@@ -4705,6 +4730,7 @@ fn inst_never_freezes(inst: &Inst, env: &NfEnv<'_>) -> bool {
                     | "object.markNamespace" | "abortcontroller.new" | "symbol.toString"
                     | "iter.acquiredSync"
             ) || b.starts_with("binding.check:")
+                || b.starts_with("cast.")
                 || b.starts_with("tdz.check:")
                 || b.starts_with("instanceof.class:")
                 || b.starts_with("map.cursorSource:")
@@ -10613,6 +10639,14 @@ fn number_argument(f: &Function, j: usize) -> String {
     format!("ts_arg_num(args[{j}], {name}, {})", j - usize::from(f.takes_this && j > 0))
 }
 
+/// A parameter typed number that is held boxed, in a program whose numbers are tested (`CHECKED`).
+fn checked_parameter(f: &Function, p: u32) -> bool {
+    f.locals.iter().any(|l| l.id.0 == p && l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive))
+}
+fn any_argument(f: &Function, j: usize) -> String {
+    format!("ts_any_number(args[{j}], {})", c_string_lit(&format!("an argument of '{}'", f.debug_name.as_deref().or(f.name.as_deref()).unwrap_or(""))))
+}
+
 /// An integer parameter read at a generic entry (docs/param_facts_design.md). The parameter is an
 /// integer because every call the program writes gives it one: a call by a computed key or through a
 /// reflection is not among them and enters here with anything, so the value is held to the fact, an
@@ -10735,6 +10769,7 @@ fn emit_direct_forwarder(s: &mut String, f: &Function, sig: &DirectSig, ncap: us
             } else {
                 let j = i - ncap;
                 match k {
+                    ParamKind::Boxed if checked_parameter(f, f.params[i].0) => format!("(nargs > {j} ? {} : TS_UNDEFINED)", any_argument(f, j)),
                     ParamKind::Boxed => format!("(nargs > {0} ? args[{0}] : TS_UNDEFINED)", j),
                     ParamKind::F64 => format!("(nargs > {j} ? {} : NAN)", number_argument(f, j)),
                     ParamKind::I64 => format!(
@@ -10816,6 +10851,89 @@ fn numeric_add_inputs(ctx: &Ctx, lhs: u32, rhs: u32) -> bool {
             && !ctx.json_locals.contains(&lhs) && !ctx.json_locals.contains(&rhs))
 }
 
+/// A sum whose NaN test has been emitted last: `test` is that line, `copies` the copies of the sum after it, `text` both.
+struct NumberFirstSum {
+    holds: BTreeSet<u32>,
+    test: String,
+    copies: String,
+    text: String,
+}
+
+/// The sums of a loop that can be anything (`total += o.x + o.y` with `o: any`) and are only added to, copied, printed and
+/// returned: such a local is held as a double beside the value, which is looked at when the double is a NaN. A word that is no
+/// number reads as a NaN, and a NaN goes through the additions: one test at the end of a chain says that all of it were numbers.
+fn number_first_sums(f: &Function, excluded: &dyn Fn(u32) -> bool) -> BTreeSet<u32> {
+    let mut of: BTreeSet<u32> = f.locals.iter().filter(|l| l.loose == ANYTHING && !l.converted && !excluded(l.id.0)).map(|l| l.id.0).collect();
+    f.params.iter().for_each(|p| { of.remove(&p.0); });
+    if of.is_empty() || f.is_async || f.is_generator {
+        return BTreeSet::new();
+    }
+    let accums = crate::string_accum::string_accumulators(f);
+    of.retain(|id| !accums.locals.contains(id) && !accums.temps.contains_key(id));
+    let mut flat: Vec<&Inst> = Vec::new();
+    flatten_inst(&f.body, &mut flat);
+    let mut looped: Vec<&Inst> = Vec::new();
+    for inst in &flat {
+        match inst {
+            Inst::Const { value: ConstVal::Num { .. }, .. } | Inst::Copy { .. } | Inst::Print { .. } | Inst::Return { .. } => {}
+            Inst::BinOp { op, .. } if op == "+" => {}
+            Inst::If { cond, .. } => { of.remove(&cond.0); }
+            Inst::Loop { cond, cond_body, body } => {
+                of.remove(&cond.0);
+                flatten_inst(cond_body, &mut looped);
+                flatten_inst(body, &mut looped);
+            }
+            Inst::TryCatch { .. } => return BTreeSet::new(),
+            Inst::ArrayPush { arr, src } | Inst::ArrayPushAll { arr, src } | Inst::StoreElem { arr, src } => { of.remove(&arr.0); of.remove(&src.0); }
+            other => {
+                if let Some(dst) = inst_def(other) {
+                    of.remove(&dst);
+                }
+                any_used_local_shallow(other, &mut |x| { of.remove(&x); false });
+            }
+        }
+    }
+    let sums: BTreeMap<u32, (u32, u32)> = looped.iter().filter_map(|inst| match inst { Inst::BinOp { dst, op, lhs, rhs } if op == "+" => Some((dst.0, (lhs.0, rhs.0))), _ => None }).collect();
+    let mut out: BTreeSet<u32> = looped
+        .iter()
+        .filter_map(|inst| match inst {
+            Inst::Copy { dst, src } if sums.get(&src.0).is_some_and(|&(l, r)| l == dst.0 || r == dst.0) && of.contains(&dst.0) && of.contains(&src.0) => Some([dst.0, src.0]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    // (what is added to them, by way of copies)
+    loop {
+        let before = out.len();
+        for inst in &flat {
+            match inst {
+                Inst::Copy { dst, src } if out.contains(&dst.0) && of.contains(&src.0) => { out.insert(src.0); }
+                Inst::BinOp { dst, op, lhs, rhs } if op == "+" && out.contains(&dst.0) => out.extend([lhs.0, rhs.0].into_iter().filter(|x| of.contains(x))),
+                _ => {}
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+fn emit_number_first_sum(s: &mut String, ctx: &Ctx, dst: u32, lhs: u32, rhs: u32) {
+    // (the operand that the line before made: its test moves behind this one's)
+    let mut earlier = String::new();
+    if let Some(last) = ctx.last_sum.borrow_mut().take() {
+        if (last.holds.contains(&lhs) || last.holds.contains(&rhs)) && s.ends_with(&last.text) {
+            s.truncate(s.len() - last.text.len());
+            s.push_str(&last.copies);
+            earlier = format!("{} {}", last.test.trim(), last.copies.replace('\n', " "));
+        }
+    }
+    let _ = writeln!(s, "  n{dst} = {} + {};", ctx.num(lhs), ctx.num(rhs));
+    let test = format!("  if (TS_RT_UNLIKELY(n{dst} != n{dst})) {{ {earlier}v{dst} = ts_add({}, {}); n{dst} = ts_to_num(v{dst}); }}\n", ctx.val(lhs), ctx.val(rhs));
+    s.push_str(&test);
+    *ctx.last_sum.borrow_mut() = Some(NumberFirstSum { holds: BTreeSet::from([dst]), text: test.clone(), test, copies: String::new() });
+}
+
 /// The sum of two boxed values whose next use is a number's (`total += o.x + o.y`): when the line emitted last is
 /// `v = ts_add(a, b);`, that line goes and the expression that adds, sets `v` and gives the number comes back.
 fn boxed_sum_as_number(s: &mut String, sum: u32, ctx: &Ctx) -> Option<String> {
@@ -10849,7 +10967,7 @@ fn non_heap_builtin(name: &str) -> bool {
         "json.stringify.indent.len" | "json.num.len" | "json.string.len" | "json.dom.stringify.len" |
         "regexp.objectTest" | "regexp.quickTest" | "regexp.objectSearch" | "regexp.quickSearch" |
         "console.log" | "console.error" | "console.dir")
-        || name.starts_with("math.") || name.starts_with("date.utc:") || name.starts_with("instanceof.class:")
+        || name.starts_with("math.") || name.starts_with("cast.") || name.starts_with("date.utc:") || name.starts_with("instanceof.class:")
         || name.starts_with("private.has:") || name.starts_with("private.check:") || name.starts_with("tdz.check:")
         || name.starts_with("binding.check:") || name.starts_with("global.check:")
 }
@@ -18246,6 +18364,7 @@ fn compute_callable_flow(
                                 }
                             }
                         } else if !(b.starts_with("math.")
+                            || b.starts_with("cast.")
                             || b.starts_with("number.")
                             || b.starts_with("string.")
                             || b.starts_with("error.")
@@ -21043,19 +21162,24 @@ fn struct_fields_of(c: u32, classes: &BTreeMap<u32, &ClassDef>) -> usize {
     }
     n
 }
-/// TSAOT_PARAM_CLASS_HINTS=1 (a measurement of what it costs, docs/receiver_proofs_design.md, "The ground under
-/// a class type"): a parameter's class is what its annotation says, which a sibling's instance can stand
-/// behind without a cast (an array's covariance, an override's narrower parameter) or with one that is wrong
-/// for a value. With the knob the annotation is no fact of the function: an access of the parameter takes
-/// its own hint (`cls`) and the hint's guard, as an access of any other value of that type does. The
-/// compiler's own records (a closure's context, a cell, a continuation) stay facts. Holds the ids of those
-/// classes when the knob is on.
+/// A parameter's class is what its annotation says, which a sibling's instance can stand behind without a cast (an
+/// array's covariance, an override's narrower parameter) or with one that is wrong for a value
+/// (docs/receiver_proofs_design.md, "The ground under a class type"). So the annotation is no fact of the function: an
+/// access of the parameter takes its own hint (`cls`) and the hint's guard, as an access of any other value of that type
+/// does. The compiler's own records (a closure's context, a cell, a continuation) stay facts: their ids are here.
+/// TSAOT_PARAM_CLASS_HINTS=0 trusts the annotation, for a measurement. Where the class types are proved they are trusted.
 static PARAM_CLASS_HINTS: std::sync::RwLock<Option<BTreeSet<u32>>> = std::sync::RwLock::new(None);
+fn class_types_are_hints(program: &Program) -> bool {
+    std::env::var("TSAOT_PARAM_CLASS_HINTS").map_or(!program.class_types_proved, |v| v != "0")
+}
 fn set_param_class_hints(program: &Program) {
-    if std::env::var("TSAOT_PARAM_CLASS_HINTS").as_deref() == Ok("1") {
+    if class_types_are_hints(program) {
         let internal: BTreeSet<u32> = program.classes.iter().filter(|c| c.is_internal_ctx).map(|c| c.id.0).collect();
         *PARAM_CLASS_HINTS.write().unwrap() = Some(internal);
     }
+}
+fn receiver_classes_trusted() -> bool {
+    PARAM_CLASS_HINTS.read().unwrap().is_none()
 }
 fn local_class_map(f: &Function) -> BTreeMap<u32, u32> {
     let mut local_class: BTreeMap<u32, u32> = BTreeMap::new();
@@ -21129,6 +21253,11 @@ fn unsure_numbers(f: &Function) -> (BTreeSet<u32>, BTreeSet<u32>) {
 }
 fn converted_locals(f: &Function) -> BTreeSet<u32> {
     f.locals.iter().filter(|l| l.converted).map(|l| l.id.0).collect()
+}
+/// The ones that `x++` adds: constants the exporter marked as it marks what ToNumber gives (`+y` is that, and no constant).
+fn increment_ones(f: &Function, flat: &[&Inst]) -> BTreeSet<u32> {
+    let converted = converted_locals(f);
+    flat.iter().filter_map(|inst| match inst { Inst::Const { dst, .. } if converted.contains(&dst.0) => Some(dst.0), _ => None }).collect()
 }
 
 /// Locals that may hold `undefined` despite a numeric (Primitive) type: dsts of
@@ -21388,6 +21517,9 @@ fn coded_numeric_locals(f: &Function, maybe_undef: &BTreeSet<u32>, needs_box: &B
 /// What a value typed number can be instead: undefined, or anything (what came out of an `any`).
 const ABSENT: u8 = 1;
 const ANYTHING: u8 = 2;
+/// Of a local typed number in a program whose numbers are tested (`checked_numbers`): what it is loaded from, or the caller that
+/// gives it, can hold something else, which is a TypeError there. Of a boxed local: it is an element, and the number copied from it is.
+const CHECKED: u8 = 3;
 fn raise<K: Ord>(levels: &mut BTreeMap<K, u8>, key: K, level: u8) -> bool {
     let at = levels.entry(key).or_insert(0);
     let raised = level > *at;
@@ -21413,12 +21545,13 @@ fn anything_locals(f: &Function, given: &BTreeSet<u32>) -> BTreeSet<u32> {
     let (narrowed, converted) = (narrowed_locals(f), converted_locals(f));
     let mut flat: Vec<&Inst> = Vec::new();
     flatten_inst(&f.body, &mut flat);
+    let ones = increment_ones(f, &flat);
     loop {
         let before = set.len();
         for inst in &flat {
             match inst {
                 Inst::Copy { dst, src } if set.contains(&src.0) && !converted.contains(&dst.0) && !(narrowed.contains(&dst.0) && untyped.contains(&src.0)) => { set.insert(dst.0); }
-                Inst::BinOp { dst, op, lhs, rhs } if op == "+" && !converted.contains(&rhs.0) && (set.contains(&lhs.0) || set.contains(&rhs.0)) => { set.insert(dst.0); }
+                Inst::BinOp { dst, op, lhs, rhs } if op == "+" && !ones.contains(&rhs.0) && (set.contains(&lhs.0) || set.contains(&rhs.0)) => { set.insert(dst.0); }
                 _ => {}
             }
         }
@@ -21503,7 +21636,28 @@ fn known_numbers(f: &Function, names: &BTreeMap<u32, &str>) -> BTreeSet<u32> {
 /// Whether the program stores a value of type `any` by a computed key into an object of any kind: the number that a plain
 /// object's property says it holds is tested where it is read then (an instance's field refuses the store).
 static STRAY_PROPERTIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the program is too large for the exact answer: what comes from an `any` into a place typed number is tested there.
+/// TSAOT_CHECKED_NUMBERS=1 / 0 decides instead, for a test.
+fn checked_numbers(program: &Program) -> bool {
+    match std::env::var("TSAOT_CHECKED_NUMBERS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => program.functions.len() > 2000,
+    }
+}
 
+/// What an instruction puts into an array, a Map or a dictionary.
+fn stored_elements(inst: &Inst) -> Vec<u32> {
+    match inst {
+        Inst::StoreIndex { src, .. } | Inst::ArrayPush { src, .. } | Inst::StoreFieldDynamic { src, .. } => vec![src.0],
+        Inst::CallBuiltin { builtin, args, .. } | Inst::CallBuiltinStatic { builtin, args, .. }
+            if matches!(builtin.rsplit('.').next(), Some("push" | "unshift" | "fill" | "splice" | "toSpliced" | "with" | "set" | "add" | "concat" | "of")) => args.iter().skip(1).map(|a| a.0).collect(),
+        _ => Vec::new(),
+    }
+}
+fn takes_element(builtin: &str) -> bool {
+    matches!(builtin.rsplit('.').next(), Some("at" | "find" | "findLast" | "get" | "pop" | "reduce" | "reduceRight" | "shift" | "cursorVal" | "cursorKey"))
+}
 /// Where an instruction takes an element out of an array, a Map or a dictionary (or what a callback made of them): its local.
 /// (`value`: whether a field has that name, an iterator's result)
 fn loaded_element(inst: &Inst, f: &Function, value: &dyn Fn(u32) -> bool) -> Option<u32> {
@@ -21512,32 +21666,31 @@ fn loaded_element(inst: &Inst, f: &Function, value: &dyn Fn(u32) -> bool) -> Opt
         Inst::LoadField { dst, field, .. } => f.locals.iter().any(|l| l.id.0 == dst.0 && (l.nullable_numeric || (value(field.0) && !matches!(l.ref_kind, RefKind::Primitive)))).then_some(dst.0),
         Inst::CallBuiltin { dst: Some(dst), builtin, .. } | Inst::CallBuiltinStatic { dst: Some(dst), builtin, .. } => {
             let boxed = f.locals.iter().any(|l| l.id.0 == dst.0 && !matches!(l.ref_kind, RefKind::Primitive));
-            let element = matches!(builtin.rsplit('.').next(), Some("at" | "find" | "findLast" | "get" | "pop" | "reduce" | "reduceRight" | "shift" | "cursorVal" | "cursorKey"));
-            (boxed || element).then_some(dst.0)
+            (boxed || takes_element(builtin)).then_some(dst.0)
         }
         _ => None,
     }
 }
 /// `x++` adds to what ToNumber makes of x, where `x + 1` can be a string: of an x that can be anything it is `x - -1`.
-fn subtract_increments(body: &mut Vec<Inst>, converted: &BTreeSet<u32>, other: &BTreeSet<u32>) {
+fn subtract_increments(body: &mut Vec<Inst>, increments: &BTreeSet<u32>, other: &BTreeSet<u32>) {
     let mut ones: BTreeSet<u32> = BTreeSet::new();
     for inst in body.iter_mut() {
         match inst {
-            Inst::BinOp { op, lhs, rhs, .. } if op == "+" && converted.contains(&rhs.0) && other.contains(&lhs.0) => {
+            Inst::BinOp { op, lhs, rhs, .. } if op == "+" && increments.contains(&rhs.0) && other.contains(&lhs.0) => {
                 *op = "-".to_string();
                 ones.insert(rhs.0);
             }
             Inst::Loop { cond_body, body, .. } => {
-                subtract_increments(cond_body, converted, other);
-                subtract_increments(body, converted, other);
+                subtract_increments(cond_body, increments, other);
+                subtract_increments(body, increments, other);
             }
             Inst::If { then_body, else_body, .. } => {
-                subtract_increments(then_body, converted, other);
-                subtract_increments(else_body, converted, other);
+                subtract_increments(then_body, increments, other);
+                subtract_increments(else_body, increments, other);
             }
             Inst::TryCatch { try_body, catch_body, finally_body, .. } => {
                 for part in [try_body, catch_body, finally_body] {
-                    subtract_increments(part, converted, other);
+                    subtract_increments(part, increments, other);
                 }
             }
             _ => {}
@@ -21552,6 +21705,193 @@ fn subtract_increments(body: &mut Vec<Inst>, converted: &BTreeSet<u32>, other: &
     }
 }
 
+/// In a program whose numbers are tested: an argument, a class's number field and the result of a call take a value of an `any` by
+/// way of `cast.anyNumber`, which throws for what is neither a number nor undefined. `capped`: by function, the locals that
+/// `mark_unsure_numbers` found given such a value from outside; those that a load gives are tested there (`stray_number`), and a
+/// parameter where the function is entered with any arguments.
+fn expect_numbers(
+    classes: &BTreeMap<u32, &ClassDef>,
+    names: &BTreeMap<u32, &str>,
+    fclass: &BTreeMap<u32, u32>,
+    functions: &mut [Function],
+    anything: &[BTreeSet<u32>],
+    capped: &[BTreeSet<u32>],
+    typed: &[BTreeSet<u32>],
+) {
+    let numbers: Vec<BTreeSet<u32>> = functions.iter().map(|f| f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect()).collect();
+    // (a parameter that is a number: its place among the arguments, the receiver first)
+    let takes: BTreeMap<u32, (Vec<bool>, String)> = functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id.0, (f.params.iter().map(|p| numbers[i].contains(&p.0) && !anything[i].contains(&p.0)).collect(), f.debug_name.clone().or(f.name.clone()).unwrap_or_default())))
+        .collect();
+    for (i, f) in functions.iter_mut().enumerate() {
+        let other = anything_locals(f, &anything[i]);
+        for l in f.locals.iter_mut().filter(|l| capped[i].contains(&l.id.0) && l.loose != ANYTHING && !other.contains(&l.id.0)) {
+            l.loose = CHECKED;
+        }
+        if other.is_empty() && capped[i].is_empty() {
+            continue;
+        }
+        let mut receivers = local_class_map(f);
+        if let (Some(&c), Some(p0)) = (fclass.get(&f.id.0), this_param(f)) {
+            receivers.insert(p0.0, c);
+        }
+        let mut next = f.locals.iter().map(|l| l.id.0 + 1).max().unwrap_or(0);
+        let mut made: Vec<(u32, bool)> = Vec::new();
+        let number_slot = |obj: u32, cls: u32, field: u32| {
+            let c = cls.checked_sub(1).or_else(|| receivers.get(&obj).copied())?;
+            let d = declaring_class(c, field, classes)?;
+            classes[&d].field_types.get(&field.to_string()).filter(|k| is_number_slot(k)).and(names.get(&field)).map(|n| format!("the field '{n}'"))
+        };
+        struct Walk<'a> {
+            other: &'a BTreeSet<u32>,
+            capped: &'a BTreeSet<u32>,
+            numbers: &'a BTreeSet<u32>,
+            typed: &'a BTreeSet<u32>,
+            takes: &'a BTreeMap<u32, (Vec<bool>, String)>,
+            slot: &'a dyn Fn(u32, u32, u32) -> Option<String>,
+            next: &'a mut u32,
+            made: &'a mut Vec<(u32, bool)>,
+        }
+        impl Walk<'_> {
+            fn fresh(&mut self, number: bool) -> LocalId {
+                let id = *self.next;
+                *self.next += 1;
+                self.made.push((id, number));
+                LocalId(id)
+            }
+            fn expect(&mut self, v: &mut LocalId, place: &str, out: &mut Vec<Inst>) {
+                let dst = self.fresh(true);
+                out.push(Inst::CallBuiltinStatic { dst: Some(dst), builtin: format!("cast.anyNumber:{place}"), args: vec![*v] });
+                *v = dst;
+            }
+            fn body(&mut self, body: &mut Vec<Inst>) {
+                for mut inst in std::mem::take(body) {
+                    let mut after: Option<Inst> = None;
+                    match &mut inst {
+                        Inst::Loop { cond_body, body, .. } => { self.body(cond_body); self.body(body); }
+                        Inst::If { then_body, else_body, .. } => { self.body(then_body); self.body(else_body); }
+                        Inst::TryCatch { try_body, catch_body, finally_body, .. } => { self.body(try_body); self.body(catch_body); self.body(finally_body); }
+                        Inst::StoreField { obj, field, src, cls, .. } if self.other.contains(&src.0) => {
+                            if let Some(place) = (self.slot)(obj.0, *cls, field.0) {
+                                self.expect(src, &place, body);
+                            }
+                        }
+                        Inst::StoreIndex { src, .. } | Inst::ArrayPush { src, .. } | Inst::StoreFieldDynamic { src, .. } if self.other.contains(&src.0) && self.typed.contains(&src.0) => {
+                            self.expect(src, "an element", body);
+                        }
+                        _ => {}
+                    }
+                    if !stored_elements(&inst).is_empty() {
+                        if let Inst::CallBuiltin { args, .. } | Inst::CallBuiltinStatic { args, .. } = &mut inst {
+                            for a in args.iter_mut().skip(1) {
+                                if self.other.contains(&a.0) && self.typed.contains(&a.0) {
+                                    self.expect(a, "an element", body);
+                                }
+                            }
+                        }
+                    }
+                    if let Inst::Call { callee, recv, args, .. } = &mut inst {
+                        let func = match callee {
+                            CalleeRef::Direct { func } => Some(func.0),
+                            CalleeRef::Set { funcs } => funcs.first().map(|g| g.0),
+                            _ => None,
+                        };
+                        let skip = usize::from(recv.is_some());
+                        if let Some((takes, name)) = func.and_then(|g| self.takes.get(&g)) {
+                            for (k, a) in args.iter_mut().enumerate() {
+                                if self.other.contains(&a.0) && takes.get(k + skip) == Some(&true) {
+                                    self.expect(a, &format!("an argument of '{name}'"), body);
+                                }
+                            }
+                        }
+                    }
+                    if let Inst::Call { dst: Some(dst), .. } | Inst::CallSpread { dst: Some(dst), .. } | Inst::Await { dst: Some(dst), .. } | Inst::Yield { dst: Some(dst), .. } | Inst::LoadGlobal { dst, .. } = &mut inst {
+                        if self.capped.contains(&dst.0) && self.numbers.contains(&dst.0) && !self.other.contains(&dst.0) {
+                            let (to, v) = (*dst, self.fresh(false));
+                            *dst = v;
+                            after = Some(Inst::CallBuiltinStatic { dst: Some(to), builtin: "cast.anyNumber:a result".to_string(), args: vec![v] });
+                        }
+                    }
+                    body.push(inst);
+                    body.extend(after);
+                }
+            }
+        }
+        Walk { other: &other, capped: &capped[i], numbers: &numbers[i], typed: &typed[i], takes: &takes, slot: &number_slot, next: &mut next, made: &mut made }.body(&mut f.body);
+        f.locals.extend(made.into_iter().map(|(id, number)| Local {
+            id: LocalId(id),
+            type_id: TypeId(0),
+            ref_kind: if number { RefKind::Primitive } else { RefKind::Unknown },
+            binding: None,
+            name: None,
+            nullable_numeric: number,
+            converted: false,
+            narrowed: false,
+            builtin: false,
+            loose: if number { 0 } else { ANYTHING },
+            key_kind: None,
+            ty_kind: None,
+            non_callable: number,
+        }));
+    }
+}
+
+/// What the objects of a class's hierarchy that are none of the class's hold by the name of one of its fields: some have none, some
+/// a getter or a method, some a field that another class declares.
+#[derive(Default)]
+struct SiblingField {
+    absent: bool,
+    computed: bool,
+    declared: BTreeSet<u32>,
+}
+/// By the class that a type names and the field. Empty where the types are taken for true.
+static SIBLING_FIELDS: std::sync::RwLock<BTreeMap<(u32, u32), SiblingField>> = std::sync::RwLock::new(BTreeMap::new());
+fn sibling_fields(program: &Program, classes: &BTreeMap<u32, &ClassDef>) -> BTreeMap<(u32, u32), SiblingField> {
+    let names: BTreeMap<u32, &str> = program.fields.iter().filter_map(|f| Some((f.id.0, f.name.as_deref()?))).collect();
+    struct Member<'a> {
+        line: Vec<u32>,
+        fields: BTreeMap<u32, u32>,
+        methods: BTreeSet<&'a str>,
+    }
+    let mut families: BTreeMap<u32, Vec<Member>> = BTreeMap::new();
+    for c in program.classes.iter().filter(|c| !c.is_internal_ctx) {
+        let line = ancestry(c.id.0, classes);
+        let Some(root) = line.last() else { continue };
+        families.entry(root.id.0).or_default().push(Member {
+            line: line.iter().map(|k| k.id.0).collect(),
+            fields: line.iter().flat_map(|k| k.own_fields.iter().map(|f| (f.0, k.id.0))).collect(),
+            methods: line.iter().flat_map(|k| &k.own_methods).filter_map(|m| m.prop_name.as_deref()).collect(),
+        });
+    }
+    let mut out = BTreeMap::new();
+    for (root, family) in &families {
+        for c in family {
+            // (the map keeps the last of a line, the root's side: the class that declares the field)
+            for (&field, _) in c.fields.iter().filter(|(_, d)| *d != root) {
+                let mut of = SiblingField::default();
+                for q in family.iter().filter(|q| !q.line.contains(&c.line[0])) {
+                    match q.fields.get(&field) {
+                        Some(own) if c.fields[&field] == *own => {}
+                        Some(&own) => { of.declared.insert(own); }
+                        None if names.get(&field).is_some_and(|n| q.methods.contains(n)) => of.computed = true,
+                        None => of.absent = true,
+                    }
+                }
+                if of.absent || of.computed || !of.declared.is_empty() {
+                    out.insert((c.line[0], field), of);
+                }
+            }
+        }
+    }
+    out
+}
+/// Whether an object of another class can stand behind `class` and hold something else than an integer by this field's name.
+fn sibling_without_integer(class: u32, field: u32, classes: &BTreeMap<u32, &ClassDef>) -> bool {
+    SIBLING_FIELDS.read().unwrap().get(&(class, field)).is_some_and(|of| of.absent || of.computed || of.declared.iter().any(|&own| !field_kind(own, field, classes).integer()))
+}
+
 /// Marks every number of the program that can be something else where its type says number: `undefined` out of an
 /// element or a key that is not there, or a value held boxed (`m.get(k)!`, a type parameter's). What observes a marked
 /// local has it boxed; arithmetic takes NaN for it as it did. The mark goes with the value: out of a function by its
@@ -21559,8 +21899,7 @@ fn subtract_increments(body: &mut Vec<Inst>, converted: &BTreeSet<u32>, other: &
 /// variable. What comes boxed from a call that is not resolved, an `await` or a `yield` is marked, and so are the
 /// parameters of a closure, which is called with anything. A method and a constructor keep their raw parameters unless
 /// a call by the method's name or a `new` of a class value gives them an unsure argument, or the method is read as a
-/// value: a constructor that stores its numbers is hot. (`o[k]()` with a computed key and fewer arguments than the
-/// method has parameters is not seen.)
+/// value: a constructor that stores its numbers is hot.
 /// It runs before the scalar replacement, which gives a field's local the field's representation.
 /// TSAOT_UNSURE_NUMBERS=0: takes the types' word, for a measurement (docs/absent_numbers_design.md).
 #[allow(unused_assignments)] // (`told!`, where the loop begins anew)
@@ -21656,6 +21995,7 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     let mut literals: Vec<BTreeSet<u32>> = Vec::new();
     let mut set_globals: BTreeSet<u32> = BTreeSet::new();
     let mut by_method: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut by_receiver: BTreeMap<(u32, u32), Vec<(usize, u32)>> = BTreeMap::new();
     let mut constructors: BTreeSet<usize> = BTreeSet::new();
     // (accessors whose function is not known)
     let mut accessors: Vec<(u32, String)> = Vec::new();
@@ -21670,20 +22010,34 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     let mut texts: Vec<BTreeMap<u32, String>> = Vec::new();
     // (what the program says of the numbers in an array, a Map, a dictionary; of an object's number properties)
     let (loose_elements, loose_properties) = (program.loose_contents & 1 != 0, program.loose_contents & 2 != 0);
+    // In a large program what an `any` holds reaches most of its numbers, and each of them would be a boxed value. There it is
+    // followed through one function at a time: the load from such a place, a call's result and its argument are tested, and a
+    // value that is no number is a TypeError that says where (`expect_numbers`).
+    let checked = checked_numbers(program);
+    let mut capped: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); program.functions.len()];
+    let mut kept: Vec<(usize, u32)> = Vec::new();
+    let library: BTreeSet<u32> = program.library_modules.iter().copied().collect();
+    let library: Vec<bool> = program.functions.iter().map(|f| program.function_modules.get(&f.id.0).is_some_and(|m| library.contains(m))).collect();
+    let mut elements: Vec<(usize, u32)> = Vec::new();
+    // (the loads through a type that names a class, by the class and the field: a sibling's object can stand there)
+    let mut by_type: BTreeMap<(u32, u32), Vec<(usize, u32)>> = BTreeMap::new();
+    let mut no_numbers: BTreeSet<(u32, u32)> = BTreeSet::new();
     for (i, f) in program.functions.iter().enumerate() {
         let mut flat: Vec<&Inst> = Vec::new();
         flatten_inst(&f.body, &mut flat);
-        if loose_elements {
-            let value = |field: u32| field_names.get(&field) == Some(&"value");
-            wild.extend(flat.iter().filter_map(|inst| loaded_element(inst, f, &value)).map(|dst| (i, dst)));
-        }
+        let value = |field: u32| field_names.get(&field) == Some(&"value");
+        elements.extend(flat.iter().filter_map(|inst| loaded_element(inst, f, &value)).map(|dst| (i, dst)));
         let mut text: BTreeMap<u32, &str> = BTreeMap::new();
         let mut defs: BTreeMap<u32, u32> = BTreeMap::new();
         flat.iter().filter_map(|inst| inst_def(inst)).for_each(|d| *defs.entry(d).or_default() += 1);
         let mut made: BTreeSet<u32> = BTreeSet::new();
         let mut closures: BTreeMap<u32, u32> = BTreeMap::new();
+        // (objects of the class that is known: made here, or `this`, whose calls test it)
+        let mut instances: BTreeSet<u32> = this_param(f).filter(|_| fclass.contains_key(&f.id.0)).map(|p| p.0).into_iter().collect();
         for inst in &flat {
             match inst {
+                Inst::AllocObject { dst, class_id: Some(_), .. } if defs.get(&dst.0) == Some(&1) => { instances.insert(dst.0); }
+                Inst::Copy { dst, src } if defs.get(&dst.0) == Some(&1) && instances.contains(&src.0) => { instances.insert(dst.0); }
                 Inst::AllocObject { dst, class_id: None, .. } if defs.get(&dst.0) == Some(&1) => { made.insert(dst.0); }
                 Inst::CallBuiltinStatic { dst: Some(dst), builtin, .. } if builtin == "dynclass.define:0" && defs.get(&dst.0) == Some(&1) => { made.insert(dst.0); }
                 Inst::Copy { dst, src } if defs.get(&dst.0) == Some(&1) && made.contains(&src.0) => { made.insert(dst.0); }
@@ -21694,8 +22048,11 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
         }
         for inst in flat {
             match inst {
-                Inst::Call { dst: Some(dst), callee: CalleeRef::Method { method, .. }, .. } | Inst::CallSpread { dst: Some(dst), callee: CalleeRef::Method { method, .. }, .. } => {
+                Inst::Call { dst: Some(dst), callee: CalleeRef::Method { method, recv_class, .. }, .. } | Inst::CallSpread { dst: Some(dst), callee: CalleeRef::Method { method, recv_class, .. }, .. } => {
                     by_method.entry(method.0).or_default().push((i, dst.0));
+                    if classes.contains_key(&recv_class.0) {
+                        by_receiver.entry((recv_class.0, method.0)).or_default().push((i, dst.0));
+                    }
                 }
                 Inst::Call { dst: Some(dst), callee, .. } | Inst::CallSpread { dst: Some(dst), callee, .. } => match callee {
                     CalleeRef::Direct { func } => callers.entry(func.0).or_default().push((i, dst.0)),
@@ -21711,11 +22068,23 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                 }
                 Inst::LoadGlobal { dst, gref } => globals.entry(gref.0).or_default().push((i, dst.0)),
                 Inst::StoreGlobal { gref, .. } => { set_globals.insert(gref.0); }
-                Inst::StoreField { obj, field, cls, .. } => slots(i, obj.0, *cls, field.0).iter().for_each(|slot| { declarers.entry(field.0).or_default().insert(slot.0); }),
+                Inst::StoreField { obj, field, src, cls, .. } => {
+                    let other = f.locals.iter().any(|l| l.id.0 == src.0 && !matches!(l.ref_kind, RefKind::Primitive) && !l.nullable_numeric);
+                    for slot in slots(i, obj.0, *cls, field.0) {
+                        declarers.entry(field.0).or_default().insert(slot.0);
+                        if other {
+                            no_numbers.insert(slot);
+                        }
+                    }
+                }
                 Inst::LoadField { dst, obj, field, cls, .. } => {
                     for slot in slots(i, obj.0, *cls, field.0) {
                         loads.entry(slot).or_default().push((i, dst.0));
                         declarers.entry(field.0).or_default().insert(slot.0);
+                    }
+                    let number = f.locals.iter().any(|l| l.id.0 == dst.0 && matches!(l.ref_kind, RefKind::Primitive));
+                    if let Some(c) = receivers[i].get(&obj.0).copied().or(cls.checked_sub(1)).filter(|_| number && !instances.contains(&obj.0)) {
+                        by_type.entry((c, field.0)).or_default().push((i, dst.0));
                     }
                     mark.extend(named.get(&field.0).into_iter().flatten().filter(|_| !builtin[i].contains(&obj.0)).flat_map(|&g| every(g)));
                     values.extend(named.get(&field.0).into_iter().flatten().filter(|_| !builtin[i].contains(&obj.0)));
@@ -21778,6 +22147,11 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     let by_class = std::env::var("TSAOT_UNSURE_NUMBERS_LOADS").as_deref() == Ok("class");
     let open: BTreeSet<u32> = program.classes.iter().filter(|c| !by_class && !c.is_internal_ctx && !c.closed_type).map(|c| c.id.0).collect();
     let family = |c: u32| classes.get(&c).and_then(|k| k.specialization_of).map_or(c, |o| o.0);
+    // (the generic classes that an object of other type arguments can stand behind: a `Box<string>` for a `Box<number>`)
+    let lent: BTreeSet<u32> = {
+        let generic: BTreeSet<u32> = program.classes.iter().filter_map(|c| c.specialization_of).map(|o| o.0).collect();
+        program.classes.iter().filter(|c| generic.contains(&family(c.id.0)) && (open.contains(&c.id.0) || open.contains(&family(c.id.0)))).map(|c| c.id.0).collect()
+    };
     let behind_class = |c: u32| -> BTreeSet<u32> {
         let below = |mut q: u32| loop {
             if q == c {
@@ -21835,7 +22209,9 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     mark.extend(globals.iter().filter(|(g, _)| !set_globals.contains(g)).flat_map(|(_, l)| l));
     told!("a variable that is never stored");
     // `o[k]` can read a method of what stands behind o: a value from then on
-    let loose_locals: Vec<BTreeSet<u32>> = program.functions.iter().map(|f| f.locals.iter().filter(|l| l.loose > 0).map(|l| l.id.0).collect()).collect();
+    // (not in garnet's own library: what it stores by such a name is a method, `proto[name] = f`)
+    let in_library = |i: usize, l: u32| library[i] || (program.functions[i].debug_name.as_deref() == Some("__module_init") && program.library_init_locals.iter().any(|&(from, to)| from <= l && l < to));
+    let loose_locals: Vec<BTreeSet<u32>> = program.functions.iter().enumerate().map(|(i, f)| f.locals.iter().filter(|l| l.loose > 0 && !in_library(i, l.id.0)).map(|l| l.id.0).collect()).collect();
     let open_object = |i: usize, obj: u32| loose_locals[i].contains(&obj);
     for (i, obj) in computed {
         if builtin[i].contains(&obj) || literals[i].contains(&obj) {
@@ -21850,12 +22226,19 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
         values.extend(of);
     }
     told!("a method read by a computed key");
-    if loose_elements {
-        wild.extend(values.iter().flat_map(|&g| every(g)));
+    elements.extend(values.iter().flat_map(|&g| every(g)));
+    if loose_elements && checked {
+        // (what is loaded was as unsure before)
+        elements.iter().for_each(|&(i, l)| { capped[i].insert(l); });
+    } else if loose_elements {
+        wild.append(&mut elements);
     }
     if loose_properties {
-        wild.extend(loads.iter().filter(|((c, f), _)| *c == ANY && !field_names.get(f).is_some_and(|n| stored_names.contains(n))).flat_map(|(_, of)| of));
+        let of = loads.iter().filter(|((c, f), _)| *c == ANY && !field_names.get(f).is_some_and(|n| stored_names.contains(n))).flat_map(|(_, of)| of);
+        if checked { of.for_each(|&(i, l)| { capped[i].insert(l); }) } else { wild.extend(of) }
     }
+    // (the locals typed number, before any is held as something else)
+    let numbers: Vec<BTreeSet<u32>> = program.functions.iter().map(|f| f.locals.iter().filter(|l| matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect()).collect();
     let constructors: Vec<usize> = constructors.into_iter().collect();
     // (how much: `ABSENT` or `ANYTHING`)
     let mut unsure_result: BTreeMap<u32, u8> = BTreeMap::new();
@@ -21880,6 +22263,35 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
     let mut why: BTreeMap<(u32, u32), String> = unsure_field.keys().map(|&slot| (slot, "no value given".to_string())).collect();
     mark.extend(unsure_field.keys().flat_map(|&f| read(f)));
     told!("a field without a value");
+    // A sibling's or a parent's object behind a class type (`(p as A).k`, an array's alias) has the field by another declaration,
+    // or has none. (What its own stores leave in it is not followed through A: another value than a number is a TypeError there.)
+    if class_types_are_hints(program) && std::env::var("TSAOT_SIBLING_FIELDS").as_deref() != Ok("0") {
+        let typed = program.classes.iter().any(|c| !c.field_types.is_empty());
+        let fields = sibling_fields(program, &classes);
+        // (without the types a load says no class: by the field alone)
+        for (&(c, field), other) in fields.iter().filter(|_| !typed) {
+            let of = loads.get(&(ANY, field)).into_iter().flatten().filter(|&&(i, l)| program.functions[i].locals.iter().any(|x| x.id.0 == l && matches!(x.ref_kind, RefKind::Primitive)));
+            if other.computed || other.declared.iter().chain([&c]).any(|&own| no_numbers.contains(&(own, field))) { wild.extend(of) } else { mark.extend(of) }
+        }
+        for (&(c, field), of) in &by_type {
+            let (Some(other), Some(d)) = (fields.get(&(c, field)), declaring_class(c, field, &classes)) else { continue };
+            let slot = |c: u32| classes.get(&c).and_then(|k| k.field_types.get(&field.to_string())).map(|k| k.as_str());
+            let most = other.declared.iter().map(|&own| match slot(own) {
+                _ if !typed => if no_numbers.contains(&(own, field)) { ANYTHING } else { ABSENT },
+                Some("int32") => 0,
+                Some(kind) if is_number_slot(kind) => if slot(d) == Some("int32") { ABSENT } else { 0 },
+                _ => ANYTHING,
+            });
+            match most.max().unwrap_or(0).max(if other.computed { ANYTHING } else if other.absent { ABSENT } else { 0 }) {
+                0 => {}
+                ANYTHING if checked => of.iter().for_each(|&(i, l)| { capped[i].insert(l); mark.push((i, l)); }),
+                ANYTHING => wild.extend(of),
+                _ => mark.extend(of),
+            }
+        }
+        *SIBLING_FIELDS.write().unwrap() = fields;
+    }
+    told!("a sibling's object behind a class type");
     // The methods that a call by name can enter: where the receiver has a class, what an object behind the class has or inherits
     // by the name.
     let mut reach: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
@@ -21900,11 +22312,27 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
             found.into_iter().collect()
         }).clone()
     };
+    // (the calls whose results can be anything besides, by the function: of a method that is not among `results`)
+    let mut others: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
+    for (&(c, method), calls) in &by_receiver {
+        for g in reached(c, method) {
+            if !results.get(&program.functions[g].id.0).is_some_and(|of| of.contains(&method)) {
+                others.entry(g).or_default().extend(calls);
+            }
+        }
+    }
     let mut check: BTreeSet<usize> = (0..program.functions.len()).collect();
     let mut marked: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); program.functions.len()];
     let mut anything: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); program.functions.len()];
     loop {
         told = 0;
+        if checked {
+            for (i, id) in std::mem::take(&mut wild) {
+                capped[i].insert(id);
+                mark.push((i, id));
+            }
+        }
+        wild.append(&mut kept);
         for &(i, id) in &wild {
             if anything[i].insert(id) {
                 check.insert(i);
@@ -21945,6 +22373,7 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                 to.extend(results.get(&f.id.0).into_iter().flatten().filter_map(|m| by_method.get(m)).flatten().copied());
                 to.extend(getters.get(&f.id.0).into_iter().flatten().flat_map(|(c, name)| read_name(*c, name)));
                 if result == ANYTHING {
+                    to.extend(others.get(&i).into_iter().flatten().copied());
                     if values.contains(&i) {
                         to.extend(&value_results);
                     }
@@ -22001,6 +22430,10 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                     stores.extend(of.into_iter().map(|slot| (slot, stored, src)));
                 }
             };
+            // (a number's local that holds something else, put into an array or a Map: what the types do not tell of)
+            if !checked && !elements.is_empty() && flat.iter().any(|inst| stored_elements(inst).iter().any(|a| other.contains(a) && numbers[i].contains(a))) {
+                wild.append(&mut elements);
+            }
             for &inst in &flat {
                 match inst {
                     Inst::StoreGlobal { gref, src } if raise(&mut unsure_global, gref.0, level(src.0)) => {
@@ -22009,7 +22442,12 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                     Inst::StoreField { obj, field, src, cls, .. } if level(src.0) > 0 => {
                         for slot in slots(i, obj.0, *cls, field.0) {
                             let slot = if slot.0 == ANY && literals[i].contains(&obj.0) { (LITERAL, slot.1) } else { slot };
-                            let no_number = loose_properties && slot.0 >= LITERAL && !nothing.contains(&src.0) && f.locals.iter().any(|l| l.id.0 == src.0 && !matches!(l.ref_kind, RefKind::Primitive) && !l.nullable_numeric && l.loose != ABSENT);
+                            // (of a type parameter: what the function's callers give, where the function is not a specialization's)
+                            let of_lent = lent.contains(&slot.0);
+                            let no_number = loose_properties && (slot.0 >= LITERAL || of_lent) && !nothing.contains(&src.0) && f.locals.iter().any(|l| {
+                                l.id.0 == src.0 && !matches!(l.ref_kind, RefKind::Primitive) && !l.nullable_numeric
+                                    && (l.loose != ABSENT || (of_lent && (!matches!(l.ref_kind, RefKind::Unknown) || marked[i].contains(&src.0))))
+                            });
                             stores.push((slot, if no_number { ANYTHING } else { level(src.0) }, src.0));
                             // (a setter behind a receiver that is not resolved)
                             to!(level(src.0)).extend(named.get(&field.0).into_iter().flatten().filter(|_| !builtin[i].contains(&obj.0)).flat_map(|&g| every(g)));
@@ -22078,6 +22516,14 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
                         constructors.iter().for_each(|&g| given(g, &args, false, &mut mark, &mut wild));
                         told!("a new of a value in {} ({})", f.name.as_deref().unwrap_or("?"), f.id.0);
                     }
+                    // (`f.call(o, x)`, `f.bind(o, x)`)
+                    Inst::CallBuiltinStatic { builtin, args, .. } if matches!(builtin.as_str(), "function.call" | "function.bind") => {
+                        wild.extend(args.iter().skip(2).enumerate().filter(|(_, a)| other.contains(&a.0)).flat_map(|(k, _)| values.iter().map(move |&g| (g, k))).filter_map(|(g, k)| parameter(g, k)));
+                    }
+                    // (a variable of the function around it, as a value or in its cell)
+                    Inst::AllocClosure { func, captures, .. } | Inst::AllocClassValue { ctor: func, captures, .. } => {
+                        kept.extend(index.get(&func.0).into_iter().flat_map(|&g| captures.iter().enumerate().filter(|(_, c)| other.contains(&c.cell.0)).filter_map(move |(k, _)| Some((g, k)))).filter_map(|(g, k)| params[g].get(k).map(|&p| (g, p))));
+                    }
                     // (`super(...)` of a class made at run time hands an array to whatever class it extends)
                     Inst::CallBuiltinStatic { builtin, .. } if builtin == "reflect.construct" || builtin == "dynclass.super" => {
                         mark.extend(constructors.iter().flat_map(|&g| every(g)));
@@ -22097,6 +22543,9 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
             }
         }
     }
+    if checked {
+        unsure_field.values_mut().for_each(|l| *l = (*l).min(ABSENT));
+    }
     // what can be anything is held as a value of the type `any` is
     let mut wild_numbers = 0;
     for (f, given) in program.functions.iter_mut().zip(&anything) {
@@ -22108,9 +22557,15 @@ pub(crate) fn mark_unsure_numbers(program: &mut Program) {
             wild_numbers += 1;
         }
         if !other.is_empty() {
-            let converted = converted_locals(f);
-            subtract_increments(&mut f.body, &converted, &other);
+            let mut flat: Vec<&Inst> = Vec::new();
+            flatten_inst(&f.body, &mut flat);
+            let increments = increment_ones(f, &flat);
+            drop(flat);
+            subtract_increments(&mut f.body, &increments, &other);
         }
+    }
+    if checked {
+        expect_numbers(&classes, &field_names, &fclass, &mut program.functions, &anything, &capped, &numbers);
     }
     settle_unobserved_numbers(&program.classes, &mut program.functions);
     let held = |c: u32, f: u32| unsure_field.get(&(c, f)).copied().unwrap_or(0);
@@ -24541,7 +24996,8 @@ fn int32_field_loads(body: &[Inst], local_class: &BTreeMap<u32, u32>, classes: &
                 continue;
             }
             let kind = field_kind(class, field.0, classes);
-            if kind.integer() {
+            // (of an object that is made here or is `this` the class is known: `known`)
+            if kind.integer() && (known.is_some() || !sibling_without_integer(class, field.0, classes)) {
                 out.insert(*inst as *const Inst as usize, if kind == FieldKind::Integer { 3 } else { 2 });
             }
         }
@@ -27093,9 +27549,14 @@ fn emit_i64_function(
         ret_kind: RetKind::Boxed,
         stack_cells: true,
         prim_kind: prim_kind_locals(f),
+        receiver_tested: Default::default(),
+        checked_numbers: f.locals.iter().filter(|l| l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
+        checked_elements: f.locals.iter().filter(|l| l.loose == CHECKED && !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
         stray_load: Default::default(),
         cast_numbers: cast_numbers(f),
         any_kind: f.locals.iter().filter(|l| l.loose == ANYTHING).map(|l| l.id.0).collect(),
+        number_first: BTreeSet::new(),
+        last_sum: Default::default(),
         bool_returns: bool_return_locals(f),
         typed_locals: typed_keys.cloned().unwrap_or_default(),
         f64_mode: false,
@@ -27374,9 +27835,14 @@ fn emit_f64_function(
         ret_kind: RetKind::Boxed,
         stack_cells: true,
         prim_kind: prim_kind_locals(f),
+        receiver_tested: Default::default(),
+        checked_numbers: f.locals.iter().filter(|l| l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
+        checked_elements: f.locals.iter().filter(|l| l.loose == CHECKED && !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
         stray_load: Default::default(),
         cast_numbers: cast_numbers(f),
         any_kind: f.locals.iter().filter(|l| l.loose == ANYTHING).map(|l| l.id.0).collect(),
+        number_first: BTreeSet::new(),
+        last_sum: Default::default(),
         bool_returns: bool_return_locals(f),
         typed_locals: typed_keys.cloned().unwrap_or_default(),
         f64_mode: true,
@@ -27596,9 +28062,14 @@ fn emit_function(
             ret_kind: RetKind::Boxed,
             stack_cells: false,
             prim_kind: prim_kind_locals(f),
+            receiver_tested: Default::default(),
+            checked_numbers: f.locals.iter().filter(|l| l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
+        checked_elements: f.locals.iter().filter(|l| l.loose == CHECKED && !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
             stray_load: Default::default(),
             cast_numbers: cast_numbers(f),
             any_kind: f.locals.iter().filter(|l| l.loose == ANYTHING).map(|l| l.id.0).collect(),
+        number_first: BTreeSet::new(),
+        last_sum: Default::default(),
         bool_returns: bool_return_locals(f),
         typed_locals: typed_keys.cloned().unwrap_or_default(),
             f64_mode: false,
@@ -27705,9 +28176,14 @@ fn emit_function(
             ret_kind: RetKind::Boxed,
             stack_cells: false,
             prim_kind: prim_kind_locals(f),
+            receiver_tested: Default::default(),
+            checked_numbers: f.locals.iter().filter(|l| l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
+        checked_elements: f.locals.iter().filter(|l| l.loose == CHECKED && !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
             stray_load: Default::default(),
             cast_numbers: cast_numbers(f),
             any_kind: f.locals.iter().filter(|l| l.loose == ANYTHING).map(|l| l.id.0).collect(),
+        number_first: BTreeSet::new(),
+        last_sum: Default::default(),
         bool_returns: bool_return_locals(f),
         typed_locals: typed_keys.cloned().unwrap_or_default(),
             f64_mode: false,
@@ -27814,9 +28290,14 @@ fn emit_function(
             ret_kind: RetKind::Boxed,
             stack_cells: false,
             prim_kind: prim_kind_locals(f),
+            receiver_tested: Default::default(),
+            checked_numbers: f.locals.iter().filter(|l| l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
+        checked_elements: f.locals.iter().filter(|l| l.loose == CHECKED && !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
             stray_load: Default::default(),
             cast_numbers: cast_numbers(f),
             any_kind: f.locals.iter().filter(|l| l.loose == ANYTHING).map(|l| l.id.0).collect(),
+        number_first: BTreeSet::new(),
+        last_sum: Default::default(),
         bool_returns: bool_return_locals(f),
         typed_locals: typed_keys.cloned().unwrap_or_default(),
             f64_mode: false,
@@ -27992,6 +28473,10 @@ fn emit_function(
     let try_volatile = try_volatile_locals(&f.body);
     let vol = |id: u32| if try_volatile.contains(&id) { "volatile " } else { "" };
     let compact_values = compact_value_locals(f, &local_class, classes, this_local, &fresh_objects);
+    let number_first = number_first_sums(f, &|id| {
+        try_volatile.contains(&id) || frame_locals.contains(&id) || unboxed.contains(&id) || int_local.contains(&id) || json_locals.contains(&id)
+            || compact_values.contains(&id) || int32_use_decl.contains(&id) || ta_int_cmp.contains(&id) || bool_params.contains(&id)
+    });
     for l in &f.locals {
         if bool_params.contains(&l.id.0) {
             let _ = writeln!(s, "  {}int b{} = 0;", vol(l.id.0), l.id.0);
@@ -28007,6 +28492,9 @@ fn emit_function(
             let qualifier = if conservative_frame_elision() && conservative_roots_enabled() { vol(l.id.0) } else { "" };
             let ty = if compact_values.contains(&l.id.0) { "ts_refv" } else { "tsv" };
             let _ = writeln!(s, "  {qualifier}{ty} v{} = TS_UNDEFINED;", l.id.0);
+            if number_first.contains(&l.id.0) {
+                let _ = writeln!(s, "  double n{} = NAN;", l.id.0);
+            }
         }
     }
     // a lazy frame with calls (round 2b): linked only around the inline-cache
@@ -28106,7 +28594,8 @@ fn emit_function(
             let _ = writeln!(s, "  if (nargs > {}) d{} = {};", j, p.0, number_argument(f, j));
         } else {
             let name = frame_local_name(p.0, &frame_locals, frame_layout.as_ref(), lazy_homes);
-            let _ = writeln!(s, "  if (nargs > {}) {} = args[{}];", j, name, j);
+            let arg = if checked_parameter(f, p.0) { any_argument(f, j) } else { format!("args[{j}]") };
+            let _ = writeln!(s, "  if (nargs > {j}) {name} = {arg};");
         }
     }
     let frame_nslots: usize = if use_frame_roots {
@@ -28212,9 +28701,14 @@ fn emit_function(
         ret_kind: ret_kind,
         stack_cells: true,
         prim_kind: prim_kind_locals(f),
+        receiver_tested: Default::default(),
+        checked_numbers: f.locals.iter().filter(|l| l.loose == CHECKED && matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
+        checked_elements: f.locals.iter().filter(|l| l.loose == CHECKED && !matches!(l.ref_kind, RefKind::Primitive)).map(|l| l.id.0).collect(),
         stray_load: Default::default(),
         cast_numbers: cast_numbers(f),
         any_kind: f.locals.iter().filter(|l| l.loose == ANYTHING).map(|l| l.id.0).collect(),
+        number_first,
+        last_sum: Default::default(),
         bool_returns: bool_return_locals(f),
         typed_locals: typed_keys.cloned().unwrap_or_default(),
         f64_mode: false,
@@ -29820,6 +30314,10 @@ thread_local! {
     static INSTANCE_METHOD_NAMES: std::cell::RefCell<(BTreeMap<u32, (String, bool)>, BTreeMap<(u32, u32), (String, bool)>)> =
         std::cell::RefCell::new((BTreeMap::new(), BTreeMap::new()));
 }
+thread_local! {
+    /// The same by function, with what kind of method it is.
+    static INSTANCE_METHOD_KINDS: std::cell::RefCell<BTreeMap<u32, (String, MethodKind)>> = std::cell::RefCell::new(BTreeMap::new());
+}
 fn instance_method_name(func: u32) -> Option<(String, bool)> {
     INSTANCE_METHOD_NAMES.with(|m| m.borrow().0.get(&func).cloned())
 }
@@ -29835,6 +30333,9 @@ fn class_method_name(c: u32, method: u32, classes: &BTreeMap<u32, &ClassDef>) ->
     None
 }
 fn set_method_classes(program: &Program) {
+    INSTANCE_METHOD_KINDS.with(|m| {
+        *m.borrow_mut() = program.classes.iter().flat_map(|c| &c.own_methods).filter_map(|m| Some((m.func.0, (m.prop_name.clone()?, m.kind)))).collect();
+    });
     {
         let mut by_func: BTreeMap<u32, (String, bool)> = BTreeMap::new();
         let mut by_class: BTreeMap<(u32, u32), (String, bool)> = BTreeMap::new();
@@ -31512,6 +32013,7 @@ fn emit_method_value_lookup(
     method_field: Option<u32>,
     wksym: &BTreeMap<u32, u32>,
     use_pic: bool,
+    must_be_there: bool,
 ) {
     // Reading `recv.method` off null/undefined is a property-read TypeError
     // ("Cannot read properties of null (reading 'name')"), thrown before any
@@ -31525,13 +32027,14 @@ fn emit_method_value_lookup(
                 s.push_str("    static ts_prop_ic _ts_method_field_ic = TS_PROP_IC_INIT;\n");
                 s.push_str("    static ts_prop_ic _ts_method_proto_ic = TS_PROP_IC_INIT;\n");
                 let _ = writeln!(s, "    tsv _mv = ts_get_pic_checked_inline({}, {}u, &_ts_method_field_ic);", recv_expr, fid);
-                let _ = writeln!(s, "    if (!ts_is_callable(_mv)) _mv = ts_get_pic_checked_inline({}, {}, &_ts_method_proto_ic);", recv_expr, method_key_str(method_id, wksym));
+                let _ = writeln!(s, "    if (!ts_is_callable(_mv)) _mv = ts_method_behind({0}, _mv, {1}u, {2}, &_ts_method_proto_ic);", recv_expr, fid, method_key_str(method_id, wksym));
             } else {
                 let _ = writeln!(s, "    tsv _mv = ts_get({}, {}u);", recv_expr, fid);
                 let _ = writeln!(
                     s,
-                    "    if (!ts_is_callable(_mv)) _mv = ts_get({}, {});",
+                    "    if (!ts_is_callable(_mv)) _mv = ts_method_behind({}, _mv, {}u, {}, NULL);",
                     recv_expr,
+                    fid,
                     method_key_str(method_id, wksym)
                 );
             }
@@ -31550,9 +32053,17 @@ fn emit_method_value_lookup(
             }
         }
     }
-    emit_missing_method_check(s, name_field);
+    if must_be_there {
+        emit_missing_method_check(s, name_field);
+    }
 }
 
+/// The accessor that a call of `method` through the class is, and its name.
+fn accessor_of(class: u32, method: u32, classes: &BTreeMap<u32, &ClassDef>) -> Option<(String, MethodKind)> {
+    let m = ancestry(class, classes).into_iter().flat_map(|k| &k.own_methods).find(|m| m.name.0 == method)?;
+    let name = m.prop_name.as_ref().filter(|n| !n.starts_with('#') && !n.starts_with('[') && !n.starts_with("__"))?;
+    matches!(m.kind, MethodKind::Getter | MethodKind::Setter).then(|| (name.clone(), m.kind))
+}
 fn emit_missing_method_check(s: &mut String, name_field: u32) {
     let missing = branch_hint("TS_RT_UNLIKELY", "!ts_is_callable(_mv)");
     let _ = writeln!(s, "    if ({missing}) ts_dynamic_method_missing({name_field}u);");
@@ -41942,6 +42453,103 @@ fn emit_store_field_cached(s: &mut String, ctx: &Ctx, obj: &LocalId, field: &Fie
     emit_store_field_generic(s, obj.0, field.0, src.0, ctx, *sized);
 }
 
+/// A method call that the receiver's class resolved enters that class's method, and what stands behind the class's type
+/// can be a sibling's instance (an array written through an alias, a cast that is wrong for a value): the test that it is
+/// an instance of the class, and the call by name for what is not. None where the receiver needs no test, or none but that
+/// it is an object (a hierarchy's root: no value from outside the hierarchy reaches the type of a stable class).
+fn outside_call(ctx: &Ctx, func: u32, recv: u32, args: &[LocalId], at: &ResolvedReceiver, dst: &Option<LocalId>) -> Option<(String, String)> {
+    if nullish_receivers_mode() & 2 == 0 || receiver_classes_trusted() || ctx.this_local == Some(recv) || ctx.fresh_objects.contains(&recv)
+        || ctx.json_locals.contains(&recv) || ctx.unboxed.contains(&recv) {
+        return None;
+    }
+    if ctx.classes.get(&at.class.0).is_none_or(|c| c.stable && c.parent.is_none()) {
+        return None;
+    }
+    let (name, kind) = INSTANCE_METHOD_KINDS.with(|m| m.borrow().get(&func).cloned())?;
+    if name.starts_with('#') || name.starts_with('[') || name.starts_with("__") {
+        return None;
+    }
+    let dfs = class_dfs();
+    let (&lo, &span) = (dfs.index.get(&at.class.0)?, dfs.span.get(&at.class.0)?);
+    if !class_index_enabled() {
+        return None;
+    }
+    let v = ctx.val(recv);
+    let inside = format!("ts_is_obj({v}) && (uint32_t)(ts_obj_cls((ts_object*)ts_obj_ptr({v})) - {}u) < {span}u", lo + 1);
+    let name = c_string_lit(&name);
+    let mut s = String::new();
+    let call = match kind {
+        MethodKind::Getter => format!("ts_outside_get({v}, {name})"),
+        MethodKind::Setter => format!("ts_outside_set({v}, {name}, {})", args.first().map_or("TS_UNDEFINED".to_string(), |a| ctx.val(a.0))),
+        _ => {
+            let _ = writeln!(s, "    tsv _oa[{}] = {{ {} }};", args.len() + 1, std::iter::once(v.clone()).chain(args.iter().map(|a| ctx.val(a.0))).collect::<Vec<_>>().join(", "));
+            format!(
+                "ts_outside_call(_oa, {}, {}, {}, {name})",
+                args.len() + 1,
+                at.field.map_or("UINT32_MAX".to_string(), |f| format!("{}u", f.0)),
+                method_key_str(at.method.0, ctx.wksym)
+            )
+        }
+    };
+    match dst {
+        // what the resolved method's results are known to be, this one's is asked for
+        Some(d) => {
+            let ret = ctx.direct_sigs.get(&func).map(|sig| sig.ret);
+            let level = match ret {
+                Some(RetKind::Bool) => 0,
+                _ if ctx.int_local.contains(&d.0) => OUTSIDE_INTEGER,
+                Some(RetKind::F64 | RetKind::I64) => OUTSIDE_NUMBER,
+                _ => return_fact_level(func),
+            };
+            if matches!(ret, Some(RetKind::Bool)) && (ctx.unboxed.contains(&d.0) || ctx.int_local.contains(&d.0)) {
+                let _ = writeln!(s, "    d{} = ts_truthy({call});", d.0);
+            } else {
+                s.push_str("  ");
+                s.push_str(&ctx.set_val(d.0, &if level == 0 { call } else { format!("ts_outside_result({call}, {level}, {name})") }));
+            }
+        }
+        None => { let _ = writeln!(s, "    {call};"); }
+    }
+    Some((inside, s))
+}
+/// What a function's result is known to be and read as without a test, as a field's fact level (`field_fact_level`).
+fn return_fact_level(func: u32) -> u32 {
+    if let Some(&level) = ARRAY_FACTS.read().unwrap().returns.get(&func).filter(|&&level| level != ARR_NONE) {
+        return level as u32;
+    }
+    let ta = TA_FACTS.read().unwrap().returns.get(&func).map_or(0, |level| level.c_fact());
+    if ta != 0 {
+        return ta as u32;
+    }
+    let objects = PARAM_OBJECTS.read().unwrap();
+    if objects.returns.contains(&func) {
+        FIELD_FACT_OBJECT
+    } else if objects.maybe_undef_object_returns.contains(&func) {
+        FIELD_FACT_OBJECT_OR_UNDEFINED
+    } else {
+        0
+    }
+}
+const OUTSIDE_NUMBER: u32 = 64;
+const OUTSIDE_INTEGER: u32 = 65;
+
+/// The local typed number that an instruction gives what an object or an array holds, and the property's name (`u32::MAX`: an
+/// element), where that can be something else (`STRAY_PROPERTIES`, `CHECKED`).
+fn stray_number(inst: &Inst, ctx: &Ctx) -> Option<(u32, u32)> {
+    match inst {
+        Inst::LoadField { dst, field, .. } => (!is_length_field(field.0)
+            && (ctx.checked_numbers.contains(&dst.0) || (STRAY_PROPERTIES.load(std::sync::atomic::Ordering::Relaxed) && ctx.prim_kind.contains(&dst.0))))
+            .then_some((dst.0, field.0)),
+        Inst::LoadIndex { dst, .. } | Inst::LoadFieldDynamic { dst, .. } | Inst::LoadElem { dst, .. }
+        | Inst::CallBuiltin { dst: Some(dst), .. } | Inst::CallBuiltinStatic { dst: Some(dst), .. } => ctx.checked_numbers.contains(&dst.0).then_some((dst.0, u32::MAX)),
+        // (an element of a `for (const x of xs)` is no number's local yet; that of an array replaced by its elements is one's)
+        Inst::Copy { dst, src } => ((ctx.checked_elements.contains(&src.0) && ctx.prim_kind.contains(&dst.0))
+            || (ctx.checked_numbers.contains(&dst.0) && !ctx.unboxed.contains(&src.0) && !ctx.int_local.contains(&src.0)))
+            .then_some((dst.0, u32::MAX)),
+        _ => None,
+    }
+}
+
 fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
     emit_inst_with_field_guard(s, inst, ctx, false);
 }
@@ -41949,8 +42557,11 @@ fn emit_inst(s: &mut String, inst: &Inst, ctx: &Ctx) {
 fn emit_inst_with_field_guard(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven: bool) {
     if matches!(inst, Inst::Loop { .. }) {
         emit_with_loop_pics(ctx, || emit_inst_dispatch(s, inst, ctx, field_guard_proven));
-    } else if let (Inst::LoadField { dst, field, .. }, true) = (inst, STRAY_PROPERTIES.load(std::sync::atomic::Ordering::Relaxed)) {
-        ctx.stray_load.set((ctx.prim_kind.contains(&dst.0) && !is_length_field(field.0)).then_some((dst.0, field.0)));
+    } else if let Some(load) = stray_number(inst, ctx) {
+        if let Inst::Copy { src, .. } = inst {
+            let _ = writeln!(s, "  (void)ts_loaded_number({}, {}u);", ctx.val(src.0), load.1);
+        }
+        ctx.stray_load.set(Some(load));
         emit_inst_dispatch(s, inst, ctx, field_guard_proven);
         ctx.stray_load.set(None);
     } else {
@@ -43556,6 +44167,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 _ if builtin.starts_with("bigint.unary:") => (format!("ts_numeric_unary({}, {})", &builtin["bigint.unary:".len()..], v(0)), false),
                 "bigint.toNumber" => (format!("ts_number_of({})", v(0)), false),
                 "cast.number" => (format!("ts_cast_number({})", v(0)), false),
+                _ if builtin.starts_with("cast.anyNumber:") => (format!("ts_any_number({}, {})", v(0), c_string_lit(&builtin["cast.anyNumber:".len()..])), false),
                 "arguments.object" => (format!("ts_arguments_object({})", v(0)), false),
                 "cast.numberArray" => (format!("ts_cast_number_array({})", v(0)), false),
                 _ if builtin.starts_with("cast.foreignNumber:") => (format!("ts_cast_foreign_number({}, {})", v(0), c_string_lit(&builtin["cast.foreignNumber:".len()..])), false),
@@ -44957,6 +45569,16 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 let _ = writeln!(s, "  j{} = j{};", dst.0, src.0);
                 return;
             }
+            if ctx.number_first.contains(&dst.0) && ctx.number_first.contains(&src.0) {
+                let line = format!("  n{0} = n{1}; v{0} = v{1};\n", dst.0, src.0);
+                if let Some(last) = ctx.last_sum.borrow_mut().as_mut().filter(|last| last.holds.contains(&src.0) && s.ends_with(&last.text)) {
+                    last.holds.insert(dst.0);
+                    last.text.push_str(&line);
+                    last.copies.push_str(&line);
+                }
+                s.push_str(&line);
+                return;
+            }
             // copy respecting boxed/unboxed representation of each side
             if ctx.int32_use.contains(&dst.0) && ctx.int32_use.contains(&src.0) {
                 let _ = writeln!(s, "  d{} = d{};", dst.0, src.0);
@@ -45058,7 +45680,18 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                     // read throws; the failing side is told to the C compiler as not returning, so the receiver
                     // is an object in everything the test dominates: `guard_noreturn`)
                     let no_object = guard_noreturn(&hinted, &obj_name, c);
-                    let getter = if no_object { "ts_get_no_object" } else if hinted.is_some() || typed_slow_enabled() { "ts_get_checked_cold" } else { "ts_get_cold" };
+                    let raw = ctx.unboxed.contains(&dst.0) || ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0);
+                    let getter = if no_object {
+                        "ts_get_no_object"
+                    } else if receiver_classes_trusted() {
+                        if hinted.is_some() || typed_slow_enabled() { "ts_get_checked_cold" } else { "ts_get_cold" }
+                    } else if ctx.int_local.contains(&dst.0) {
+                        "ts_get_outside_integer"
+                    } else if raw {
+                        "ts_get_outside_number"
+                    } else {
+                        "ts_get_checked_cold"
+                    };
                     let guarded = |direct: String, convert: &str| {
                         if guard == "0" && internal_ctx_fast_enabled() {
                             return direct;
@@ -45073,7 +45706,6 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         format!("(({test}) ? {value} : {direct})")
                     };
                     let kind = field_kind(c, field.0, ctx.classes);
-                    let raw = ctx.unboxed.contains(&dst.0) || ctx.int_local.contains(&dst.0) || ctx.int32_use.contains(&dst.0);
                     // (into a boxed local the failing side's value goes as it is: an object literal's undefined)
                     if !raw && kind.integer() {
                         s.push_str(&ctx.set_val(dst.0, &guarded(format!("{}((double){st})", nonnan_boxer()), "")));
@@ -46011,6 +46643,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         method_field.map(|f| f.0),
                         ctx.wksym,
                         ctx.use_pic.get(),
+                        true,
                     );
                     format!("ts_call_method(_mv, _a, _argc)")
                 }
@@ -46041,8 +46674,23 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
             callee,
             recv,
             args,
-            ..
+            receiver,
         } => {
+            if let (CalleeRef::Direct { func }, Some(r), Some(at), false) = (callee, recv, receiver, ctx.receiver_tested.get()) {
+                if let Some((inside, outside)) = outside_call(ctx, func.0, r.0, args, at, dst) {
+                    match ctx.entry_leave.as_deref() {
+                        Some(leave) => { let _ = writeln!(s, "  if (TS_RT_UNLIKELY(!({inside}))) {{ {leave} }}"); }
+                        None => { let _ = writeln!(s, "  if (TS_RT_LIKELY({inside})) {{"); }
+                    }
+                    ctx.receiver_tested.set(true);
+                    emit_inst_dispatch(s, inst, ctx, field_guard_proven);
+                    ctx.receiver_tested.set(false);
+                    if ctx.entry_leave.is_none() {
+                        let _ = writeln!(s, "  }} else {{\n{outside}  }}");
+                    }
+                    return;
+                }
+            }
             let mut argv: Vec<u32> = Vec::new();
             if let Some(r) = recv {
                 argv.push(r.0);
@@ -46067,6 +46715,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 };
                 if let Some((name, setter)) = named {
                     if nullish_receivers_mode() & 2 != 0
+                        && !ctx.receiver_tested.get()
                         && ctx.this_local != Some(r.0)
                         && !ctx.fresh_objects.contains(&r.0)
                         && !ctx.narrowed_obj_fields.contains(&(inst as *const Inst as usize))
@@ -46329,6 +46978,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                         && recv.is_some()
                         && recv_class.0 != u32::MAX
                         && ctx.classes.contains_key(&recv_class.0);
+                    let accessor = recv.as_ref().and_then(|_| accessor_of(recv_class.0, method.0, ctx.classes)).filter(|(_, kind)| (*kind == MethodKind::Setter) == (argv.len() == 2));
                     match (sized_cache, method_field) {
                         (true, Some(mf)) => {
                             let _ = writeln!(s, "    ts_check_method_recv(_a[0], {}u);", mf.0);
@@ -46383,12 +47033,19 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                             method_field.map(|f| f.0),
                             ctx.wksym,
                             ctx.use_pic.get(),
+                            accessor.is_none(),
                         ),
                     }
                     // the site's known callees: the guards and the direct entries, the
                     // runtime's call for any other value (emit_known_callee_guards)
                     let generic = format!("{}(_mv, _a, {})", call_method_fn(), argv.len());
                     match method_field {
+                        // another class's object, or a literal, behind the type: it has a property by the accessor's name
+                        None if accessor.is_some() => match accessor.as_ref() {
+                            Some((name, MethodKind::Setter)) => format!("(TS_RT_LIKELY(ts_is_callable(_mv)) ? {generic} : ts_outside_set(_a[0], {}, _a[1]))", c_string_lit(name)),
+                            Some((name, _)) => format!("(TS_RT_LIKELY(ts_is_callable(_mv)) ? {generic} : ts_outside_get(_a[0], {}))", c_string_lit(name)),
+                            None => generic,
+                        },
                         Some(mf) if recv.is_some() && emit_known_callee_guards(s, ctx, method.0, mf.0, argv, dst, &generic) => String::new(),
                         _ => generic,
                     }
@@ -46649,6 +47306,7 @@ fn emit_inst_dispatch(s: &mut String, inst: &Inst, ctx: &Ctx, field_guard_proven
                 }
             }
         }
+        Inst::BinOp { dst, op, lhs, rhs } if op == "+" && ctx.number_first.contains(&dst.0) => emit_number_first_sum(s, ctx, dst.0, lhs.0, rhs.0),
         Inst::BinOp { dst, op, lhs, rhs } => {
             if let Some(&(l, e)) = ctx.accums.temps.get(&dst.0) {
                 // the append writes the accumulator's buffer; the temporary

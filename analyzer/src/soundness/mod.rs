@@ -36,6 +36,7 @@ mod tests {
             strict_type_optimizations: StrictTypeOptimizations::default(),
             closed_receivers: ClosedReceivers { closed: true, reasons: vec![], count: 0 },
             loose_contents: 0,
+            library_modules: Vec::new(), library_init_locals: Vec::new(), class_types_proved: false,
             freeze_args: None,
             types: vec![],
             fields: vec![
@@ -158,7 +159,7 @@ mod tests {
             callee: CalleeRef::Direct { func: FunctionId(func) },
             recv: recv.map(LocalId),
             args: args.into_iter().map(LocalId).collect(),
-            resolved_sig: None,
+            receiver: None,
         }
     }
 
@@ -231,7 +232,7 @@ mod tests {
                 },
                 recv: Some(LocalId(0)),
                 args: vec![],
-                resolved_sig: None,
+                receiver: None,
             }],
         );
         // f3: ChildEsc_ctor(this=0) { super_esc(this); this.tags = []; }
@@ -1008,14 +1009,14 @@ mod tests {
                         callee: CalleeRef::Direct { func: FunctionId(1) },
                         recv: None,
                         args: vec![LocalId(0)],
-                        resolved_sig: None,
+                        receiver: None,
                     },
                     Inst::Call {
                         dst: Some(LocalId(3)),
                         callee: CalleeRef::Direct { func: FunctionId(1) },
                         recv: None,
                         args: vec![LocalId(1)],
-                        resolved_sig: None,
+                        receiver: None,
                     },
                     // Only publish B's return value (l3), NOT A's (l2)!
                     publish_inst(3),
@@ -1168,7 +1169,7 @@ mod tests {
                     callee: CalleeRef::Direct { func: FunctionId(0) },
                     recv: None,
                     args: vec![LocalId(0)],
-                    resolved_sig: None,
+                    receiver: None,
                 },
                 Inst::Return { src: Some(LocalId(1)) },
             ],
@@ -1211,7 +1212,7 @@ mod tests {
                     callee: CalleeRef::Direct { func: FunctionId(2) },
                     recv: None,
                     args: vec![LocalId(2)],
-                    resolved_sig: None,
+                    receiver: None,
                 },
                 Inst::Return { src: Some(LocalId(3)) },
             ],
@@ -1237,14 +1238,14 @@ mod tests {
                     callee: CalleeRef::Direct { func: FunctionId(1) },
                     recv: None,
                     args: vec![LocalId(0)],
-                    resolved_sig: None,
+                    receiver: None,
                 },
                 Inst::Call {
                     dst: Some(LocalId(5)),
                     callee: CalleeRef::Direct { func: FunctionId(1) },
                     recv: None,
                     args: vec![LocalId(2)],
-                    resolved_sig: None,
+                    receiver: None,
                 },
                 publish_inst(4),
                 // pub_map.set("k", new PubA()); priv_map.set("k", new PrivB());
@@ -1268,14 +1269,14 @@ mod tests {
                     callee: CalleeRef::Direct { func: FunctionId(3) },
                     recv: None,
                     args: vec![LocalId(10), LocalId(12)],
-                    resolved_sig: None,
+                    receiver: None,
                 },
                 Inst::Call {
                     dst: Some(LocalId(14)),
                     callee: CalleeRef::Direct { func: FunctionId(3) },
                     recv: None,
                     args: vec![LocalId(11), LocalId(12)],
-                    resolved_sig: None,
+                    receiver: None,
                 },
                 publish_inst(13),
             ],

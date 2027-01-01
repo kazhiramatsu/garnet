@@ -11,7 +11,7 @@ fn func(id: u32, params: Vec<u32>, nlocals: u32, exported: bool, body: Vec<Inst>
         ret: TypeId(0), locals: (0..nlocals).map(refl).collect(), body, is_exported: exported, param_classes: Default::default(), rest_param: None, is_async: false, is_generator: false, capture_count: 0, takes_this: false, arity: 0, has_prototype: false, debug_name: None, src: None }
 }
 fn prog(fns: Vec<Function>) -> Program {
-    Program { version: 1, strict_type_optimizations: Default::default(), closed_receivers: Default::default(), loose_contents: 0, freeze_args: None, types: vec![], fields: vec![], signatures: vec![], globals: vec![],
+    Program { version: 1, strict_type_optimizations: Default::default(), closed_receivers: Default::default(), loose_contents: 0, library_modules: vec![], library_init_locals: vec![], class_types_proved: false, freeze_args: None, types: vec![], fields: vec![], signatures: vec![], globals: vec![],
         scopes: vec![], bindings: vec![], functions: fns, modules: vec![], function_modules: Default::default(), exports: vec![], site_meta: vec![], classes: vec![], object_proto_methods: vec![], array_proto_methods: vec![], promise_proto_methods: vec![], map_proto_methods: vec![], set_proto_methods: vec![], weak_map_proto_methods: vec![], weak_set_proto_methods: vec![], headers_proto_methods: vec![], function_proto_methods: vec![], string_proto_methods: vec![], regexp_proto_methods: vec![], number_proto_methods: vec![], boolean_proto_methods: vec![], well_known_symbols: vec![] }
 }
 fn st(r: &EscapeResult, site: u32) -> EscapeState {
@@ -23,7 +23,7 @@ fn ck(name: &str, got: EscapeState, want: EscapeState) {
 }
 fn dcall(dst: Option<u32>, f: u32, args: Vec<u32>) -> Inst {
     Inst::Call { dst: dst.map(LocalId), callee: CalleeRef::Direct{func: FunctionId(f)}, recv: None,
-        args: args.into_iter().map(LocalId).collect(), resolved_sig: None }
+        args: args.into_iter().map(LocalId).collect(), receiver: None }
 }
 
 fn main() {
@@ -105,7 +105,7 @@ fn main() {
     // unknown call still conservative.
     let g = func(0, vec![], 1, false, vec![
         AllocObject {dst:LocalId(0), type_id:TypeId(0), site:SiteId(100), class_id: None, proto: None },
-        Call{dst:None, callee:CalleeRef::Unknown, recv:None, args:vec![LocalId(0)], resolved_sig:None},
+        Call{dst:None, callee:CalleeRef::Unknown, recv:None, args:vec![LocalId(0)], receiver:None},
     ]);
     let r = analyze_program(&prog(vec![g]));
     ck("unknown-arg", st(&r,100), GlobalEscape);
@@ -139,7 +139,7 @@ fn main() {
             body:vec![
                 AllocObject {dst:LocalId(1), type_id:TypeId(0), site:SiteId(200), class_id:None, proto:None},
                 Call {dst:None, callee:CalleeRef::Direct{func:FunctionId(0)},
-                    recv:Some(LocalId(1)), args:vec![LocalId(0)], resolved_sig:None},
+                    recv:Some(LocalId(1)), args:vec![LocalId(0)], receiver:None},
                 Copy {dst:LocalId(0), src:LocalId(1)},
             ],
         },

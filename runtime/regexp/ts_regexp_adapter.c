@@ -490,7 +490,10 @@ tsv ts_regexp_adapter_test_tsv(tsv pattern, uint32_t flags, tsv input, rx_native
   ts_gc_unroot(3);
   return ts_bool(m);
 }
+static tsv temp_regexp(tsv pattern, uint32_t flags, rx_native_fn n8, rx_native_fn n16);
+static tsv method_of_other(tsv recv, const char* name, tsv a, tsv b, int n);
 double ts_regexp_adapter_search_tsv(tsv input, tsv pattern, uint32_t flags, rx_native_fn n8, rx_native_fn n16){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_number_coerce(method_of_other(input, "search", temp_regexp(pattern, flags, n8, n16), TS_UNDEFINED, 1));
   ts_gc_root(&input); ts_gc_root(&pattern);
   tsv s = to_str(input); ts_gc_root(&s);
   rx_program* p = compile_pattern(pattern, flags, n8, n16);
@@ -513,6 +516,12 @@ tsv ts_regexp_adapter_exec_tsv(tsv pattern, uint32_t flags, tsv input, rx_native
   return r;
 }
 /* a temporary RegExp object for the object algorithms (match / matchAll / replace / split) */
+/* A String method with a RegExp, resolved by the types, on a receiver that is no string: its own method by the name, or the TypeError
+   that it has none. (String.prototype's functions make their receiver a string before they come here.) */
+static __attribute__((cold, noinline)) tsv method_of_other(tsv recv, const char* name, tsv a, tsv b, int n){
+  tsv args[2] = { a, b };
+  return ts_method_dynamic(recv, name, args, n);
+}
 static tsv temp_regexp(tsv pattern, uint32_t flags, rx_native_fn n8, rx_native_fn n16){
   ts_gc_root(&pattern);
   rx_program* p = compile_pattern(pattern, flags, n8, n16);
@@ -591,6 +600,7 @@ tsv ts_regexp_adapter_object_exec_tsv(tsv re, tsv input){
 }
 /* @@search: lastIndex saved and restored around a match from 0 */
 double ts_regexp_adapter_object_search_tsv(tsv input, tsv re){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return ts_number_coerce(method_of_other(input, "search", re, TS_UNDEFINED, 1));
   require_regexp(re, "RegExp.prototype[Symbol.search]");
   ts_gc_root(&re); ts_gc_root(&input);
   tsv s = to_str(input); ts_gc_root(&s);
@@ -606,6 +616,7 @@ double ts_regexp_adapter_object_search_tsv(tsv input, tsv re){
 }
 /* @@match: one exec, or the array of every match for a global regexp */
 tsv ts_regexp_adapter_object_match_tsv(tsv input, tsv re){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return method_of_other(input, "match", re, TS_UNDEFINED, 1);
   require_regexp(re, "RegExp.prototype[Symbol.match]");
   uint32_t flags = as_re(re)->flags;
   if (!(flags & TSAOT_REGEXP_FLAG_GLOBAL) && ts_is_str(input)) return exec_result(re, input);   /* `path.match(re)`: no roots */
@@ -682,6 +693,7 @@ static void iter_proto_init(void){
   ts_gc_root_static(&g_iter_proto, &g_iter_proto_rooted);
 }
 tsv ts_regexp_adapter_object_match_all_tsv(tsv input, tsv re){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return method_of_other(input, "matchAll", re, TS_UNDEFINED, 1);
   keys_init();
   require_regexp(re, "RegExp.prototype[Symbol.matchAll]");
   if (!(as_re(re)->flags & TSAOT_REGEXP_FLAG_GLOBAL)) ts_throw_type_error_msg("String.prototype.matchAll called with a non-global RegExp argument");
@@ -783,6 +795,7 @@ static tsv call_replacer(tsv s, tsv fn, const int32_t* caps, rx_program* p){
   return rs;
 }
 tsv ts_regexp_adapter_object_replace_tsv(tsv input, tsv re, tsv replacement, int replace_all_method){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return method_of_other(input, replace_all_method ? "replaceAll" : "replace", re, replacement, 2);
   require_regexp(re, "RegExp.prototype[Symbol.replace]");
   uint32_t flags = as_re(re)->flags;
   int global = (flags & TSAOT_REGEXP_FLAG_GLOBAL) != 0;
@@ -824,6 +837,7 @@ tsv ts_regexp_adapter_object_replace_tsv(tsv input, tsv re, tsv replacement, int
    (the scan is unit-wise, so a zero-width match inside a surrogate pair splits it as V8 does:
    "a\ud83d\ude00b".split(/\B/u)); an empty match at the last split end advances by a character. */
 tsv ts_regexp_adapter_object_split_tsv(tsv input, tsv re, tsv limit){
+  if (TS_RT_UNLIKELY(!ts_is_str(input))) return method_of_other(input, "split", re, limit, 2);
   require_regexp(re, "RegExp.prototype[Symbol.split]");
   ts_gc_root(&re); ts_gc_root(&input); ts_gc_root(&limit);
   tsv s = to_str(input); ts_gc_root(&s);

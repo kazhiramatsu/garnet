@@ -311,7 +311,8 @@ undefined is a heap object with a map of its own, so the same check answers; Jav
 first), and their optimizing tiers remove the repeats inside a function and leave the function when one
 fails. What garnet had before was no test at all.
 
-**What is still open** (`tests/open_cases/typed_receivers/`): a value from inside the hierarchy. A sibling's
+**A sibling behind a class type is read by name since Session 382** ("A sibling behind the type" below; the programs are
+`tests/conformance/exhaustive/classes/sibling_*.ts`). What was open until then: a value from inside the hierarchy. A sibling's
 instance stands behind the class's type through a downcast that is wrong for a value, an override's narrower
 parameter, an array's alias typed with the parent. A hint's guard answers for it by name. A parameter's
 access and a resolved call do not: they read the class's layout out of the sibling (a wrong value where the
@@ -323,9 +324,9 @@ over an implementation of a union, `"f" in x` and a type guard's other branch, a
 (2026-12-13): finding these is the soundness checker's work, a project of its own; garnet goes on with its
 optimizations.
 
-`TSAOT_PARAM_CLASS_HINTS=1` measures the plain remedy for parameters (`local_class_map` leaves the
+`TSAOT_PARAM_CLASS_HINTS=1` measured the plain remedy for parameters (`local_class_map` leaves the
 annotations out, so each access takes its own hint): three of the four sibling programs and the undefined one
-then print what V8 prints; tsc-ts runs +2.8% (the compiler project), +2.0% (vue), +1.6% (hono) more
+then printed what V8 prints; tsc-ts runs +2.8% (the compiler project), +2.0% (vue), +1.6% (hono) more
 instructions, +0.7 to +1.0% cycles. More than array fields give back. So the remedy to build is the proof,
 with the test where the proof fails:
 
@@ -338,6 +339,32 @@ with the test where the proof fails:
 3. **A resolved call tests its receiver the same way** where the receiver is a hint and the method's class
    is below the root (`method_on_sibling.ts`), or the method's `this` is no fact.
 4. The object test for a parameter that may be undefined, by a failing side that does not return.
+
+### A sibling behind the type (Session 382)
+
+The plain remedy is the default now, and the resolved call has the test of point 3; `TSAOT_PARAM_CLASS_HINTS=0` takes the annotations'
+word again. (It costs 0.7% of tsc-ts's instructions, and the marks on the siblings' fields 0.3%. The same switch cost +1.6 to +2.8% in Session 373:
+the parameters' class facts of Session 374 and the merging of the guards came in between.)
+
+- **A parameter's class is a hint.** Each access tests the object's class word as an access through any other local does, and one that is no
+  instance is read, stored and called by name.
+- **A call that the receiver's static type resolves** (`Inst::Call.receiver`, set by `devirt.rs`) tests that the receiver's class
+  index lies in the class's interval (`outside_call`), except for `this`, an object made in the function, a class without a parent
+  that nothing else can stand behind, and a private name. Another object's method is found by its name and called as an untyped call is
+  (`ts_outside_call`).
+- **What a sibling answers is not what the method's facts say.** The caller took the result for an integer, a number or an object
+  because the method returns one. `ts_outside_result` holds a sibling's answer to that (`return_fact_level`) and throws a TypeError
+  that names the member where it is something else (V8 goes on with the value): `tests/lying_types/sibling_results.ts`.
+- **A sibling's field is not what the class's field is.** A number field read through the class's type may be missing, a fraction,
+  a getter's answer or a string in the object that is there. `sibling_fields` asks for every class type that another class's object
+  can stand behind what the fields of that name are in those classes: where one has none, the value read can be undefined and is
+  marked so (`docs/absent_numbers_design.md`); where one holds a fraction, the read is no integer. What is left is a value of another
+  kind: `ts_get_outside_number` and `ts_get_outside_integer` throw a TypeError that names the field.
+  `TSAOT_SIBLING_FIELDS=0` leaves the marks out (a measurement: the sibling's missing number is then NaN).
+- **A getter or a setter behind a class type** that a literal or another class can stand behind is the object's own property then
+  (`ts_outside_get`, `ts_outside_set`): it was "value is not a function".
+- **A private element** is trusted only behind a class that no sibling can stand for (`privateReceiverProven`): a sibling has no
+  such element, which is a TypeError.
 
 ## Checking what the compiler trusts: the proof-check build (Session 373)
 
@@ -359,7 +386,7 @@ garnet: proof check: fn_0_head, parameter 0 is typed A and holds an instance of 
 
 What it found on its first day:
 
-- the four sibling programs of `tests/open_cases/typed_receivers/`, each at the function where the wrong
+- the four sibling programs (`classes/sibling_*.ts`), each at the function where the wrong
   value enters (`tests/proof_check_gate.sh` holds it to that);
 - **the `this` of a function with captures**: a class in a function has methods whose first parameters are
   the captured cells, and nine places took the first parameter for `this` (`Counter_ctor, parameter 0 is

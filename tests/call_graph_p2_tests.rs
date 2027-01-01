@@ -8,15 +8,15 @@ use call_graph::{build_call_graph, CallGraph};
 // plus optionally an Unknown call.
 fn fn_calling(id: u32, directs: &[u32], unknown: bool) -> Function {
     let mut body: Vec<Inst> = directs.iter().map(|&g| Inst::Call {
-        dst: None, callee: CalleeRef::Direct { func: FunctionId(g) }, recv: None, args: vec![], resolved_sig: None,
+        dst: None, callee: CalleeRef::Direct { func: FunctionId(g) }, recv: None, args: vec![], receiver: None,
     }).collect();
     if unknown {
-        body.push(Inst::Call { dst: None, callee: CalleeRef::Unknown, recv: None, args: vec![], resolved_sig: None });
+        body.push(Inst::Call { dst: None, callee: CalleeRef::Unknown, recv: None, args: vec![], receiver: None });
     }
     Function { id: FunctionId(id), name: None, params: vec![], ret: TypeId(0), locals: vec![], body, is_exported: false, param_classes: Default::default(), rest_param: None, is_async: false, is_generator: false, capture_count: 0, takes_this: false, arity: 0, has_prototype: false, debug_name: None, src: None }
 }
 fn prog(fns: Vec<Function>) -> Program {
-    Program { version: 1, strict_type_optimizations: Default::default(), closed_receivers: Default::default(), loose_contents: 0, freeze_args: None, types: vec![], fields: vec![], signatures: vec![], globals: vec![],
+    Program { version: 1, strict_type_optimizations: Default::default(), closed_receivers: Default::default(), loose_contents: 0, library_modules: vec![], library_init_locals: vec![], class_types_proved: false, freeze_args: None, types: vec![], fields: vec![], signatures: vec![], globals: vec![],
         scopes: vec![], bindings: vec![], functions: fns, modules: vec![], function_modules: Default::default(), exports: vec![], site_meta: vec![], classes: vec![], object_proto_methods: vec![], array_proto_methods: vec![], promise_proto_methods: vec![], map_proto_methods: vec![], set_proto_methods: vec![], weak_map_proto_methods: vec![], weak_set_proto_methods: vec![], headers_proto_methods: vec![], function_proto_methods: vec![], string_proto_methods: vec![], regexp_proto_methods: vec![], number_proto_methods: vec![], boolean_proto_methods: vec![], well_known_symbols: vec![] }
 }
 // position of the SCC that contains function f, in bottom-up order
