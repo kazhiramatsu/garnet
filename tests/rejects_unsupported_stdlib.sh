@@ -28,27 +28,7 @@ TS
 if node exporter/exporter.js "$tmp/d.ts" "$tmp/d.json" "$tmp/dl.json" 2>/dev/null; then
   echo "[reject-stdlib] FAIL: Object.fromEntries() accepted"; fail=1
 fi
-# RegExp constructors now accept dynamic inputs and throw catchable SyntaxError
-# for invalid flags, and `RegExp` is a value (Session 363). The entry points through
-# globalThis still reject.
-cat > "$tmp/i.ts" <<'TS'
-function main(): void { const R: any = globalThis.RegExp; console.log(typeof R); }
-TS
-if node exporter/exporter.js "$tmp/i.ts" "$tmp/i.json" "$tmp/il.json" 2>/dev/null; then
-  echo "[reject-stdlib] FAIL: globalThis.RegExp value accepted"; fail=1
-fi
-cat > "$tmp/j.ts" <<'TS'
-function main(): void { const r: any = globalThis.RegExp("b"); console.log(r); }
-TS
-if node exporter/exporter.js "$tmp/j.ts" "$tmp/j.json" "$tmp/jl.json" 2>/dev/null; then
-  echo "[reject-stdlib] FAIL: globalThis.RegExp(...) accepted"; fail=1
-fi
-cat > "$tmp/k.ts" <<'TS'
-function main(): void { const R: any = globalThis["RegExp"]; console.log(typeof R); }
-TS
-if node exporter/exporter.js "$tmp/k.ts" "$tmp/k.json" "$tmp/kl.json" 2>/dev/null; then
-  echo "[reject-stdlib] FAIL: globalThis[\"RegExp\"] value accepted"; fail=1
-fi
+# (RegExp is a value, through globalThis too: conformance stdlib/constructor_of_builtins.ts.)
 cat > "$tmp/p.ts" <<'TS'
 function main(): void { const r = /ab+/; console.log("abb".replaceAll(r, "x")); }
 TS

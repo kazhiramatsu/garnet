@@ -4,10 +4,7 @@ cd "$(dirname "$0")/.."
 cp -r /home/claude/exporter/node_modules exporter/ 2>/dev/null || true
 tmp=$(mktemp -d); fail=0
 chk(){ echo "$2" > "$tmp/t.ts"; if node exporter/exporter.js "$tmp/t.ts" "$tmp/t.json" "$tmp/tl.json" 2>/dev/null; then echo "[reject-syntax] FAIL: $1 accepted"; fail=1; fi; }
-# multi-level labeled break/continue is now supported (conformance_fixes §44),
-# EXCEPT: multi-level labeled jumps inside explicit try/finally remain rejected
-# until both the plain and coroutine emitters support the same completion scopes.
-chk "multi-level break inside try/finally" 'function main(): void { let r=""; outer: for(let i=0;i<3;i++){ for(let j=0;j<3;j++){ try{ if(j===1) break outer; }finally{ r+="f"; } } } console.log(r); }'
+# (A labeled jump out of a try with a finally is supported: conformance statements/finally_and_labels.ts.)
 chk "self-referential class extends" 'class C extends C {} function main(): void { console.log(1); } main();'
 chk "mutually-cyclic class extends" 'class A extends B {} class B extends A {} function main(): void { console.log(1); } main();'
 # A base that is not a class declaration (a mixin call, a class-valued binding)
@@ -96,5 +93,5 @@ chk_untyped "a for head name redeclared by var" 'for (let x of []) { var x; }'
 chk_untyped "a rest not last in a for..in head" 'var x, y; for ([...x, y] in {}) ;'
 acc_untyped "var redeclaring an identifier catch parameter" 'try {} catch (e) { var e; } console.log(1);'
 acc_untyped "a spread in a default of a pattern" 'var x, a = [1]; [x = [...a, 2]] = []; console.log(x);'
-[ $fail -eq 0 ] && echo "[reject-syntax] PASS: finally-crossing-label / import-linkage / TDZ / number-method-value rejected"
+[ $fail -eq 0 ] && echo "[reject-syntax] PASS: cyclic extends / import-linkage / TDZ / number-method-value rejected"
 exit $fail
