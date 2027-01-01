@@ -443,6 +443,10 @@ export class ClassExtractor {
   private shadowStatic(id: number, name: string, how: string): void {
     for (let c: number | undefined = id; c !== undefined; c = this.classes[c].parentId) if (this.staticMethods(c).has(name)) { this.shadow(id, `static ${name}`, how); return; }
   }
+  /** The class's own prototype is another (`Object.setPrototypeOf(C, X)`): the statics it inherits are not its parent's. */
+  private relinkStatics(id: number, how: string): void {
+    for (let c: number | undefined = id; c !== undefined; c = this.classes[c].parentId) for (const name of this.staticMethods(c)) this.shadow(id, `static ${name}`, how);
+  }
   staticShadowed(id: number, name: string): boolean { return this.memberShadowed(id, `static ${name}`); }
   private staticNames = new Map<number, Set<string>>();
   private staticMethods(id: number): Set<string> {
@@ -777,6 +781,7 @@ export class ClassExtractor {
           } else {
             const t = this.checker.getTypeAtLocation(this.writeReceiver(lhs.expression));
             const id = classOfType(t), made = this.classValue(t);
+            if (made !== undefined && lhs.name.text === "__proto__") this.relinkStatics(made, "a store to __proto__");
             if (made !== undefined) this.shadowStatic(made, lhs.name.text, "a store");   // (a static field says nothing of the instances)
             else if (id === undefined) {
               if (this.maybeFunction(n.right)) this.shadowBehind(t, lhs.name.text, "a store through another type");
@@ -810,7 +815,7 @@ export class ClassExtractor {
 
       // Object.setPrototypeOf / defineProperty / defineProperties
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
-          ts.isIdentifier(n.expression.expression) && n.expression.expression.text === "Object") {
+          ts.isIdentifier(n.expression.expression) && (n.expression.expression.text === "Object" || n.expression.expression.text === "Reflect")) {
         const meth = n.expression.name.text;
         if ((meth === "setPrototypeOf" || meth === "defineProperty" || meth === "defineProperties") && !givesTag(n)) {
           const tgt = n.arguments[0] ? this.unwrap(n.arguments[0]) : undefined;
@@ -819,6 +824,7 @@ export class ClassExtractor {
             const id = classOfType(t), key = n.arguments[1], made = this.classValue(t);
             const defined = key === undefined || meth === "setPrototypeOf" ? [] : meth === "defineProperties" ? this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(key)).map((p) => p.name) : ts.isStringLiteralLike(key) ? [key.text] : [];
             if (made !== undefined) for (const name of defined) this.shadowStatic(made, name, `Object.${meth}`);
+            if (made !== undefined && meth === "setPrototypeOf") this.relinkStatics(made, "setPrototypeOf");
             if (id !== undefined) this.markUnstable(id, `Object.${meth}`);
             else for (const name of defined) this.shadowBehind(t, name, `Object.${meth}`);
             if (ts.isPropertyAccessExpression(tgt) && tgt.name.text === "prototype" && ts.isIdentifier(this.unwrap(tgt.expression))) {

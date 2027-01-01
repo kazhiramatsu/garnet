@@ -8842,7 +8842,7 @@ class Exporter {
       // name has no getter (a setter alone, a method), which an instance behind the type may have: a read by name
       const gClass = this.classOfExpr(node.expression);
       if (gClass !== undefined && this.hasGetter(gClass, node.name.text) && !this.getterShadowedBelow(gClass, node.name.text) &&
-          !this.ownPropertyDefinedBelow(gClass) && !this.classExtractor.memberShadowed(gClass, node.name.text) && this.accessorProven(node, gClass)) {
+          !this.classExtractor.memberShadowed(gClass, node.name.text) && this.accessorProven(node, gClass)) {
         const recv = this.lowerExpr(ctx, node.expression);
         const dst = this.newLocal(ctx, this.refKindOf(node));
         ctx.body.push({
@@ -9422,7 +9422,10 @@ class Exporter {
           if (parent === undefined && this.extendsBuiltinError(ctx.currentClass) && ctx.thisLocal !== undefined) {
             this.emitErrorSuperInit(ctx, ctx.currentClass, ctx.thisLocal, argLs);
           } else if (parent !== undefined && ctx.thisLocal !== undefined) {
-            this.emitImplicitConstruction(ctx, parent, ctx.thisLocal, argLs);
+            // (the parent's own initializers see `this` bound: `class C { a = 1; b = this.a; }` under an explicit super())
+            const [before, bound] = [ctx.thisBeforeSuper, ctx.superBound];
+            [ctx.thisBeforeSuper, ctx.superBound] = [false, undefined];
+            try { this.emitImplicitConstruction(ctx, parent, ctx.thisLocal, argLs); } finally { [ctx.thisBeforeSuper, ctx.superBound] = [before, bound]; }
           }
           this.superReturned(ctx);
           const u = this.newLocal(ctx, "reference");
@@ -18304,7 +18307,10 @@ class Exporter {
   /** Is the class's accessor the one that is read or stored through: no prototype it is found on changes? In a program that comes with proofs: does the object have the accessor that its type tells of? If that is open it may have
    *  something else by that name, or nothing, and the property is read or stored by name. */
   private accessorProven(e: ts.PropertyAccessExpression, cls: number, how = ""): boolean {
-    return !this.classExtractor.changedPrototypes.has(cls) && (!this.typeProofs || this.typeProofs.receiver(e.expression, `.${e.name.text}${how}`));
+    if (this.classExtractor.changedPrototypes.has(cls) || this.ownPropertyDefinedBelow(cls)) return false;
+    // (an Error's constructor gives the instance these for its own: an accessor of the class is behind them)
+    if (this.overErrorProperty(cls, e.name.text)) return false;
+    return (!this.typeProofs || this.typeProofs.receiver(e.expression, `.${e.name.text}${how}`));
   }
   /** Is `recv` known to carry the member, so an access needs no test? A receiver typed as a class that extends none is,
    *  and one that the proofs the program comes with tell of; `this` in the class's own code too, unless the program has foreign

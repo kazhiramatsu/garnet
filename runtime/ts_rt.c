@@ -27229,7 +27229,14 @@ tsv ts_method_lookup_sized(tsv recv, ts_key fkey, ts_key mkey, ts_prop_ic* field
 /* The cache hit alone (the out-of-line read probes it first): the entry is filled only for a class
    with no struct field of the key, so a non-relinked instance of the class without own dynamic
    properties reads the holder's slot. */
-static int sized_inherited_cached(ts_object* o, ts_key key, tsv* out){
+__attribute__((noinline)) static tsv accessor_read(tsv receiver, tsv value){
+  ts_accessor* ac = (ts_accessor*)ts_ptr(value);
+  if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
+  if (ac->g_this){ tsv a0 = receiver; return ts_call(ac->getter, &a0, 1); }
+  return ts_call(ac->getter, NULL, 0);
+}
+/* (`raw`: an accessor as it stands in the slot; else its getter's answer) */
+static inline int sized_inherited_slot(ts_object* o, ts_key key, tsv* out, int raw){
   uint32_t w = ts_obj_cls(o);
   if (TS_RT_UNLIKELY(w == 0u) || TS_RT_UNLIKELY(w & TS_CLS_RELINKED) || TS_RT_UNLIKELY(w == TS_CLS_PROTO)) return 0;
   const ts_method_cache_entry* e = &g_method_cache[((w * 0x9E3779B1u) ^ prop_key_hash(key)) & (TS_METHOD_CACHE_SIZE - 1u)];
@@ -27237,21 +27244,23 @@ static int sized_inherited_cached(ts_object* o, ts_key key, tsv* out){
     ts_object* h = (ts_object*)ts_ptr(e->holder);
     if (ts_shape_word(h) == e->shape){
       tsv v = *ts_obj_slot_ptr(h, e->slot);
-      if (!is_accessor(v)){ *out = v; return 1; }
+      *out = TS_RT_UNLIKELY(is_accessor(v)) && !raw ? accessor_read(ts_obj(o), v) : v;
+      return 1;
     }
   }
   return 0;
 }
+static int sized_inherited_cached(ts_object* o, ts_key key, tsv* out){ return sized_inherited_slot(o, key, out, 0); }
 static int sized_inherited_get(ts_object* o, ts_key key, tsv receiver, tsv* out){
   uint32_t w = ts_obj_cls(o);
   if (!ts_obj_is_sized(o) || w == 0u || (w & TS_CLS_RELINKED) || w == TS_CLS_PROTO) return 0;
-  if (sized_inherited_cached(o, key, out)) return 1;
+  if (sized_inherited_slot(o, key, out, 1)){ if (is_accessor(*out)) *out = accessor_read(receiver, *out); return 1; }
   ts_method_cache_entry* e = &g_method_cache[((w * 0x9E3779B1u) ^ prop_key_hash(key)) & (TS_METHOD_CACHE_SIZE - 1u)];
   for (ts_object* p = ts_next_proto(o); p; p = ts_next_proto(p)){
     if (chain_link_exotic(p) || p->h.kind == TS_KIND_FUNC) return lookup_prop_chain(receiver, p, key, out);
     ts_pref q = prop_find(p, key);
     if (pref_ok(q)){
-      if (!pref_is_accessor(q) && ts_obj_shape_id(p) != TS_SHAPE_NONE && ts_hdr_gen(&p->h) == TS_GEN_OLD && g_class_relink_epoch != TS_RELINK_EPOCH_EXHAUSTED){
+      if (ts_obj_shape_id(p) != TS_SHAPE_NONE && ts_hdr_gen(&p->h) == TS_GEN_OLD && g_class_relink_epoch != TS_RELINK_EPOCH_EXHAUSTED){
         e->cls = w; e->key = key; e->shape = ts_shape_word(p); e->slot = q.i; e->holder = ts_obj(p); e->epoch = g_class_relink_epoch;
       }
       *out = prop_ic_read(receiver, q);
@@ -27660,11 +27669,7 @@ static tsv ts_prop_ic_struct_read(ts_object* o, const ts_prop_location* e){
 }
 static tsv prop_ic_read(tsv receiver, ts_pref p){
   tsv value = pref_val(p);
-  if (!pref_is_accessor(p)) return value;
-  ts_accessor* ac = (ts_accessor*)ts_ptr(value);
-  if (!ts_is_func(ac->getter)) return TS_UNDEFINED;
-  if (ac->g_this){ tsv a0 = receiver; return ts_call(ac->getter, &a0, 1); }
-  return ts_call(ac->getter, NULL, 0);
+  return pref_is_accessor(p) ? accessor_read(receiver, value) : value;
 }
 /* absent-property cache (defined with the addition cache below) */
 typedef struct ts_prop_absent_entry ts_prop_absent_entry;
@@ -27752,7 +27757,7 @@ __attribute__((noinline)) static tsv ts_get_pic_primitive(tsv obj, ts_key key, t
 __attribute__((noinline)) static tsv ts_get_pic_sized(tsv obj, ts_key key, ts_prop_ic* ic){
   ts_object* o = (ts_object*)ts_obj_ptr(obj);
   tsv v;
-  if (sized_inherited_cached(o, key, &v) && (!ts_obj_has_ext(o) || !pref_ok(prop_find(o, key)))) return v;
+  if ((!ts_obj_has_ext(o) || !pref_ok(prop_find(o, key))) && sized_inherited_cached(o, key, &v)) return v;
   if (sized_absent_cached(o, key)){ RT_STAT_INC(absent_site_hits); return TS_UNDEFINED; }
   /* a megamorphic site (many classes at one access): the field straight from the registry's
      cache, past the slow path's probes (docs/pic_sized_inline_design.md, "The megamorphic site") */
@@ -28452,6 +28457,12 @@ void ts_set_pic(tsv obj, ts_key key, tsv val, ts_prop_ic* ic){
         struct_field_set(o, off, numeric, val, key);
         /* (a field with a fact is not cached: the site's inline store would not check the value) */
         if (!(g_fact_fields && fact_level_of(o, key))) prop_ic_fill_struct(ic, o, key, off, numeric);
+        return;
+      }
+      /* an accessor of the instance's class, which a read has put into the (class, key) cache */
+      tsv inh;
+      if (ts_obj_is_sized(o) && (!ts_obj_has_ext(o) || !pref_ok(prop_find(o, key))) && sized_inherited_slot(o, key, &inh, 1) && is_accessor(inh)){
+        invoke_setter((ts_accessor*)ts_ptr(inh), obj, key, val);
         return;
       }
       uint32_t len_before = obj_map(o)->len, shape_before = ts_shape_word(o);
