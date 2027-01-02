@@ -1,8 +1,9 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { toWireProgram } = require("../exporter/wire_program.js");
+const { wireText } = require("../exporter/wire_program.js");
+const toWireProgram = (prog) => JSON.parse(wireText(prog));
 
-for (const text of ["", "ascii", "\0é漢", "😀", "\ud800", "\udfff", "a\ud800z", "\ud800\ud800", "\udc00\ud800"]) {
+for (const text of ["", "ascii", "\\ud800", "\0é漢", "😀", "\ud800", "\udfff", "a\ud800z", "\ud800\ud800", "\udc00\ud800"]) {
   const malformed = !text.isWellFormed();
   const units = Array.from({ length: text.length }, (_, i) => text.charCodeAt(i));
   const input = {
@@ -13,7 +14,9 @@ for (const text of ["", "ascii", "\0é漢", "😀", "\ud800", "\udfff", "a\ud800
     ] }],
   };
   const original = JSON.stringify(input);
-  const output = toWireProgram(input);
+  const raw = wireText(input);
+  if (malformed) assert.ok(!raw.includes("\\ud"), "wire JSON must not contain unpaired surrogate escapes");
+  const output = JSON.parse(raw);
   assert.deepEqual(output.fields[0], malformed
     ? { id: 0, nameUnits: units, declaringType: 7 }
     : { id: 0, name: text, declaringType: 7 });

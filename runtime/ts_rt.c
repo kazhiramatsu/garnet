@@ -24513,7 +24513,7 @@ static tsv ta_g_tag(tsv* a, int n){
   const char* name = g_ta_name[ta_ptr(a[0])->elem];
   return ts_new_string(name, (uint32_t)strlen(name));
 }
-static void ta_getter(tsv p, ts_key key, const char* name, ts_code fn){
+__attribute__((noinline)) static void ta_getter(tsv p, ts_key key, const char* name, ts_code fn){
   tsv f = ts_make_fn_t(fn, NULL, 0, 1); ts_gc_root(&f);
   ts_set_fn_meta(f, 0, name);
   ts_define_accessor_attr(p, key, f, TS_UNDEFINED, 1, 0, 0, 1);
@@ -24640,7 +24640,7 @@ static tsv ta_m_to_locale_string(tsv* a, int n){
   ts_gc_unroot(2);
   return out;
 }
-static void ta_proto_method(tsv proto, const char* name, ts_code fn, uint32_t arity){
+__attribute__((noinline)) static void ta_proto_method(tsv proto, const char* name, ts_code fn, uint32_t arity){
   tsv fv = ts_make_fn_t(fn, NULL, 0, 1); ts_gc_root(&fv);
   ts_set_fn_meta(fv, arity, name);
   ts_define_data(proto, ts_intern_field(name, (uint32_t)strlen(name)), fv, 0, 1, 1);
@@ -24756,13 +24756,13 @@ static const ts_code g_ta_ctor_call[TS_TA_COUNT] = { ta_ctor_call_0, ta_ctor_cal
 static tsv ab_ctor_call_0(tsv* a, int n){ if (!ts_native_new_take()) ta_requires_new("ArrayBuffer"); return ts_new_array_buffer_options(n ? a[0] : TS_UNDEFINED, n > 1 ? a[1] : TS_UNDEFINED, 0); }
 static tsv ab_ctor_call_1(tsv* a, int n){ if (!ts_native_new_take()) ta_requires_new("SharedArrayBuffer"); return ts_new_array_buffer_options(n ? a[0] : TS_UNDEFINED, n > 1 ? a[1] : TS_UNDEFINED, 1); }
 static tsv ab_static_is_view(tsv* a, int n){ return ts_bool(n > 0 && ts_array_buffer_is_view(a[0])); }
-static void ta_static_fn(tsv obj, const char* name, ts_code fn, uint32_t arity){
+__attribute__((noinline)) static void ta_static_fn(tsv obj, const char* name, ts_code fn, uint32_t arity){
   tsv fv = ts_make_fn_t(fn, NULL, 0, 0); ts_gc_root(&fv);
   ts_set_fn_meta(fv, arity, name);
   ts_define_data(obj, ts_intern_field(name, (uint32_t)strlen(name)), fv, 0, 1, 1);
   ts_gc_unroot(1);
 }
-static tsv ta_ctor_value(const char* name, ts_code call, uint32_t arity, tsv proto){
+__attribute__((noinline)) static tsv ta_ctor_value(const char* name, ts_code call, uint32_t arity, tsv proto){
   ts_gc_root(&proto);
   tsv f = ts_make_fn_t(call, NULL, 0, 0); ts_gc_root(&f);
   ts_set_fn_meta(f, arity, name);
