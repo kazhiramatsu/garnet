@@ -17365,8 +17365,8 @@ checker since 2026-12-13, and then for every place a NaN can come from, and for 
   unlikely test leads straight to its return): turned off, macOS programs are 4 to 6% smaller and a little faster.
 - **Build speed and exporter memory**: custom per-thread size-class allocator (`analyzer/src/heap.rs`), multiplicative hashing for analysis
   maps, incremental `FactReaders` for array/typed-array fixed points, and single-pass exporter checks cut `tsc-ts` analysis from 844 G to
-  444 G instructions and export from 483 G to 426 G (total build ~335 s). Stopping `looseContents()` from re-expanding recursive generic
-  symbols on the ancestor chain cut `hono_app` export from 128 G / 3.45 GB (OOM on macOS) to 53.4 G / 648 MB.
+  444 G instructions and export to 446 G (measured with `--predictable --predictable-gc-schedule` for cross-VM repeatability; total build ~212–335 s).
+  Stopping `looseContents()` from re-expanding recursive generic symbols on the ancestor chain cut `hono_app` export from 128 G / 3.45 GB (OOM on macOS) to 59.5 G / 700 MB.
 - **The KPIs say which function it was** (`docs/kpi.md`, "Which function"; Kaz asked for it): each size, instruction count, and build stage
   is kept by function in `benchmarks/kpi/linux-arm64.functions.tsv`, and the job's summary names what made the difference.
 - **tsc-ts compiled by others** (`docs/aot_compare.md`; Kaz asked for it): garnet (1.27 s / 5.60 G / 251 MB / 37.1 MB), garnet plain entry
@@ -17383,8 +17383,8 @@ checker since 2026-12-13, and then for every place a NaN can come from, and for 
 | `tsc.instructions` | 5.515 G | 5.603 G | +1.59% | runtime checks for values that do not match their number/class types |
 | `tsc.size` | 31.78 MB | 32.88 MB | +3.48% | checked-number and sibling-receiver checks |
 | `tsc.memory` | 250.1 MB | 250.7 MB | +0.22% | unchanged within noise |
-| `build.tsc.export` / `analyze` | — | 426 G / 444 G | new baseline | analyze down from 844 G (5.70 GB peak RSS with custom allocator) |
-| `build.hono_app.export` | — | 53.4 G / 648 MB | new baseline | down from 128 G / 3.45 GB |
+| `build.tsc.export` / `analyze` | — | 446 G / 444 G | new baseline | analyze down from 844 G (5.70 GB peak RSS with custom allocator); export counted with `--predictable --predictable-gc-schedule` |
+| `build.hono_app.export` | — | 59.5 G / 700 MB | new baseline | down from 128 G / 3.45 GB |
 
 - **What misled**: the freeze analysis takes an instruction that it does not know for a call of anything; a builtin that is pure is said to be pure in
   five lists (`is_pure_primitive_builtin`, four in `emit_c.rs`).
