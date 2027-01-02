@@ -24,4 +24,13 @@ has a row that says where it stopped.
 
 ## Results
 
-RESULTS
+Measured on GitHub `ubuntu-24.04-arm` (4 Arm cores, 11 rounds in turns, median, 2027-01-02):
+
+| | version | build | its memory | program | `--version` | check | its CPU | its memory | instructions | right |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Node (JIT) | v25.2.1 | 7.0 s | 784 MB | 12.1 MB | 336.7 ms | 7.82 s | 12.61 s | 531 MB | 53.55 G | yes |
+| garnet | `fee1465912` | 333.0 s | 5,698 MB | 37.1 MB | 7.7 ms | 1.27 s | 1.26 s | 251 MB | 5.60 G | yes |
+| garnet, the program's own entry | `fee1465912` | 319.8 s | 5,699 MB | 37.0 MB | 7.4 ms | 1.47 s | 1.47 s | 271 MB | 6.00 G | yes |
+| Bun, `bun compile` | 1.5.0 | 3.3 s | 389 MB | 100.1 MB | 9.0 ms | 2.44 s | 2.59 s | 323 MB | 11.90 G | yes |
+| Bun, `bun build --compile --bytecode` (JIT) | 1.5.0 | 1.2 s | 219 MB | 158.1 MB | 18.8 ms | 6.60 s | 11.91 s | 559 MB | 48.75 G | yes |
+| Perry | perry 0.5.1665 | 421.3 s | 5,027 MB | - MB | - ms | - s | - s | - MB | - G | does not build: `getFlowTypeInConstructor`: `perry-codegen: enum member __perry_xmod_1_SymbolFlags.Class not found in enums table` |

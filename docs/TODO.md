@@ -17318,3 +17318,76 @@ Of the 45 kernels compared only `property_pic_kernel` is behind Node there. tsc-
 - `scripts/fuzz/run.sh absent`: random programs of such values.
 - The README is written for somebody who has not seen garnet; the measurements of type checking are in
   `docs/typecheck_benchmark.md`.
+
+## Session 382 (2027-01-01 to 2027-01-02): values that are not what their type says, JSON, events, build speed, and per-function KPIs (branch `linux-ci`)
+
+What Session 381 left, and the last silent rows of the README's "known differences": a value behind a type that does not hold is
+now read as V8 reads it, or is a TypeError that names it. Kaz asked for it (2027-01-01), the siblings too, which had been left to the soundness
+checker since 2026-12-13, and then for every place a NaN can come from, and for every bug found to be a fixture.
+
+- **An `any` in a number** (`docs/absent_numbers_design.md`, "What an `any` gives"). `n + 1` with `n: number` that holds `"5"` is
+  `"51"`. The marks of Session 381 have levels. In a program of more than 2,000 functions the value is tested where it enters a
+  number's place: following it through tsc-ts was +36% instructions, then +12.8% after the unknown keys were narrowed. Array indices
+  marked `ANYTHING` lower through dynamic property access (`arr["0"]`, `arr["length"]`, `arr[null]`), and call-signature parameters
+  of functions handed to `any` or `Function` are checked as well.
+- **A sibling's object behind a class type** (`docs/receiver_proofs_design.md`, "A sibling behind the type"): parameters and the
+  receivers of resolved calls are tested; such an object's fields, getters and methods are found by name. The nine programs of
+  `tests/open_cases/typed_receivers` are fixtures now (`classes/sibling_*.ts`).
+- **Three tables against Node**, each of which found what the fixtures and the random programs had not:
+  1. `scripts/fuzz/nan_table.py`: source x carrier x use of a number that is none (526,000 cases; `linux-nan` runs a twentieth;
+     a fresh-seed check of 2,048 single cases and 120 random `lies`/`absent` programs passed with 0 diffs).
+  2. Every function of the library over values of every kind (5,016 cells, kept as fixtures).
+  3. `scripts/fuzz/nan_routes.py`: one program for one way by which something else gets among numbers (628 programs, 22,381
+     answers). The first table had passed while 46 of 81 such ways gave NaN. **A fact about the whole program has to be tested with
+     one way in a program, and the test has to be seen to fail with the fact switched off** (the design doc, "Checking it").
+- **What was silently wrong, older than this work, and is mended** (each has a fixture):
+  - `if (b)` with a boolean that holds `1` or `"false"`; `a + +b` compiled as `a - b` where `a` can be a text; a string's methods, `length` of
+    something that is no string or array; a symbol in a template;
+  - `super.v` after the program changed the parent's accessor; a static given to a parent class at run time, and a built-in parent's
+    static, through a subclass; `next` and `return` that a program puts on a generator object itself; a method behind a property that is no function;
+    an own property standing before its class's accessor;
+  - a `for..of` that throws did not close an iterator of no known type; a rest parameter typed `number[]` or default/index parameter
+    that gets a string or `null`, directly or through `any`/`Function`;
+  - **every `node:` import of a project with `@types/node` was a ReferenceError at run time** (TypeScript resolves it to the package's
+    `declare module`, which wins over `paths`);
+  - `JSON.stringify` could write invalid JSON (a lone surrogate in a name), and the shortcut of a JSON read that stays in its function had
+    rules of its own (17 digits, prototypes, the order of integer keys, `toJSON`);
+  - `Reflect.set` ignored its receiver and threw for a frozen instance; `Date.parse` refused or misread texts; the message of a TypeError
+    ran getters of the program; on x64 the new JSON reader misread a code unit above 0x7fff (a movemask of data that is no mask);
+    `next` of `matchAll`'s iterator on another value said "done"; `import A = N.X` local aliases of namespace members;
+  - `EventTarget`, `Event`, `CustomEvent`, `AbortSignal` events (`addEventListener`, `onabort`, `AbortSignal.any`), `process`
+    `uncaughtException`/`unhandledRejection`/`uncaughtExceptionMonitor`/`rejectionHandled` listeners, and `err.stack` as an own accessor.
+    Moving the entry module's `setjmp` out of `main` into `ts_run_entry` recovered the 1-2 instructions/iteration lost in inlined loops.
+- **JSON rewritten** (`docs/json_design.md`): of 26 kernels two are behind Node by more than a tenth; the first version was up to nine times slower.
+- **A property site's cache** chose its entry among neighbouring bits of the layouts' numbers, and for half of all sets of four
+  layouts no two such bits tell them apart: two more properties on the global object cost `property_pic_kernel` 12.7%.
+- **Apple clang 21 compiled about 200 hot functions of the runtime for size** (its hot-cold splitting takes a whole function for cold when one
+  unlikely test leads straight to its return): turned off, macOS programs are 4 to 6% smaller and a little faster.
+- **Build speed and exporter memory**: custom per-thread size-class allocator (`analyzer/src/heap.rs`), multiplicative hashing for analysis
+  maps, incremental `FactReaders` for array/typed-array fixed points, and single-pass exporter checks cut `tsc-ts` analysis from 844 G to
+  444 G instructions and export from 483 G to 426 G (total build ~335 s). Stopping `looseContents()` from re-expanding recursive generic
+  symbols on the ancestor chain cut `hono_app` export from 128 G / 3.45 GB (OOM on macOS) to 53.4 G / 648 MB.
+- **The KPIs say which function it was** (`docs/kpi.md`, "Which function"; Kaz asked for it): each size, instruction count, and build stage
+  is kept by function in `benchmarks/kpi/linux-arm64.functions.tsv`, and the job's summary names what made the difference.
+- **tsc-ts compiled by others** (`docs/aot_compare.md`; Kaz asked for it): garnet (1.27 s / 5.60 G / 251 MB / 37.1 MB), garnet plain entry
+  (1.47 s / 6.00 G / 271 MB), Bun `bun compile` 1.5.0 (2.44 s / 11.90 G / 323 MB / 100.1 MB), Bun JIT (6.60 s / 48.75 G / 559 MB),
+  Node 25.2.1 (7.82 s / 53.55 G / 531 MB), and Perry 0.5.1665 (fails to build in `getFlowTypeInConstructor`).
+- **What it costs** (`ubuntu-24.04-arm`, vs `main` `dc7f32b`):
+
+| metric | `main` | here | change | reason |
+|---|---:|---:|---:|---|
+| `lies.silent` | 7 programs | 0 programs | -7 | all silent wrong-type cases eliminated |
+| `bench.all` (102 programs) | 1.0000 | 0.9947 | -0.53% | better overall; all loop kernels at or below baseline |
+| `hello.instructions` | 1.671 M | 1.615 M | -3.32% | less startup work |
+| `hello.size` | 1.38 MB | 1.47 MB | +6.41% | JSON rewrite, Date.parse, Reflect/Proxy, Error own `stack`, event-loop uncaught/rejection hooks (`ta_protos_init` helpers marked `noinline` recovered 12 KB) |
+| `tsc.instructions` | 5.515 G | 5.603 G | +1.59% | runtime checks for values that do not match their number/class types |
+| `tsc.size` | 31.78 MB | 32.88 MB | +3.48% | checked-number and sibling-receiver checks |
+| `tsc.memory` | 250.1 MB | 250.7 MB | +0.22% | unchanged within noise |
+| `build.tsc.export` / `analyze` | — | 426 G / 444 G | new baseline | analyze down from 844 G (5.70 GB peak RSS with custom allocator) |
+| `build.hono_app.export` | — | 53.4 G / 648 MB | new baseline | down from 128 G / 3.45 GB |
+
+- **What misled**: the freeze analysis takes an instruction that it does not know for a call of anything; a builtin that is pure is said to be pure in
+  five lists (`is_pure_primitive_builtin`, four in `emit_c.rs`).
+- **Left**: messages that quote the source (`o.m.toFixed is not a function`: garnet says `toFixed`); `RegExp.prototype.compile`;
+  an array's hole with an element on `Array.prototype` behind a typed read; `if (o)` with a `0n` behind an object's type;
+  optimizing `PublishGraph::resolve_guarded_dispatches` (largest remaining share of tsc-ts analysis time).
