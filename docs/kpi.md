@@ -59,8 +59,8 @@ For each: instructions, which are judged; the largest resident size, judged; the
 has neighbours. What goes from one stage to the next is judged by its bytes: the IR (`build.*.ir`) and the C (`build.*.c`). A change that
 makes the analyzer write 3% more C is seen there, in the same run as the slower `compile` and `link` that come of it.
 
-Node runs the exporter with one thread and fixed seeds (`--single-threaded --hash-seed=1 --random-seed=1`) when it is counted: its
-instructions repeat to 0.03% then, to 0.3% otherwise. The build of a user is not changed by this.
+Node runs the exporter in predictable mode with a fixed GC schedule and fixed seeds (`--predictable --predictable-gc-schedule --hash-seed=1 --random-seed=1`) when it is counted: its
+instructions and memory repeat across runners of different speeds. The build of a user is not changed by this.
 
 The phases inside the exporter and the analyzer (`TSAOT_PHASE_TIMINGS=1`) are in the job's log with their milliseconds.
 

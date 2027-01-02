@@ -113,7 +113,7 @@ kpi_base() {
   python3 scripts/kpi_functions.py beyond "$W/hello.instructions.functions" "$W"/bench.*.functions >> "$FUNCTIONS"
   # and what building it takes, as anybody's program is built: the time of every small change to a small program
   # (Node keeps the code of the exporter and of TypeScript, by its own options: a user's second build is what is counted)
-  node --single-threaded --hash-seed=1 --random-seed=1 exporter/exporter.js "$W/hello.ts" "$W/warm.json" "$W/warm.labels.json" > /dev/null 2>&1
+  node --predictable --predictable-gc-schedule --hash-seed=1 --random-seed=1 exporter/exporter.js "$W/hello.ts" "$W/warm.json" "$W/warm.labels.json" > /dev/null 2>&1
   TSAOT_STAGES="$W/hello.stages" TSAOT_STAGES_FUNCTIONS=1 ./garnet --pgo off -o "$W/hello.driver.c" "$W/hello.ts" > "$W/hello.build" 2>&1 || { tail -5 "$W/hello.build"; exit 1; }
   build_rows hello "$W/hello.stages"
   # the programs whose types lie: V8's output, a loud refusal, or another value and no word

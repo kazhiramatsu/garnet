@@ -17,7 +17,7 @@ tsaot_stage() {
   local name="$1" t="$TSAOT_STAGES" n e every status=0; shift
   mkdir -p "$t"
   local run=("$@")
-  if [[ "$name" == export && "$1" == node ]]; then run=(node --single-threaded --hash-seed=1 --random-seed=1 "${@:2}"); fi
+  if [[ "$name" == export && "$1" == node ]]; then run=(node --predictable --predictable-gc-schedule --hash-seed=1 --random-seed=1 "${@:2}"); fi
   perf stat -x, -e instructions:u -o "$t/$name.stat" /usr/bin/time -f '%e %M' -o "$t/$name.time" "${run[@]}" || status=$?
   [[ "$status" == 0 ]] || return "$status"
   n="$(awk -F, '/instructions/{print $1}' "$t/$name.stat")"
@@ -26,7 +26,7 @@ tsaot_stage() {
     case "$name" in
       export)
         e="$(tail -1 "$t/$name.time")"; e="${e%%.*}"; every=$((e * 25)); (( every > 100 )) || every=100
-        node --single-threaded --hash-seed=1 --random-seed=1 --cpu-prof --cpu-prof-interval "$every" --cpu-prof-dir="$t" --cpu-prof-name=export.cpuprofile "${@:2}" > /dev/null 2>&1 || return ;;
+        node --predictable --predictable-gc-schedule --hash-seed=1 --random-seed=1 --cpu-prof --cpu-prof-interval "$every" --cpu-prof-dir="$t" --cpu-prof-name=export.cpuprofile "${@:2}" > /dev/null 2>&1 || return ;;
       analyze)
         every=$((n / 200000 | 1)); (( every > 10007 )) || every=10007
         perf record -q -e instructions:u -c "$every" -o "$t/analyze.perf" "$@" > /dev/null 2>&1 || return ;;
