@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::call_graph::build_call_graph;
 use crate::escape_ir::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum FieldKey {
     Named(FieldId),
     Elem,
@@ -33,7 +33,7 @@ enum FieldKey {
     Capture(BindingId),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Obj {
     Site(SiteId),
     Param(LocalId),
@@ -88,24 +88,67 @@ pub fn phantoms_enabled() -> bool {
     })
 }
 
-fn union_into(dst: &mut BTreeSet<Obj>, src: &BTreeSet<Obj>) -> bool {
-    let before = dst.len();
-    dst.extend(src.iter().copied());
-    dst.len() != before
+#[derive(Default, Clone)]
+struct ObjBits(Vec<u64>);
+
+impl ObjBits {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let w = (id >> 6) as usize;
+        let bit = 1u64 << (id & 63);
+        if w >= self.0.len() {
+            self.0.resize(w + 1, 0);
+            self.0[w] = bit;
+            return true;
+        }
+        let prev = self.0[w];
+        if (prev & bit) != 0 {
+            false
+        } else {
+            self.0[w] = prev | bit;
+            true
+        }
+    }
+    #[inline]
+    fn union_from(&mut self, src: &ObjBits) -> bool {
+        if src.0.is_empty() {
+            return false;
+        }
+        if src.0.len() > self.0.len() {
+            self.0.resize(src.0.len(), 0);
+        }
+        let mut changed = false;
+        for (dw, &sw) in self.0.iter_mut().zip(src.0.iter()) {
+            let next = *dw | sw;
+            if next != *dw {
+                *dw = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+    #[inline]
+    fn collect_ids(&self, out: &mut Vec<u32>) {
+        out.clear();
+        for (wi, &word) in self.0.iter().enumerate() {
+            let mut w = word;
+            let base = (wi as u32) << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros();
+                out.push(base + tz);
+                w &= w - 1;
+            }
+        }
+    }
 }
 
 impl Solver {
     fn pt_clone(&self, r: Ref) -> BTreeSet<Obj> {
         self.pt.get(&r).cloned().unwrap_or_default()
-    }
-    /// The contents of a parameter's field (one or more loads deep): a store
-    /// into them is a global escape of the value. Keeping the store path in the
-    /// summary (`ParamField` bases) made the recursion nests' hub summaries
-    /// accumulate twelve thousand entries and a solve take minutes; the
-    /// precision only told ArgEscape from GlobalEscape, which the emitter does
-    /// not distinguish (no caller arena).
-    fn captured_contents(&self, o: Obj) -> bool {
-        phantoms_enabled() && matches!(o, Obj::ParamField(_, _) | Obj::ParamDeep(_, _))
     }
     /// The least sets that satisfy the constraints. Every constraint only adds, so their order does not matter to the
     /// result; the sweeps go through those whose inputs changed since they were last looked at (`seen`, `changed_at`).
@@ -114,10 +157,13 @@ impl Solver {
             Copy(usize, usize),
             Load(usize, usize, usize),
             Store(usize, usize, usize),
-            StoreObj(Obj, usize, usize),
-            StoreLit(usize, usize, Obj),
+            StoreObj(u32, usize, usize),
+            StoreLit(usize, usize, u32),
         }
         let (mut refs, mut keys) = (vec![Ref::Global], vec![FieldKey::Dynamic]);
+        for &(_, fk) in self.field.keys() {
+            keys.push(fk);
+        }
         for c in cs {
             match *c {
                 C::Addr(r, _) => refs.push(r),
@@ -126,7 +172,7 @@ impl Solver {
                 C::Store(b, f, s) => { refs.extend([b, s]); keys.push(f) }
                 C::StoreObj(_, f, s) => { refs.push(s); keys.push(f) }
                 C::StoreLit(b, f, _) => { refs.push(b); keys.push(f) }
-                C::AddrField(..) => {}
+                C::AddrField(_, f, _) => keys.push(f),
             }
         }
         refs.sort_unstable();
@@ -136,25 +182,88 @@ impl Solver {
         let at = |r: Ref| refs.binary_search(&r).unwrap();
         let key = |f: FieldKey| keys.binary_search(&f).unwrap();
         let (global, dynamic) = (at(Ref::Global), key(FieldKey::Dynamic));
-        let mut pt: Vec<BTreeSet<Obj>> = refs.iter().map(|r| self.pt.remove(r).unwrap_or_default()).collect();
+        let phantoms = phantoms_enabled();
+
+        let mut obj_to_id: crate::fast_hash::HashMap<Obj, u32> = crate::fast_hash::HashMap::default();
+        let mut objs: Vec<Obj> = Vec::new();
+        let mut is_captured: Vec<bool> = Vec::new();
+        let intern = |o: Obj,
+                          obj_to_id: &mut crate::fast_hash::HashMap<Obj, u32>,
+                          objs: &mut Vec<Obj>,
+                          is_captured: &mut Vec<bool>|
+         -> u32 {
+            if let Some(&id) = obj_to_id.get(&o) {
+                return id;
+            }
+            let id = objs.len() as u32;
+            obj_to_id.insert(o, id);
+            objs.push(o);
+            is_captured.push(phantoms && matches!(o, Obj::ParamField(_, _) | Obj::ParamDeep(_, _)));
+            id
+        };
+
+        let mut pt: Vec<ObjBits> = refs
+            .iter()
+            .map(|r| {
+                let mut bits = ObjBits::default();
+                if let Some(set) = self.pt.remove(r) {
+                    for o in set {
+                        let id = intern(o, &mut obj_to_id, &mut objs, &mut is_captured);
+                        bits.insert(id);
+                    }
+                }
+                bits
+            })
+            .collect();
+        let mut field_by_key: Vec<crate::fast_hash::HashMap<u32, ObjBits>> =
+            (0..keys.len()).map(|_| crate::fast_hash::HashMap::default()).collect();
+        for ((bo, fk), vals) in std::mem::take(&mut self.field) {
+            let bid = intern(bo, &mut obj_to_id, &mut objs, &mut is_captured);
+            let k = key(fk);
+            let entry = field_by_key[k].entry(bid).or_default();
+            for v in vals {
+                let vid = intern(v, &mut obj_to_id, &mut objs, &mut is_captured);
+                entry.insert(vid);
+            }
+        }
         let mut todo: Vec<(D, u32)> = Vec::with_capacity(cs.len());
         for c in cs {
             let d = match *c {
-                C::Addr(r, o) => { pt[at(r)].insert(o); continue }
-                C::AddrField(b, f, v) => { self.field.entry((b, f)).or_default().insert(v); continue }
+                C::Addr(r, o) => {
+                    let oid = intern(o, &mut obj_to_id, &mut objs, &mut is_captured);
+                    pt[at(r)].insert(oid);
+                    continue;
+                }
+                C::AddrField(b, f, v) => {
+                    let bid = intern(b, &mut obj_to_id, &mut objs, &mut is_captured);
+                    let vid = intern(v, &mut obj_to_id, &mut objs, &mut is_captured);
+                    field_by_key[key(f)].entry(bid).or_default().insert(vid);
+                    continue;
+                }
                 C::Copy(d, s) => if d == s { continue } else { D::Copy(at(d), at(s)) },
                 C::Load(d, b, f) => D::Load(at(d), at(b), key(f)),
                 C::Store(b, f, s) => D::Store(at(b), key(f), at(s)),
-                C::StoreObj(o, f, s) => D::StoreObj(o, key(f), at(s)),
-                C::StoreLit(b, f, v) => D::StoreLit(at(b), key(f), v),
+                C::StoreObj(o, f, s) => {
+                    let oid = intern(o, &mut obj_to_id, &mut objs, &mut is_captured);
+                    D::StoreObj(oid, key(f), at(s))
+                }
+                C::StoreLit(b, f, v) => {
+                    let vid = intern(v, &mut obj_to_id, &mut objs, &mut is_captured);
+                    D::StoreLit(at(b), key(f), vid)
+                }
             };
             todo.push((d, 0));
         }
-        let phantoms = phantoms_enabled();
+        let ext_id = if phantoms {
+            Some(intern(Obj::External, &mut obj_to_id, &mut objs, &mut is_captured))
+        } else {
+            None
+        };
         // when a set, or what any object holds under a key, last grew; 0: it was empty and is
         let mut clock: u32 = 1;
         let mut pt_at: Vec<u32> = pt.iter().map(|s| u32::from(!s.is_empty())).collect();
         let mut key_at: Vec<u32> = vec![1; keys.len()];
+        let mut scratch_ids: Vec<u32> = Vec::new();
         loop {
             let before = clock;
             for (c, seen) in &mut todo {
@@ -176,62 +285,100 @@ impl Solver {
                 };
                 match *c {
                     D::Copy(d, s) => {
-                        let from = std::mem::take(&mut pt[s]);
-                        grew(&mut pt_at[d], union_into(&mut pt[d], &from));
-                        pt[s] = from;
+                        let grown = if d < s {
+                            let (left, right) = pt.split_at_mut(s);
+                            left[d].union_from(&right[0])
+                        } else {
+                            let (left, right) = pt.split_at_mut(d);
+                            right[0].union_from(&left[s])
+                        };
+                        grew(&mut pt_at[d], grown);
                     }
                     D::Load(d, b, k) => {
                         let f = keys[k];
-                        let mut acc = BTreeSet::new();
-                        for o in &pt[b] {
-                            match *o {
+                        pt[b].collect_ids(&mut scratch_ids);
+                        let dst = &mut pt[d];
+                        let mut changed = false;
+                        for &oid in &scratch_ids {
+                            match objs[oid as usize] {
                                 // Phantom param-field: loading a field of a parameter
                                 // object yields its caller-provided contents node.
                                 Obj::Param(p) => {
-                                    acc.insert(Obj::ParamField(p, f));
+                                    let pid = intern(Obj::ParamField(p, f), &mut obj_to_id, &mut objs, &mut is_captured);
+                                    changed |= dst.insert(pid);
                                 }
                                 // Two or more loads deep: one node per (parameter, first field).
                                 Obj::ParamField(p, f0) | Obj::ParamDeep(p, f0) if phantoms => {
-                                    acc.insert(Obj::ParamDeep(p, f0));
+                                    let pid = intern(Obj::ParamDeep(p, f0), &mut obj_to_id, &mut objs, &mut is_captured);
+                                    changed |= dst.insert(pid);
                                 }
                                 // The contents of an external object are external.
                                 Obj::External if phantoms => {
-                                    acc.insert(Obj::External);
+                                    changed |= dst.insert(ext_id.unwrap());
                                 }
                                 _ => {}
                             }
-                            if let Some(s) = self.field.get(&(*o, f)) {
-                                acc.extend(s.iter().copied());
+                            if let Some(s) = field_by_key[k].get(&oid) {
+                                changed |= dst.union_from(s);
                             }
                             // A dynamic store (`o[k] = v`) is recorded under Dynamic;
                             // any load may read it back.
-                            if phantoms && f != FieldKey::Dynamic {
-                                if let Some(s) = self.field.get(&(*o, FieldKey::Dynamic)) {
-                                    acc.extend(s.iter().copied());
+                            if phantoms && k != dynamic {
+                                if let Some(s) = field_by_key[dynamic].get(&oid) {
+                                    changed |= dst.union_from(s);
                                 }
                             }
                         }
-                        grew(&mut pt_at[d], union_into(&mut pt[d], &acc));
+                        grew(&mut pt_at[d], changed);
                     }
                     D::Store(b, k, s) => {
-                        let (bases, from) = (pt[b].clone(), pt[s].clone());
-                        for o in &bases {
-                            if self.captured_contents(*o) {
-                                grew(&mut pt_at[global], union_into(&mut pt[global], &from));
-                            } else {
-                                grew(&mut key_at[k], union_into(self.field.entry((*o, keys[k])).or_default(), &from));
+                        pt[b].collect_ids(&mut scratch_ids);
+                        let mut to_global = false;
+                        let mut fld_changed = false;
+                        {
+                            let src = &pt[s];
+                            let fk_map = &mut field_by_key[k];
+                            for &oid in &scratch_ids {
+                                if is_captured[oid as usize] {
+                                    to_global = true;
+                                } else {
+                                    fld_changed |= fk_map.entry(oid).or_default().union_from(src);
+                                }
                             }
                         }
-                    }
-                    D::StoreObj(o, k, s) => grew(&mut key_at[k], union_into(self.field.entry((o, keys[k])).or_default(), &pt[s])),
-                    D::StoreLit(b, k, v) => {
-                        let bases = pt[b].clone();
-                        for o in &bases {
-                            if self.captured_contents(*o) {
-                                grew(&mut pt_at[global], pt[global].insert(v));
+                        grew(&mut key_at[k], fld_changed);
+                        if to_global && s != global {
+                            let grown = if global < s {
+                                let (left, right) = pt.split_at_mut(s);
+                                left[global].union_from(&right[0])
                             } else {
-                                grew(&mut key_at[k], self.field.entry((*o, keys[k])).or_default().insert(v));
+                                let (left, right) = pt.split_at_mut(global);
+                                right[0].union_from(&left[s])
+                            };
+                            grew(&mut pt_at[global], grown);
+                        }
+                    }
+                    D::StoreObj(oid, k, s) => {
+                        let grown = field_by_key[k].entry(oid).or_default().union_from(&pt[s]);
+                        grew(&mut key_at[k], grown);
+                    }
+                    D::StoreLit(b, k, vid) => {
+                        pt[b].collect_ids(&mut scratch_ids);
+                        let mut to_global = false;
+                        let mut fld_changed = false;
+                        {
+                            let fk_map = &mut field_by_key[k];
+                            for &oid in &scratch_ids {
+                                if is_captured[oid as usize] {
+                                    to_global = true;
+                                } else {
+                                    fld_changed |= fk_map.entry(oid).or_default().insert(vid);
+                                }
                             }
+                        }
+                        grew(&mut key_at[k], fld_changed);
+                        if to_global {
+                            grew(&mut pt_at[global], pt[global].insert(vid));
                         }
                     }
                 }
@@ -240,7 +387,23 @@ impl Solver {
                 break;
             }
         }
-        self.pt.extend(refs.into_iter().zip(pt).filter(|(_, s)| !s.is_empty()));
+        for (r, bits) in refs.into_iter().zip(pt) {
+            if !bits.is_empty() {
+                bits.collect_ids(&mut scratch_ids);
+                let set: BTreeSet<Obj> = scratch_ids.iter().map(|&id| objs[id as usize]).collect();
+                self.pt.insert(r, set);
+            }
+        }
+        for (k, map) in field_by_key.into_iter().enumerate() {
+            let fk = keys[k];
+            for (bid, bits) in map {
+                if !bits.is_empty() {
+                    bits.collect_ids(&mut scratch_ids);
+                    let set: BTreeSet<Obj> = scratch_ids.iter().map(|&id| objs[id as usize]).collect();
+                    self.field.insert((objs[bid as usize], fk), set);
+                }
+            }
+        }
     }
     /// The objects stored into any field of `o`. Fields are ordered by owner,
     /// then FieldKey: visit only this owner's adjacency list instead of

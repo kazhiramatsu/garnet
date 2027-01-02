@@ -3088,6 +3088,12 @@ impl PublishGraph {
         }
         let num_objs = obj_class.len();
         let bit_words = (num_objs + 63) / 64;
+        let num_chunks = (num_objs + 511) >> 9;
+        assert!(num_chunks < u16::MAX as usize);
+        #[inline]
+        fn pack_pair(a: u32, b: u32) -> u64 {
+            ((a as u64) << 32) | (b as u64)
+        }
 
         let mut all_lp_nodes: Vec<(u32, u32)> = Vec::new();
         for u in 0..n {
@@ -3642,58 +3648,202 @@ impl PublishGraph {
         }
         let total_init = next_relay as usize;
 
-        // 3. Hybrid sparse/dense `ObjSet` for fast Andersen propagation.
+        // 3. Hybrid sparse/paged `ObjSet` for fast Andersen propagation.
+        //    Small sets (<= 16 elements) use an unsorted inline cache-line Vec (no memmove).
+        //    Large sets store only non-empty 512-bit (64-byte) chunks indexed by a small slot
+        //    array and a summary bitmap so empty chunks (86% of dense words in tsc-ts) take
+        //    no memory and are skipped in one instruction during unions and scans.
+        #[derive(Clone)]
+        struct PagedBits {
+            present: Vec<u64>,
+            slot: Box<[u16]>,
+            chunks: Vec<[u64; 8]>,
+        }
+        impl PagedBits {
+            #[inline]
+            fn new(num_chunks: usize) -> Self {
+                Self {
+                    present: vec![0u64; (num_chunks + 63) >> 6],
+                    slot: vec![u16::MAX; num_chunks].into_boxed_slice(),
+                    chunks: Vec::new(),
+                }
+            }
+            #[inline]
+            fn insert(&mut self, id: u32) -> bool {
+                let ci = (id >> 9) as usize;
+                let w = ((id >> 6) & 7) as usize;
+                let mask = 1u64 << (id & 63);
+                let s = self.slot[ci];
+                if s != u16::MAX {
+                    let entry = &mut self.chunks[s as usize][w];
+                    if (*entry & mask) != 0 {
+                        return false;
+                    }
+                    *entry |= mask;
+                    true
+                } else {
+                    let ns = self.chunks.len() as u16;
+                    self.slot[ci] = ns;
+                    self.present[ci >> 6] |= 1u64 << (ci & 63);
+                    let mut blk = [0u64; 8];
+                    blk[w] = mask;
+                    self.chunks.push(blk);
+                    true
+                }
+            }
+            #[inline]
+            fn contains(&self, id: u32) -> bool {
+                let s = self.slot[(id >> 9) as usize];
+                if s == u16::MAX {
+                    false
+                } else {
+                    (self.chunks[s as usize][((id >> 6) & 7) as usize] & (1u64 << (id & 63))) != 0
+                }
+            }
+            #[inline]
+            fn for_each(&self, mut f: impl FnMut(u32)) {
+                for (pi, &pw) in self.present.iter().enumerate() {
+                    let mut p = pw;
+                    let cbase = pi << 6;
+                    while p != 0 {
+                        let ctz = p.trailing_zeros() as usize;
+                        let ci = cbase + ctz;
+                        p &= p - 1;
+                        let blk = &self.chunks[self.slot[ci] as usize];
+                        let bit_base = (ci as u32) << 9;
+                        for (wi, &word) in blk.iter().enumerate() {
+                            let mut w = word;
+                            let base = bit_base + ((wi as u32) << 6);
+                            while w != 0 {
+                                let tz = w.trailing_zeros();
+                                f(base + tz);
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                }
+            }
+            #[inline]
+            fn extend_from_sparse_into(&mut self, sparse: &[(usize, u64)], out_new: &mut Vec<u32>) {
+                for &(wi, sw) in sparse {
+                    let ci = wi >> 3;
+                    let w = wi & 7;
+                    let s = self.slot[ci];
+                    if s != u16::MAX {
+                        let dw = &mut self.chunks[s as usize][w];
+                        let mut diff = sw & !*dw;
+                        if diff != 0 {
+                            *dw |= diff;
+                            let base = (wi as u32) << 6;
+                            while diff != 0 {
+                                let tz = diff.trailing_zeros();
+                                out_new.push(base + tz);
+                                diff &= diff - 1;
+                            }
+                        }
+                    } else {
+                        let ns = self.chunks.len() as u16;
+                        self.slot[ci] = ns;
+                        self.present[ci >> 6] |= 1u64 << (ci & 63);
+                        let mut blk = [0u64; 8];
+                        blk[w] = sw;
+                        self.chunks.push(blk);
+                        let mut diff = sw;
+                        let base = (wi as u32) << 6;
+                        while diff != 0 {
+                            let tz = diff.trailing_zeros();
+                            out_new.push(base + tz);
+                            diff &= diff - 1;
+                        }
+                    }
+                }
+            }
+            #[inline]
+            fn union_from(&mut self, src: &PagedBits, out_new: &mut Vec<u32>) {
+                for (pi, &pw) in src.present.iter().enumerate() {
+                    let mut p = pw;
+                    let cbase = pi << 6;
+                    while p != 0 {
+                        let ctz = p.trailing_zeros() as usize;
+                        let ci = cbase + ctz;
+                        p &= p - 1;
+                        let sc = &src.chunks[src.slot[ci] as usize];
+                        let bit_base = (ci as u32) << 9;
+                        let ds = self.slot[ci];
+                        if ds != u16::MAX {
+                            let dc = &mut self.chunks[ds as usize];
+                            for wi in 0..8 {
+                                let mut diff = sc[wi] & !dc[wi];
+                                if diff != 0 {
+                                    dc[wi] |= diff;
+                                    let base = bit_base + ((wi as u32) << 6);
+                                    while diff != 0 {
+                                        let tz = diff.trailing_zeros();
+                                        out_new.push(base + tz);
+                                        diff &= diff - 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            let ns = self.chunks.len() as u16;
+                            self.slot[ci] = ns;
+                            self.present[ci >> 6] |= 1u64 << (ci & 63);
+                            self.chunks.push(*sc);
+                            for wi in 0..8 {
+                                let mut diff = sc[wi];
+                                if diff != 0 {
+                                    let base = bit_base + ((wi as u32) << 6);
+                                    while diff != 0 {
+                                        let tz = diff.trailing_zeros();
+                                        out_new.push(base + tz);
+                                        diff &= diff - 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         #[derive(Clone)]
         enum ObjSet {
             Empty,
             Small(Vec<u32>),
-            Large(Vec<u64>),
+            Large(Box<PagedBits>),
         }
         impl ObjSet {
             #[inline]
-            fn insert(&mut self, id: u32, words: usize) -> bool {
+            fn insert(&mut self, id: u32, num_chunks: usize) -> bool {
                 match self {
                     ObjSet::Empty => {
                         *self = ObjSet::Small(vec![id]);
                         true
                     }
-                    ObjSet::Small(v) => match v.binary_search(&id) {
-                        Ok(_) => false,
-                        Err(pos) => {
-                            if v.len() < 64 {
-                                v.insert(pos, id);
-                            } else {
-                                let mut bits = vec![0u64; words];
-                                for &x in v.iter() {
-                                    bits[(x >> 6) as usize] |= 1u64 << (x & 63);
-                                }
-                                bits[(id >> 6) as usize] |= 1u64 << (id & 63);
-                                *self = ObjSet::Large(bits);
-                            }
-                            true
+                    ObjSet::Small(v) => {
+                        if v.contains(&id) {
+                            return false;
                         }
-                    },
-                    ObjSet::Large(bits) => {
-                        let w = (id >> 6) as usize;
-                        let mask = 1u64 << (id & 63);
-                        if (bits[w] & mask) != 0 {
-                            false
+                        if v.len() < 16 {
+                            v.push(id);
                         } else {
-                            bits[w] |= mask;
-                            true
+                            let mut pb = Box::new(PagedBits::new(num_chunks));
+                            for &x in v.iter() {
+                                pb.insert(x);
+                            }
+                            pb.insert(id);
+                            *self = ObjSet::Large(pb);
                         }
+                        true
                     }
+                    ObjSet::Large(pb) => pb.insert(id),
                 }
             }
             #[inline]
             fn contains(&self, id: u32) -> bool {
                 match self {
                     ObjSet::Empty => false,
-                    ObjSet::Small(v) => v.binary_search(&id).is_ok(),
-                    ObjSet::Large(bits) => {
-                        let w = (id >> 6) as usize;
-                        (bits[w] & (1u64 << (id & 63))) != 0
-                    }
+                    ObjSet::Small(v) => v.contains(&id),
+                    ObjSet::Large(pb) => pb.contains(id),
                 }
             }
             #[inline]
@@ -3705,102 +3855,62 @@ impl PublishGraph {
                             f(x);
                         }
                     }
-                    ObjSet::Large(bits) => {
-                        for (wi, &word) in bits.iter().enumerate() {
-                            let mut w = word;
-                            let base = (wi as u32) << 6;
-                            while w != 0 {
-                                let tz = w.trailing_zeros();
-                                f(base + tz);
-                                w &= w - 1;
-                            }
-                        }
-                    }
+                    ObjSet::Large(pb) => pb.for_each(f),
                 }
             }
             #[inline]
             fn extend_from_sparse(
                 &mut self,
                 sparse: &[(usize, u64)],
-                words: usize,
+                num_chunks: usize,
                 out_new: &mut Vec<u32>,
             ) -> bool {
                 let before = out_new.len();
                 match self {
                     ObjSet::Empty => {
-                        let mut bits = vec![0u64; words];
-                        for &(wi, sw) in sparse {
-                            bits[wi] = sw;
-                            let mut diff = sw;
-                            let base = (wi as u32) << 6;
-                            while diff != 0 {
-                                let tz = diff.trailing_zeros();
-                                out_new.push(base + tz);
-                                diff &= diff - 1;
-                            }
-                        }
-                        *self = ObjSet::Large(bits);
+                        let mut pb = Box::new(PagedBits::new(num_chunks));
+                        pb.extend_from_sparse_into(sparse, out_new);
+                        *self = ObjSet::Large(pb);
                     }
                     ObjSet::Small(v) => {
-                        let mut bits = vec![0u64; words];
+                        let mut pb = Box::new(PagedBits::new(num_chunks));
                         for &x in v.iter() {
-                            bits[(x >> 6) as usize] |= 1u64 << (x & 63);
+                            pb.insert(x);
                         }
-                        for &(wi, sw) in sparse {
-                            let mut diff = sw & !bits[wi];
-                            if diff != 0 {
-                                bits[wi] |= diff;
-                                let base = (wi as u32) << 6;
-                                while diff != 0 {
-                                    let tz = diff.trailing_zeros();
-                                    out_new.push(base + tz);
-                                    diff &= diff - 1;
-                                }
-                            }
-                        }
-                        *self = ObjSet::Large(bits);
+                        pb.extend_from_sparse_into(sparse, out_new);
+                        *self = ObjSet::Large(pb);
                     }
                     ObjSet::Large(db) => {
-                        for &(wi, sw) in sparse {
-                            let mut diff = sw & !db[wi];
-                            if diff != 0 {
-                                db[wi] |= diff;
-                                let base = (wi as u32) << 6;
-                                while diff != 0 {
-                                    let tz = diff.trailing_zeros();
-                                    out_new.push(base + tz);
-                                    diff &= diff - 1;
-                                }
-                            }
-                        }
+                        db.extend_from_sparse_into(sparse, out_new);
                     }
                 }
                 out_new.len() > before
             }
             #[inline]
-            fn extend_into(&self, dst: &mut ObjSet, words: usize, out_new: &mut Vec<u32>) {
+            fn extend_into(&self, dst: &mut ObjSet, num_chunks: usize, out_new: &mut Vec<u32>) {
                 match (self, &mut *dst) {
                     (ObjSet::Empty, _) => {}
-                    (ObjSet::Large(sb), ObjSet::Large(db)) => {
-                        for (wi, (&sw, dw)) in sb.iter().zip(db.iter_mut()).enumerate() {
-                            let mut diff = sw & !*dw;
-                            if diff != 0 {
-                                *dw |= diff;
-                                let base = (wi as u32) << 6;
-                                while diff != 0 {
-                                    let tz = diff.trailing_zeros();
-                                    out_new.push(base + tz);
-                                    diff &= diff - 1;
-                                }
-                            }
-                        }
+                    (ObjSet::Large(sb), ObjSet::Empty) => {
+                        sb.for_each(|id| out_new.push(id));
+                        *dst = ObjSet::Large(sb.clone());
                     }
-                    _ => {
-                        self.for_each(|id| {
-                            if dst.insert(id, words) {
+                    (ObjSet::Large(sb), ObjSet::Small(dv)) => {
+                        let mut pb = Box::new(PagedBits::new(num_chunks));
+                        for &x in dv.iter() {
+                            pb.insert(x);
+                        }
+                        pb.union_from(sb, out_new);
+                        *dst = ObjSet::Large(pb);
+                    }
+                    (ObjSet::Large(sb), ObjSet::Large(db)) => {
+                        db.union_from(sb, out_new);
+                    }
+                    (ObjSet::Small(sv), _) => {
+                        for &id in sv {
+                            if dst.insert(id, num_chunks) {
                                 out_new.push(id);
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -3816,13 +3926,13 @@ impl PublishGraph {
         let mut delta: Vec<Vec<u32>> = vec![Vec::new(); total_init];
         let mut in_queue: Vec<bool> = vec![false; total_init];
         let mut edge_fwd: Vec<Vec<u32>> = vec![Vec::new(); total_init];
-        let mut edge_seen: HashSet<(u32, u32)> = HashSet::with_capacity_and_hasher(n * 2, Default::default());
+        let mut edge_seen: HashSet<u64> = HashSet::with_capacity_and_hasher(n * 2, Default::default());
         let mut q: VecDeque<u32> = VecDeque::new();
 
         // Pre-populate initial value-flow edges `self.fwd`, `dyn_prop(o) -> elem(o)`, and `elem(o) -> all_fields(o)`.
         for u in 0..n {
             for &dst in &self.fwd[u] {
-                if u as u32 != dst && edge_seen.insert((u as u32, dst)) {
+                if u as u32 != dst && edge_seen.insert(pack_pair(u as u32, dst)) {
                     edge_fwd[u].push(dst);
                 }
             }
@@ -3831,15 +3941,15 @@ impl PublishGraph {
             let dn = (dyn_prop_base + oid) as u32;
             let en = (elem_base + oid) as u32;
             let af = (all_fields_base + oid) as u32;
-            edge_seen.insert((dn, en));
+            edge_seen.insert(pack_pair(dn, en));
             edge_fwd[dn as usize].push(en);
-            edge_seen.insert((en, af));
+            edge_seen.insert(pack_pair(en, af));
             edge_fwd[en as usize].push(af);
         }
 
         // Per-object lazy field table, lazy elem/dyn-prop writer tracking, and dynamic prototypes.
-        let mut field_node_map: HashMap<(u32, u32), u32> = HashMap::default();
-        let mut waiting_fld_loads: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
+        let mut field_node_map: HashMap<u64, u32> = HashMap::default();
+        let mut waiting_fld_loads: HashMap<u64, Vec<u32>> = HashMap::default();
         let mut obj_lf_nodes: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
         let mut obj_guarded_nodes: Vec<Vec<u32>> = vec![Vec::new(); num_objs];
         let mut obj_fields: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_objs]; // oid -> [(field, fnode)]
@@ -3912,7 +4022,7 @@ impl PublishGraph {
                     edge_fwd.push(Vec::new());
                     for k in i..j {
                         let d = lfr[k].1;
-                        if edge_seen.insert((hub, d)) {
+                        if edge_seen.insert(pack_pair(hub, d)) {
                             edge_fwd[hub as usize].push(d);
                         }
                     }
@@ -4196,7 +4306,7 @@ impl PublishGraph {
             ($node:expr, $oid:expr) => {{
                 let nu = $node as usize;
                 let oo = $oid;
-                if pts[nu].insert(oo, bit_words) {
+                if pts[nu].insert(oo, num_chunks) {
                     delta[nu].push(oo);
                     if !in_queue[nu] {
                         in_queue[nu] = true;
@@ -4239,7 +4349,7 @@ impl PublishGraph {
                 let s = $src;
                 let d = $dst;
                 let allow_tag: bool = $allow_tag;
-                if s != d && edge_seen.insert((s, d)) {
+                if s != d && edge_seen.insert(pack_pair(s, d)) {
                     edge_fwd[s as usize].push(d);
                     if has_tag_filters {
                         if !allow_tag {
@@ -4252,10 +4362,10 @@ impl PublishGraph {
                     let mut newly = Vec::new();
                     if s < d {
                         let (left, right) = pts.split_at_mut(d as usize);
-                        left[s as usize].extend_into(&mut right[0], bit_words, &mut newly);
+                        left[s as usize].extend_into(&mut right[0], num_chunks, &mut newly);
                     } else {
                         let (left, right) = pts.split_at_mut(s as usize);
-                        right[0].extend_into(&mut left[d as usize], bit_words, &mut newly);
+                        right[0].extend_into(&mut left[d as usize], num_chunks, &mut newly);
                     }
                     if !newly.is_empty() {
                         let du = d as usize;
@@ -4281,7 +4391,8 @@ impl PublishGraph {
             ($oid:expr, $field:expr) => {{
                 let co = $oid;
                 let cf = $field;
-                if let Some(&fnode) = field_node_map.get(&(co, cf)) {
+                let fkey = pack_pair(co, cf);
+                if let Some(&fnode) = field_node_map.get(&fkey) {
                     fnode
                 } else {
                     let fnode = pts.len() as u32;
@@ -4295,7 +4406,7 @@ impl PublishGraph {
                         tag_extra_fwd.push(Vec::new());
                         fnode_info.push((co, cf));
                     }
-                    field_node_map.insert((co, cf), fnode);
+                    field_node_map.insert(fkey, fnode);
                     obj_fields[co as usize].push((cf, fnode));
                     add_sub_edge!(fnode, (all_fields_base + co as usize) as u32);
                     if numeric_fields.contains(&cf)
@@ -4303,7 +4414,7 @@ impl PublishGraph {
                     {
                         add_sub_edge!(fnode, (elem_base + co as usize) as u32);
                     }
-                    if let Some(dsts) = waiting_fld_loads.remove(&(co, cf)) {
+                    if let Some(dsts) = waiting_fld_loads.remove(&fkey) {
                         for dst in dsts {
                             add_sub_edge!(fnode, dst);
                         }
@@ -4371,28 +4482,60 @@ impl PublishGraph {
             }};
         }
 
-        // Helper: collect all prototype-chain objects starting from `oid` (including `oid`).
+        // Stack-allocated prototype chain (zero heap allocations on the 95%+ single-element path).
+        struct ProtoChain {
+            buf: [u32; 32],
+            len: usize,
+        }
+        impl std::ops::Deref for ProtoChain {
+            type Target = [u32];
+            #[inline]
+            fn deref(&self) -> &[u32] {
+                &self.buf[..self.len]
+            }
+        }
+        impl<'a> IntoIterator for &'a ProtoChain {
+            type Item = &'a u32;
+            type IntoIter = std::slice::Iter<'a, u32>;
+            #[inline]
+            fn into_iter(self) -> Self::IntoIter {
+                self.buf[..self.len].iter()
+            }
+        }
         let collect_proto_chain = |start: u32,
                                    obj_proto_link: &[Option<u32>],
                                    site_protos: &[Vec<u32>]|
-         -> Vec<u32> {
-            let mut chain = vec![start];
+         -> ProtoChain {
+            let mut buf = [0u32; 32];
+            buf[0] = start;
+            if obj_proto_link[start as usize].is_none() && site_protos[start as usize].is_empty() {
+                return ProtoChain { buf, len: 1 };
+            }
+            let mut len = 1usize;
             let mut idx = 0usize;
-            while idx < chain.len() && chain.len() < 32 {
-                let cur = chain[idx];
+            while idx < len && len < 32 {
+                let cur = buf[idx];
                 idx += 1;
                 if let Some(p) = obj_proto_link[cur as usize] {
-                    if !chain.contains(&p) {
-                        chain.push(p);
+                    if !buf[..len].contains(&p) {
+                        buf[len] = p;
+                        len += 1;
+                        if len == 32 {
+                            break;
+                        }
                     }
                 }
                 for &p in &site_protos[cur as usize] {
-                    if !chain.contains(&p) {
-                        chain.push(p);
+                    if !buf[..len].contains(&p) {
+                        buf[len] = p;
+                        len += 1;
+                        if len == 32 {
+                            break;
+                        }
                     }
                 }
             }
-            chain
+            ProtoChain { buf, len }
         };
 
         macro_rules! wire_oid_elem_to_dst {
@@ -4538,10 +4681,11 @@ impl PublishGraph {
                     if cur == OBJ_TOP {
                         add_sub_edge!(NODE_TOP, lo_dst);
                     } else {
-                        if let Some(&fnode) = field_node_map.get(&(cur, lo_fld)) {
+                        let fkey = pack_pair(cur, lo_fld);
+                        if let Some(&fnode) = field_node_map.get(&fkey) {
                             add_sub_edge!(fnode, lo_dst);
                         } else if fld_has_store.contains(&lo_fld) {
-                            waiting_fld_loads.entry((cur, lo_fld)).or_default().push(lo_dst);
+                            waiting_fld_loads.entry(fkey).or_default().push(lo_dst);
                         }
                         if dyn_prop_touched[cur as usize] {
                             add_sub_edge!((dyn_prop_base + cur as usize) as u32, lo_dst);
@@ -5480,33 +5624,33 @@ impl PublishGraph {
             // (a) Propagate along direct subset edges.
             let ef_len = edge_fwd[uu].len();
             if new_objs.len() >= 16 && ef_len >= 2 {
-                let mut sparse: Vec<(usize, u64)> = Vec::new();
+                let mut sparse: Vec<(usize, u64)> = Vec::with_capacity(new_objs.len());
                 for &oid in &new_objs {
-                    let wi = (oid >> 6) as usize;
-                    let bit = 1u64 << (oid & 63);
-                    if let Some(last) = sparse.last_mut() {
-                        if last.0 == wi {
-                            last.1 |= bit;
-                            continue;
-                        }
-                    }
-                    if let Some(slot) = sparse.iter_mut().find(|x| x.0 == wi) {
-                        slot.1 |= bit;
+                    sparse.push(((oid >> 6) as usize, 1u64 << (oid & 63)));
+                }
+                sparse.sort_unstable_by_key(|x| x.0);
+                let mut write = 0usize;
+                for read in 0..sparse.len() {
+                    let (wi, bit) = sparse[read];
+                    if write > 0 && sparse[write - 1].0 == wi {
+                        sparse[write - 1].1 |= bit;
                     } else {
-                        sparse.push((wi, bit));
+                        sparse[write] = (wi, bit);
+                        write += 1;
                     }
                 }
+                sparse.truncate(write);
                 for i in 0..ef_len {
                     let dst = edge_fwd[uu][i];
                     let du = dst as usize;
                     let added = if matches!(pts[du], ObjSet::Large(_))
-                        || new_objs.len() >= 64
+                        || new_objs.len() >= 16
                     {
-                        pts[du].extend_from_sparse(&sparse, bit_words, &mut delta[du])
+                        pts[du].extend_from_sparse(&sparse, num_chunks, &mut delta[du])
                     } else {
                         let mut a = false;
                         for &oid in &new_objs {
-                            if pts[du].insert(oid, bit_words) {
+                            if pts[du].insert(oid, num_chunks) {
                                 delta[du].push(oid);
                                 a = true;
                             }
@@ -5524,7 +5668,7 @@ impl PublishGraph {
                     let du = dst as usize;
                     let mut added = false;
                     for &oid in &new_objs {
-                        if pts[du].insert(oid, bit_words) {
+                        if pts[du].insert(oid, num_chunks) {
                             delta[du].push(oid);
                             added = true;
                         }
@@ -5821,7 +5965,7 @@ impl PublishGraph {
                                             matched = true;
                                             break;
                                         }
-                                        if let Some(&fnode) = field_node_map.get(&(p, fld)) {
+                                        if let Some(&fnode) = field_node_map.get(&pack_pair(p, fld)) {
                                             if node_tags[fnode as usize].matches_any(allowed) {
                                                 matched = true;
                                                 break;
@@ -5896,10 +6040,11 @@ impl PublishGraph {
                             let enode = (elem_base + cur as usize) as u32;
                             for i in 0..lf_len {
                                 let (fld, dst) = lfr_merged[uu][i];
-                                if let Some(&fnode) = field_node_map.get(&(cur, fld)) {
+                                let fkey = pack_pair(cur, fld);
+                                if let Some(&fnode) = field_node_map.get(&fkey) {
                                     add_sub_edge!(fnode, dst);
                                 } else if fld_has_store.contains(&fld) {
-                                    waiting_fld_loads.entry((cur, fld)).or_default().push(dst);
+                                    waiting_fld_loads.entry(fkey).or_default().push(dst);
                                 }
                                 if dt {
                                     add_sub_edge!(dnode, dst);
@@ -6156,10 +6301,10 @@ impl PublishGraph {
                                         let (fld, dst) = lfr_merged[obj_u as usize][fi];
                                         if cur == OBJ_TOP {
                                             add_sub_edge!(NODE_TOP, dst);
-                                        } else if let Some(&fnode) = field_node_map.get(&(cur, fld)) {
+                                        } else if let Some(&fnode) = field_node_map.get(&pack_pair(cur, fld)) {
                                             add_sub_edge!(fnode, dst);
                                         } else if fld_has_store.contains(&fld) {
-                                            waiting_fld_loads.entry((cur, fld)).or_default().push(dst);
+                                            waiting_fld_loads.entry(pack_pair(cur, fld)).or_default().push(dst);
                                         }
                                     }
                                 }
@@ -6188,7 +6333,7 @@ impl PublishGraph {
                                             let w_fis = oid_waiting_tag_filters[d_oid as usize].clone();
                                             for fi in w_fis {
                                                 if let CompiledFilter::FieldIn { dst, field, allowed } = &compiled_filters[fi] {
-                                                    if let Some(&fn_p) = field_node_map.get(&(cur, *field)) {
+                                                    if let Some(&fn_p) = field_node_map.get(&pack_pair(cur, *field)) {
                                                         if node_tags[fn_p as usize].matches_any(allowed) {
                                                             push_obj!(*dst, d_oid);
                                                             continue;
@@ -7293,16 +7438,22 @@ impl PublishGraph {
                         small += 1;
                         of_small += v.len();
                     }
-                    ObjSet::Large(bits) => {
+                    ObjSet::Large(pb) => {
                         large += 1;
-                        of_large += bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
-                        used += bits.iter().filter(|&&w| w != 0).count();
-                        runs += bits.chunks(64).filter(|c| c.iter().any(|&w| w != 0)).count();
+                        for blk in &pb.chunks {
+                            for &w in blk {
+                                if w != 0 {
+                                    of_large += w.count_ones() as usize;
+                                    used += 1;
+                                }
+                            }
+                        }
+                        runs += pb.chunks.len();
                     }
                 }
             }
             eprintln!(
-                "[freeze-trace] sets: nodes={} small={} of {} large={} of {} words each, elements {} in {} words in {} runs",
+                "[freeze-trace] sets: nodes={} small={} of {} large={} of {} words each, elements {} in {} words in {} chunks",
                 pts.len(), small, of_small, large, bit_words, of_large, used, runs,
             );
         }
