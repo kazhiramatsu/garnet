@@ -7782,8 +7782,19 @@ class Exporter {
       if (done === undefined) memo.set(from, done = new Set());
       if (done.has(to)) return;
       done.add(to);
+      const callableOpen = (fn: ts.Type): void => {
+        for (const f of parts(fn)) {
+          if ((f.flags & F.Object) === 0 || isLib(f)) continue;
+          for (const of of f.getCallSignatures()) {
+            if (of.declaration !== undefined && this.program.isSourceFileDefaultLibrary(of.declaration.getSourceFile())) continue;
+            for (const q of of.parameters) { const qt = c.getTypeOfSymbol(q); found |= inside(qt); name(qt, 1); }
+            const its = thisOf(of);
+            if (its !== undefined) { found |= inside(its); name(its, 1); }
+          }
+        }
+      };
       if (open(to)) {
-        if (lend) { lentView |= inside(from); lentNames ||= (held(from) & 4) !== 0; }
+        if (lend) { lentView |= inside(from); lentNames ||= (held(from) & 4) !== 0; callableOpen(from); }
         return;
       }
       if (open(from)) {
@@ -7801,14 +7812,29 @@ class Exporter {
       if (++pairs > MOST_PAIRS) { found |= 3; return; }
       for (const m of parts(to)) {
         if ((m.flags & F.Object) === 0) continue;
+        if (lend && m.symbol?.name === "Function" && this.isDefaultLibSymbol(m.symbol)) { callableOpen(from); continue; }
         for (const f of parts(from)) {
           if ((f.flags & F.Object) === 0 || f === m) continue;
-          // (a generic type behind its own members, `interface Context<E> { with<T>(x: T): Context<E & T> }`, grows at every level)
+          if (f !== from || m !== to) {
+            let seen = memo.get(f);
+            if (seen === undefined) memo.set(f, seen = new Set());
+            if (seen.has(m)) continue;
+            seen.add(m);
+          }
+          // (a generic type behind its own members, `interface Context<E> { with<T>(x: T): Context<E & T> }`, grows at every level;
+          // once it is already on the chain, compare only its type arguments instead of re-expanding all members and overloads)
           within = outside;
           if (f.symbol !== undefined && !isLib(f)) {
-            let times = 0;
-            for (let w = outside; w !== undefined; w = w.up) if (w.type === f.symbol) times++;
-            if (times > 1) continue;
+            let onChain = false;
+            for (let w = outside; w !== undefined; w = w.up) if (w.type === f.symbol) { onChain = true; break; }
+            if (onChain) {
+              if (((f as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 && ((m as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 &&
+                (f as ts.TypeReference).target === (m as ts.TypeReference).target) {
+                const [fa, ma] = [c.getTypeArguments(f as ts.TypeReference), c.getTypeArguments(m as ts.TypeReference)];
+                fa.forEach((a, k) => { if (ma[k] !== undefined) passes(a, ma[k], lend, depth + 1); });
+              }
+              continue;
+            }
             within = { type: f.symbol, up: outside };
           }
           if (pairsOf !== undefined) { const k = `${f.symbol?.name} ${m.symbol?.name}`; pairsOf.set(k, (pairsOf.get(k) ?? 0) + 1); }
