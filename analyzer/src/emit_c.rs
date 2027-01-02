@@ -22158,6 +22158,7 @@ fn loaded_element(inst: &Inst, f: &Function, value: &dyn Fn(u32) -> bool) -> Opt
     }
 }
 /// `x++` adds to what ToNumber makes of x, where `x + 1` can be a string: of an x that can be anything it is `x - -1`.
+/// An array index that can be anything (`"0"`, `null`, `"length"`) goes through dynamic property access instead of `ts_to_num`.
 fn subtract_increments(body: &mut Vec<Inst>, increments: &BTreeSet<u32>, other: &BTreeSet<u32>) {
     let mut ones: BTreeSet<u32> = BTreeSet::new();
     for inst in body.iter_mut() {
@@ -22165,6 +22166,12 @@ fn subtract_increments(body: &mut Vec<Inst>, increments: &BTreeSet<u32>, other: 
             Inst::BinOp { op, lhs, rhs, .. } if op == "+" && increments.contains(&rhs.0) && other.contains(&lhs.0) => {
                 *op = "-".to_string();
                 ones.insert(rhs.0);
+            }
+            Inst::LoadIndex { dst, arr, index, .. } if other.contains(&index.0) => {
+                *inst = Inst::LoadFieldDynamic { dst: *dst, obj: *arr, key: *index };
+            }
+            Inst::StoreIndex { arr, index, src, .. } if other.contains(&index.0) => {
+                *inst = Inst::StoreFieldDynamic { obj: *arr, key: *index, src: *src };
             }
             Inst::Loop { cond_body, body, .. } => {
                 subtract_increments(cond_body, increments, other);
